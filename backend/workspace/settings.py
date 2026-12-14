@@ -1,0 +1,378 @@
+"""Storage root settings, native directory picker, and migration preview routes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import hashlib
+import json
+import re
+import tempfile
+import os
+import shutil
+import subprocess
+import sys
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator, model_validator
+
+from .common import WorkspaceError, get_workspace_manager, verify_workspace_action, utc_now
+from .directory_picker import pick_directory_async
+from .course_files import export_course_files
+
+router = APIRouter(tags=["settings"])
+
+
+class StorageSettings(BaseModel):
+    """Current workspace root, default root, and max upload byte threshold."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    default_path: str
+    max_upload_bytes: int | None
+    previous_path: str | None = None
+    pending_path: str | None = None
+    switch_error: str | None = None
+
+
+class UpdateStorageSettingsRequest(BaseModel):
+    """Target root path request payload for migrating workspace storage."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: StrictStr
+    expected_current_path: StrictStr | None = None
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or "\x00" in cleaned:
+            raise ValueError("存储路径不能为空或包含非法字符。")
+        return cleaned
+
+    @field_validator("expected_current_path")
+    @classmethod
+    def validate_expected_current_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned or "\x00" in cleaned:
+            raise ValueError("原工作区路径不能为空或包含非法字符。")
+        return cleaned
+
+
+class PickDirectoryResponse(BaseModel):
+    """Result of invoking the native local directory picker."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str | None
+
+
+class PreviewStorageTargetRequest(BaseModel):
+    """Payload for pre-checking and resolving a storage migration target."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: StrictStr
+    use_subdirectory: StrictBool | None = None
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or "\x00" in cleaned:
+            raise ValueError("存储路径不能为空或包含非法字符。")
+        return cleaned
+
+
+class PreviewStorageTargetResponse(BaseModel):
+    """Resolved migration target returned without side effects."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    use_subdirectory: bool
+    current_path: str
+    requested_path: str
+    reason: Literal[
+        "direct_empty",
+        "direct_new",
+        "parent_non_empty",
+        "drive_root",
+        "explicit_subdirectory",
+    ]
+
+
+_GUIDE_KEY = "welcome_status_v1"
+
+
+class WelcomeChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["completed", "skipped"]
+
+
+@router.get("/settings/welcome")
+def welcome_status(request: Request) -> dict:
+    """Never resolve credentials, warm an embedding model or probe external connections here."""
+    from .knowledge.embeddings import local_model_state
+    from .knowledge.parsers.base import load_parser_retrieval_settings
+
+    manager = get_workspace_manager(request)
+    with manager.lease() as store:
+        with store.transaction(write=False) as conn:
+            saved = conn.execute("SELECT value_json FROM workspace_settings WHERE key=?", (_GUIDE_KEY,)).fetchone()
+            courses = conn.execute("SELECT count(*) FROM notebooks").fetchone()[0]
+            channels = conn.execute("SELECT count(*) FROM provider_configs").fetchone()[0]
+            slots = {row["slot"]: row["model_id"] for row in conn.execute(
+                "SELECT slot, model_id FROM capability_slots WHERE model_id <> ''"
+            )}
+            cfg = load_parser_retrieval_settings(conn)
+        try:
+            free = shutil.disk_usage(store.root).free
+        except OSError:
+            free = None
+        try:
+            with tempfile.TemporaryFile(dir=store.root):
+                pass
+            writable = True
+        except OSError:
+            writable = False
+        return {
+            "status": json.loads(saved[0]) if saved else (
+                "new" if manager.new_workspace and not courses and not channels else "existing"
+            ),
+            "path": str(store.root), "free_bytes": free, "writable": writable,
+            "courses": courses, "channels": channels, "slots": list(slots), "chat_model": slots.get("chat"),
+            "pdf": cfg.pdf_parser, "office": cfg.office_parser, "image": cfg.image_parser,
+            "mineru": cfg.mineru_mode, "fallback": cfg.fallback_to_builtin,
+            "retrieval": cfg.retrieval_strategy, "embedding": cfg.embedding_backend,
+            "local_state": local_model_state(),
+        }
+
+
+@router.put("/settings/welcome", dependencies=[Depends(verify_workspace_action)])
+def finish_welcome(payload: WelcomeChoice, request: Request) -> WelcomeChoice:
+    _save_preference(request, _GUIDE_KEY, payload.status)
+    return payload
+
+
+def _save_preference(request: Request, key: str, value: str | list[str]) -> None:
+    with get_workspace_manager(request).lease() as store, store.transaction(write=True) as conn:
+        conn.execute(
+            """INSERT INTO workspace_settings(key,value_json,updated_at) VALUES(?,?,?)
+               ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
+            (key, json.dumps(value), utc_now()),
+        )
+
+
+_FORGE_TOOLS_KEY = "forge_tools_v1"
+
+
+class ForgeTools(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    tools: list[str]
+
+    @field_validator("tools")
+    @classmethod
+    def validate_tools(cls, value: list[str]) -> list[str]:
+        if len(value) > 128 or any(not re.fullmatch("[a-z0-9-]{1,80}", item) for item in value):
+            raise ValueError("常用工具标识无效")
+        return list(dict.fromkeys(value))
+
+
+@router.get("/settings/forge-tools")
+def forge_tools(request: Request) -> ForgeTools | None:
+    with get_workspace_manager(request).lease() as store, store.transaction(write=False) as conn:
+        row = conn.execute("SELECT value_json FROM workspace_settings WHERE key=?", (_FORGE_TOOLS_KEY,)).fetchone()
+    return ForgeTools(tools=json.loads(row[0])) if row else None
+
+
+@router.put("/settings/forge-tools", dependencies=[Depends(verify_workspace_action)])
+def save_forge_tools(payload: ForgeTools, request: Request) -> ForgeTools:
+    _save_preference(request, _FORGE_TOOLS_KEY, payload.tools)
+    return payload
+
+
+_DESKTOP_PREFS_KEY = "desktop_preferences_v1"
+
+
+class DesktopPreferences(BaseModel):
+    """Only non-sensitive UI choices. Forge ordering has a separate endpoint."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    themeMode: Literal["system", "light", "dark"]
+    accentColor: Literal["green", "blue", "purple", "sea", "iris", "chestnut", "wine", "graphite", "custom"]
+    customAccentHex: str = Field(pattern=r"^#[a-fA-F0-9]{6}$")
+    readingWidth: Literal["standard", "wide", "full"]
+    readingPaper: Literal["white", "warm", "parchment", "sage"]
+    readingSize: float = Field(ge=15, le=23)
+    readingSpacing: float = Field(ge=1.5, le=2.2)
+    instantGrade: bool
+    uiScale: float = Field(ge=0.5, le=2)
+    leftWidth: int = Field(ge=200, le=420)
+    rightWidth: int = Field(ge=220, le=440)
+    leftCollapsed: bool
+    rightCollapsed: bool
+    courseArt: bool
+    forgeNewTab: bool
+
+
+class DesktopPreferenceWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scope: str = Field(pattern=r"^[a-f0-9]{64}$")
+    revision: int = Field(ge=1, le=2**53 - 1)
+    preferences: DesktopPreferences
+
+
+def _desktop_preferences(root: Path, conn) -> dict:
+    # Bind in-flight requests to their original root. Migration copies the row,
+    # but the destination gets its own scope without a schema change.
+    scope = hashlib.sha256(os.fsencode(os.path.normcase(root))).hexdigest()
+    row = conn.execute("SELECT value_json FROM workspace_settings WHERE key=?", (_DESKTOP_PREFS_KEY,)).fetchone()
+    if not row:
+        return {"scope": scope, "revision": 0, "preferences": None}
+    return DesktopPreferenceWrite(**json.loads(row[0]), scope=scope).model_dump()
+
+
+@router.get("/settings/desktop-preferences")
+def desktop_preferences(request: Request) -> dict:
+    with get_workspace_manager(request).lease() as store, store.transaction(write=False) as conn:
+        return _desktop_preferences(store.root, conn)
+
+
+@router.put("/settings/desktop-preferences", dependencies=[Depends(verify_workspace_action)])
+def save_desktop_preferences(payload: DesktopPreferenceWrite, request: Request) -> DesktopPreferenceWrite:
+    with get_workspace_manager(request).lease() as store, store.transaction(write=True) as conn:
+        current = _desktop_preferences(store.root, conn)
+        if current == payload.model_dump():
+            return payload  # A refresh can replay a write whose receipt was lost.
+        if payload.scope != current["scope"] or payload.revision <= current["revision"]:
+            raise WorkspaceError(409, "stale_preferences", "工作区或偏好已改变，请重新读取。")
+        conn.execute(
+            """INSERT INTO workspace_settings(key,value_json,updated_at) VALUES(?,?,?)
+               ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
+            (_DESKTOP_PREFS_KEY, payload.model_dump_json(exclude={"scope"}), utc_now()),
+        )
+    return payload
+
+
+@router.get("/settings/storage", response_model=StorageSettings, response_model_exclude_unset=True)
+def get_storage_settings(request: Request) -> StorageSettings:
+    manager = get_workspace_manager(request)
+    return StorageSettings(**manager.settings())
+
+
+@router.post("/settings/storage/course-files", dependencies=[Depends(verify_workspace_action)])
+def save_course_files(request: Request) -> dict[str, str]:
+    with get_workspace_manager(request).lease() as store:
+        return {"path": str(export_course_files(store))}
+
+
+@router.post("/settings/storage/open", dependencies=[Depends(verify_workspace_action)])
+def open_workspace_directory(request: Request) -> dict[str, str]:
+    manager = get_workspace_manager(request)
+    with manager.lease() as store:
+        path = str(store.root)
+    try:
+        if os.name == "nt":
+            os.startfile(path)
+        else:
+            opener = shutil.which("open" if sys.platform == "darwin" else "xdg-open")
+            if not opener or (sys.platform != "darwin" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
+                raise OSError("Desktop opener unavailable")
+            subprocess.Popen([opener, path], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"path": path}
+    except OSError as exc:
+        raise WorkspaceError(503, "storage_open_unavailable", "无法打开文件管理器，可以复制当前数据目录。") from exc
+
+
+@router.post(
+    "/settings/storage/pick-directory",
+    response_model=PickDirectoryResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+async def pick_storage_directory(request: Request) -> PickDirectoryResponse:
+    raw_body = (await request.body()).strip()
+    if raw_body and raw_body != b"{}":
+        raise WorkspaceError(422, "invalid_input", "选择文件夹接口不接受请求参数。")
+    selected = await pick_directory_async(is_disconnected=request.is_disconnected)
+    return PickDirectoryResponse(path=selected)
+
+
+@router.post(
+    "/settings/storage/preview",
+    response_model=PreviewStorageTargetResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+def preview_storage_migration(
+    payload: PreviewStorageTargetRequest,
+    request: Request,
+) -> PreviewStorageTargetResponse:
+    manager = get_workspace_manager(request)
+    result = manager.preview_target(
+        Path(payload.path),
+        use_subdirectory=payload.use_subdirectory,
+    )
+    return PreviewStorageTargetResponse(**result)
+
+
+@router.put(
+    "/settings/storage",
+    response_model=StorageSettings, response_model_exclude_unset=True,
+    dependencies=[Depends(verify_workspace_action)],
+)
+def update_storage_settings(
+    payload: UpdateStorageSettingsRequest,
+    request: Request,
+) -> StorageSettings:
+    manager = get_workspace_manager(request)
+    expected = (
+        Path(payload.expected_current_path)
+        if payload.expected_current_path is not None
+        else None
+    )
+    manager.migrate(Path(payload.path), expected_current_path=expected)
+    return StorageSettings(**manager.settings())
+
+
+class ExistingWorkspace(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["open", "copy"]
+    source: str = Field(min_length=1)
+    target: str | None = None
+
+    @model_validator(mode="after")
+    def check_destination(self):
+        if (self.action == "copy") != (self.target is not None):
+            raise ValueError("仅复制操作需要指定副本目录。")
+        return self
+
+
+class ConfirmExisting(ExistingWorkspace):
+    confirmation: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class CancelSwitch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str
+
+
+@router.post("/settings/storage/existing/preview", dependencies=[Depends(verify_workspace_action)])
+def inspect_existing(payload: ExistingWorkspace, request: Request) -> dict:
+    return get_workspace_manager(request).existing(payload.source, payload.target)
+
+
+@router.post("/settings/storage/existing", dependencies=[Depends(verify_workspace_action)])
+def schedule_existing(payload: ConfirmExisting, request: Request) -> StorageSettings:
+    return StorageSettings(**get_workspace_manager(request).existing(
+        payload.source, payload.target, payload.confirmation,
+    ))
+
+
+@router.post("/settings/storage/existing/cancel", dependencies=[Depends(verify_workspace_action)])
+def cancel_switch(payload: CancelSwitch, request: Request) -> StorageSettings:
+    return StorageSettings(**get_workspace_manager(request).cancel_switch(payload.path))

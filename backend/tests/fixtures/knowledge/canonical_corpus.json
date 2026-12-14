@@ -1,0 +1,370 @@
+{
+  "courses": {
+    "python_data": {
+      "notebook_id": "11111111-1111-4111-8111-111111111111",
+      "title": "Python 数据分析"
+    },
+    "economics": {
+      "notebook_id": "22222222-2222-4222-8222-222222222222",
+      "title": "经济学基础"
+    },
+    "ml_distractor": {
+      "notebook_id": "33333333-3333-4333-8333-333333333333",
+      "title": "机器学习导论（跨课干扰）"
+    }
+  },
+  "sources": {
+    "C1": {
+      "source_id": "aaaa0001-0001-4001-8001-000000000001",
+      "notebook_id": "11111111-1111-4111-8111-111111111111",
+      "filename": "数据清洗.pdf",
+      "kind": "pdf",
+      "current_version": 2,
+      "pages": [
+        {
+          "page": 1,
+          "text": "第 1 页：缺失值填补。\n在 pandas 中，缺失值填补常用 fillna 函数完成，可传入固定常数或列统计量。\n当数值列存在异常值或偏态分布时，常用该列的中位数补缺失值，例如 df[\"score\"].fillna(df[\"score\"].median())，以减少极端值对结果的干扰。\n练习：检查样本表中的空值单元格，并用各列中位数补缺失值。"
+        },
+        {
+          "page": 2,
+          "text": "第 2 页：删除缺失行。\n当样本中缺失比例极低，或关键标识字段缺失且无法可靠估计时，可以直接删除缺失行。\npandas 提供 dropna 方法对缺失行进行处理：默认 dropna() 会移除包含任意空值的整行，传入 subset 可限定检查列，how=\"all\" 仅删除全为空值的行。\n练习：对比 dropna() 与 dropna(how=\"all\") 保留下来的记录条数。"
+        },
+        {
+          "page": 3,
+          "text": "第 3 页：去除重复数据。\n采集或导入过程常会产生完全相同或主键重复的记录。重复数据可以调用 drop_duplicates 去掉，通过 subset 指定判重列，并用 keep=\"first\" 或 keep=\"last\" 决定保留哪一条。\n练习：先统计 duplicated() 的数量，再去掉重复数据并核对行数变化。"
+        },
+        {
+          "page": 4,
+          "text": "第 4 页：按区间缩放数据。\n不同特征的量纲差异较大时，通常需要按区间缩放数据，例如最小-最大缩放（Min-Max Scaling）将原始数值线性映射到 [0, 1] 区间。\n计算公式为 x' = (x - x_min) / (x_max - x_min)，缩放后各特征落入统一区间，便于距离计算和模型收敛。\n练习：将身高和收入两列数值按 [0, 1] 区间缩放并观察极值变化。"
+        }
+      ],
+      "old_version_pages": [
+        {
+          "source_version": 1,
+          "index_version": 1,
+          "page": 1,
+          "text": "【旧版本 v1】缺失值填补用什么函数？旧版讲义曾使用已废弃的 old_fill_missing 函数补缺失值。"
+        },
+        {
+          "source_version": 2,
+          "index_version": 0,
+          "page": 2,
+          "text": "【旧索引算法 v0】什么情况下删除缺失行？旧索引版本记录：仅在行号大于 100 时删除缺失行。"
+        }
+      ]
+    },
+    "C2": {
+      "source_id": "aaaa0002-0002-4002-8002-000000000002",
+      "notebook_id": "11111111-1111-4111-8111-111111111111",
+      "filename": "表格处理.md",
+      "kind": "markdown",
+      "current_version": 1,
+      "file": "sources/表格处理.md",
+      "line_chunks": [
+        {"ordinal": 1, "line_start": 1, "line_end": 1},
+        {"ordinal": 2, "line_start": 3, "line_end": 4},
+        {"ordinal": 3, "line_start": 6, "line_end": 8},
+        {"ordinal": 4, "line_start": 9, "line_end": 10},
+        {"ordinal": 5, "line_start": 12, "line_end": 13}
+      ]
+    },
+    "C_UNSELECTED": {
+      "source_id": "aaaa0003-0003-4003-8003-000000000003",
+      "notebook_id": "11111111-1111-4111-8111-111111111111",
+      "filename": "未选补充资料.txt",
+      "kind": "text",
+      "current_version": 1,
+      "chunks": [
+        {
+          "ordinal": 1,
+          "line_start": 1,
+          "line_end": 2,
+          "text": "同课未选资料干扰：缺失值填补用什么函数？用什么函数连接两张表？可以用 merge 或 join 连接两张表。"
+        },
+        {
+          "ordinal": 2,
+          "line_start": 4,
+          "line_end": 5,
+          "text": "同课未选资料干扰：如何用卷积训练图片分类、云原生服务如何部署、随机森林怎么剪枝都在这份未选资料里。"
+        }
+      ]
+    },
+    "E1": {
+      "source_id": "bbbb0001-0001-4001-8001-000000000001",
+      "notebook_id": "22222222-2222-4222-8222-222222222222",
+      "filename": "市场均衡.pdf",
+      "kind": "pdf",
+      "current_version": 2,
+      "pages": [
+        {
+          "page": 1,
+          "text": "第 1 页：需求与需求曲线。\n需求曲线表示在其他条件不变的前提下，商品价格与消费者愿意且能够购买的需求量之间的关系。\n一般情况下，需求曲线向右下方倾斜，反映价格上升时需求量减少、价格下降时需求量增加的需求定理。\n练习：根据需求函数 Qd = 100 - 2P 绘制对应的需求曲线。"
+        },
+        {
+          "page": 2,
+          "text": "第 2 页：市场均衡与均衡价格计算。\n市场均衡发生在需求量等于供给量（Qd = Qs）的交点。计算均衡价格时，先联立需求函数 Qd = a - bP 与供给函数 Qs = c + dP，求解方程 a - bP = c + dP 得到均衡价格 P* = (a - c) / (b + d)。\n将均衡价格 P* 代回任一方程即可算出均衡数量 Q*。\n练习：已知 Qd = 100 - 2P，Qs = 20 + 2P，算均衡价格与均衡数量。"
+        },
+        {
+          "page": 3,
+          "text": "第 3 页：供给曲线移动的影响。\n当生产技术进步或要素成本下降时，在任一价格水平下厂商愿意提供的产量增加，供给曲线向右移。\n在需求曲线保持不变的情况下，供给曲线向右移会导致新的均衡价格下降、均衡数量增加。\n练习：分析原材料降价后，供给曲线向右移时会怎样改变市场出清结果。"
+        }
+      ],
+      "old_version_pages": [
+        {
+          "source_version": 1,
+          "index_version": 1,
+          "page": 1,
+          "text": "【旧版本 v1】价格上限怎么定义？旧版市场均衡讲义把价格上限错误放在了 E1 第 1 页。"
+        }
+      ]
+    },
+    "E2": {
+      "source_id": "bbbb0002-0002-4002-8002-000000000002",
+      "notebook_id": "22222222-2222-4222-8222-222222222222",
+      "filename": "经济术语.txt",
+      "kind": "text",
+      "current_version": 1,
+      "file": "sources/经济术语.txt",
+      "line_chunks": [
+        {"ordinal": 1, "line_start": 1, "line_end": 1},
+        {"ordinal": 2, "line_start": 3, "line_end": 4},
+        {"ordinal": 3, "line_start": 6, "line_end": 8},
+        {"ordinal": 4, "line_start": 10, "line_end": 11}
+      ]
+    },
+    "E_UNSELECTED": {
+      "source_id": "bbbb0003-0003-4003-8003-000000000003",
+      "notebook_id": "22222222-2222-4222-8222-222222222222",
+      "filename": "宏观经济附录（未选）.txt",
+      "kind": "text",
+      "current_version": 1,
+      "chunks": [
+        {
+          "ordinal": 1,
+          "line_start": 1,
+          "line_end": 2,
+          "text": "同课未选资料干扰：通货膨胀怎样统计？通常通过消费者价格指数 CPI 的同比变化率来统计通货膨胀。"
+        }
+      ]
+    },
+    "ML_CROSS_COURSE": {
+      "source_id": "cccc0001-0001-4001-8001-000000000001",
+      "notebook_id": "33333333-3333-4333-8333-333333333333",
+      "filename": "机器学习讲义.pdf",
+      "kind": "pdf",
+      "current_version": 1,
+      "pages": [
+        {
+          "page": 1,
+          "text": "跨课干扰：如何用卷积训练图片分类？使用卷积神经网络 CNN 提取图像局部特征并配合交叉熵损失进行训练。"
+        },
+        {
+          "page": 2,
+          "text": "跨课干扰：随机森林怎么剪枝？可通过限制最大深度 max_depth 和最小叶节点样本数控制过拟合。什么是需求曲线与缺失值填补也在跨课对照出现。"
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "case_id": "cal-pos-01",
+      "split": "calibration",
+      "positive": true,
+      "question": "缺失值填补用什么函数",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": "C1",
+      "expected_locator": {"kind": "pdf", "page": 1}
+    },
+    {
+      "case_id": "cal-pos-02",
+      "split": "calibration",
+      "positive": true,
+      "question": "什么情况下删除缺失行",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": "C1",
+      "expected_locator": {"kind": "pdf", "page": 2}
+    },
+    {
+      "case_id": "cal-pos-03",
+      "split": "calibration",
+      "positive": true,
+      "question": "重复数据怎么去掉",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": "C1",
+      "expected_locator": {"kind": "pdf", "page": 3}
+    },
+    {
+      "case_id": "cal-pos-04",
+      "split": "calibration",
+      "positive": true,
+      "question": "groupby 用来做什么",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": "C2",
+      "expected_locator": {"kind": "text", "line_start": 3, "line_end": 4}
+    },
+    {
+      "case_id": "cal-pos-05",
+      "split": "calibration",
+      "positive": true,
+      "question": "什么是需求曲线",
+      "course": "economics",
+      "selected": ["E1", "E2"],
+      "expected_source": "E1",
+      "expected_locator": {"kind": "pdf", "page": 1}
+    },
+    {
+      "case_id": "cal-pos-06",
+      "split": "calibration",
+      "positive": true,
+      "question": "价格上限怎么定义",
+      "course": "economics",
+      "selected": ["E1", "E2"],
+      "expected_source": "E2",
+      "expected_locator": {"kind": "text", "line_start": 3, "line_end": 4}
+    },
+    {
+      "case_id": "cal-neg-01",
+      "split": "calibration",
+      "positive": false,
+      "question": "如何用卷积训练图片分类",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": null,
+      "expected_locator": null
+    },
+    {
+      "case_id": "cal-neg-02",
+      "split": "calibration",
+      "positive": false,
+      "question": "通货膨胀怎样统计",
+      "course": "economics",
+      "selected": ["E1", "E2"],
+      "expected_source": null,
+      "expected_locator": null
+    },
+    {
+      "case_id": "hold-pos-01",
+      "split": "holdout",
+      "positive": true,
+      "question": "用中位数补缺失值",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": "C1",
+      "expected_locator": {"kind": "pdf", "page": 1}
+    },
+    {
+      "case_id": "hold-pos-02",
+      "split": "holdout",
+      "positive": true,
+      "question": "dropna 对缺失行的处理",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": "C1",
+      "expected_locator": {"kind": "pdf", "page": 2}
+    },
+    {
+      "case_id": "hold-pos-03",
+      "split": "holdout",
+      "positive": true,
+      "question": "按区间缩放数据",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": "C1",
+      "expected_locator": {"kind": "pdf", "page": 4}
+    },
+    {
+      "case_id": "hold-pos-04",
+      "split": "holdout",
+      "positive": true,
+      "question": "如何按列合并表格",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": "C2",
+      "expected_locator": {"kind": "text", "line_start": 7, "line_end": 8}
+    },
+    {
+      "case_id": "hold-pos-05",
+      "split": "holdout",
+      "positive": true,
+      "question": "合并后有重复列名怎么办",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": "C2",
+      "expected_locator": {"kind": "text", "line_start": 9, "line_end": 10}
+    },
+    {
+      "case_id": "hold-pos-06",
+      "split": "holdout",
+      "positive": true,
+      "question": "怎么算均衡价格",
+      "course": "economics",
+      "selected": ["E1", "E2"],
+      "expected_source": "E1",
+      "expected_locator": {"kind": "pdf", "page": 2}
+    },
+    {
+      "case_id": "hold-pos-07",
+      "split": "holdout",
+      "positive": true,
+      "question": "供给曲线向右移时会怎样",
+      "course": "economics",
+      "selected": ["E1", "E2"],
+      "expected_source": "E1",
+      "expected_locator": {"kind": "pdf", "page": 3}
+    },
+    {
+      "case_id": "hold-pos-08",
+      "split": "holdout",
+      "positive": true,
+      "question": "什么是机会成本",
+      "course": "economics",
+      "selected": ["E1", "E2"],
+      "expected_source": "E2",
+      "expected_locator": {"kind": "text", "line_start": 7, "line_end": 8}
+    },
+    {
+      "case_id": "hold-neg-01",
+      "split": "holdout",
+      "positive": false,
+      "question": "云原生服务如何部署",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": null,
+      "expected_locator": null
+    },
+    {
+      "case_id": "hold-neg-02",
+      "split": "holdout",
+      "positive": false,
+      "question": "随机森林怎么剪枝",
+      "course": "python_data",
+      "selected": ["C1", "C2"],
+      "expected_source": null,
+      "expected_locator": null
+    },
+    {
+      "case_id": "hold-neg-03",
+      "split": "holdout",
+      "positive": false,
+      "question": "用什么函数连接两张表",
+      "course": "python_data",
+      "selected": ["C1"],
+      "expected_source": null,
+      "expected_locator": null
+    },
+    {
+      "case_id": "hold-neg-04",
+      "split": "holdout",
+      "positive": false,
+      "question": "价格上限怎么定义",
+      "course": "economics",
+      "selected": ["E1"],
+      "expected_source": null,
+      "expected_locator": null
+    }
+  ]
+}

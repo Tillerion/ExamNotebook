@@ -1,0 +1,273 @@
+* {
+  box-sizing: border-box;
+}
+:root {
+  color: #243d33;
+  background: #f7f7f2;
+  font:
+    16px/1.6 "Segoe UI",
+    "Microsoft YaHei",
+    sans-serif;
+  font-synthesis: none;
+}
+body {
+  margin: 0;
+}
+::selection {
+  background: #c1e4d6;
+}
+header {
+  border-bottom: 1px solid #cdd6cc;
+}
+.bar,
+main {
+  width: min(960px, calc(100% - 64px));
+  margin: auto;
+}
+.bar,
+.title,
+.plot-head,
+.results,
+.legend,
+.legend span {
+  display: flex;
+  align-items: center;
+}
+.bar {
+  min-height: 65px;
+  justify-content: space-between;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  font:
+    600 21px Georgia,
+    serif;
+}
+.book {
+  width: 19px;
+  height: 21px;
+  border: 2px solid #235b47;
+  border-radius: 2px;
+  border-left-width: 5px;
+  transform: rotate(-6deg);
+}
+.provider,
+.subject,
+.selector {
+  font-size: 14px;
+  color: #475d51;
+}
+.provider:before {
+  content: "";
+  display: inline-block;
+  margin-right: 8px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #52765f;
+}
+main {
+  padding: 35px 0 62px;
+}
+.title {
+  justify-content: space-between;
+  gap: 15px;
+  margin: 0 0 22px;
+}
+.subject {
+  margin: 0 0 2px;
+}
+.title h1,
+h2 {
+  font-family: "STZhongsong", "SimSun", serif;
+  font-weight: 600;
+}
+h1 {
+  font-size: clamp(32px, 4vw, 45px);
+  line-height: 1.25;
+  letter-spacing: 0.02em;
+  margin: 0;
+}
+h2 {
+  font-size: 21px;
+  margin: 0;
+}
+.experiment {
+  border: 1px solid #cbd6cb;
+  background: #fdfefb;
+  padding: 18px 27px 0;
+}
+.plot-head {
+  justify-content: space-between;
+  gap: 15px;
+}
+.legend {
+  gap: 18px;
+}
+.legend span {
+  gap: 7px;
+  font-size: 14px;
+}
+.legend i {
+  width: 21px;
+  border-top: 3px solid #11685d;
+}
+.legend span + span i {
+  border-top: 3px dashed #b75437;
+}
+.plot {
+  overflow: hidden;
+  width: 100%;
+  height: clamp(265px, 34vh, 365px);
+}
+.controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 48px;
+  border-top: 1px solid #dce3d9;
+  padding: 13px 0 6px;
+}
+.controls label > span {
+  display: flex;
+  justify-content: space-between;
+  font-size: 15px;
+}
+.controls output,
+.results b {
+  font-variant-numeric: tabular-nums;
+}
+input {
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: #11685d;
+}
+.supply input {
+  accent-color: #b75437;
+}
+.results {
+  min-height: 53px;
+  gap: 28px;
+  border-top: 1px solid #e0e6dd;
+  flex-wrap: wrap;
+}
+.results span {
+  font-size: 14px;
+}
+.results b {
+  margin-left: 5px;
+  font:
+    600 19px Georgia,
+    serif;
+}
+button,
+select {
+  background: white;
+  color: #254d3d;
+  border: 1px solid #a1b4a6;
+  padding: 6px 12px;
+  border-radius: 3px;
+  font: inherit;
+  cursor: pointer;
+}
+.results button {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  font-size: 14px;
+  min-height: 42px;
+}
+:focus-visible {
+  outline: 2px solid #12695c;
+  outline-offset: 3px;
+}
+button:hover {
+  background: #e8efe7;
+}
+.prose {
+  margin-top: 26px;
+}
+.prose p {
+  margin: 9px 0 14px;
+}
+.prose table {
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.prose td,
+.prose th {
+  text-align: left;
+  border-bottom: 1px solid #ced8ce;
+  padding: 4px 20px 4px 0;
+}
+.prose pre {
+  overflow: auto;
+}
+.formula {
+  margin-top: 14px;
+  overflow-x: auto;
+  background: #edf2e9;
+  padding: 2px 15px;
+}
+@media (max-width: 640px) {
+  .bar,
+  main {
+    width: calc(100% - 32px);
+  }
+  .bar {
+    min-height: 54px;
+  }
+  .brand {
+    font-size: 17px;
+  }
+  .provider {
+    font-size: 12px;
+  }
+  main {
+    padding-top: 24px;
+  }
+  .title {
+    flex-wrap: wrap;
+  }
+  .experiment {
+    padding: 13px 11px 0;
+  }
+  .controls {
+    gap: 16px;
+  }
+  .results {
+    gap: 4px 14px;
+    padding: 5px 0;
+  }
+  .results button {
+    padding: 4px;
+  }
+  .legend {
+    gap: 8px;
+  }
+  .controls label > span {
+    font-size: 13px;
+  }
+}
+footer {
+  margin-top: 22px;
+  border-top: 1px solid #cdd6cc;
+  padding: 16px 0;
+  display: flex;
+  align-items: center;
+  gap: 8px 15px;
+  flex-wrap: wrap;
+}
+footer small,
+footer [role="status"] {
+  color: #42584b;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.65;
+}

@@ -1,0 +1,779 @@
+"""Unified AI-only LLM bridge & selectable model catalog for Forge (zero offline fallback)."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+from typing import Any, Callable, Iterator
+
+from ... import subscription
+from ..common import WorkspaceError
+from ..db import WorkspaceStore, _default_config_root
+from ..knowledge.contracts import ModelCatalogResponse
+from ..knowledge.provider import (
+    get_model_catalog_response,
+    is_responses_available,
+    is_workspace_responses_enabled,
+)
+from ..providers.adapters import _extract_json_payload, run_hub_completion
+from ..providers.registry import (
+    PRESET_BY_ID,
+    ProviderRuntimeConfig,
+    get_codex_slot_model,
+    get_provider_runtime,
+    has_text_chat_capability,
+    infer_model_vendor,
+    is_text_chat_capable,
+    list_providers,
+    resolve_slot_runtime,
+)
+from .models import ForgeCodexStatus, ForgeModelOption, ForgeModelsResponse, ForgeProviderKind
+
+_CODEX_CATALOG_FETCH_TIMEOUT_SECONDS = 12.0
+_CODEX_CATALOG_SNAPSHOT_MAX_BYTES = 256 * 1024
+_CODEX_CATALOG_SNAPSHOT_TTL_SECONDS = 7 * 24 * 60 * 60
+
+_ACTIVE_STAGE_CALLBACK: ContextVar[Callable[[str, str, int, str], None] | None] = ContextVar(
+    "forge_active_stage_callback", default=None
+)
+
+
+@contextmanager
+def bind_forge_stream_progress(
+    on_stage: Callable[[str, str, int, str], None] | None,
+) -> Iterator[None]:
+    """Bind a Forge job stage callback to the current async task for real-time streaming telemetry."""
+    token = _ACTIVE_STAGE_CALLBACK.set(on_stage)
+    try:
+        yield
+    finally:
+        _ACTIVE_STAGE_CALLBACK.reset(token)
+
+
+def _codex_catalog_snapshot_path() -> Path | None:
+    # A stable scope survives token rotation without storing the account ID or tokens.
+    account = subscription.grant() or {}
+    subject, client = account.get("sub"), account.get("client_id")
+    if not isinstance(subject, str) or not subject or not isinstance(client, str) or not client:
+        return None
+    scope = hashlib.sha256(json.dumps([subject, client]).encode("utf-8")).hexdigest()
+    return _default_config_root() / f"forge-codex-catalog-{scope}.json"
+
+
+def _read_codex_catalog_snapshot(path: Path | None) -> ModelCatalogResponse | None:
+    if path is None:
+        return None
+    try:
+        if time.time() - path.stat().st_mtime > _CODEX_CATALOG_SNAPSHOT_TTL_SECONDS:
+            return None
+        with path.open("rb") as handle:
+            raw = handle.read(_CODEX_CATALOG_SNAPSHOT_MAX_BYTES + 1)
+        if len(raw) <= _CODEX_CATALOG_SNAPSHOT_MAX_BYTES:
+            catalog = ModelCatalogResponse.model_validate_json(raw)
+            if catalog.status == "ready" and catalog.available and catalog.models:
+                return catalog
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _write_codex_catalog_snapshot(path: Path, catalog: ModelCatalogResponse) -> None:
+    raw = catalog.model_dump_json(include={
+        "available": True,
+        "status": True,
+        "default_model": True,
+        "fetched_at": True,
+        "models": {"__all__": {"slug", "display_name", "reasoning_efforts",
+                             "default_reasoning_effort", "supports_vision"}},
+    }).encode("utf-8")
+    if len(raw) > _CODEX_CATALOG_SNAPSHOT_MAX_BYTES:
+        return
+    temp: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(raw)
+        temp.replace(path)
+    except OSError:
+        # An unwritable local cache must not hide a successful directory response.
+        pass
+    finally:
+        if temp is not None:
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)
+
+
+async def _get_forge_codex_catalog(
+    *, force_refresh: bool,
+) -> tuple[ModelCatalogResponse | None, ForgeCodexStatus, str | None]:
+    snapshot_path = _codex_catalog_snapshot_path()
+    try:
+        catalog = await asyncio.wait_for(
+            get_model_catalog_response(force_refresh=force_refresh),
+            timeout=_CODEX_CATALOG_FETCH_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        notice = "Codex 模型目录请求超时，请稍后刷新。"
+    except Exception:
+        notice = "暂时无法读取 Codex 模型目录，请稍后刷新。"
+    else:
+        if catalog.status == "ready" and catalog.available and catalog.models:
+            if snapshot_path is not None and snapshot_path == _codex_catalog_snapshot_path():
+                _write_codex_catalog_snapshot(snapshot_path, catalog)
+            return catalog, "ready", None
+        if catalog.status == "disabled":
+            return None, "disabled", "Codex 订阅通道未启用。"
+        if catalog.status == "unauthorized":
+            if snapshot_path is not None:
+                with suppress(OSError):
+                    snapshot_path.unlink(missing_ok=True)
+            return None, "unauthorized", "Codex 订阅授权或模型权限不可用，请检查登录和订阅权限。"
+        notice = "Codex 模型目录暂不可用，请稍后刷新。"
+
+    # A cached model list never grants access or bypasses runtime catalog validation.
+    if snapshot_path is not None and snapshot_path == _codex_catalog_snapshot_path():
+        snapshot = _read_codex_catalog_snapshot(snapshot_path)
+        if snapshot is not None:
+            return snapshot, "stale", "Codex 模型目录暂时无法刷新，当前显示上次成功的本地快照。"
+    return None, "error", notice
+
+
+_MARKDOWN_WRAPPER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "markdown": {"type": "string"},
+    },
+    "required": ["markdown"],
+    "additionalProperties": False,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ForgeLLMResult:
+    text: str
+    generation_mode: str  # always "llm"
+    provider_name: str
+    model: str
+    truncated: bool = False
+    finish_reason: str | None = None
+
+
+def _is_agent_or_plan(protocol: str, preset_id: str) -> bool:
+    preset = PRESET_BY_ID.get(preset_id)
+    return protocol == "local_cli" or (preset is not None and preset.category in ("local_cli", "coding_plan"))
+
+
+def _select_chat_model(cfg: ProviderRuntimeConfig, requested: str = "") -> str:
+    """Keep runtime selection consistent with the models visible in the Forge picker."""
+    eligible = has_text_chat_capability if _is_agent_or_plan(cfg.protocol, cfg.preset_id) else is_text_chat_capable
+    return next((m.id for m in cfg.models if m.id and (not requested or m.id == requested) and eligible(m)), "")
+
+
+@dataclass(frozen=True, slots=True)
+class ForgeRuntimeTarget:
+    kind: ForgeProviderKind  # "hub" | "codex_siwc"
+    cfg: Any = None
+    model_id: str = ""
+    reasoning_effort: str | None = None
+    display_label: str = ""
+
+
+def _read_db_model_snapshot(
+    conn: sqlite3.Connection,
+) -> tuple[tuple[str, str | None, str] | None, tuple[str, str | None, str] | None, list[Any]]:
+    """Read preferred slot, optional critic slot, and enabled providers from SQLite without holding locks across network I/O."""
+    preferred_pair: tuple[str, str | None, str] | None = None
+    for slot_name in ("reasoning", "chat"):
+        codex_model = get_codex_slot_model(conn, slot_name)
+        if codex_model is not None and is_responses_available():
+            preferred_pair = ("codex_siwc", None, codex_model)
+            break
+        try:
+            resolved = resolve_slot_runtime(conn, slot_name)
+        except WorkspaceError:
+            resolved = None
+        if resolved is not None:
+            cfg, model_id, _ = resolved
+            if cfg.enabled and cfg.protocol != "codex_siwc" and _select_chat_model(cfg, model_id):
+                preferred_pair = ("hub", cfg.id, model_id)
+                break
+            if cfg.enabled and cfg.protocol == "codex_siwc" and is_responses_available():
+                preferred_pair = ("codex_siwc", None, model_id or "")
+                break
+
+    critic_pair: tuple[str, str | None, str] | None = None
+    codex_critic = get_codex_slot_model(conn, "critic")
+    if codex_critic is not None and is_responses_available():
+        critic_pair = ("codex_siwc", None, codex_critic)
+    else:
+        try:
+            resolved_critic = resolve_slot_runtime(conn, "critic")
+        except WorkspaceError:
+            resolved_critic = None
+        if resolved_critic is not None:
+            cfg, model_id, _ = resolved_critic
+            if cfg.enabled and cfg.protocol != "codex_siwc" and _select_chat_model(cfg, model_id):
+                critic_pair = ("hub", cfg.id, model_id)
+            elif cfg.enabled and cfg.protocol == "codex_siwc" and is_responses_available():
+                critic_pair = ("codex_siwc", None, model_id or "")
+
+    providers = list_providers(conn)
+    return preferred_pair, critic_pair, providers
+
+
+async def _assemble_forge_models_response(
+    preferred_pair: tuple[str, str | None, str] | None,
+    providers: list[Any],
+    *,
+    critic_pair: tuple[str, str | None, str] | None = None,
+    force_refresh: bool = False,
+) -> ForgeModelsResponse:
+    options: list[ForgeModelOption] = []
+    default_key: str | None = None
+
+    codex_status: ForgeCodexStatus
+    codex_notice: str | None
+    if is_responses_available():
+        catalog, codex_status, codex_notice = await _get_forge_codex_catalog(force_refresh=force_refresh)
+    elif is_workspace_responses_enabled():
+        catalog, codex_status, codex_notice = None, "unauthorized", "请先登录 ExamNotebook，完成 Codex 订阅授权。"
+    else:
+        catalog, codex_status, codex_notice = None, "disabled", "Codex 订阅通道未启用。"
+
+    if catalog is not None:
+        for item in catalog.models:
+            slug = item.slug.strip()
+            if not slug:
+                continue
+            key = f"codex_siwc::{slug}"
+            efforts = item.reasoning_efforts
+            is_def = (
+                slug == catalog.default_model if preferred_pair is None
+                else preferred_pair[0] == "codex_siwc" and slug == (preferred_pair[2] or catalog.default_model)
+            )
+            if is_def and default_key is None:
+                default_key = key
+            options.append(
+                ForgeModelOption(
+                    key=key,
+                    provider_kind="codex_siwc",
+                    provider_id=None,
+                    preset_id="codex_siwc",
+                    provider_name="Codex 官方订阅",
+                    provider_category="agent_or_plan",
+                    vendor="openai",
+                    model_id=slug,
+                    display_name=item.display_name,
+                    input_modalities=["text", "image"] if item.supports_vision else ["text"],
+                    output_modalities=["text"],
+                    supports_vision=item.supports_vision,
+                    supports_reasoning=bool(efforts),
+                    reasoning_efforts=efforts,
+                    default_reasoning_effort=item.default_reasoning_effort or (efforts[0] if efforts else None),
+                    is_default=is_def,
+                ),
+            )
+
+    # 3. Enabled Provider Hub text-capable chat/reasoning models (strictly excludes disabled, image-gen, audio-only & embedding models)
+    for prov in providers:
+        if not prov.enabled or prov.protocol == "codex_siwc":
+            continue
+        is_agent_or_plan = _is_agent_or_plan(prov.protocol, prov.preset_id)
+        prov_cat = "agent_or_plan" if is_agent_or_plan else "api"
+        model_is_selectable = has_text_chat_capability if is_agent_or_plan else is_text_chat_capable
+        for m in prov.models:
+            if not m.id or not model_is_selectable(m):
+                continue
+            key = f"hub:{prov.id}:{m.id}"
+            is_def = bool(
+                preferred_pair
+                and preferred_pair[0] == "hub"
+                and preferred_pair[1] == prov.id
+                and preferred_pair[2] == m.id
+            )
+            if is_def and default_key is None:
+                default_key = key
+            efforts = [str(e) for e in (getattr(m, "reasoning_efforts", None) or []) if str(e).strip()]
+            def_effort = getattr(m, "default_reasoning_effort", None) or (efforts[0] if efforts else None)
+            options.append(
+                ForgeModelOption(
+                    key=key,
+                    provider_kind="hub",
+                    provider_id=prov.id,
+                    preset_id=prov.preset_id,
+                    provider_name=prov.name,
+                    provider_category=prov_cat,  # type: ignore[arg-type]
+                    vendor=m.vendor or infer_model_vendor(m.id, prov.preset_id),
+                    model_id=m.id,
+                    display_name=getattr(m, "display_name", None) or m.id,
+                    input_modalities=list(m.input_modalities or ["text"]),
+                    output_modalities=list(m.output_modalities or ["text"]),
+                    supports_vision=bool(m.supports_vision),
+                    supports_reasoning=bool(m.supports_reasoning),
+                    supports_tools=bool(m.supports_tools),
+                    supports_web_search=bool(m.supports_web_search),
+                    web_search_mode=getattr(m, "web_search_mode", "none") or "none",
+                    is_free=bool(m.is_free),
+                    reasoning_efforts=efforts,
+                    default_reasoning_effort=def_effort,
+                    is_default=is_def,
+                )
+            )
+
+    if options and default_key is None:
+        default_key = options[0].key
+        options[0] = options[0].model_copy(update={"is_default": True})
+
+    notice = (
+        None
+        if options
+        else (
+            "尚未检测到可用的 AI 模型。请先在「设置 → 模型与厂商」中启用厂商并配置 API Key，或完成官方 Codex 订阅授权。"
+        )
+    )
+    critic_slot_key: str | None = None
+    critic_slot_label: str | None = None
+    if critic_pair is not None:
+        if critic_pair[0] == "codex_siwc":
+            target_slug = critic_pair[2] or (catalog.default_model if catalog is not None else "")
+            matched = next(
+                (o for o in options if o.provider_kind == "codex_siwc" and o.model_id == target_slug),
+                None,
+            )
+            if matched is not None:
+                critic_slot_key = matched.key
+                critic_slot_label = f"{matched.provider_name} · {matched.display_name}"
+        elif critic_pair[0] == "hub":
+            matched = next(
+                (
+                    o
+                    for o in options
+                    if o.provider_kind == "hub"
+                    and o.provider_id == critic_pair[1]
+                    and o.model_id == critic_pair[2]
+                ),
+                None,
+            )
+            if matched is not None:
+                critic_slot_key = matched.key
+                critic_slot_label = f"{matched.provider_name} · {matched.display_name}"
+
+    return ForgeModelsResponse(
+        available=bool(options),
+        default_key=default_key,
+        critic_slot_key=critic_slot_key,
+        critic_slot_label=critic_slot_label,
+        models=options,
+        notice=notice,
+        codex_status=codex_status,
+        codex_notice=codex_notice,
+    )
+
+
+async def list_selectable_forge_models_from_store(
+    store: WorkspaceStore, *, force_refresh: bool = False,
+) -> ForgeModelsResponse:
+    """List usable AI models without holding a SQLite transaction across remote HTTP calls."""
+    with store.transaction(write=False) as conn:
+        preferred_pair, critic_pair, providers = _read_db_model_snapshot(conn)
+    return await _assemble_forge_models_response(
+        preferred_pair, providers, critic_pair=critic_pair, force_refresh=force_refresh
+    )
+
+
+async def list_selectable_forge_models(conn: sqlite3.Connection) -> ForgeModelsResponse:
+    """List every real, currently usable AI model across Codex SIWC and Provider Hub."""
+    preferred_pair, critic_pair, providers = _read_db_model_snapshot(conn)
+    return await _assemble_forge_models_response(preferred_pair, providers, critic_pair=critic_pair)
+
+
+def resolve_forge_provider_runtime(
+    conn: sqlite3.Connection,
+    *,
+    provider_kind: ForgeProviderKind | None = None,
+    provider_id: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    prefer_fast: bool = False,
+) -> ForgeRuntimeTarget:
+    """Resolve the explicit or default real AI model runtime.
+
+    Raises HTTP 503 (forge_model_required) when no real AI model is available —
+    never falls back to offline template synthesis!
+    """
+    clean_model = (model or "").strip()
+    clean_effort = (reasoning_effort or "").strip() or None
+
+    # 1. Explicit user selection
+    if provider_kind == "codex_siwc":
+        if not is_responses_available():
+            raise WorkspaceError(
+                503,
+                "forge_model_required",
+                "官方 Codex 订阅通道当前未启用或未授权，请先完成授权或切换到其他已配置厂商模型。",
+            )
+        return ForgeRuntimeTarget(
+            kind="codex_siwc",
+            cfg=None,
+            model_id=clean_model,
+            reasoning_effort=clean_effort,
+            display_label=f"Codex · {clean_model or '默认模型'}",
+        )
+
+    if provider_kind == "hub" or provider_id:
+        if not provider_id:
+            raise WorkspaceError(422, "model_selection_invalid", "请选择具体的模型厂商。")
+        try:
+            cfg = get_provider_runtime(conn, provider_id)
+        except WorkspaceError as exc:
+            if exc.code not in {"provider_not_found", "provider_unavailable"}:
+                raise
+            raise WorkspaceError(
+                503,
+                "forge_model_required",
+                "所选模型厂商不存在或已被禁用，请重新选择模型或在「设置 → 模型与厂商」中检查。",
+            ) from exc
+        if cfg.protocol == "codex_siwc":
+            if not is_responses_available():
+                raise WorkspaceError(
+                    503,
+                    "forge_model_required",
+                    "官方 Codex 订阅通道当前未授权，请先登录授权或改选其他模型。",
+                )
+            return ForgeRuntimeTarget(
+                kind="codex_siwc",
+                cfg=cfg,
+                model_id=clean_model,
+                reasoning_effort=clean_effort,
+                display_label=f"Codex · {clean_model or '默认模型'}",
+            )
+        resolved_model = _select_chat_model(cfg, clean_model)
+        if not resolved_model:
+            raise WorkspaceError(422, "model_selection_invalid", f"厂商「{cfg.name}」的所选模型不可用，请重新选择模型。")
+        return ForgeRuntimeTarget(
+            kind="hub",
+            cfg=cfg,
+            model_id=resolved_model,
+            reasoning_effort=clean_effort,
+            display_label=f"{cfg.name} · {resolved_model}",
+        )
+
+    # 2. Automatic resolution from configured capability slots (chat-first for fast tasks, else reasoning-first)
+    slot_order = ("chat", "reasoning") if prefer_fast else ("reasoning", "chat")
+    for slot_name in slot_order:
+        codex_model = get_codex_slot_model(conn, slot_name)
+        if codex_model is not None and is_responses_available():
+            use_model = clean_model or codex_model
+            return ForgeRuntimeTarget(
+                kind="codex_siwc",
+                model_id=use_model,
+                reasoning_effort=clean_effort,
+                display_label=f"Codex · {use_model or '默认模型'}",
+            )
+        try:
+            resolved = resolve_slot_runtime(conn, slot_name)
+        except WorkspaceError:
+            resolved = None
+        if resolved is not None:
+            cfg, slot_model, _ = resolved
+            if not cfg.enabled:
+                continue
+            if cfg.protocol == "codex_siwc":
+                if is_responses_available():
+                    use_model = clean_model or slot_model or ""
+                    return ForgeRuntimeTarget(
+                        kind="codex_siwc",
+                        cfg=cfg,
+                        model_id=use_model,
+                        reasoning_effort=clean_effort,
+                        display_label=f"Codex · {use_model or '默认模型'}",
+                    )
+                continue
+            use_model = _select_chat_model(cfg, clean_model or slot_model)
+            if use_model:
+                return ForgeRuntimeTarget(
+                    kind="hub",
+                    cfg=cfg,
+                    model_id=use_model,
+                    reasoning_effort=clean_effort,
+                    display_label=f"{cfg.name} · {use_model}",
+                )
+
+    # 3. Official Codex SIWC when authorized
+    if is_responses_available():
+        return ForgeRuntimeTarget(
+            kind="codex_siwc",
+            cfg=None,
+            model_id=clean_model,
+            reasoning_effort=clean_effort,
+            display_label=f"Codex · {clean_model or '默认模型'}",
+        )
+
+    # 4. First enabled non-codex_siwc Provider Hub model
+    for prov in list_providers(conn):
+        if prov.enabled and prov.protocol != "codex_siwc" and prov.models:
+            cfg = get_provider_runtime(conn, prov.id)
+            if cfg is not None:
+                use_model = _select_chat_model(cfg, clean_model)
+                if not use_model:
+                    continue
+                return ForgeRuntimeTarget(
+                    kind="hub",
+                    cfg=cfg,
+                    model_id=use_model,
+                    reasoning_effort=clean_effort,
+                    display_label=f"{cfg.name} · {use_model}",
+                )
+
+    raise WorkspaceError(
+        503,
+        "forge_model_required",
+        "尚未配置可用的 AI 模型。Forge 已移除离线拼接模式，请先在「设置 → 模型与厂商」中启用模型或完成官方 Codex 授权。",
+    )
+
+
+def resolve_critic_provider_runtime(
+    conn: sqlite3.Connection,
+    *,
+    primary_target: ForgeRuntimeTarget,
+    critic_provider_kind: ForgeProviderKind | None = None,
+    critic_provider_id: str | None = None,
+    critic_model: str | None = None,
+    critic_reasoning_effort: str | None = None,
+) -> ForgeRuntimeTarget:
+    """Resolve the independent blind-critic model runtime for V2-6c deep proposition mode.
+
+    Resolution order:
+    1. Explicit per-run critic selection (critic_provider_kind / critic_provider_id / critic_model)
+    2. Configured Settings capability slot ``critic`` (独立审题模型)
+    3. Fallback to ``primary_target`` (fresh answer-stripped context on the same model)
+    """
+    clean_model = (critic_model or "").strip()
+    clean_effort = (critic_reasoning_effort or "").strip() or None
+
+    if critic_provider_kind or critic_provider_id or clean_model:
+        eff_kind = critic_provider_kind or (primary_target.kind if not critic_provider_id else "hub")
+        eff_pid = critic_provider_id or (
+            getattr(primary_target.cfg, "id", None) if eff_kind == "hub" else None
+        )
+        return resolve_forge_provider_runtime(
+            conn,
+            provider_kind=eff_kind,
+            provider_id=eff_pid,
+            model=clean_model or None,
+            reasoning_effort=clean_effort,
+        )
+
+    codex_critic = get_codex_slot_model(conn, "critic")
+    if codex_critic is not None and is_responses_available():
+        return ForgeRuntimeTarget(
+            kind="codex_siwc",
+            cfg=None,
+            model_id=codex_critic,
+            reasoning_effort=clean_effort,
+            display_label=f"Codex · {codex_critic or '默认模型'}",
+        )
+    try:
+        resolved = resolve_slot_runtime(conn, "critic")
+    except WorkspaceError:
+        resolved = None
+    if resolved is not None:
+        cfg, slot_model, _ = resolved
+        if cfg.enabled:
+            if cfg.protocol == "codex_siwc" and is_responses_available():
+                return ForgeRuntimeTarget(
+                    kind="codex_siwc",
+                    cfg=cfg,
+                    model_id=slot_model or "",
+                    reasoning_effort=clean_effort,
+                    display_label=f"Codex · {slot_model or '默认模型'}",
+                )
+            if cfg.protocol != "codex_siwc" and _select_chat_model(cfg, slot_model):
+                return ForgeRuntimeTarget(
+                    kind="hub",
+                    cfg=cfg,
+                    model_id=slot_model,
+                    reasoning_effort=clean_effort,
+                    display_label=f"{cfg.name} · {slot_model}",
+                )
+
+    return primary_target
+
+
+def _strictify_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Ensure OpenAI Responses strict JSON schema compatibility (additionalProperties: false)."""
+    cloned = json.loads(json.dumps(schema))
+
+    def _walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "object" or "properties" in node:
+            node.setdefault("additionalProperties", False)
+            props = node.get("properties")
+            if isinstance(props, dict):
+                node["required"] = list(props.keys())
+                for v in props.values():
+                    _walk(v)
+        if "items" in node:
+            _walk(node["items"])
+
+    _walk(cloned)
+    return cloned
+
+
+async def call_forge_llm_with_runtime(
+    target: ForgeRuntimeTarget,
+    *,
+    system_instructions: str,
+    user_prompt: str,
+    json_schema: dict[str, Any] | None = None,
+    schema_name: str = "forge_output",
+    timeout_seconds: float = 900.0,
+    generation_params: dict[str, Any] | None = None,
+) -> ForgeLLMResult:
+    """Execute real AI generation via Codex SIWC or Provider Hub (never falls back to offline)."""
+    if target.kind == "codex_siwc":
+        use_wrapper = json_schema is None
+        wire_schema = (
+            _MARKDOWN_WRAPPER_SCHEMA
+            if use_wrapper
+            else _strictify_schema(json_schema)  # type: ignore[arg-type]
+        )
+        effective_instructions = (
+            system_instructions
+            + ("\n\n请将最终完整的 Markdown 正文放在 JSON 字段 `markdown` 中返回。" if use_wrapper else "")
+        )
+        # Allow deep reasoning models up to 5 min silent thinking per chunk and up to 20 min total
+        effective_request_timeout = min(300.0, max(90.0, timeout_seconds))
+        try:
+            res = await subscription.run_structured_response(
+                input_items=[{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
+                instructions=effective_instructions,
+                schema_name=schema_name,
+                json_schema=wire_schema,
+                selected_model=target.model_id or None,
+                reasoning_effort=target.reasoning_effort,
+                overall_timeout=timeout_seconds,
+                request_timeout=effective_request_timeout,
+                max_sse_bytes=32_000_000,
+                max_output_bytes=512_000,
+            )
+        except subscription.AuthorizationRequired as exc:
+            raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
+        except subscription.Unavailable as exc:
+            status = exc.status if exc.status in (401, 403, 422, 429, 503, 504) else 503
+            raise WorkspaceError(status, "provider_unavailable", str(exc)) from exc
+        except Exception as exc:
+            raise WorkspaceError(
+                503,
+                "forge_generation_failed",
+                f"Codex 模型生成失败：{exc}",
+            ) from exc
+
+        raw_text = (res.output_text or "").strip()
+        if not raw_text:
+            raise WorkspaceError(502, "forge_empty_output", "AI 模型返回了空内容，请重试或切换模型。")
+        if use_wrapper:
+            parsed = try_parse_json_object(raw_text)
+            md = parsed.get("markdown") if isinstance(parsed, dict) else None
+            if isinstance(md, str) and md.strip():
+                raw_text = md.strip()
+        return ForgeLLMResult(
+            text=raw_text,
+            generation_mode="llm",
+            provider_name="Codex 官方订阅",
+            model=res.model,
+        )
+
+    cfg, model_id = target.cfg, target.model_id
+    stage_cb = _ACTIVE_STAGE_CALLBACK.get()
+    on_text_delta: Callable[[str], None] | None = None
+    on_thinking_delta: Callable[[str], None] | None = None
+    if stage_cb is not None:
+        started_at = time.monotonic()
+        state = {"text_chars": 0, "thinking_chars": 0, "last_emit": 0.0}
+
+        def _emit_live(phase: str) -> None:
+            now_m = time.monotonic()
+            if now_m - state["last_emit"] < 0.65:
+                return
+            state["last_emit"] = now_m
+            elapsed = max(1, int(now_m - started_at))
+            if phase == "thinking":
+                pct = min(56, 26 + int(state["thinking_chars"] / 180))
+                stage_cb(
+                    "generating",
+                    f"思考中 · 已思考 {state['thinking_chars']:,} 字",
+                    pct,
+                    target.display_label,
+                )
+            else:
+                pct = min(84, 38 + int(state["text_chars"] / 380))
+                stage_cb(
+                    "generating",
+                    f"输出中 · 已生成 {state['text_chars']:,} 字",
+                    pct,
+                    target.display_label,
+                )
+
+        def _on_think(piece: str) -> None:
+            state["thinking_chars"] += len(piece)
+            _emit_live("thinking")
+
+        def _on_text(piece: str) -> None:
+            state["text_chars"] += len(piece)
+            _emit_live("text")
+
+        on_thinking_delta = _on_think
+        on_text_delta = _on_text
+
+    res = await run_hub_completion(
+        cfg,
+        model=model_id,
+        instructions=system_instructions,
+        user_prompt=user_prompt,
+        json_schema=json_schema,
+        schema_name=schema_name,
+        reasoning_effort=target.reasoning_effort,
+        timeout_seconds=timeout_seconds,
+        on_text_delta=on_text_delta,
+        on_thinking_delta=on_thinking_delta,
+        generation_params=generation_params,
+    )
+    output_text = (res.output_text or "").strip()
+    if not output_text:
+        raise WorkspaceError(502, "forge_empty_output", f"模型「{res.model}」返回了空内容，请重试。")
+    if res.truncated:
+        raise WorkspaceError(
+            502,
+            "forge_output_truncated",
+            f"模型「{res.model}」输出达到长度上限被截断，生成内容不完整；请适当精简题量或范围、提高最大输出上限或调低思考档位后重试。",
+        )
+    return ForgeLLMResult(
+        text=output_text,
+        generation_mode="llm",
+        provider_name=res.provider_name,
+        model=res.model,
+        truncated=res.truncated,
+        finish_reason=res.finish_reason,
+    )
+
+
+def try_parse_json_object(raw: str) -> dict[str, Any] | None:
+    cleaned = _extract_json_payload(raw)
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None

@@ -1,0 +1,26 @@
+.sn-web-toggle, .sn-web-refs {
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  padding: 6px 10px;
+}
+.sn-web-toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.sn-web-toggle label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+}
+.sn-web-toggle span, .sn-web-refs p { opacity: .8; margin: 0; }
+.sn-web-toggle strong { color: var(--warning, #b76b13); }
+.sn-web-refs {
+  margin: 8px 0;
+  border-inline-start: 2px solid currentColor;
+}
+.sn-web-refs div { margin-top: 6px; }
+.sn-web-refs a { color: inherit; text-underline-offset: 3px; }

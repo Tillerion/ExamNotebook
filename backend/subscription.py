@@ -1,0 +1,1035 @@
+"""Official SIWC Responses transport for Phase 0 demo and workspace turns."""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import hashlib
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from pydantic import Field
+
+from .messages import Contract, Message, ProbeAnswer
+from .workspace.common import WorkspaceError
+
+DIRECTORY = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ExamNotebook/phase0"
+RESULT = DIRECTORY / "last-live.json"
+PROMPT = (
+    "用中文简短解释市场均衡及需求截距提高的影响。需求 Qd=a-bP，供给 Qs=c+dP。"
+    "formula 字段仅包含均衡价格与数量的一般 LaTeX 公式，不加数学定界符。"
+)
+API = "https://api.openai.com/v1"
+
+MAX_CATALOG_BYTES = 2_000_000
+MAX_SSE_BYTES = 2_000_000
+MAX_OUTPUT_TEXT_BYTES = 24_000
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 35.0
+DEFAULT_OVERALL_TIMEOUT_SECONDS = 90.0
+ALLOWED_OUTPUT_ITEM_TYPES = frozenset({"message", "reasoning"})
+PLAN_SCOPES = {"resource.invoke", "chatgpt.tokens.use.direct"}
+TERMINAL_REFRESH_ERRORS = {
+    "invalid_grant",
+    "invalid_refresh_token",
+    "token_expired",
+    "refresh_token_expired",
+    "refresh_token_invalidated",
+    "refresh_token_reused",
+}
+SIGN_IN_MESSAGE = "请在本机通过授权脚本重新登录 ExamNotebook。"
+
+
+class Unavailable(Exception):
+    def __init__(self, status: int, reason: str):
+        super().__init__(reason)
+        self.status = status
+
+
+class ProtocolViolation(Unavailable):
+    """Raised when an upstream response violates strict output or tool-free rules."""
+
+
+class AuthorizationRequired(Unavailable):
+    def __init__(self):
+        super().__init__(401, SIGN_IN_MESSAGE)
+
+
+@dataclass(frozen=True, slots=True)
+class ResponsesResult:
+    model: str
+    output_text: str
+    elapsed_ms: int
+    input_tokens: int | None
+    output_tokens: int | None
+    reasoning_effort: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogModel:
+    slug: str
+    display_name: str
+    reasoning_efforts: tuple[str, ...]
+    default_reasoning_effort: str | None
+    supports_vision: bool
+    supports_structured_outputs: bool
+    context_window: int | None
+
+
+_CATALOG_CACHE_TTL_SECONDS = 300.0
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE: dict[str, tuple[float, list[CatalogModel], str]] = {}
+
+_KNOWN_CATALOG_VISION_RE = re.compile(
+    r"^(?:"
+    r"gpt-4o(?:-mini)?|"
+    r"gpt-4\.1(?:-(?:mini|nano))?|"
+    r"gpt-5(?:\.[1-4])?(?:-(?:mini|nano))?|"
+    r"gpt-5-chat-latest|"
+    r"gpt-5\.6-luna|gpt-6-luna|"
+    r"o3|"
+    r"o4-mini"
+    r")(?:-20\d{2}-\d{2}-\d{2})?$"
+)
+
+
+def clear_model_catalog_cache() -> None:
+    """Clear the in-memory per-account model catalog cache."""
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE.clear()
+
+
+class SavedReply(Contract):
+    provider: Literal["siwc_responses"]
+    model: str
+    elapsed_ms: int = Field(ge=0)
+    input_tokens: int | None
+    output_tokens: int | None
+    message: Message
+
+
+def has_valid_grant(account: Any, *, now: float | None = None) -> bool:
+    """Verify an authorization record has a non-empty bearer token and valid expiry."""
+    if not isinstance(account, Mapping):
+        return False
+    token = account.get("access_token")
+    if not isinstance(token, str) or not token.strip():
+        return False
+    expires_at = account.get("expires_at")
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return False
+    current_time = time.time() if now is None else now
+    return float(expires_at) > current_time + 30
+
+
+def _has_refresh_grant(account: Any) -> bool:
+    if not isinstance(account, Mapping):
+        return False
+    scopes = account.get("scope")
+    client = account.get("client_id")
+    token = account.get("refresh_token")
+    return (
+        isinstance(client, str)
+        and bool(client.strip())
+        and client != "dynamic_agent_client"
+        and isinstance(token, str)
+        and bool(token.strip())
+        and isinstance(scopes, str)
+        and PLAN_SCOPES <= set(scopes.split())
+    )
+
+
+def has_usable_grant(account: Any) -> bool:
+    """Check whether the saved authorization can be used or renewed locally."""
+    return has_valid_grant(account) or _has_refresh_grant(account)
+
+
+def grant():
+    if os.name != "nt" or not (DIRECTORY / "registration.dpapi").exists():
+        return None
+    import pywintypes
+
+    from scripts.authorize import registration
+
+    try:
+        profile = registration()
+        return profile if has_usable_grant(profile) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, pywintypes.error):
+        return None
+
+
+def _without_bearer_tokens(account: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: value for key, value in account.items()
+        if key not in {
+            "access_token", "refresh_token", "expires_at", "expires_in", "earliest_refresh_at",
+        }
+    }
+
+
+def _subscription_egress_options(*, synchronous: bool = False) -> dict[str, Any]:
+    # Load lazily because the Provider Hub also imports subscription support.
+    from .workspace.providers.public_network import (
+        PublicAsyncTransport,
+        PublicSyncTransport,
+        public_egress_enabled,
+    )
+
+    if not public_egress_enabled():
+        return {}
+    transport = PublicSyncTransport() if synchronous else PublicAsyncTransport()
+    return {"transport": transport, "trust_env": False}
+
+
+def renew_local_grant() -> Mapping[str, Any]:
+    """Exchange a rotating refresh token under the local registration lock."""
+    if os.name != "nt":
+        raise AuthorizationRequired()
+    import pywintypes
+
+    from scripts.authorize import ISSUER, RESOURCE, protected_write, registration_lock
+
+    try:
+        with registration_lock():
+            account = grant()
+            if has_valid_grant(account):
+                return account
+            if not _has_refresh_grant(account):
+                raise AuthorizationRequired()
+            earliest = account.get("earliest_refresh_at")
+            if isinstance(earliest, (int, float)) and earliest > time.time():
+                raise Unavailable(503, "订阅授权暂不能续期，请稍后重试。")
+
+            endpoint = ISSUER + "/api/accounts/oauth/token"
+            refresh_data = {
+                "grant_type": "refresh_token",
+                "client_id": account["client_id"],
+                "refresh_token": account["refresh_token"],
+                "resource": RESOURCE,
+            }
+            client_options = _subscription_egress_options(synchronous=True)
+            if client_options:
+                with httpx.Client(timeout=15, follow_redirects=False, **client_options) as client:
+                    response = client.post(endpoint, data=refresh_data)
+            else:
+                response = httpx.post(endpoint, data=refresh_data, timeout=15, follow_redirects=False)
+            if response.status_code == 429 or response.status_code >= 500:
+                raise Unavailable(503, "订阅授权服务暂不可用，请稍后重试。")
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise Unavailable(502, "订阅授权服务返回格式异常，请稍后重试。")
+            if not response.is_success:
+                error = payload.get("error")
+                if isinstance(error, str) and error in TERMINAL_REFRESH_ERRORS:
+                    protected_write(_without_bearer_tokens(account))
+                    raise AuthorizationRequired()
+                if error == "invalid_client":
+                    raise Unavailable(403, "订阅授权的客户端配置已失效，请检查应用授权。")
+                raise Unavailable(502, "订阅授权续期失败，请稍后重试。")
+
+            access = payload.get("access_token")
+            refresh = payload.get("refresh_token")
+            lifetime = payload.get("expires_in")
+            token_type = payload.get("token_type")
+            scopes = payload.get("scope")
+            if (
+                not isinstance(access, str) or not access.strip()
+                or not isinstance(refresh, str) or not refresh.strip()
+                or type(lifetime) not in (int, float) or not (30 < lifetime <= 86400)
+                or not isinstance(token_type, str) or token_type.lower() != "bearer"
+                or not isinstance(scopes, str)
+            ):
+                raise Unavailable(502, "订阅授权续期返回格式异常，请稍后重试。")
+            if not PLAN_SCOPES <= set(scopes.split()):
+                protected_write(_without_bearer_tokens(account))
+                raise AuthorizationRequired()
+            updated = {
+                **_without_bearer_tokens(account),
+                "access_token": access,
+                "refresh_token": refresh,
+                "expires_in": lifetime,
+                "expires_at": time.time() + lifetime,
+                "token_type": token_type,
+                "scope": scopes,
+            }
+            if type(payload.get("earliest_refresh_at")) in (int, float):
+                updated["earliest_refresh_at"] = payload["earliest_refresh_at"]
+            identity = payload.get("id_token")
+            if isinstance(identity, str) and identity:
+                updated["id_token"] = identity
+            protected_write(updated)
+            return updated
+    except WorkspaceError as error:
+        raise Unavailable(error.status, error.message) from None
+    except httpx.TimeoutException as error:
+        raise Unavailable(504, "订阅授权续期超时，请稍后重试。") from error
+    except (httpx.RequestError, ValueError) as error:
+        raise Unavailable(502, "订阅授权服务连接或返回异常，请稍后重试。") from error
+    except (OSError, pywintypes.error) as error:
+        raise Unavailable(503, "暂时无法更新本机订阅授权，请稍后重试。") from error
+
+
+def saved():
+    try:
+        if RESULT.stat().st_size <= 48000:
+            return SavedReply.model_validate_json(RESULT.read_bytes())
+    except (ValueError, OSError):
+        pass
+    return None
+
+
+def save(reply):
+    DIRECTORY.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=DIRECTORY, delete=False) as handle:
+        handle.write(reply.model_dump_json().encode())
+        name = Path(handle.name)
+    try:
+        name.replace(RESULT)
+    finally:
+        name.unlink(missing_ok=True)
+
+
+def check_http(response):
+    if response.is_success:
+        return
+    messages = {
+        401: "订阅服务未接受当前授权，请检查账号授权后再试。",
+        403: "此账号或工作区未允许订阅请求。",
+        429: "已达到用量限制，请在 ChatGPT 用量设置中查看。",
+        503: "订阅服务暂不可用。",
+    }
+    status = response.status_code
+    raise Unavailable(
+        status if status in messages else 502,
+        messages.get(status, f"订阅服务返回 HTTP {status}。"),
+    )
+
+
+def _extract_reasoning_efforts(item: Mapping[str, Any]) -> tuple[str, ...]:
+    raw_levels = (
+        item.get("supported_reasoning_levels")
+        or item.get("reasoning_levels")
+        or item.get("reasoning_efforts")
+    )
+    if not isinstance(raw_levels, list):
+        return ()
+    efforts: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_levels:
+        raw_effort: Any = None
+        if isinstance(entry, str):
+            raw_effort = entry
+        elif isinstance(entry, Mapping):
+            raw_effort = entry.get("effort") or entry.get("level") or entry.get("id")
+        if isinstance(raw_effort, str):
+            cleaned = raw_effort.strip().lower()
+            if cleaned and len(cleaned) <= 32 and cleaned not in seen:
+                seen.add(cleaned)
+                efforts.append(cleaned)
+    return tuple(efforts)
+
+
+def _extract_supports_vision(item: Mapping[str, Any], slug: str) -> bool:
+    modalities = item.get("input_modalities")
+    if isinstance(modalities, list):
+        return any(
+            isinstance(m, str) and m.strip().lower() == "image" for m in modalities
+        )
+    if isinstance(item.get("supports_vision"), bool):
+        return bool(item["supports_vision"])
+    capabilities = item.get("capabilities")
+    if isinstance(capabilities, Mapping) and isinstance(
+        capabilities.get("vision"), bool
+    ):
+        return bool(capabilities["vision"])
+    return bool(_KNOWN_CATALOG_VISION_RE.fullmatch(slug))
+
+
+def _extract_supports_structured_outputs(item: Mapping[str, Any]) -> bool:
+    if isinstance(item.get("supports_structured_outputs"), bool):
+        return bool(item["supports_structured_outputs"])
+    capabilities = item.get("capabilities")
+    if isinstance(capabilities, Mapping) and isinstance(
+        capabilities.get("structured_outputs"), bool
+    ):
+        return bool(capabilities["structured_outputs"])
+    return True
+
+
+def _extract_context_window(item: Mapping[str, Any]) -> int | None:
+    for key in ("context_window", "max_context_tokens", "context_length"):
+        val = item.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+def parse_catalog_models(catalog_payload: Any) -> list[CatalogModel]:
+    """Parse visible models and their advertised capabilities from /v1/models."""
+    if not isinstance(catalog_payload, Mapping):
+        raise Unavailable(502, "订阅服务连接或返回格式异常。")
+    raw_models = catalog_payload.get("models")
+    if not isinstance(raw_models, list):
+        raise Unavailable(502, "订阅服务连接或返回格式异常。")
+    models: list[CatalogModel] = []
+    seen_slugs: set[str] = set()
+    for item in raw_models:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("visibility") != "list":
+            continue
+        slug_raw = item.get("slug")
+        if not isinstance(slug_raw, str) or not slug_raw.strip():
+            continue
+        slug = slug_raw.strip()
+        if slug in seen_slugs:
+            continue
+        seen_slugs.add(slug)
+        raw_display = item.get("display_name") or item.get("name")
+        display_name = (
+            raw_display.strip()
+            if isinstance(raw_display, str) and raw_display.strip()
+            else slug
+        )
+        efforts = _extract_reasoning_efforts(item)
+        raw_default_effort = item.get("default_reasoning_level") or item.get(
+            "default_reasoning_effort"
+        )
+        default_effort: str | None = None
+        if isinstance(raw_default_effort, str):
+            cleaned_def = raw_default_effort.strip().lower()
+            if cleaned_def and (not efforts or cleaned_def in efforts):
+                default_effort = cleaned_def
+        if default_effort is None and efforts:
+            default_effort = "medium" if "medium" in efforts else efforts[0]
+        models.append(
+            CatalogModel(
+                slug=slug,
+                display_name=display_name,
+                reasoning_efforts=efforts,
+                default_reasoning_effort=default_effort,
+                supports_vision=_extract_supports_vision(item, slug),
+                supports_structured_outputs=_extract_supports_structured_outputs(item),
+                context_window=_extract_context_window(item),
+            )
+        )
+    if not models:
+        raise Unavailable(403, "此账号没有可选模型。")
+    return models
+
+
+def _extract_visible_catalog_models(catalog_payload: Any) -> list[str]:
+    return [entry.slug for entry in parse_catalog_models(catalog_payload)]
+
+
+def _account_cache_key(account: Mapping[str, Any], api_base: str) -> str:
+    client_id = str(account.get("client_id") or "")
+    token = str(account.get("access_token") or "")
+    identity = str(account.get("id_token") or "")
+    fingerprint = hashlib.sha256(
+        f"{api_base}|{client_id}|{identity or token}".encode("utf-8")
+    ).hexdigest()
+    return fingerprint
+
+
+async def fetch_model_catalog(
+    *,
+    account: Mapping[str, Any] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    api_base: str = API,
+    timeout: float = 15.0,
+    force_refresh: bool = False,
+) -> tuple[list[CatalogModel], str]:
+    """Fetch authorized visible models and capabilities from /v1/models (no generation)."""
+    resolved_account = grant() if account is None else account
+    if (
+        account is None
+        and _has_refresh_grant(resolved_account)
+        and not has_valid_grant(resolved_account)
+    ):
+        resolved_account = await asyncio.to_thread(renew_local_grant)
+    if not has_valid_grant(resolved_account):
+        raise AuthorizationRequired()
+
+    cache_key = _account_cache_key(resolved_account, api_base)
+    now_mono = time.monotonic()
+    if transport is None:
+        with _CATALOG_CACHE_LOCK:
+            if force_refresh:
+                # A failed manual refresh must not make the next request look healthy.
+                _CATALOG_CACHE.pop(cache_key, None)
+            else:
+                cached = _CATALOG_CACHE.get(cache_key)
+                if cached is not None and (now_mono - cached[0]) < _CATALOG_CACHE_TTL_SECONDS:
+                    return list(cached[1]), cached[2]
+
+    token = str(resolved_account["access_token"]).strip()
+    client_kwargs: dict[str, Any] = {
+        "headers": {"Authorization": f"Bearer {token}"},
+        "timeout": max(1.0, float(timeout)),
+        "follow_redirects": False,
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+    else:
+        client_kwargs.update(_subscription_egress_options())
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            catalog = await client.get(api_base + "/models")
+            check_http(catalog)
+            if len(catalog.content) > MAX_CATALOG_BYTES:
+                raise Unavailable(502, "模型目录响应超出大小上限。")
+            parsed = parse_catalog_models(catalog.json())
+    except Unavailable:
+        raise
+    except WorkspaceError as error:
+        raise Unavailable(error.status, error.message) from None
+    except (TimeoutError, httpx.TimeoutException) as error:
+        raise Unavailable(504, "获取模型目录超时，请稍后重试。") from error
+    except (httpx.RequestError, ValueError, KeyError, TypeError) as error:
+        raise Unavailable(502, "订阅服务连接或返回格式异常。") from error
+
+    fetched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if transport is None:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE.clear()
+            _CATALOG_CACHE[cache_key] = (time.monotonic(), list(parsed), fetched_at)
+    return parsed, fetched_at
+
+
+def select_catalog_model(catalog_payload: Any) -> str:
+    """Select the first visible model slug from an authorized /v1/models catalog."""
+    return _extract_visible_catalog_models(catalog_payload)[0]
+
+
+def select_verified_catalog_model(
+    catalog_payload: Any, *, required_slug: str
+) -> str:
+    """Verify an explicitly configured model slug is offered by the authorized catalog."""
+    target = required_slug.strip()
+    if not target:
+        raise Unavailable(403, "尚未配置可用的视觉复核模型，未发送图片。")
+    models = _extract_visible_catalog_models(catalog_payload)
+    if target not in models:
+        raise Unavailable(
+            403,
+            "当前授权账号的模型目录未提供已配置的视觉复核模型，未发送图片。",
+        )
+    return target
+
+
+def _select_catalog_entry(
+    models: Sequence[CatalogModel],
+    *,
+    required_model: str | None = None,
+    selected_model: str | None = None,
+    reasoning_effort: str | None = None,
+    require_vision: bool = False,
+    require_structured_outputs: bool = True,
+) -> tuple[CatalogModel, str | None]:
+    if not models:
+        raise Unavailable(502, "当前授权账号暂无可用模型。")
+    by_slug = {entry.slug: entry for entry in models}
+
+    if required_model is not None:
+        target = required_model.strip()
+        if not target:
+            raise Unavailable(403, "尚未配置可用的视觉复核模型，未发送图片。")
+        entry = by_slug.get(target)
+        if entry is None:
+            raise Unavailable(
+                403,
+                "当前授权账号的模型目录未提供已配置的视觉复核模型，未发送图片。",
+            )
+    elif selected_model is not None and selected_model.strip():
+        target = selected_model.strip()
+        entry = by_slug.get(target)
+        if entry is None:
+            raise Unavailable(
+                422,
+                f"当前授权账号的模型目录未提供所选模型「{target}」，请刷新目录并重新选择。",
+            )
+    else:
+        entry = models[0]
+
+    if require_vision and not entry.supports_vision:
+        raise Unavailable(
+            422,
+            f"所选模型「{entry.slug}」不支持图像输入，请切换支持视觉的模型或关闭本轮视觉复核。",
+        )
+
+    if require_structured_outputs and not entry.supports_structured_outputs:
+        raise Unavailable(
+            422,
+            f"所选模型「{entry.slug}」不支持结构化输出，请重新选择其他模型。",
+        )
+
+    resolved_effort: str | None = None
+    if reasoning_effort is not None and reasoning_effort.strip():
+        effort = reasoning_effort.strip().lower()
+        if not entry.reasoning_efforts:
+            raise Unavailable(
+                422,
+                f"所选模型「{entry.slug}」不支持自定义推理档位「{effort}」，请使用默认设置。",
+            )
+        if effort not in entry.reasoning_efforts:
+            supported = " / ".join(entry.reasoning_efforts)
+            raise Unavailable(
+                422,
+                f"模型「{entry.slug}」不支持推理档位「{effort}」（可选：{supported}），请重新选择。",
+            )
+        resolved_effort = effort
+
+    return entry, resolved_effort
+
+
+def resolve_catalog_selection(
+    catalog_payload: Any,
+    *,
+    required_model: str | None = None,
+    selected_model: str | None = None,
+    reasoning_effort: str | None = None,
+    require_vision: bool = False,
+    require_structured_outputs: bool = True,
+) -> tuple[CatalogModel, str | None]:
+    """Resolve and strictly validate a model & reasoning effort against /v1/models."""
+    models = parse_catalog_models(catalog_payload)
+    return _select_catalog_entry(
+        models,
+        required_model=required_model,
+        selected_model=selected_model,
+        reasoning_effort=reasoning_effort,
+        require_vision=require_vision,
+        require_structured_outputs=require_structured_outputs,
+    )
+
+
+def extract_completed_output(
+    response: Any,
+    selected: str,
+    elapsed: int,
+    *,
+    max_output_bytes: int = MAX_OUTPUT_TEXT_BYTES,
+    disallowed_item_message: str = "订阅回复包含允许范围之外的内容。",
+) -> ResponsesResult:
+    """Validate a completed Responses payload and extract bounded assistant output text."""
+    if not isinstance(response, Mapping):
+        raise ProtocolViolation(502, "模型返回格式异常。")
+    if response.get("status") != "completed":
+        raise Unavailable(502, "模型未完成回答。")
+    output_items = response.get("output")
+    if not isinstance(output_items, list):
+        raise ProtocolViolation(502, "模型返回缺少有效的 output 列表。")
+
+    texts: list[str] = []
+    for item in output_items:
+        if not isinstance(item, Mapping):
+            raise ProtocolViolation(502, disallowed_item_message)
+        item_type = item.get("type")
+        if item_type not in ALLOWED_OUTPUT_ITEM_TYPES:
+            raise ProtocolViolation(502, disallowed_item_message)
+        if item_type != "message":
+            continue
+        if item.get("role") != "assistant":
+            raise ProtocolViolation(502, disallowed_item_message)
+        content = item.get("content")
+        if not isinstance(content, list):
+            raise ProtocolViolation(502, "模型返回消息内容格式异常。")
+        for part in content:
+            if not isinstance(part, Mapping):
+                raise ProtocolViolation(502, "模型返回消息分段格式异常。")
+            part_type = part.get("type")
+            if part_type == "refusal":
+                raise ProtocolViolation(502, "模型拒绝返回符合协议的结构化回答。")
+            if part_type != "output_text":
+                raise ProtocolViolation(502, disallowed_item_message)
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise ProtocolViolation(502, "模型返回文本字段类型无效。")
+            texts.append(text)
+
+    raw = "".join(texts)
+    if not raw or len(raw.encode("utf-8")) > max_output_bytes:
+        raise ProtocolViolation(502, "回复为空或过长。")
+
+    usage = response.get("usage")
+    if not isinstance(usage, Mapping):
+        usage = {}
+    in_tokens = usage.get("input_tokens")
+    out_tokens = usage.get("output_tokens")
+    model_name = response.get("model")
+    resolved_model = (
+        model_name.strip()
+        if isinstance(model_name, str) and model_name.strip()
+        else selected
+    )
+    return ResponsesResult(
+        model=resolved_model,
+        output_text=raw,
+        elapsed_ms=max(0, int(elapsed)),
+        input_tokens=(
+            in_tokens
+            if isinstance(in_tokens, int) and not isinstance(in_tokens, bool)
+            else None
+        ),
+        output_tokens=(
+            out_tokens
+            if isinstance(out_tokens, int) and not isinstance(out_tokens, bool)
+            else None
+        ),
+    )
+
+
+def parse_final(response, selected, elapsed):
+    extracted = extract_completed_output(
+        response,
+        selected,
+        elapsed,
+        disallowed_item_message="订阅回复包含样例范围之外的内容。",
+    )
+    try:
+        message = ProbeAnswer.model_validate_json(extracted.output_text).message()
+        return SavedReply(
+            provider="siwc_responses",
+            model=extracted.model,
+            elapsed_ms=extracted.elapsed_ms,
+            input_tokens=extracted.input_tokens,
+            output_tokens=extracted.output_tokens,
+            message=message,
+        )
+    except ValueError as error:
+        raise ProtocolViolation(502, "模型回复未通过消息格式校验。") from error
+
+
+def _is_rate_limit_event(event: Mapping[str, Any]) -> bool:
+    candidates: list[Any] = [event.get("code"), event.get("error")]
+    response = event.get("response")
+    if isinstance(response, Mapping):
+        candidates.append(response.get("error"))
+    for item in candidates:
+        if isinstance(item, str) and item in ("rate_limit_exceeded", "insufficient_quota"):
+            return True
+        if isinstance(item, Mapping):
+            code = item.get("code")
+            err_type = item.get("type")
+            if code in ("rate_limit_exceeded", "insufficient_quota") or err_type in (
+                "rate_limit_error",
+                "insufficient_quota",
+            ):
+                return True
+    return False
+
+
+def _handle_sse_data(
+    raw_data: str,
+    *,
+    selected_model: str,
+    start_monotonic: float,
+    max_output_bytes: int,
+    disallowed_item_message: str,
+    on_text_delta: Callable[[str], None] | None = None,
+    timing_out: dict[str, float] | None = None,
+) -> ResponsesResult | Literal["done"] | None:
+    value = raw_data.strip()
+    if not value:
+        return None
+    if value == "[DONE]":
+        return "done"
+    event = json.loads(value)
+    if not isinstance(event, Mapping):
+        raise Unavailable(502, "订阅服务连接或返回格式异常。")
+    event_type = event.get("type")
+    if event_type in ("error", "response.failed", "response.incomplete"):
+        if _is_rate_limit_event(event):
+            raise Unavailable(429, "已达到用量限制，请在 ChatGPT 用量设置中查看。")
+        raise Unavailable(502, "订阅服务未完成本次生成。")
+    if event_type == "response.output_text.delta":
+        delta_text = event.get("delta")
+        if isinstance(delta_text, str) and delta_text:
+            if timing_out is not None and "t_upstream_first_text" not in timing_out:
+                timing_out["t_upstream_first_text"] = time.perf_counter()
+            if on_text_delta is not None:
+                on_text_delta(delta_text)
+        return None
+    if event_type == "response.completed":
+        return extract_completed_output(
+            event.get("response"),
+            selected_model,
+            round((time.monotonic() - start_monotonic) * 1000),
+            max_output_bytes=max_output_bytes,
+            disallowed_item_message=disallowed_item_message,
+        )
+    return None
+
+
+async def _consume_bounded_responses_sse(
+    stream: httpx.Response,
+    *,
+    selected_model: str,
+    start_monotonic: float,
+    max_sse_bytes: int,
+    max_output_bytes: int,
+    disallowed_item_message: str,
+    on_text_delta: Callable[[str], None] | None = None,
+    timing_out: dict[str, float] | None = None,
+) -> ResponsesResult:
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+    total_bytes = 0
+    line_buffer = ""
+    pending_cr = False
+    data_lines: list[str] = []
+
+    def flush_event() -> ResponsesResult | Literal["done"] | None:
+        nonlocal data_lines
+        if not data_lines:
+            return None
+        joined = "\n".join(data_lines)
+        data_lines = []
+        return _handle_sse_data(
+            joined,
+            selected_model=selected_model,
+            start_monotonic=start_monotonic,
+            max_output_bytes=max_output_bytes,
+            disallowed_item_message=disallowed_item_message,
+            on_text_delta=on_text_delta,
+            timing_out=timing_out,
+        )
+
+    def process_line(line: str) -> ResponsesResult | Literal["done"] | None:
+        if line == "":
+            return flush_event()
+        if line.startswith(":"):
+            return None
+        if line.startswith("data:"):
+            raw_val = line[5:]
+            if raw_val.startswith(" "):
+                raw_val = raw_val[1:]
+            stripped = raw_val.strip()
+            if stripped == "[DONE]":
+                pending = flush_event()
+                if pending is not None:
+                    return pending
+                return "done"
+            # Support both standard blank-line-delimited SSE and newline-separated JSON data lines.
+            if (
+                len(data_lines) == 1
+                and data_lines[0].strip().startswith("{")
+                and data_lines[0].strip().endswith("}")
+                and stripped.startswith("{")
+            ):
+                pending = flush_event()
+                if pending is not None:
+                    return pending
+            data_lines.append(raw_val)
+        return None
+
+    async for chunk in stream.aiter_bytes():
+        total_bytes += len(chunk)
+        if total_bytes > max_sse_bytes:
+            raise Unavailable(502, "回复超出大小上限。")
+        text = decoder.decode(chunk, final=False)
+        if not text:
+            continue
+        if pending_cr:
+            pending_cr = False
+            text = "\n" + text[1:] if text.startswith("\n") else "\n" + text
+        if text.endswith("\r"):
+            pending_cr = True
+            text = text[:-1]
+        line_buffer += text.replace("\r\n", "\n").replace("\r", "\n")
+        while True:
+            nl = line_buffer.find("\n")
+            if nl == -1:
+                break
+            line = line_buffer[:nl]
+            line_buffer = line_buffer[nl + 1 :]
+            outcome = process_line(line)
+            if isinstance(outcome, ResponsesResult):
+                return outcome
+            if outcome == "done":
+                raise Unavailable(502, "回复流提前结束。")
+
+    tail = decoder.decode(b"", final=True)
+    if pending_cr:
+        tail = "\n" + tail
+    line_buffer += tail.replace("\r\n", "\n").replace("\r", "\n")
+    if line_buffer:
+        for line in line_buffer.split("\n"):
+            outcome = process_line(line)
+            if isinstance(outcome, ResponsesResult):
+                return outcome
+            if outcome == "done":
+                raise Unavailable(502, "回复流提前结束。")
+    outcome = flush_event()
+    if isinstance(outcome, ResponsesResult):
+        return outcome
+    raise Unavailable(502, "回复流提前结束。")
+
+
+async def run_structured_response(
+    *,
+    input_items: list[dict[str, Any]],
+    instructions: str,
+    schema_name: str | None = None,
+    json_schema: dict[str, Any] | None = None,
+    account: Mapping[str, Any] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    overall_timeout: float = DEFAULT_OVERALL_TIMEOUT_SECONDS,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    max_sse_bytes: int = MAX_SSE_BYTES,
+    max_output_bytes: int = MAX_OUTPUT_TEXT_BYTES,
+    api_base: str = API,
+    disallowed_item_message: str = "订阅回复包含允许范围之外的内容。",
+    required_model: str | None = None,
+    selected_model: str | None = None,
+    reasoning_effort: str | None = None,
+    require_vision: bool = False,
+    on_text_delta: Callable[[str], None] | None = None,
+    timing_out: dict[str, float] | None = None,
+) -> ResponsesResult:
+    """Call /v1/models and /v1/responses with optional strict JSON schema and zero tools."""
+    resolved_account = grant() if account is None else account
+    if account is None and _has_refresh_grant(resolved_account) and not has_valid_grant(resolved_account):
+        resolved_account = await asyncio.to_thread(renew_local_grant)
+    if not has_valid_grant(resolved_account):
+        raise AuthorizationRequired()
+
+    token = str(resolved_account["access_token"]).strip()
+    start = time.monotonic()
+    effective_overall = max(0.05, float(overall_timeout))
+    effective_request = min(float(request_timeout), effective_overall)
+
+    client_kwargs: dict[str, Any] = {
+        "headers": {"Authorization": f"Bearer {token}"},
+        "timeout": effective_request,
+        "follow_redirects": False,
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+    else:
+        client_kwargs.update(_subscription_egress_options())
+
+    try:
+        async with (
+            asyncio.timeout(effective_overall),
+            httpx.AsyncClient(**client_kwargs) as client,
+        ):
+            if transport is None:
+                models, _ = await fetch_model_catalog(
+                    account=resolved_account,
+                    transport=None,
+                    api_base=api_base,
+                    timeout=effective_request,
+                )
+                entry, resolved_effort = _select_catalog_entry(
+                    models,
+                    required_model=required_model,
+                    selected_model=selected_model,
+                    reasoning_effort=reasoning_effort,
+                    require_vision=require_vision,
+                    require_structured_outputs=json_schema is not None,
+                )
+            else:
+                catalog = await client.get(api_base + "/models")
+                check_http(catalog)
+                if len(catalog.content) > MAX_CATALOG_BYTES:
+                    raise Unavailable(502, "模型目录响应超出大小上限。")
+                catalog_json = catalog.json()
+                entry, resolved_effort = resolve_catalog_selection(
+                    catalog_json,
+                    required_model=required_model,
+                    selected_model=selected_model,
+                    reasoning_effort=reasoning_effort,
+                    require_vision=require_vision,
+                    require_structured_outputs=json_schema is not None,
+                )
+            model = entry.slug
+
+            payload: dict[str, Any] = {
+                "model": model,
+                "input": input_items,
+                "instructions": instructions,
+                "tools": [],
+                "store": False,
+                "stream": True,
+            }
+            if json_schema is not None:
+                if not schema_name:
+                    raise ValueError("schema_name is required when json_schema is provided")
+                payload["text"] = {
+                    "format": {
+                        "type": "json_schema",
+                        "name": schema_name,
+                        "strict": True,
+                        "schema": json_schema,
+                    }
+                }
+            if resolved_effort is not None:
+                payload["reasoning"] = {"effort": resolved_effort}
+            if timing_out is not None:
+                timing_out["t_upstream_request_sent"] = time.perf_counter()
+            async with client.stream(
+                "POST", api_base + "/responses", json=payload
+            ) as stream:
+                check_http(stream)
+                if timing_out is not None:
+                    timing_out["t_upstream_connect"] = time.perf_counter()
+                result = await _consume_bounded_responses_sse(
+                    stream,
+                    selected_model=model,
+                    start_monotonic=start,
+                    max_sse_bytes=max_sse_bytes,
+                    max_output_bytes=max_output_bytes,
+                    disallowed_item_message=disallowed_item_message,
+                    on_text_delta=on_text_delta,
+                    timing_out=timing_out,
+                )
+                return ResponsesResult(
+                    model=result.model,
+                    output_text=result.output_text,
+                    elapsed_ms=result.elapsed_ms,
+                    input_tokens=result.input_tokens,
+                    output_tokens=result.output_tokens,
+                    reasoning_effort=resolved_effort,
+                )
+    except Unavailable:
+        raise
+    except WorkspaceError as error:
+        raise Unavailable(error.status, error.message) from None
+    except (TimeoutError, httpx.TimeoutException) as error:
+        raise Unavailable(504, "订阅请求超时，可手动重试。") from error
+    except (httpx.RequestError, ValueError, KeyError, TypeError) as error:
+        raise Unavailable(502, "订阅服务连接或返回格式异常。") from error
+
+
+async def generate():
+    result = await run_structured_response(
+        input_items=[{"role": "user", "content": PROMPT}],
+        instructions=(
+            "Provide only the requested teaching explanation. Use the response schema."
+        ),
+        schema_name="study_example",
+        json_schema=ProbeAnswer.model_json_schema(),
+        disallowed_item_message="订阅回复包含样例范围之外的内容。",
+    )
+    try:
+        message = ProbeAnswer.model_validate_json(result.output_text).message()
+    except ValueError as error:
+        raise ProtocolViolation(502, "模型回复未通过消息格式校验。") from error
+    return SavedReply(
+        provider="siwc_responses",
+        model=result.model,
+        elapsed_ms=result.elapsed_ms,
+        input_tokens=result.input_tokens,
+        output_tokens=result.output_tokens,
+        message=message,
+    )

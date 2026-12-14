@@ -1,0 +1,53 @@
+.sn-tab-zoom-boundary {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+.sn-tab-zoom-boundary[data-tab-zoom-enabled="true"] {
+  /* Allow single-finger pan scrolling and text selection while letting JS handle 2-finger pinch locally */
+  touch-action: pan-x pan-y;
+}
+
+.sn-tab-zoom-boundary[data-tab-zoom-generic="true"][data-tab-zoom-scaled="true"] {
+  overflow: auto;
+}
+
+.sn-tab-zoom-surface {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sn-tab-zoom-surface[data-tab-zoom-generic="true"][data-tab-zoom-scaled="true"] {
+  container-type: inline-size;
+}
+
+/* When a split pane is zoomed high in generic mode, stack Notes/Conversations rail so the editor stays usable */
+@container (max-width: 520px) {
+  .sn-tab-zoom-surface[data-tab-zoom-generic="true"][data-tab-zoom-scaled="true"] .sn-journal {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, auto) minmax(0, 1fr);
+    height: auto;
+    min-height: 100%;
+    overflow: visible;
+  }
+
+  .sn-tab-zoom-surface[data-tab-zoom-generic="true"][data-tab-zoom-scaled="true"] .sn-journal-rail {
+    border-right: 0;
+    border-bottom: 1px solid var(--journal-border, #d7ddd9);
+    max-height: 160px;
+  }
+
+  .sn-tab-zoom-surface[data-tab-zoom-generic="true"][data-tab-zoom-scaled="true"] .sn-journal-main {
+    min-height: 0;
+  }
+}

@@ -1,0 +1,378 @@
+{
+  "blocks": [
+    {
+      "kind": "markdown",
+      "origin": "course",
+      "basis": "course_derived",
+      "markdown": "## 交互学习验收\n\n税额改变买卖方价格和成交量。以下用课程方程演示。",
+      "citation_ids": [
+        "S1"
+      ]
+    },
+    {
+      "kind": "interactive_lab",
+      "title": "从量税与市场均衡",
+      "data_origin": "derived",
+      "citation_ids": [
+        "S1"
+      ],
+      "x_label": "销量 Q",
+      "y_label": "价格 P",
+      "x_min": 0,
+      "x_max": 65,
+      "y_min": 0,
+      "y_max": 60,
+      "controls": [
+        {
+          "id": "t",
+          "label": "税额",
+          "control_type": "slider",
+          "min_value": 0,
+          "max_value": 20,
+          "step": 1,
+          "default_value": 0,
+          "unit": "元"
+        }
+      ],
+      "curves": [
+        {
+          "name": "需求曲线 D",
+          "expr": "50 - x / 2"
+        },
+        {
+          "name": "供给曲线 S",
+          "expr": "10 + x / 2",
+          "tone": "secondary"
+        },
+        {
+          "name": "含税供给 S_t",
+          "expr": "10 + x / 2 + t",
+          "tone": "tertiary",
+          "style": "dashed"
+        }
+      ],
+      "shaded_regions": [
+        {
+          "label": "税收",
+          "top_expr": "30+t/2",
+          "bottom_expr": "30-t/2",
+          "x_from_expr": "0",
+          "x_to_expr": "40-t",
+          "tone": "accent"
+        },
+        {
+          "label": "无谓损失",
+          "top_expr": "50-x/2",
+          "bottom_expr": "10+x/2",
+          "x_from_expr": "40-t",
+          "x_to_expr": "40",
+          "tone": "warm"
+        }
+      ],
+      "key_points": [
+        {
+          "label": "买方",
+          "x_expr": "40-t",
+          "y_expr": "30+t/2"
+        },
+        {
+          "label": "卖方",
+          "x_expr": "40-t",
+          "y_expr": "30-t/2"
+        }
+      ],
+      "derived_metrics": [
+        {
+          "label": "买价",
+          "expr": "30+t/2",
+          "precision": 0
+        },
+        {
+          "label": "卖价",
+          "expr": "30-t/2",
+          "precision": 0
+        },
+        {
+          "label": "销量",
+          "expr": "40-t",
+          "precision": 0
+        },
+        {
+          "label": "税收",
+          "expr": "t*(40-t)",
+          "precision": 0
+        },
+        {
+          "label": "无谓损失",
+          "expr": "t^2/2",
+          "precision": 0
+        }
+      ]
+    },
+    {
+      "kind": "interactive_lab",
+      "title": "抛体运动",
+      "data_origin": "derived",
+      "citation_ids": [
+        "S1"
+      ],
+      "x_label": "时间 x",
+      "y_label": "高度 h",
+      "x_min": 0,
+      "x_max": 6,
+      "y_min": 0,
+      "y_max": 50,
+      "controls": [
+        {
+          "id": "v",
+          "label": "初速度",
+          "control_type": "number",
+          "min_value": 10,
+          "max_value": 30,
+          "step": 1,
+          "default_value": 10
+        },
+        {
+          "id": "air",
+          "label": "低重力",
+          "control_type": "toggle",
+          "min_value": 0,
+          "max_value": 1,
+          "step": 1,
+          "default_value": 0
+        }
+      ],
+      "curves": [
+        {
+          "name": "高度 h",
+          "expr": "v*x - (5 if air == 0 else 2.5)*x^2",
+          "x_to_expr": "v / (5 if air == 0 else 2.5)"
+        }
+      ],
+      "derived_metrics": [
+        {
+          "label": "最大高度",
+          "expr": "v^2 / (20 if air == 0 else 10)",
+          "precision": 0
+        }
+      ]
+    },
+    {
+      "kind": "diagram",
+      "diagram_type": "coordinate",
+      "title": "短期供给与平均可变成本",
+      "data_origin": "course",
+      "citation_ids": [
+        "S1"
+      ],
+      "x_label": "产量 Q",
+      "y_label": "成本 P",
+      "x_min": 0,
+      "x_max": 9,
+      "y_min": 0,
+      "y_max": 35,
+      "curves": [
+        {
+          "name": "平均可变成本 AVC",
+          "points": [
+            {
+              "x": 1,
+              "y": 16
+            },
+            {
+              "x": 2,
+              "y": 12
+            },
+            {
+              "x": 3,
+              "y": 10
+            },
+            {
+              "x": 4,
+              "y": 10
+            },
+            {
+              "x": 6,
+              "y": 14
+            },
+            {
+              "x": 8,
+              "y": 18
+            }
+          ]
+        },
+        {
+          "name": "短期边际成本 SMC",
+          "points": [
+            {
+              "x": 1,
+              "y": 10
+            },
+            {
+              "x": 2,
+              "y": 8
+            },
+            {
+              "x": 3,
+              "y": 8
+            },
+            {
+              "x": 4,
+              "y": 10
+            },
+            {
+              "x": 6,
+              "y": 20
+            },
+            {
+              "x": 8,
+              "y": 30
+            }
+          ],
+          "tone": "secondary"
+        }
+      ]
+    },
+    {
+      "kind": "data_table",
+      "title": "销量比较",
+      "data_origin": "derived",
+      "citation_ids": [
+        "S1"
+      ],
+      "columns": [
+        {
+          "label": "方案"
+        },
+        {
+          "label": "销量",
+          "numeric": true,
+          "align": "right"
+        }
+      ],
+      "rows": [
+        [
+          "无税",
+          "40"
+        ],
+        [
+          "征税",
+          "30"
+        ],
+        [
+          "高税",
+          "8"
+        ]
+      ]
+    },
+    {
+      "kind": "glossary",
+      "title": "税收术语",
+      "data_origin": "course",
+      "citation_ids": [
+        "S1"
+      ],
+      "terms": [
+        {
+          "term": "税收楔子",
+          "short_def": "买卖两方价格差",
+          "detail": "等于单位税额。",
+          "formula": "$P_b-P_s=t$",
+          "citation_ids": [
+            "S1"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "flashcards",
+      "title": "税收考点",
+      "data_origin": "course",
+      "citation_ids": [
+        "S1"
+      ],
+      "cards": [
+        {
+          "front": "谁支付买价？",
+          "back": "买方支付。",
+          "hint": "比卖价高。",
+          "citation_ids": [
+            "S1"
+          ]
+        },
+        {
+          "front": "什么是税收？",
+          "back": "单位税额乘以销量。",
+          "citation_ids": [
+            "S1"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "quiz_set",
+      "title": "从量税测验",
+      "data_origin": "derived",
+      "citation_ids": [
+        "S1"
+      ],
+      "questions": [
+        {
+          "id": "single",
+          "question_type": "single_choice",
+          "prompt": "税后买价是多少？",
+          "options": [
+            {
+              "id": "A",
+              "text": "35 元"
+            },
+            {
+              "id": "B",
+              "text": "25 元"
+            }
+          ],
+          "correct_option_id": "A",
+          "explanation": "无税价 30 加上半数税额。",
+          "knowledge_tag": "税负分担",
+          "citation_ids": [
+            "S1"
+          ]
+        },
+        {
+          "id": "tf",
+          "question_type": "true_false",
+          "prompt": "征税之后销量增加。",
+          "options": [
+            {
+              "id": "A",
+              "text": "正确"
+            },
+            {
+              "id": "B",
+              "text": "错误"
+            }
+          ],
+          "correct_option_id": "B",
+          "explanation": "征税后销量减少。",
+          "knowledge_tag": "成交量",
+          "citation_ids": [
+            "S1"
+          ]
+        },
+        {
+          "id": "num",
+          "question_type": "numeric",
+          "prompt": "计算征税之后的税收。",
+          "numeric_answer": 300,
+          "numeric_tolerance": 0.1,
+          "numeric_unit": "元",
+          "explanation": "每单位 10 元乘以 30 件。",
+          "knowledge_tag": "税收收入",
+          "citation_ids": [
+            "S1"
+          ]
+        }
+      ]
+    }
+  ]
+}

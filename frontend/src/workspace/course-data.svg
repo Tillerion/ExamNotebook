@@ -1,0 +1,13 @@
+<svg color="#106357" viewBox="0 0 348 208" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<defs>
+<pattern id="grid" width="40" height="22" patternUnits="userSpaceOnUse"><path d="M0 0L40 22M0 22L40 0" stroke="currentColor" stroke-opacity=".13" stroke-width=".65"/></pattern>
+<radialGradient id="fade"><stop offset=".57" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+<mask id="hole"><ellipse cx="177" cy="113" rx="176" ry="105" fill="url(#fade)"/></mask>
+<g id="disk" stroke="currentColor" stroke-width="1.5"><path d="M-47 0v21a47 18 0 0 0 94 0V0" fill="#e1f0e8"/><path d="M-46 0v21q2 13 33 17V5" fill="currentColor" opacity=".87" stroke="none"/><ellipse rx="47" ry="18" fill="#fafffa"/><path d="M25 30l11-4" stroke-linecap="round"/><circle cx="-34" cy="22" r="2.3" fill="#ffbe72" stroke="none"/><circle cx="-26" cy="25" r="2.3" fill="#fafffa" stroke="none"/></g>
+<g id="table" stroke="currentColor" stroke-linejoin="round"><rect x="2" y="4" width="69" height="57" rx="5" fill="currentColor" opacity=".28"/><rect width="69" height="57" rx="5" fill="#fbfff9" stroke-width="1.5"/><path d="M0 15h69M0 29h69M0 43h69M20 15v42" opacity=".6"/><rect width="69" height="15" rx="4" fill="currentColor"/><path d="M8 7h24" stroke="white" stroke-width="2"/><path d="M7 22h6M7 36h6M7 50h6" stroke="#d68839" stroke-width="3"/><path d="M27 22h29M27 36h19M27 50h32" stroke-width="2" opacity=".55"/></g></defs>
+<rect width="348" height="208" fill="url(#grid)" mask="url(#hole)"/>
+<g stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M66 136l50 27 48-26M177 118l56 31 54-30V95M83 98V66l50-27 44 25" stroke-dasharray="4 3"/><path d="M153 124l37 21 16 9v20M217 113l41-22" /><path d="M120 134l57-30 58 30-58 31z" fill="currentColor" opacity=".16"/></g>
+<g transform="translate(178 65)"><use href="#disk" y="37"/><use href="#disk" y="17"/><use href="#disk" y="-3"/><ellipse cy="-3" rx="34" ry="11" stroke="currentColor" stroke-opacity=".45"/><path d="M-15-5l11 6L16-9" stroke="#db7a32" stroke-width="4" stroke-linecap="round"/></g>
+<use href="#table" transform="matrix(.89 .45 0 1 37 72)"/><use href="#table" transform="matrix(.88 -.44 0 1 246 58)"/>
+<g fill="#ee9c52" stroke="#fff" stroke-width="1.4"><circle cx="116" cy="163" r="4"/><circle cx="233" cy="149" r="4"/><circle cx="83" cy="66" r="4"/><circle cx="206" cy="174" r="4"/></g>
+<path d="M112 92h12M118 86v12M274 139h11M279.5 133.5v11M217 26h10M222 21v10" stroke="currentColor" stroke-linecap="round"/></svg>

@@ -1,0 +1,128 @@
+/* Shared Model Capability Badges (imported directly by ModelCapabilityBadges so Forge/Chat/Settings always load them) */
+
+.sn-cap-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.sn-cap-dot {
+  width: 21px;
+  height: 21px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sn-cap-badges.is-compact .sn-cap-dot {
+  width: 18px;
+  height: 18px;
+}
+
+.sn-cap-dot.is-vision {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.sn-cap-dot.is-audio {
+  background: rgba(6, 182, 212, 0.14);
+  color: #0891b2;
+}
+
+.sn-cap-dot.is-video {
+  background: rgba(139, 92, 246, 0.14);
+  color: #7c3aed;
+}
+
+.sn-cap-dot.is-pdf {
+  background: rgba(99, 102, 241, 0.14);
+  color: #4f46e5;
+}
+
+.sn-cap-dot.is-reasoning {
+  background: rgba(79, 70, 229, 0.13);
+  color: #4338ca;
+}
+
+.sn-cap-dot.is-tools {
+  background: rgba(245, 158, 11, 0.15);
+  color: #d97706;
+}
+
+.sn-cap-dot.is-web {
+  background: rgba(37, 99, 235, 0.14);
+  color: #2563eb;
+}
+
+.sn-cap-badges .sn-cap-dot.is-web.is-optional {
+  background: rgba(37, 99, 235, 0.05);
+  color: #64748b;
+  border: 1px dashed rgba(37, 99, 235, 0.55);
+}
+
+.sn-cap-badges .sn-cap-dot.is-web.is-native {
+  background: rgba(14, 165, 233, 0.18);
+  color: #0284c7;
+  border: 1px solid rgba(14, 165, 233, 0.45);
+}
+
+[data-theme="dark"] .sn-cap-dot.is-vision { color: #34d399; }
+[data-theme="dark"] .sn-cap-dot.is-audio { color: #22d3ee; }
+[data-theme="dark"] .sn-cap-dot.is-video { color: #a78bfa; }
+[data-theme="dark"] .sn-cap-dot.is-pdf { color: #818cf8; }
+[data-theme="dark"] .sn-cap-dot.is-reasoning { color: #818cf8; }
+[data-theme="dark"] .sn-cap-dot.is-tools { color: #fbbf24; }
+[data-theme="dark"] .sn-cap-dot.is-web { color: #60a5fa; }
+
+.sn-cap-out-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: var(--sn-type-fine, 10.5px);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sn-cap-out-pill.is-image {
+  background: rgba(236, 72, 153, 0.13);
+  color: #be185d;
+}
+
+.sn-cap-out-pill.is-audio {
+  background: rgba(14, 165, 233, 0.14);
+  color: #0369a1;
+}
+
+.sn-cap-out-pill.is-embed {
+  background: rgba(100, 116, 139, 0.14);
+  color: #475569;
+}
+
+.sn-cap-out-pill.is-text-mm {
+  background: rgba(16, 185, 129, 0.1);
+  color: #047857;
+}
+
+[data-theme="dark"] .sn-cap-out-pill.is-image { color: #f472b6; }
+[data-theme="dark"] .sn-cap-out-pill.is-audio { color: #38bdf8; }
+[data-theme="dark"] .sn-cap-out-pill.is-embed { color: #cbd5e1; }
+[data-theme="dark"] .sn-cap-out-pill.is-text-mm { color: #34d399; }
+
+.sn-cap-free-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(--sn-type-fine, 10.5px);
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+  white-space: nowrap;
+}
+
+[data-theme="dark"] .sn-cap-free-pill {
+  color: #fbbf24;
+}

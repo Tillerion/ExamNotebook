@@ -1,0 +1,129 @@
+import { useCallback, useEffect, useState } from "react"
+import { Bookmark, Trash2 } from "lucide-react"
+import { SafeMarkdownContent } from "../markdown"
+import { SourceChip } from "./SourceChip"
+import { useForgeContentZoom } from "./useForgeContentZoom"
+import { deleteBookmark, listBookmarks, type BookmarkItem } from "./forgeApi"
+import "./forge.css"
+
+const bookmarksMemoryCache = new Map<string, BookmarkItem[]>()
+
+export interface BookmarksViewProps {
+  notebookId: string
+  notebookTitle: string
+  onOpenSource?: (sourceId: string) => void
+  onForgeDataChanged?: () => void
+}
+
+export function BookmarksView({
+  notebookId,
+  notebookTitle,
+  onOpenSource,
+  onForgeDataChanged,
+}: BookmarksViewProps) {
+  const cachedInit = bookmarksMemoryCache.get(notebookId)
+  const { contentZoomStyle } = useForgeContentZoom()
+  const [items, setItems] = useState<BookmarkItem[]>(() => cachedInit ?? [])
+  const [loading, setLoading] = useState(() => !cachedInit)
+  const [error, setError] = useState<string | null>(null)
+
+  const load = useCallback(async () => {
+    if (!bookmarksMemoryCache.has(notebookId)) setLoading(true)
+    setError(null)
+    try {
+      const list = await listBookmarks(notebookId)
+      bookmarksMemoryCache.set(notebookId, list)
+      setItems(list)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载收藏夹失败")
+    } finally {
+      setLoading(false)
+    }
+  }, [notebookId])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const handleDelete = async (id: string) => {
+    try {
+      await deleteBookmark(notebookId, id)
+      setItems((prev) => prev.filter((b) => b.id !== id))
+      onForgeDataChanged?.()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "移除收藏失败")
+    }
+  }
+
+  return (
+    <div className="sn-forge-view" data-testid="forge-bookmarks-view">
+      <header className="sn-forge-header">
+        <div className="sn-forge-header-left">
+          <span className="sn-forge-header-icon sn-forge-tone-bookmarks">
+            <Bookmark size={16} />
+          </span>
+          <h2 className="sn-forge-header-title" title={notebookTitle}>
+            收藏夹（<span className="sn-mono">{items.length}</span>）
+          </h2>
+        </div>
+      </header>
+
+      {error && (
+        <div className="sn-forge-alert is-error" role="alert">
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="sn-forge-empty">正在加载收藏摘录…</div>
+      ) : items.length === 0 ? (
+        <div className="sn-forge-empty">
+          <div>尚未收藏任何段落。</div>
+          <div style={{ fontSize: "var(--sn-type-meta, 12px)" }}>
+            在教材顶栏收藏本章摘要，或在教材、PDF 和 Markdown 资料中选中文字后点击「加入收藏」。
+          </div>
+        </div>
+      ) : (
+        <div className="sn-forge-body">
+          <div className="sn-forge-zoom-content" style={contentZoomStyle}>
+          {items.map((item) => (
+            <article key={item.id} className="sn-forge-quiz-card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <strong>{item.title}</strong>
+                  {item.source_title && (
+                    <SourceChip
+                      label={item.source_title}
+                      locator={item.page_number ? `P.${item.page_number}` : null}
+                      sourceId={item.source_id}
+                      onOpenSource={onOpenSource}
+                    />
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="sn-forge-icon-btn is-danger"
+                    title="移除收藏"
+                    onClick={() => void handleDelete(item.id)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              </div>
+              <blockquote className="sn-study-text sn-saved-passage">
+                <SafeMarkdownContent content={item.excerpt} />
+              </blockquote>
+              {item.note && (
+                <div style={{ fontSize: "var(--sn-type-hint, 12.5px)" }}>
+                  <SafeMarkdownContent content={item.note} />
+                </div>
+              )}
+            </article>
+          ))}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

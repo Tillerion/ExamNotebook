@@ -1,0 +1,103 @@
+/* Quiet pointer drag feedback for WorkspaceTabDragLayer.
+ * Strictly scoped under .sn-workspace and driven by existing visual tokens. */
+
+.sn-workspace[data-workspace-tab-drag-active="true"] {
+  user-select: none;
+  cursor: grabbing;
+}
+
+.sn-workspace[data-workspace-tab-drag-active="true"] [data-workspace-tab-drag] {
+  cursor: grabbing;
+}
+
+.sn-workspace [data-workspace-tab-row][data-workspace-tab-dragging="true"] {
+  opacity: 0.45;
+}
+
+.sn-workspace[data-workspace-tab-drag-active="true"] .sn-browser-tab {
+  translate: var(--sn-tab-drag-x, 0px);
+  transition: translate 150ms ease-out;
+}
+
+.sn-workspace .sn-browser-tab[data-workspace-tab-sorting="true"] {
+  position: relative;
+  z-index: 2;
+  opacity: 1;
+  background: var(--sn-surface-elevated);
+  border-color: var(--sn-border-strong);
+  transition: none;
+}
+
+.sn-workspace .sn-tab-drag-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  pointer-events: none;
+}
+
+.sn-workspace .sn-tab-drag-snap-preview {
+  position: fixed;
+  border-radius: 6px;
+  border: 1.5px solid var(--sn-accent, #145c52);
+  background: var(--sn-accent-soft, rgba(20, 92, 82, 0.14));
+  background: color-mix(in srgb, var(--sn-accent, #145c52) 13%, transparent);
+  pointer-events: none;
+  transition:
+    left 90ms ease-out,
+    top 90ms ease-out,
+    width 90ms ease-out,
+    height 90ms ease-out;
+}
+
+.sn-workspace .sn-tab-drag-snap-preview[data-snap-edge="left"] {
+  border-left-width: 3px;
+}
+
+.sn-workspace .sn-tab-drag-snap-preview[data-snap-edge="right"] {
+  border-right-width: 3px;
+}
+
+.sn-workspace .sn-tab-drag-snap-preview[data-snap-edge="top"] {
+  border-top-width: 3px;
+}
+
+.sn-workspace .sn-tab-drag-snap-preview[data-snap-edge="bottom"] {
+  border-bottom-width: 3px;
+}
+
+.sn-workspace .sn-tab-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  max-width: min(calc(200px * var(--sn-scale, 1)), calc(100vw - 16px));
+  height: calc(30px * var(--sn-scale, 1));
+  max-height: calc(100vh - 16px);
+  padding: 0 calc(10px * var(--sn-scale, 1));
+  border: 1px solid var(--sn-border-strong, #9faea7);
+  border-top: 2px solid var(--sn-accent, #145c52);
+  border-radius: 5px;
+  background: var(--sn-surface-elevated, #ffffff);
+  color: var(--sn-ink, #16211e);
+  font-family: var(--sn-font-sans, sans-serif);
+  font-size: calc(12.5px * var(--sn-scale, 1));
+  font-weight: 500;
+  line-height: 1.2;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.14);
+  pointer-events: none;
+  will-change: transform;
+}
+
+.sn-workspace .sn-tab-drag-ghost-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sn-workspace[data-workspace-tab-drag-active="true"] .sn-browser-tab,
+  .sn-workspace .sn-tab-drag-snap-preview {
+    transition: none;
+  }
+}

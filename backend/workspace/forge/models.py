@@ -1,0 +1,650 @@
+"""Pydantic schemas for Forge V2-2 modules."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+from ..preferences import ForgeDifficulty, QuizQuestionCounts
+
+ExamStyle = Literal["training", "standard"]
+ExamAnswerMode = Literal["blank_plus_key", "teacher_annotated"]
+ExamSmartWhitespace = Literal["off", "standard", "roomy"]
+ExamStructureMode = Literal["mimic_past_exam", "custom"]
+ExamQuestionType = Literal[
+    "single_choice",
+    "multiple_choice",
+    "fill_blank",
+    "calculation",
+    "short_answer",
+    "custom",
+]
+GenerationMode = Literal["llm", "grounded_offline"]
+ForgeProviderKind = Literal["hub", "codex_siwc"]
+QualityMode = Literal["fast", "standard", "deep"]
+
+
+class ExamQuestionSelection(BaseModel):
+    asset_id: str = Field(min_length=1, max_length=100)
+    revision: int = Field(ge=1)
+    question_ids: list[str] = Field(min_length=1, max_length=20)
+    mode: Literal["auto", "student", "teacher"] = "student"
+    smart_whitespace: ExamSmartWhitespace | None = None
+    include_answers: bool = False
+    screenshots: bool = False
+
+
+class StudyQuestionSelection(BaseModel):
+    kind: Literal["quiz", "mistake"]
+    item_id: str = Field(min_length=1, max_length=100)
+    question_index: int | None = Field(default=None, ge=0)
+    include_answers: bool = False
+    screenshots: bool = False
+
+    @model_validator(mode="after")
+    def check_index(self):
+        if (self.kind == "quiz") != (self.question_index is not None):
+            raise ValueError("Quiz selection requires a question index")
+        return self
+
+
+TutorQuestionSelection = ExamQuestionSelection | StudyQuestionSelection
+
+
+class ForgeModelSelectionMixin(BaseModel):
+    provider_kind: ForgeProviderKind | None = None
+    provider_id: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+
+
+class ForgeVerificationMixin(BaseModel):
+    quality_mode: QualityMode = "fast"
+    blueprint: dict[str, Any] | None = None
+    critic_provider_kind: ForgeProviderKind | None = None
+    critic_provider_id: str | None = None
+    critic_model: str | None = None
+    critic_reasoning_effort: str | None = None
+
+
+class ExamSectionSpec(BaseModel):
+    type: ExamQuestionType
+    label: str = Field(default="", max_length=60)
+    count: int = Field(default=5, ge=1, le=50)
+    points_each: float = Field(default=4.0, gt=0, le=100)
+
+
+class ExamPaperCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
+    title: str = Field(default="", max_length=120)
+    source_ids: list[str] | None = None
+    conversation_ids: list[str] | None = None
+    difficulty: ForgeDifficulty | None = None
+    creativity_level: int = Field(default=2, ge=1, le=5)
+    paper_count: int = Field(default=1, ge=1, le=10)
+    exam_style: ExamStyle = "training"
+    answer_mode: ExamAnswerMode = "blank_plus_key"
+    smart_whitespace: ExamSmartWhitespace = "standard"
+    structure_mode: ExamStructureMode = "mimic_past_exam"
+    sections: list[ExamSectionSpec] = Field(default_factory=list)
+    duration_minutes: int = Field(default=120, ge=15, le=300)
+    extra_prompt: str = Field(default="", max_length=2000)
+    allow_free_generation: bool = False
+    focus_weak_points: bool = False
+
+
+class ExamPaperRefineRequest(ForgeModelSelectionMixin):
+    base_revision: int | None = Field(default=None, ge=1)
+    instruction: str = Field(min_length=1, max_length=2000)
+    exam_style: ExamStyle | None = None
+    answer_mode: ExamAnswerMode | None = None
+    difficulty: ForgeDifficulty | None = None
+
+
+class ForgeAssetResponse(BaseModel):
+    id: str
+    notebook_id: str
+    kind: Literal["exam_paper", "report", "mindmap"]
+    title: str
+    difficulty: ForgeDifficulty
+    generation_mode: GenerationMode
+    config: dict[str, Any]
+    content_markdown: str
+    meta: dict[str, Any]
+    source_ids: list[str]
+    conversation_ids: list[str]
+    parent_asset_id: str | None = None
+    revision: int
+    created_at: str
+    updated_at: str
+
+
+ForgeArtifactKind = Literal[
+    "exam_paper",
+    "report",
+    "mindmap",
+    "quiz",
+    "flashcards",
+    "interactive_html",
+    "presentation",
+    "audio_overview",
+    "study_book",
+]
+
+
+class ForgeRenameRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+
+class ForgeCourseSummaryResponse(BaseModel):
+    indexed_sources: int
+    due_flashcards: int
+    active_mistakes: int
+    quiz_accuracy_7d: float | None = None
+    exam_papers_count: int
+    reports_count: int
+    mindmaps_count: int
+    bookmarks_count: int
+    generated_count: int
+
+
+# ---------- Stage 2: Interactive Quiz, Mistakes & FSRS Flashcards ----------
+
+QuizMode = Literal["instant", "mock", "mistake_retry"]
+QuizQuestionType = Literal["single_choice", "multiple_choice", "true_false", "fill_blank", "short_answer"]
+
+
+class QuizQuestion(BaseModel):
+    index: int
+    type: QuizQuestionType
+    stem: str
+    options: list[str] = Field(default_factory=list)
+    answer: Any = None  # str | list[str] | bool | None (masked while mock quiz in progress)
+    explanation: str = ""
+    knowledge_point: str = ""
+    source_citation: str = ""
+    mistake_id: str | None = None
+    hint: str = ""
+
+
+class QuizCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
+    title: str = Field(default="", max_length=120)
+    mode: QuizMode = "instant"
+    difficulty: ForgeDifficulty | None = None
+    creativity_level: int = Field(default=2, ge=1, le=5)
+    source_ids: list[str] | None = None
+    conversation_ids: list[str] | None = None
+    counts: dict[QuizQuestionType, int] = Field(
+        default_factory=lambda: QuizQuestionCounts().model_dump(),
+    )
+    mistake_ids: list[str] = Field(default_factory=list)
+    extra_prompt: str = Field(default="", max_length=2000)
+    allow_free_generation: bool = False
+    allow_mock_hints: bool = False
+    focus_weak_points: bool = False
+
+    @model_validator(mode="after")
+    def validate_instant_counts(self):
+        if self.mode != "instant" and self.counts.get("short_answer", 0):
+            raise ValueError("简答自评仅适用于随堂测验。")
+        if self.mode == "instant" and (
+            not any(self.counts.values()) or any(not 0 <= value <= 100 for value in self.counts.values())
+        ):
+            raise ValueError("即时测验每种题型可设 0–100 题，至少需设置 1 题。")
+        return self
+
+
+class QuizReferenceRequest(BaseModel, extra="forbid"):
+    question_index: int = Field(ge=0, strict=True)
+    user_answer: str = Field(min_length=1, max_length=8000, strict=True)
+
+
+class QuizAnswerRequest(BaseModel):
+    self_correct: bool | None = Field(default=None, strict=True)
+    question_index: int = Field(ge=0, strict=True)
+    user_answer: Any
+    elapsed_ms: int = Field(default=0, ge=0)
+
+
+class QuizBatchSubmitRequest(BaseModel):
+    answers: dict[str, Any] = Field(default_factory=dict)
+    elapsed_ms: int = Field(default=0, ge=0)
+
+
+class QuizCollectRequest(BaseModel):
+    question_index: int = Field(ge=0)
+
+
+class QuizSessionResponse(BaseModel):
+    id: str
+    notebook_id: str
+    title: str
+    mode: QuizMode
+    difficulty: ForgeDifficulty
+    generation_mode: GenerationMode
+    config: dict[str, Any]
+    questions: list[QuizQuestion]
+    pending_short: dict[str, str] = Field(default_factory=dict)
+    answers: dict[str, Any]
+    score: float | None = None
+    total_count: int
+    correct_count: int
+    status: Literal["in_progress", "completed"]
+    source_ids: list[str]
+    created_at: str
+    updated_at: str
+    completed_at: str | None = None
+    collected_indices: list[int] = Field(default_factory=list)
+    in_mistake_book_indices: list[int] = Field(default_factory=list)
+
+
+class QuizGradeResultResponse(BaseModel):
+    session: QuizSessionResponse
+    question_index: int
+    is_correct: bool
+    expected_answer: Any
+    explanation: str
+    mistake_recorded: bool = False
+    retry_correct_count: int | None = None
+
+
+class MistakeImageMeta(BaseModel):
+    id: str
+    filename: str
+    mime: str
+    width: int | None = None
+    height: int | None = None
+    url: str
+
+
+class MistakeResponse(BaseModel):
+    id: str
+    notebook_id: str
+    source_session_id: str | None = None
+    question_type: str
+    exam_origin: dict[str, Any] | None = None
+    stem: str
+    options: list[str]
+    answer: Any
+    explanation: str
+    knowledge_point: str
+    source_citation: str
+    difficulty: ForgeDifficulty
+    retry_correct_count: int
+    wrong_count: int
+    correct_option_indices: list[int] = Field(default_factory=list)
+    wrong_option_counts: dict[int, int] = Field(default_factory=dict)
+    user_note: str
+    tags: list[str]
+    reasons: list[str] = Field(default_factory=list)
+    saved_as_good: bool = False
+    folder_id: str | None = None
+    hint: str = ""
+    images: list[MistakeImageMeta] = Field(default_factory=list)
+    is_removed: bool
+    created_at: str
+    updated_at: str
+
+
+class MistakeEditableFields(BaseModel):
+    user_note: str = Field(max_length=2000)
+    tags: list[str] = Field(max_length=12)
+    reasons: list[str] = Field(max_length=16)
+
+
+class MistakeUpdateRequest(BaseModel):
+    user_note: str | None = Field(default=None, max_length=2000)
+    tags: list[str] | None = Field(default=None, max_length=12)
+    reasons: list[str] | None = Field(default=None, max_length=16)
+    expected: MistakeEditableFields | None = None
+    knowledge_point: str | None = Field(default=None, max_length=40)
+
+
+class MistakeRestoreRequest(BaseModel):
+    expected_removed_at: str = Field(min_length=1, max_length=50)
+
+
+FlashcardType = Literal["qa", "cloze"]
+
+
+class FlashcardCreateRequest(BaseModel):
+    card_type: FlashcardType = "qa"
+    front: str = Field(min_length=1, max_length=2000)
+    back: str = Field(min_length=1, max_length=3000)
+    hint: str = Field(default="", max_length=100)
+    source_citation: str = Field(default="", max_length=300)
+    source_id: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    difficulty: ForgeDifficulty = "default"
+
+
+class FlashcardUpdateRequest(BaseModel):
+    base_updated_at: str | None = Field(default=None, min_length=1, max_length=64)
+    card_type: FlashcardType | None = None
+    front: str | None = Field(default=None, min_length=1, max_length=2000)
+    back: str | None = Field(default=None, min_length=1, max_length=3000)
+    hint: str | None = Field(default=None, max_length=100)
+    source_citation: str | None = Field(default=None, max_length=300)
+    tags: list[str] | None = None
+    difficulty: ForgeDifficulty | None = None
+
+
+FlashcardCountMode = Literal["fixed", "auto"]
+
+
+class FlashcardGenerateRequest(ForgeModelSelectionMixin):
+    count: int = Field(default=8, ge=1, le=200)
+    count_mode: FlashcardCountMode = "fixed"
+    focus_tags: list[str] = Field(default_factory=list)
+    card_types: list[FlashcardType] = Field(default_factory=lambda: ["qa", "cloze"], min_length=1)
+    source_ids: list[str] | None = None
+    conversation_ids: list[str] | None = None
+    difficulty: ForgeDifficulty | None = None
+    extra_prompt: str = Field(default="", max_length=2000)
+    allow_free_generation: bool = False
+    focus_weak_points: bool = False
+
+
+class FlashcardReviewRequest(BaseModel):
+    base_updated_at: str | None = Field(default=None, min_length=1, max_length=64)
+    rating: int = Field(ge=1, le=4)  # 1=Again, 2=Hard, 3=Good, 4=Easy
+    elapsed_ms: int = Field(default=0, ge=0)
+
+
+class FlashcardResponse(BaseModel):
+    id: str
+    notebook_id: str
+    card_type: FlashcardType
+    front: str
+    back: str
+    hint: str = ""
+    source_citation: str
+    source_id: str | None = None
+    tags: list[str]
+    difficulty: ForgeDifficulty
+    due_at: str
+    reps: int
+    lapses: int
+    state: int
+    is_due: bool
+    next_intervals: dict[str, str] = Field(default_factory=dict)
+    created_at: str
+    updated_at: str
+
+
+class FlashcardDeckResponse(BaseModel):
+    title: str = ""
+    cards: list[FlashcardResponse]
+    due_queue: list[FlashcardResponse]
+    daily_new_limit: int
+    reviewed_today: int
+    due_count: int
+    new_count: int
+
+
+# ---------- Stage 3: Curated Reports, Interactive Mind Maps & Bookmarks ----------
+
+ReportPreset = Literal[
+    "core_keypoints",
+    "formula_cheatsheet",
+    "pitfalls_guide",
+    "topic_comparison",
+    "custom",
+]
+
+
+class ReportCreateRequest(ForgeModelSelectionMixin):
+    title: str = Field(default="", max_length=120)
+    preset: ReportPreset = "core_keypoints"
+    difficulty: ForgeDifficulty | None = None
+    source_ids: list[str] | None = None
+    conversation_ids: list[str] | None = None
+    extra_prompt: str = Field(default="", max_length=2000)
+    allow_free_generation: bool = False
+
+
+class ReportRefineRequest(ForgeModelSelectionMixin):
+    base_revision: int | None = Field(default=None, ge=1)
+    instruction: str = Field(min_length=1, max_length=2000)
+    difficulty: ForgeDifficulty | None = None
+
+
+MindMapLayoutType = Literal[
+    "mindMap",
+    "logicalStructure",
+    "organizationStructure",
+    "catalogOrganization",
+    "timeline",
+    "fishbone",
+]
+MindMapStyleType = Literal["card", "line"]
+
+
+class MindMapCreateRequest(ForgeModelSelectionMixin):
+    title: str = Field(default="", max_length=120)
+    difficulty: ForgeDifficulty | None = None
+    layout: MindMapLayoutType = "mindMap"
+    style_mode: MindMapStyleType = "card"
+    source_ids: list[str] | None = None
+    conversation_ids: list[str] | None = None
+    extra_prompt: str = Field(default="", max_length=2000)
+    allow_free_generation: bool = False
+
+
+class MindMapRefineRequest(ForgeModelSelectionMixin):
+    base_revision: int | None = Field(default=None, ge=1)
+    instruction: str = Field(min_length=1, max_length=2000)
+
+
+class BookmarkCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    excerpt: str = Field(min_length=1, max_length=4000)
+    source_id: str | None = None
+    source_title: str = Field(default="", max_length=200)
+    page_number: int | None = Field(default=None, ge=1)
+    conversation_id: str | None = None
+    message_id: str | None = None
+    note: str = Field(default="", max_length=2000)
+    tags: list[str] = Field(default_factory=list)
+
+
+class BookmarkResponse(BaseModel):
+    id: str
+    notebook_id: str
+    title: str
+    excerpt: str
+    source_id: str | None = None
+    source_title: str
+    page_number: int | None = None
+    conversation_id: str | None = None
+    message_id: str | None = None
+    note: str
+    tags: list[str]
+    created_at: str
+
+
+# ---------- Unified Model Catalog, Feed & Async Jobs ----------
+
+
+class ForgeModelOption(BaseModel):
+    key: str
+    provider_kind: ForgeProviderKind
+    provider_id: str | None = None
+    preset_id: str = ""
+    provider_name: str
+    provider_category: Literal["agent_or_plan", "api"] = "api"
+    vendor: str = ""
+    model_id: str
+    display_name: str
+    input_modalities: list[str] = Field(default_factory=lambda: ["text"])
+    output_modalities: list[str] = Field(default_factory=lambda: ["text"])
+    supports_vision: bool = False
+    supports_reasoning: bool = False
+    supports_tools: bool = False
+    supports_web_search: bool = False
+    web_search_mode: Literal["none", "optional", "native"] = "none"
+    is_free: bool = False
+    reasoning_efforts: list[str] = Field(default_factory=list)
+    default_reasoning_effort: str | None = None
+    is_default: bool = False
+
+
+ForgeCodexStatus = Literal["ready", "stale", "unauthorized", "disabled", "error"]
+
+
+class ForgeModelsResponse(BaseModel):
+    available: bool
+    default_key: str | None = None
+    critic_slot_key: str | None = None
+    critic_slot_label: str | None = None
+    models: list[ForgeModelOption] = Field(default_factory=list)
+    notice: str | None = None
+    codex_status: ForgeCodexStatus
+    codex_notice: str | None = None
+
+
+ForgeFeedKind = Literal[
+    "exam_paper",
+    "quiz",
+    "report",
+    "mindmap",
+    "flashcards",
+    "interactive_html",
+    "presentation",
+    "audio_overview",
+    "study_book",
+]
+
+
+class ForgeFeedItem(BaseModel):
+    id: str
+    kind: ForgeFeedKind
+    title: str
+    subtitle: str
+    badge: str = ""
+    model: str = ""
+    revision: int | None = None
+    created_at: str | None = None
+    updated_at: str
+    quiz_mode: QuizMode | None = None
+
+
+ForgeJobKind = Literal[
+    "exam_paper",
+    "quiz",
+    "flashcards",
+    "report",
+    "mindmap",
+    "interactive_html",
+    "presentation",
+    "audio_overview",
+    "study_book_outline",
+    "study_book_compile_chapter",
+    "study_book_compile_all",
+    "exam_refine",
+    "mindmap_refine",
+    "interactive_html_refine",
+    "presentation_refine",
+]
+ForgeJobState = Literal["queued", "collecting", "generating", "saving", "completed", "failed", "cancelled"]
+
+
+# ---------------------------------------------------------------------------
+# V2-6a Forge Interactive HTML Models
+# ---------------------------------------------------------------------------
+
+InteractiveHtmlPageType = Literal["auto", "explainer", "simulator", "data_report", "interactive_quiz"]
+InteractiveHtmlDepth = Literal["concise", "detailed", "deep"]
+InteractiveHtmlVisualStyle = Literal["lab", "editorial", "studio"]
+InteractiveHtmlFeature = Literal["math", "interactive_charts", "sliders", "animation", "quiz"]
+
+
+class InteractiveHtmlCreateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    prompt: str = Field(default="", max_length=2400)
+    page_type: InteractiveHtmlPageType = "auto"
+    depth: InteractiveHtmlDepth = "detailed"
+    visual_style: InteractiveHtmlVisualStyle = "lab"
+    features: list[InteractiveHtmlFeature] = Field(default_factory=list, max_length=8)
+    source_ids: list[str] = Field(default_factory=list)
+    conversation_ids: list[str] = Field(default_factory=list)
+    allow_free_generation: bool = False
+    auto_verify: bool = True
+    provider_kind: ForgeProviderKind | None = None
+    provider_id: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+
+
+class InteractiveHtmlRefineRequest(BaseModel):
+    instruction: str = Field(min_length=2, max_length=2000)
+    base_revision: int | None = Field(default=None, ge=1)
+    auto_verify: bool = True
+    provider_kind: ForgeProviderKind | None = None
+    provider_id: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+
+
+class InteractiveHtmlRestoreRequest(BaseModel):
+    revision: int = Field(ge=1)
+
+
+class InteractiveHtmlVersionResponse(BaseModel):
+    id: str
+    artifact_id: str
+    revision: int
+    instruction: str = ""
+    html_content: str = ""
+    provider: str = ""
+    model: str = ""
+    verification: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+class InteractiveHtmlArtifactResponse(BaseModel):
+    id: str
+    notebook_id: str
+    title: str
+    page_type: InteractiveHtmlPageType
+    depth: InteractiveHtmlDepth
+    prompt: str = ""
+    source_ids: list[str] = Field(default_factory=list)
+    conversation_ids: list[str] = Field(default_factory=list)
+    config: dict[str, Any] = Field(default_factory=dict)
+    current_revision: int = 1
+    current_html: str = ""
+    preview_html: str = ""
+    libs_inlined: list[str] = Field(default_factory=list)
+    security_warnings: list[str] = Field(default_factory=list)
+    meta: dict[str, Any] = Field(default_factory=dict)
+    verification: dict[str, Any] = Field(default_factory=dict)
+    versions: list[InteractiveHtmlVersionResponse] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+
+
+class ForgeJobCreateRequest(BaseModel):
+    kind: ForgeJobKind
+    title: str = Field(default="", max_length=120)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class ForgeJobResponse(BaseModel):
+    id: str
+    notebook_id: str
+    kind: ForgeJobKind
+    title: str
+    state: ForgeJobState
+    stage_label: str
+    progress_pct: int
+    model_label: str = ""
+    target_asset_id: str | None = None
+    result_id: str | None = None
+    result_kind: str | None = None
+    result_title: str | None = None
+    result_count: int | None = None
+    error_message: str | None = None
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None

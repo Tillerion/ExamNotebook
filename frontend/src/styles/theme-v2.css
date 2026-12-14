@@ -1,0 +1,145 @@
+@import "tailwindcss";
+@source "../../node_modules/streamdown/dist/*.js";
+
+@custom-variant dark (&:is(.dark *, [data-theme="dark"] *));
+
+:root {
+  --background: oklch(0.9851 0 0);
+  --foreground: oklch(0.2138 0.0019 286.2347);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.2138 0.0019 286.2347);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.2138 0.0019 286.2347);
+  --primary: oklch(0.4626 0.2765 264.1082);
+  --primary-foreground: oklch(0.9851 0 0);
+  --secondary: oklch(0.9401 0 0);
+  --secondary-foreground: oklch(0.252 0 0);
+  --muted: oklch(0.9702 0 0);
+  --muted-foreground: oklch(0.4386 0 0);
+  --accent: oklch(0.9211 0.0378 272.528);
+  --accent-foreground: oklch(0.2031 0.0815 265.1818);
+  --destructive: oklch(0.6486 0.2372 26.0366);
+  --destructive-foreground: oklch(0.9851 0 0);
+  --border: oklch(0.9189 0 0);
+  --input: oklch(0.9401 0 0);
+  --ring: oklch(0.4626 0.2765 264.1082);
+  --chart-1: oklch(0.9211 0.0378 272.528);
+  --chart-2: oklch(0.7514 0.1269 269.3244);
+  --chart-3: oklch(0.4626 0.2765 264.1082);
+  --chart-4: oklch(0.4114 0.2009 264.2777);
+  --chart-5: oklch(0.2031 0.0815 265.1818);
+  --sidebar: #f3f4f7;
+  --sidebar-foreground: oklch(0.2138 0.0019 286.2347);
+  --sidebar-primary: oklch(0.4626 0.2765 264.1082);
+  --sidebar-primary-foreground: oklch(0.9851 0 0);
+  --sidebar-accent: oklch(0.9211 0.0378 272.528);
+  --sidebar-accent-foreground: oklch(0.2031 0.0815 265.1818);
+  --sidebar-border: #e3e6ee;
+  --sidebar-ring: oklch(0.4626 0.2765 264.1082);
+
+  /* Preserve existing sans-serif stack across the entire app (no serif titles, no monospace digits) */
+  --font-sans:
+    "Google Sans Text", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Noto Sans CJK SC", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --radius: 0.5rem;
+  --shadow-2xs: 0.25px 1px 3px 0px hsl(236.9388 89.0909% 21.5686% / 0.07);
+  --shadow-xs: 0.25px 1px 3px 0px hsl(236.9388 89.0909% 21.5686% / 0.07);
+  --shadow-sm:
+    0.25px 1px 3px 0px hsl(236.9388 89.0909% 21.5686% / 0.12),
+    0.25px 1px 2px -1px hsl(236.9388 89.0909% 21.5686% / 0.1);
+  --shadow-md:
+    0.25px 2px 8px 0px hsl(236.9388 89.0909% 21.5686% / 0.08),
+    0.25px 2px 4px -1px hsl(236.9388 89.0909% 21.5686% / 0.08);
+  --shadow-lg:
+    0.25px 4px 12px 0px hsl(236.9388 89.0909% 21.5686% / 0.1),
+    0.25px 4px 6px -1px hsl(236.9388 89.0909% 21.5686% / 0.08);
+}
+
+.dark,
+.sn-workspace[data-theme="dark"] {
+  --background: oklch(0 0 0);
+  --foreground: oklch(0.9461 0 0);
+  --card: #14161c;
+  --card-foreground: oklch(0.9461 0 0);
+  --popover: #1b1e26;
+  --popover-foreground: oklch(0.9461 0 0);
+  --primary: #5773ff;
+  --primary-foreground: oklch(0.9851 0 0);
+  --secondary: #1e222c;
+  --secondary-foreground: oklch(0.9401 0 0);
+  --muted: #1b1e26;
+  --muted-foreground: #a0a7b8;
+  --accent: rgba(87, 115, 255, 0.18);
+  --accent-foreground: #c4d2ff;
+  --destructive: oklch(0.6897 0.1998 23.9818);
+  --destructive-foreground: oklch(0.9851 0 0);
+  --border: #252934;
+  --input: #2b303e;
+  --ring: #6b85ff;
+  --sidebar: #08090c;
+  --sidebar-foreground: oklch(0.9461 0 0);
+  --sidebar-primary: #5773ff;
+  --sidebar-primary-foreground: oklch(0.9851 0 0);
+  --sidebar-accent: rgba(87, 115, 255, 0.18);
+  --sidebar-accent-foreground: #c4d2ff;
+  --sidebar-border: #252934;
+  --sidebar-ring: #6b85ff;
+  --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 4px 14px 0 rgba(0, 0, 0, 0.55);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+/* Bridge custom accent & user's Plan B theme tokens dynamically into Tailwind/shadcn variables */
+.sn-workspace[data-theme] {
+  --primary: var(--sn-accent-fill);
+  --primary-foreground: var(--sn-accent-ink);
+  --ring: var(--sn-accent);
+  --accent: var(--sn-accent-soft);
+  --accent-foreground: var(--sn-accent);
+  --sidebar-primary: var(--sn-accent-fill);
+  --sidebar-accent: var(--sn-accent-soft);
+  --sidebar-accent-foreground: var(--sn-accent);
+}

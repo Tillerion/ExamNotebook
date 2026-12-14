@@ -1,0 +1,1256 @@
+"""V2-6c Three-layer proposition verifier & targeted local repair engine (L1 Structure + L2 SymPy/Code/SQL Sandbox + L3 Blind Critic & Solve)."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from functools import partial
+import json
+import logging
+import re
+from typing import Any, Callable, Literal
+
+from ..common import WorkspaceError
+from ..providers.adapters import _extract_json_payload
+from . import llm_bridge
+from .blueprint_service import PropositionBlueprint
+from .exam_blocks import _ANSWER, _EXPLANATION, _KEY_HEADING, numbered_exam_blocks
+from .llm_bridge import ForgeRuntimeTarget
+from .models import QualityMode, QuizQuestion
+from .verification_sandbox import run_python_sandbox, run_sql_memory_sandbox
+
+_LOGGER = logging.getLogger(__name__)
+# Limit concurrent child processes without occupying the server's general-purpose workers.
+_L2_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="forge-verifier")
+
+_ANSWER_HEAD_RE = re.compile(
+    r"^(?:#{1,4}\s*)?(?:\*\*)?(?:参考答案与解析|参考答案及解析|参考答案与评分标准|参考答案|答案与解析|试题解析)(?:\*\*)?\s*$"
+)
+_Q_NUM_LINE_RE = re.compile(
+    r"^\s*(?:#{1,4}\s*)?(?:\*\*)?(?:第\s*(\d{1,3})\s*题(?:\*\*)?\s*[：:.、．]?|(\d{1,3})\s*(?:[.．](?!\d)|、)(?:\*\*)?)\s*(.*)$"
+)
+_CHOICE_OPT_RE = re.compile(r"^\s*([A-D])\s*[.、．)]\s*(.+)$")
+
+_VERDICTS = ("ok", "answer", "explanation", "points", "stem", "uncertain")
+_REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {"reviews": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "question_number": {"type": "integer"},
+                "verdict": {"type": "string", "enum": list(_VERDICTS)},
+                "reason": {"type": "string"},
+            },
+            "required": ["question_number", "verdict", "reason"],
+            "additionalProperties": False,
+        },
+    }},
+    "required": ["reviews"],
+    "additionalProperties": False,
+}
+
+_L2_CHECKS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "checks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "question_number": {"type": "integer"},
+                    "kind": {"type": "string", "enum": ["math", "python", "sql"]},
+                    "claim_summary": {"type": "string"},
+                    "code": {"type": "string"},
+                    "expected_rows_json": {"type": "string"},
+                },
+                "required": ["question_number", "kind", "claim_summary", "code", "expected_rows_json"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["checks"],
+    "additionalProperties": False,
+}
+_PATCH_BLOCK_RE = re.compile(
+    r"<<<<<<<\s*SEARCH\s*\n([\s\S]*?)\n=======\s*\n([\s\S]*?)\n>>>>>>>\s*REPLACE",
+    re.MULTILINE,
+)
+
+_MATH_CUE_RE = re.compile(
+    r"(?:\\frac|\\int|\\sum|\\lim|\\sqrt|\\prod|\\det|\\begin\{(?:pmatrix|bmatrix|cases)\}|"
+    r"求导|积分|极限|方差|期望|特征值|矩阵|行列式|概率|方程|解集|最大值|最小值|计算题)"
+)
+_PYTHON_CUE_RE = re.compile(
+    r"(?:```(?:python|py)\b|\b(?:pandas|numpy|pd\.|np\.|df\.|\.iloc\[|\.loc\[|def\s+\w+\(|print\(|list\(|dict\(|range\()\b)",
+    re.IGNORECASE,
+)
+_SQL_CUE_RE = re.compile(
+    r"(?:```sql\b|\b(?:SELECT\s+.+\s+FROM|CREATE\s+TABLE|GROUP\s+BY|LEFT\s+JOIN|INNER\s+JOIN)\b)",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class VerificationIssue:
+    question_number: int
+    layer: Literal["L1_structure", "L2_sandbox", "L3_blind_critic"]
+    summary: str
+    evidence: str = ""
+    verify_kind: str = "none"
+
+
+@dataclass
+class VerificationOutcome:
+    quality_mode: QualityMode
+    blueprint_used: bool = False
+    l1_issues_found: int = 0
+    l2_status: Literal["not_requested", "incomplete", "completed"] = "not_requested"
+    l2_checks_run: int = 0
+    l2_math_checks: int = 0
+    l2_code_checks: int = 0
+    l2_sql_checks: int = 0
+    l2_failures: int = 0
+    l3_status: Literal["not_requested", "incomplete", "completed"] = "not_requested"
+    l3_critic_run: bool = False
+    l3_critic_model: str | None = None
+    l3_conflicts: int = 0
+    repair_rounds: int = 0
+    repaired_questions: list[int] = field(default_factory=list)
+    remaining_issues: list[dict[str, Any]] = field(default_factory=list)
+    passed: bool = True
+    # Per-pass coverage, not part of persisted counters or public metadata.
+    _checked: set[tuple[int, str]] = field(default_factory=set, init=False, repr=False)
+    _reviewed: set[int] = field(default_factory=set, init=False, repr=False)
+
+    def require_no_conflicts(self) -> None:
+        # A missing check is distinct from an explicit unresolved contradiction.
+        if any(issue.get("layer") in {"L2_sandbox", "L3_blind_critic"} for issue in self.remaining_issues):
+            raise WorkspaceError(502, "forge_verification_conflict",
+                                 "纠偏后仍有题目或答案存在冲突，未保存此次结果，请重新生成。")
+
+    def to_meta_dict(self) -> dict[str, Any]:
+        return {
+            "quality_mode": self.quality_mode,
+            "blueprint_used": self.blueprint_used,
+            "l1_issues_found": self.l1_issues_found,
+            "l2_status": self.l2_status,
+            "l2_checks_run": self.l2_checks_run,
+            "l2_math_checks": self.l2_math_checks,
+            "l2_code_checks": self.l2_code_checks,
+            "l2_sql_checks": self.l2_sql_checks,
+            "l2_failures": self.l2_failures,
+            "l3_status": self.l3_status,
+            "l3_critic_run": self.l3_critic_run,
+            "l3_critic_model": self.l3_critic_model,
+            "l3_conflicts": self.l3_conflicts,
+            "repair_rounds": self.repair_rounds,
+            "repaired_questions": list(self.repaired_questions),
+            "remaining_issue_count": len(self.remaining_issues),
+            "remaining_issues": self.remaining_issues[:12],
+            "passed": self.passed,
+        }
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return self.to_meta_dict()
+
+
+def _parse_verification_object(text: str) -> dict[str, Any] | None:
+    """Reject ambiguous JSON without dropping valid verdicts on unrelated questions."""
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        # Compare encoded values so true and 1 never count as identical.
+        if len(fields) == len(pairs) or all(
+            json.dumps(fields[key]) == json.dumps(value) for key, value in pairs
+        ):
+            return fields
+        # Keep only a unique index. The missing verdict/check/answer makes
+        # this row incomplete and prevents it from changing a question.
+        numbers = [value for key, value in pairs if key == "question_number"]
+        return {"question_number": numbers[0]} if len(numbers) == 1 else {}
+
+    try:
+        result = json.loads(_extract_json_payload(text), object_pairs_hook=unique_fields)
+    except ValueError:
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def split_exam_body_and_answers(markdown: str) -> tuple[str, str]:
+    """Split exam Markdown into (stems_body, trailing_answer_key) respecting CommonMark code fences."""
+    lines = (markdown or "").splitlines()
+    open_char: str | None = None
+    open_len = 0
+    split_idx: int | None = None
+    for idx, ln in enumerate(lines):
+        if open_char is None:
+            m_open = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$", ln)
+            if m_open:
+                marker = m_open.group(1)
+                info = m_open.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    open_char = marker[0]
+                    open_len = len(marker)
+                    continue
+        else:
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(open_char)}{{{open_len},}}[ \t]*$", ln):
+                open_char = None
+                open_len = 0
+            continue
+        heading = re.match(r"^#{1,4}\s+(.+)", ln.strip())
+        if _ANSWER_HEAD_RE.match(ln.strip()) or (heading and _KEY_HEADING.match(heading[1])):
+            split_idx = idx
+            break
+    if split_idx is None:
+        return markdown, ""
+    return "\n".join(lines[:split_idx]).rstrip(), "\n".join(lines[split_idx:]).strip()
+
+
+def strip_answers_for_blind_solve(markdown: str) -> str:
+    """Remove trailing answer key AND inline `答案：`/`解析：` lines so blind Critic sees ONLY pure stems."""
+    body, _ = split_exam_body_and_answers(markdown)
+    out: list[str] = []
+    open_char: str | None = None
+    open_len = 0
+    skipping_inline_ans = False
+    for ln in body.splitlines():
+        if open_char is None:
+            m_open = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$", ln)
+            if m_open:
+                marker = m_open.group(1)
+                info = m_open.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    open_char = marker[0]
+                    open_len = len(marker)
+                    if not skipping_inline_ans:
+                        out.append(ln)
+                    continue
+        else:
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(open_char)}{{{open_len},}}[ \t]*$", ln):
+                open_char = None
+                open_len = 0
+            if not skipping_inline_ans:
+                out.append(ln)
+            continue
+
+        stripped = ln.strip()
+        if _ANSWER.match(stripped) or _EXPLANATION.match(stripped) or re.match(r"^详解\s*[：:]", stripped):
+            skipping_inline_ans = True
+            continue
+        if skipping_inline_ans:
+            if _Q_NUM_LINE_RE.match(stripped) or stripped.startswith("## "):
+                skipping_inline_ans = False
+            else:
+                continue
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
+def _extract_numbered_blocks_outside_fences(text: str) -> dict[int, str]:
+    """Extract {question_number: block_text} while ignoring lines inside fenced code blocks."""
+    blocks: dict[int, list[str]] = {}
+    cur_num: int | None = None
+    open_char: str | None = None
+    open_len = 0
+    for ln in (text or "").splitlines():
+        if open_char is None:
+            m_open = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$", ln)
+            if m_open:
+                marker = m_open.group(1)
+                info = m_open.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    open_char = marker[0]
+                    open_len = len(marker)
+                    if cur_num is not None:
+                        blocks[cur_num].append(ln)
+                    continue
+        else:
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(open_char)}{{{open_len},}}[ \t]*$", ln):
+                open_char = None
+                open_len = 0
+            if cur_num is not None:
+                blocks[cur_num].append(ln)
+            continue
+
+        if ln.strip().startswith("## "):
+            cur_num = None
+            continue
+        m_q = _Q_NUM_LINE_RE.match(ln)
+        if m_q:
+            num = int(m_q.group(1) or m_q.group(2))
+            if 1 <= num <= 200 and num not in blocks:
+                cur_num = num
+                blocks[cur_num] = [ln]
+                continue
+        if cur_num is not None:
+            blocks[cur_num].append(ln)
+    return {k: "\n".join(v).strip() for k, v in blocks.items()}
+
+
+# -------------------- L1: Structural Audit --------------------
+
+
+def audit_exam_structure(
+    markdown: str,
+    *,
+    answer_mode: str = "blank_plus_key",
+) -> list[VerificationIssue]:
+    """L1 fast deterministic structural integrity checks for exam Markdown."""
+    issues: list[VerificationIssue] = []
+    body, answer_sec = split_exam_body_and_answers(markdown)
+    q_blocks = _extract_numbered_blocks_outside_fences(body)
+
+    if answer_mode == "blank_plus_key":
+        if not answer_sec:
+            issues.append(
+                VerificationIssue(
+                    question_number=0,
+                    layer="L1_structure",
+                    summary="缺少文末「参考答案与解析」区块。",
+                    evidence="blank_plus_key 模式要求在试卷末尾统一提供完整参考答案与解析。",
+                )
+            )
+        else:
+            a_blocks = _extract_numbered_blocks_outside_fences(answer_sec)
+            for qn in sorted(q_blocks.keys()):
+                if qn not in a_blocks:
+                    issues.append(
+                        VerificationIssue(
+                            question_number=qn,
+                            layer="L1_structure",
+                            summary=f"第 {qn} 题在参考答案区缺失对应答案与解析。",
+                            verify_kind="missing_key",
+                            evidence=f"题干存在第 {qn} 题，但文末参考答案区未找到题号 {qn}。",
+                        )
+                    )
+
+    seen_stems: dict[str, int] = {}
+    for qn, blk in sorted(q_blocks.items()):
+        # Check choice option completeness when A./B. options exist
+        opts = [m.group(1) for ln in blk.splitlines() for m in [_CHOICE_OPT_RE.match(ln)] if m]
+        if opts:
+            if len(opts) < 4 or set(opts[:4]) != {"A", "B", "C", "D"}:
+                issues.append(
+                    VerificationIssue(
+                        question_number=qn,
+                        layer="L1_structure",
+                        summary=f"第 {qn} 题选择题选项不完整或标号重复（检测到：{', '.join(opts)}）。",
+                        evidence=blk[:240],
+                    )
+                )
+        # Check obvious placeholder shortcuts
+        if re.search(r"(?:TODO|待补充|此处省略|略去不写|请自行填写)", blk):
+            issues.append(
+                VerificationIssue(
+                    question_number=qn,
+                    layer="L1_structure",
+                    summary=f"第 {qn} 题包含未完成的占位省略文本。",
+                    evidence=blk[:240],
+                )
+            )
+        norm = re.sub(r"\s+", "", blk)[:90]
+        if len(norm) >= 24:
+            if norm in seen_stems:
+                issues.append(
+                    VerificationIssue(
+                        question_number=qn,
+                        layer="L1_structure",
+                        summary=f"第 {qn} 题与第 {seen_stems[norm]} 题题干高度重复。",
+                        evidence=blk[:200],
+                    )
+                )
+            else:
+                seen_stems[norm] = qn
+    return issues
+
+
+def audit_quiz_structure(questions: list[QuizQuestion]) -> list[VerificationIssue]:
+    """L1 fast deterministic structural integrity checks for interactive quiz questions."""
+    issues: list[VerificationIssue] = []
+    seen_stems: dict[str, int] = {}
+    for idx, q in enumerate(questions):
+        qnum = idx + 1
+        if not q.stem.strip():
+            issues.append(VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题题干为空。"))
+        if not q.explanation.strip():
+            issues.append(VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题缺少解析。", verify_kind="explanation"))
+        if q.type == "single_choice":
+            if len(q.options) < 4:
+                issues.append(
+                    VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题单选题选项不足 4 个（当前 {len(q.options)} 个）。")
+                )
+            ans = str(q.answer or "").strip().upper()
+            valid_letters = {chr(65 + i) for i in range(len(q.options))}
+            if ans not in valid_letters:
+                issues.append(
+                    VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题单选题答案 `{q.answer}` 不在有效选项中。", verify_kind="answer")
+                )
+        elif q.type == "multiple_choice":
+            ans_list = q.answer if isinstance(q.answer, list) else []
+            valid_letters = {chr(65 + i) for i in range(len(q.options))}
+            if not ans_list or any(str(a).strip().upper() not in valid_letters for a in ans_list):
+                issues.append(
+                    VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题多选题答案 `{q.answer}` 无效。", verify_kind="answer")
+                )
+        elif q.type == "true_false":
+            if not isinstance(q.answer, bool):
+                issues.append(
+                    VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题判断题答案必须为布尔值，实际为 `{q.answer}`。", verify_kind="answer")
+                )
+        elif q.type == "short_answer":
+            if q.options or not isinstance(q.answer, str) or not q.answer.strip():
+                issues.append(VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题简答参考答案或选项格式错误。", verify_kind="answer"))
+        elif q.type == "fill_blank":
+            if not str(q.answer or "").strip():
+                issues.append(VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题填空题答案为空。", verify_kind="answer"))
+
+        norm = re.sub(r"\s+", "", q.stem)[:90]
+        if len(norm) >= 20:
+            if norm in seen_stems:
+                issues.append(
+                    VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题与第 {seen_stems[norm]} 题题干重复。")
+                )
+            else:
+                seen_stems[norm] = qnum
+    return issues
+
+
+# -------------------- L2: Deterministic SymPy / Python / SQL Sandbox Verification --------------------
+
+
+def _detect_verifiable_modalities(
+    text: str,
+    blueprint: PropositionBlueprint | None = None,
+) -> set[str]:
+    """Detect whether content actually needs math/python/sql sandbox verification (0ms skip for pure prose)."""
+    needed: set[str] = set()
+    if blueprint is not None:
+        for it in blueprint.items:
+            if it.verify_kind in ("math", "python", "sql"):
+                needed.add(it.verify_kind)
+    if _MATH_CUE_RE.search(text or ""):
+        needed.add("math")
+    if _PYTHON_CUE_RE.search(text or ""):
+        needed.add("python")
+    if _SQL_CUE_RE.search(text or ""):
+        needed.add("sql")
+    return needed
+
+
+async def _run_l2_sandbox_verification(
+    content_for_check: str,
+    modalities: set[str],
+    target: ForgeRuntimeTarget,
+    outcome: VerificationOutcome,
+    *,
+    max_checks: int = 12,
+) -> list[VerificationIssue]:
+    """Generate compact deterministic verification scripts for math/python/sql items & run in isolated sandbox."""
+    if not modalities:
+        return []
+
+    outcome._checked.clear()
+    outcome.l2_status = "incomplete"
+    mod_list = ", ".join(sorted(modalities))
+    sys_prompt = (
+        "你是严谨的自动化命题验算工程师。请阅读下面试题与参考答案，**仅针对涉及数学计算推导、Python/NumPy/Pandas 代码运行输出或边界行为、或 SQL 查询的题目**，"
+        "编写极简、完全自包含的验算脚本，以单个合法 JSON 对象输出：\n"
+        '{"checks":[{"question_number":1,"kind":"math|python|sql","claim_summary":"原答案核心结论","code":"验算脚本","expected_rows_json":"非SQL填空字符串"}]}\n'
+        "严格规范：\n"
+        "1. 纯概念论述/记忆题不要生成脚本（checks 可为空数组）。\n"
+        "2. kind='math'：使用 `import sympy as sp` 独立计算题干数学结果，并用 `assert sp.simplify(computed - claimed) == 0, f'FAIL: computed={computed}, claimed={claimed}'` 校验原参考答案是否正确。\n"
+        "3. kind='python'：直接构造题干中的真实数据/变量（可用 `pandas`/`numpy`/`math`/`re` 等纯内存库，禁止文件/网络/os/sys），真实执行题干代码，核验原答案声称的输出或异常（若实际输出或异常与原答案不符，必须用 `assert False, f'FAIL: actual=..., claimed=...'` 暴露！）。\n"
+        "4. kind='sql'：code 直接写标准 SQLite DDL + INSERT 示例数据 + 查询 SELECT 语句（无需 Python 包装），expected_rows_json 填原答案声称的查询结果二维数组的 JSON 字符串，不能用自行计算结果替代。只核对确定顺序或已排序的结果，无法确定则填空字符串。\n"
+        f"5. 最多输出 {max_checks} 条高价值验算脚本；禁止任何文件读写或网络调用。"
+    )
+    user_prompt = (
+        f"本套试题检测到的可验算模态：{mod_list}\n\n"
+        f"## 完整试题与参考答案\n{content_for_check[:24_000]}"
+    )
+
+    try:
+        res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            json_schema=_L2_CHECKS_JSON_SCHEMA,
+            schema_name="forge_l2_sandbox_scripts",
+            timeout_seconds=120.0,
+            generation_params={"max_tokens": 4096},
+        )
+        parsed = None if res.truncated else _parse_verification_object(res.text)
+    except Exception as exc:
+        _LOGGER.warning("L2 verification script synthesis failed: %s", type(exc).__name__)
+        return []
+
+    checks = parsed.get("checks") if isinstance(parsed, dict) else None
+    if not isinstance(checks, list) or not checks:
+        return []
+
+    issues: list[VerificationIssue] = []
+    loop = asyncio.get_running_loop()
+    completed = 0
+    quiz = None
+    if content_for_check.lstrip().startswith("["):
+        try:
+            quiz = json.loads(content_for_check)
+        except ValueError:
+            pass
+    if isinstance(quiz, list):
+        numbers = set(range(1, len(quiz) + 1))
+    else:
+        body, _ = split_exam_body_and_answers(content_for_check)
+        numbers = set(_extract_numbered_blocks_outside_fences(body)) or {1}
+    selected_checks = checks[:max_checks]
+    for item in selected_checks:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        code = item.get("code")
+        qnum = item.get("question_number")
+        if kind not in ("math", "python", "sql") or not isinstance(code, str) or not code.strip():
+            continue
+        if type(qnum) is not int or qnum not in numbers or kind not in modalities:
+            continue
+        code = code.strip()
+        claim = str(item.get("claim_summary") or "").strip()[:200]
+
+        outcome.l2_checks_run += 1
+        if kind == "math":
+            outcome.l2_math_checks += 1
+            run_check = partial(run_python_sandbox, code, timeout_seconds=5.0)
+        elif kind == "python":
+            outcome.l2_code_checks += 1
+            run_check = partial(run_python_sandbox, code, timeout_seconds=6.0)
+        else:
+            outcome.l2_sql_checks += 1
+            run_check = partial(run_sql_memory_sandbox, code, timeout_seconds=4.0)
+        run_res = await loop.run_in_executor(_L2_EXECUTOR, run_check)
+
+        # Incomplete execution cannot establish an issue in the generated answer.
+        if run_res.blocked_reason or run_res.timed_out or run_res.exception_type in {
+            "SyntaxError", "SandboxOutputError", "SandboxRuntimeError", "PermissionError",
+            "SandboxIsolationError", "MemoryError",
+        }:
+            continue
+
+        if kind == "sql" and run_res.ok:
+            # A successful SELECT alone says nothing about the claimed result.
+            try:
+                expected = json.loads(item.get("expected_rows_json") or "")
+            except (TypeError, ValueError):
+                continue
+            rows = run_res.payload.get("rows")
+            if (not isinstance(expected, list) or not all(isinstance(row, list) for row in expected)
+                    or not run_res.payload.get("columns") or not isinstance(rows, list) or len(rows) >= 100):
+                continue
+            if rows != expected:
+                completed += 1
+                outcome.l2_failures += 1
+                issues.append(VerificationIssue(
+                    qnum, "L2_sandbox", "SQL 查询结果与原答案不一致。",
+                    f"声称 {str(expected)[:180]}，实际 {str(rows)[:180]}", "sql",
+                ))
+                continue
+        if not run_res.ok and run_res.exception_type != "AssertionError":
+            continue
+        completed += 1
+        stdout_fail = "FAIL:" in (run_res.stdout or "")
+        if run_res.ok and not stdout_fail:
+            outcome._checked.add((qnum, kind))
+        else:
+            outcome.l2_failures += 1
+            ev_parts = []
+            if run_res.exception_type:
+                ev_parts.append(f"{run_res.exception_type}: {run_res.exception_message}")
+            if run_res.stdout.strip():
+                ev_parts.append(f"stdout: {run_res.stdout.strip()[:400]}")
+            evidence = " | ".join(ev_parts) or "验算断言未通过"
+            issues.append(
+                VerificationIssue(
+                    question_number=qnum,
+                    layer="L2_sandbox",
+                    verify_kind=kind,
+                    summary=f"第 {qnum} 题（{kind}）本地确定性验算发现答案与真实计算/运行结果矛盾（原声称：{claim}）。",
+                    evidence=evidence,
+                )
+            )
+    if completed == len(selected_checks) == len(checks) and len(content_for_check) <= 24_000:
+        outcome.l2_status = "completed"
+    return issues
+
+
+# -------------------- L3: Independent Blind Critic & Solve --------------------
+
+
+def _critic_rows(data: Any, key: str) -> dict[int, dict[str, Any]] | None:
+    rows = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+
+    by_number: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        number = row.get("question_number")
+        if isinstance(number, str) and re.fullmatch(r"[0-9]{1,3}", number):
+            number = int(number)
+        if type(number) is not int or number < 1 or number in by_number:
+            return None
+        by_number[number] = row
+    return by_number
+
+
+def _valid_blind_answer(answer: Any) -> bool:
+    if isinstance(answer, str):
+        return bool(answer.strip())
+    if isinstance(answer, list):
+        return bool(answer) and all(isinstance(item, str) and item.strip() for item in answer)
+    return isinstance(answer, bool)
+
+
+async def _run_l3_blind_critic_exam(
+    markdown: str,
+    critic_target: ForgeRuntimeTarget,
+    outcome: VerificationOutcome,
+) -> list[VerificationIssue]:
+    """Independent blind solve on answer-stripped exam stems, then compare against original answers."""
+    outcome._reviewed.clear()
+    outcome.l3_status = "incomplete"
+    stems_only = strip_answers_for_blind_solve(markdown)
+    _, answer_sec = split_exam_body_and_answers(markdown)
+    question_numbers = set(_extract_numbered_blocks_outside_fences(stems_only))
+    if not question_numbers:
+        return []
+
+    comparison_text = answer_sec or markdown
+    reference_blocks = _extract_numbered_blocks_outside_fences(comparison_text)
+    reference_present = question_numbers <= reference_blocks.keys()
+    if reference_present and not answer_sec:
+        reference_present = all(
+            _ANSWER.search(reference_blocks[number])
+            for number in question_numbers
+        )
+
+    outcome.l3_critic_run = True
+    outcome.l3_critic_model = critic_target.display_label
+
+    # Step 1: Blind solve with ZERO access to original reference answers
+    blind_sys = (
+        "你是独立盲解审题专家。你看不到原参考答案，请严格按学科规范独立解答以下所有题目（选择题只填写选项字母），检查题目要求是否明确、条件是否足够。按题型判断答案数量，开放题只需给出一种合理解法，多种合理观点本身不是缺陷。\n"
+        "输出单个合法 JSON 对象：\n"
+        '{"solved":[{"question_number":1,"blind_answer":"你的独立简明答案","stem_flaw":"若题干无缺陷留空字符串，否则写清缺陷"}]}'
+    )
+    try:
+        blind_res = await llm_bridge.call_forge_llm_with_runtime(
+            critic_target,
+            system_instructions=blind_sys,
+            user_prompt=stems_only[:20_000],
+            schema_name="forge_l3_blind_solve",
+            timeout_seconds=150.0,
+            generation_params={"max_tokens": 4096},
+        )
+        blind_parsed = None if blind_res.truncated else _parse_verification_object(blind_res.text)
+    except Exception as exc:
+        _LOGGER.warning("L3 blind critic solve failed: %s", exc)
+        return []
+
+    solutions = _critic_rows(blind_parsed, "solved")
+    if not solutions:
+        return []
+
+    # A blind note is evidence for reconciliation, never a final verdict.
+    issues: list[VerificationIssue] = []
+    if (
+        reference_present
+        and solutions.keys() == question_numbers
+        and all(_valid_blind_answer(item.get("blind_answer")) for item in solutions.values())
+        and len(stems_only) <= 20_000
+        and len(solutions) <= 40
+        and len(comparison_text) <= 14_000
+    ):
+        cmp_sys = (
+            "你负责独立复核原卷。盲解可能出错，仅供参考，不得因答案不同直接判错。逐题核对：\n"
+            "① 根据题型检查条件、可作答性和答案数量。开放题接受多种合理答案，核对任务与评分依据。"
+            "② 检查标准答案及等价表达。③ 单独检查解析与各选项的理由。涉及计算时独立复算，"
+            "对必要条件、充分条件和绝对判断尝试反例。④ 分别核对显式分值，区分示例、评分规则、分项与小计，不把不同口径的分数相加。\n"
+            "仅在能给出具体依据时判错，证据不足用 uncertain。每题只返回 question_number、verdict、reason 三个字段，每个字段仅写一次。"
+            "verdict 取 ok（原卷正确）、stem（题干错误）、answer（标准答案错误）、"
+            "explanation（推理或归因错误）、points（分值错误）、uncertain（不确定）。"
+            "reason 简述错误与依据，正确则留空。只输出一个 JSON 对象，reviews 数组包含所有题目的裁定。"
+        )
+        # Only the second stage sees the reference. It also needs each distractor and premise.
+        context = f"## 原题与选项\n{stems_only}\n\n" if answer_sec else ""
+        cmp_user = (
+            f"{context}"
+            f"## 独立盲解答案\n{json.dumps(list(solutions.values()), ensure_ascii=False)}\n\n"
+            f"## 原卷参考答案\n{comparison_text}"
+        )
+        try:
+            cmp_res = await llm_bridge.call_forge_llm_with_runtime(
+                critic_target,
+                system_instructions=cmp_sys,
+                user_prompt=cmp_user,
+                schema_name="forge_l3_reconcile",
+                json_schema=_REVIEW_SCHEMA,
+                timeout_seconds=90.0,
+                generation_params={"max_tokens": 4096},
+            )
+            cmp_parsed = None if cmp_res.truncated else _parse_verification_object(cmp_res.text)
+            reviews = _critic_rows(cmp_parsed, "reviews")
+            if reviews and reviews.keys() <= question_numbers:
+                complete = reviews.keys() == question_numbers
+                for qnum, review in reviews.items():
+                    verdict = review.get("verdict")
+                    reason = review.get("reason")
+                    if (verdict not in _VERDICTS or verdict == "uncertain" or not isinstance(reason, str)
+                            or (verdict != "ok" and not reason.strip())):
+                        complete = False
+                        continue
+                    if verdict == "ok":
+                        outcome._reviewed.add(qnum)
+                        continue
+                    issues.append(VerificationIssue(
+                        question_number=qnum, layer="L3_blind_critic", verify_kind=verdict,
+                        summary=f"第 {qnum} 题复核发现实质冲突（{verdict}）。",
+                        evidence=reason.strip()[:500],
+                    ))
+                if complete:
+                    outcome.l3_status = "completed"
+        except Exception as exc:
+            _LOGGER.warning("L3 exam reconciliation failed: %s", exc)
+    outcome.l3_conflicts += len(issues)
+    return issues
+
+
+async def _run_l3_blind_critic_quiz(
+    questions: list[QuizQuestion],
+    critic_target: ForgeRuntimeTarget,
+    outcome: VerificationOutcome,
+) -> list[VerificationIssue]:
+    """Independent blind solve on answer-stripped quiz items, then deterministically compare answers."""
+    outcome._reviewed.clear()
+    outcome.l3_status = "incomplete"
+    if not questions:
+        return []
+    outcome.l3_critic_run = True
+    outcome.l3_critic_model = critic_target.display_label
+
+    stems_payload = [
+        {
+            "question_number": idx + 1,
+            "type": q.type,
+            "stem": q.stem,
+            "options": q.options,
+        }
+        for idx, q in enumerate(questions[:40])
+    ]
+    blind_sys = (
+        "你是独立盲解审题专家。只根据题干和选项独立作答。单选用字母字符串，多选用字母数组，"
+        "判断用 JSON 布尔值，填空和简答用字符串。按题型判断是否缺条件、选项错误或存在事实矛盾。"
+        "有明确缺陷时 has_stem_flaw 为 true，并在 stem_flaw 写明证据，否则为 false 且说明留空。\n"
+        "严格输出单个 JSON，格式示例：\n"
+        '{"solved":[{"question_number":1,"blind_answer":true,"has_stem_flaw":false,"stem_flaw":""}]}'
+    )
+    try:
+        res = await llm_bridge.call_forge_llm_with_runtime(
+            critic_target,
+            system_instructions=blind_sys,
+            user_prompt=json.dumps(stems_payload, ensure_ascii=False),
+            schema_name="forge_l3_quiz_blind_solve",
+            timeout_seconds=120.0,
+            generation_params={"max_tokens": 3500},
+        )
+        parsed = None if res.truncated else _parse_verification_object(res.text)
+    except Exception as exc:
+        _LOGGER.warning("L3 quiz blind critic failed: %s", exc)
+        return []
+
+    solutions = _critic_rows(parsed, "solved")
+    if not solutions:
+        return []
+
+    complete = solutions.keys() == set(range(1, len(questions) + 1)) and len(questions) <= 40
+    issues: list[VerificationIssue] = []
+    for qnum, item in solutions.items():
+        if not (1 <= qnum <= min(len(questions), 40)):
+            continue
+        orig = questions[qnum - 1]
+        blind_ans = item.get("blind_answer")
+        flaw = item.get("stem_flaw", "")
+        flagged = item.get("has_stem_flaw", False)
+        if (not isinstance(flaw, str) or not isinstance(flagged, bool)
+                or flagged != bool(flaw.strip())):
+            complete = False
+            continue
+        if flagged:
+            outcome.l3_conflicts += 1
+            issues.append(
+                VerificationIssue(
+                    question_number=qnum,
+                    layer="L3_blind_critic", verify_kind="stem",
+                    summary=f"第 {qnum} 题独立盲解发现题干/选项缺陷：{flaw[:180]}",
+                    evidence=f"盲解={blind_ans!r}，原答案={orig.answer!r}",
+                )
+            )
+            continue
+
+        if not _valid_blind_answer(blind_ans):
+            complete = False
+            continue
+
+        mismatch = False
+        if orig.type == "short_answer":
+            # Free text cannot be verified by deterministic answer comparison.
+            complete = False
+            continue
+        if orig.type == "single_choice":
+            choice = str(blind_ans).strip().upper()
+            if not isinstance(blind_ans, str) or choice not in {"A", "B", "C", "D"}:
+                complete = False
+                continue
+            mismatch = choice != str(orig.answer or "").strip().upper()
+        elif orig.type == "multiple_choice":
+            b_set = {x.strip().upper() for x in blind_ans} if isinstance(blind_ans, list) else set()
+            if not b_set or len(b_set) != len(blind_ans) or not b_set <= {"A", "B", "C", "D"}:
+                complete = False
+                continue
+            o_set = {str(x).strip().upper() for x in orig.answer} if isinstance(orig.answer, list) else set()
+            mismatch = b_set != o_set
+        elif orig.type == "true_false":
+            if not isinstance(blind_ans, bool):
+                complete = False
+                continue
+            mismatch = blind_ans != orig.answer
+        elif orig.type == "fill_blank":
+            if not isinstance(blind_ans, str):
+                complete = False
+                continue
+            from .quiz_service import grade_answer
+
+            mismatch = not grade_answer(orig, blind_ans)
+        if mismatch:
+            outcome.l3_conflicts += 1
+            issues.append(
+                VerificationIssue(
+                    question_number=qnum,
+                    layer="L3_blind_critic", verify_kind="answer",
+                    summary=f"第 {qnum} 题独立盲解答案（{blind_ans!r}）与原答案（{orig.answer!r}）不一致。",
+                    evidence=f"题干：{orig.stem[:160]}",
+                )
+            )
+        else:
+            outcome._reviewed.add(qnum)
+    if complete:
+        outcome.l3_status = "completed"
+    return issues
+
+
+# -------------------- Targeted Local Repair --------------------
+
+
+def _apply_search_replace_patches(original: str, patch_text: str) -> tuple[str, int]:
+    """Apply `<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE` patches cleanly; return (new_text, applied_count)."""
+    updated = original
+    applied = 0
+    for m in _PATCH_BLOCK_RE.finditer(patch_text or ""):
+        search_blk = m.group(1)
+        replace_blk = m.group(2)
+        if search_blk and updated.count(search_blk) == 1:
+            updated = updated.replace(search_blk, replace_blk, 1)
+            applied += 1
+    return updated, applied
+
+
+def _repair_scope(issues: list[VerificationIssue], number: int) -> str:
+    relevant = [i for i in issues if i.question_number == number]
+    if any(i.verify_kind == "stem" or (i.layer == "L1_structure" and i.verify_kind == "none")
+           for i in relevant):
+        return "stem"
+    if relevant and all(i.verify_kind in {"explanation", "points"} for i in relevant):
+        return "explanation"
+    return "answer"
+
+
+def _protected_prefix(block: str, is_key: bool, scope: str) -> str:
+    if scope == "stem" or (is_key and scope == "answer"):
+        return ""
+    if not is_key and not _ANSWER.search(block):
+        return block
+    marker = (_EXPLANATION if scope == "explanation" else _ANSWER).search(block)
+    return block[:marker.start()].rstrip() if marker else block
+
+
+async def _repair_exam_markdown(
+    markdown: str,
+    issues: list[VerificationIssue],
+    target: ForgeRuntimeTarget,
+) -> tuple[str, list[int]]:
+    """Locally repair ONLY failing questions in exam Markdown via SEARCH/REPLACE patches."""
+    issue_lines = "\n".join(
+        f"- [{iss.layer}] 第 {iss.question_number} 题：{iss.summary}（实测证据：{iss.evidence}）"
+        for iss in issues
+    )
+    sys_prompt = (
+        "你是极其严谨的高校试卷校对与修题专家。下面列出了本地数学/代码沙箱实测或盲解审题发现的具体错误。\n"
+        "请**只修复出错的题目及其对应参考答案与解析**，严格使用 `<<<<<<< SEARCH\\n原文精确片段\\n=======\\n修正后片段\\n>>>>>>> REPLACE` 补丁格式输出（可输出多段补丁），绝不要改动未出错的其他题目！\n"
+        "先独立核实异议。只涉及解析或评分时只改解析或评分细则，答案错误时只改答案与解析。仅题干或选项本身有缺陷时才可改动它们。若异议不成立或无法确定，不要输出该题补丁。"
+    )
+    user_prompt = (
+        f"## 本轮待核实的问题\n{issue_lines}\n\n"
+        f"## 当前试卷完整 Markdown\n{markdown[:40_000]}"
+    )
+    res = await llm_bridge.call_forge_llm_with_runtime(
+        target,
+        system_instructions=sys_prompt,
+        user_prompt=user_prompt,
+        schema_name="forge_exam_local_repair",
+        timeout_seconds=150.0,
+        generation_params={"max_tokens": 8192},
+    )
+    if res.truncated:
+        return markdown, []
+    patched, count = _apply_search_replace_patches(markdown, res.text)
+    if not count:
+        cleaned = res.text.strip()
+        if not cleaned.startswith("# ") or len(cleaned) < len(markdown) * 0.65:
+            return markdown, []
+        patched = cleaned
+    requested = {issue.question_number for issue in issues}
+    before, after = numbered_exam_blocks(markdown), numbered_exam_blocks(patched)
+    # A missing answer section is a paper-level defect. It can add keys but
+    # must not change previously sound questions.
+    def blocks(text, rows):
+        return {(b.number, b.is_key): (b.section, text[b.start:b.end].strip()) for b in rows}
+
+    old, new = blocks(markdown, before), blocks(patched, after)
+    if len(old) != len(before) or len(new) != len(after) or not old.keys() <= new.keys():
+        return markdown, []
+
+    def outline(text, rows):
+        # Includes shared context, order, titles and headings outside numbered blocks.
+        cursor = 0
+        parts = []
+        for b in rows:
+            parts.append((text[cursor:b.start].strip(), b.number, b.is_key))
+            cursor = b.end
+        return parts, text[cursor:].strip()
+
+    if old.keys() != new.keys():
+        missing = {i.question_number for i in issues if i.verify_kind == "missing_key"}
+        if 0 not in requested and not all(n in missing for n, _ in new.keys() - old.keys()):
+            return markdown, []
+        # Adding a missing answer key cannot change the shared paper header.
+        if before and after and markdown[:before[0].start].strip() != patched[:after[0].start].strip():
+            return markdown, []
+    elif outline(markdown, before) != outline(patched, after):
+        return markdown, []
+    changed = set()
+    for key, value in new.items():
+        number, is_key = key
+        if key not in old and (not is_key or (number, False) not in old):
+            return markdown, []
+        if old.get(key) == value:
+            continue
+        if number not in requested and not (0 in requested and is_key and key not in old):
+            return markdown, []
+        if key in old:
+            scope = _repair_scope(issues, number)
+            if _protected_prefix(old[key][1], is_key, scope) != _protected_prefix(value[1], is_key, scope):
+                return markdown, []
+        changed.add(number)
+    return (patched, sorted(changed)) if changed else (markdown, [])
+
+
+
+async def _repair_quiz_questions(
+    questions: list[QuizQuestion],
+    issues: list[VerificationIssue],
+    target: ForgeRuntimeTarget,
+) -> tuple[list[QuizQuestion], list[int]]:
+    """Locally repair ONLY failing QuizQuestion items and splice back at exact indices."""
+    bad_nums = sorted({iss.question_number for iss in issues if 1 <= iss.question_number <= len(questions)})
+    if not bad_nums:
+        return questions, []
+
+    target_payload = [
+        {
+            "question_number": qn,
+            "question": questions[qn - 1].model_dump(),
+            "issues": [
+                {"layer": iss.layer, "summary": iss.summary, "evidence": iss.evidence}
+                for iss in issues
+                if iss.question_number == qn
+            ],
+        }
+        for qn in bad_nums
+    ]
+    sys_prompt = (
+        "请独立核实测验异议，不盲从盲解。答案异议只能修改答案和解析。不得改变来源、知识点或提示。证据不足或原题正确时跳过该题，无需修正时返回空 repaired 数组。\n"
+        '严格输出单个 JSON 对象：{"repaired":[{"question_number":1,"type":"single_choice|multiple_choice|true_false|fill_blank|short_answer",'
+        '"stem":"...","options":["A. ..."],"answer":"A","explanation":"...","knowledge_point":"...","source_citation":"...","hint":"..."}]}'
+    )
+    res = await llm_bridge.call_forge_llm_with_runtime(
+        target,
+        system_instructions=sys_prompt,
+        user_prompt=json.dumps(target_payload, ensure_ascii=False),
+        schema_name="forge_quiz_local_repair",
+        timeout_seconds=120.0,
+        generation_params={"max_tokens": 4096},
+    )
+    parsed = None if res.truncated else _parse_verification_object(res.text)
+    repaired_list = parsed.get("repaired") if isinstance(parsed, dict) else None
+    if not isinstance(repaired_list, list):
+        return questions, []
+
+    updated = list(questions)
+    repaired_nums: list[int] = []
+    rows = _critic_rows(parsed, "repaired")
+    if not rows or not rows.keys() <= set(bad_nums):
+        return questions, []
+    for qn, entry in rows.items():
+        orig = updated[qn - 1]
+        if len(entry) == 1 or entry.get("type", orig.type) != orig.type:
+            continue
+        try:
+            new_q = QuizQuestion(
+                index=orig.index,
+                type=entry.get("type") or orig.type,
+                stem=str(entry.get("stem") or orig.stem).strip(),
+                options=list(entry.get("options") if isinstance(entry.get("options"), list) else orig.options),
+                answer=entry.get("answer") if "answer" in entry else orig.answer,
+                explanation=str(entry.get("explanation") or orig.explanation).strip(),
+                knowledge_point=str(entry.get("knowledge_point") or orig.knowledge_point).strip(),
+                source_citation=str(entry.get("source_citation") or orig.source_citation).strip(),
+                mistake_id=orig.mistake_id,
+                hint=str(entry.get("hint") or orig.hint).strip(),
+            )
+            if (new_q.source_citation != orig.source_citation or new_q.knowledge_point != orig.knowledge_point
+                    or new_q.hint != orig.hint):
+                continue
+            scope = _repair_scope(issues, qn)
+            if scope == "explanation" and new_q.answer != orig.answer:
+                continue
+            if scope != "stem" and (new_q.stem != orig.stem or new_q.options != orig.options):
+                continue
+            if new_q == orig:
+                continue
+            updated[qn - 1] = new_q
+            repaired_nums.append(qn)
+        except Exception:
+            continue
+    return updated, sorted(set(repaired_nums))
+
+
+# -------------------- Public Entrypoints --------------------
+
+
+def _unrechecked_conflicts(
+    previous: list[VerificationIssue], current: list[VerificationIssue], outcome: VerificationOutcome,
+) -> list[VerificationIssue]:
+    """A skipped check neither clears a contradiction nor justifies another edit."""
+    pending = []
+    for issue in previous:
+        number, layer = issue.question_number, issue.layer
+        if layer == "L1_structure":
+            continue
+        if layer == "L2_sandbox" and (number, issue.verify_kind) in outcome._checked:
+            continue
+        if layer == "L3_blind_critic" and number in outcome._reviewed:
+            continue
+        if not any(i.question_number == number and i.layer == layer
+                   and (layer == "L3_blind_critic" or i.verify_kind == issue.verify_kind) for i in current):
+            pending.append(issue)
+    return pending
+
+
+async def verify_and_repair_exam_paper(
+    markdown: str,
+    *,
+    quality_mode: QualityMode,
+    answer_mode: str,
+    blueprint: PropositionBlueprint | None,
+    gen_target: ForgeRuntimeTarget,
+    critic_target: ForgeRuntimeTarget | None = None,
+    on_stage: Callable[[str, str, int, str | None], None] | None = None,
+) -> tuple[str, VerificationOutcome]:
+    """Run L1 (+ L2 sandbox for standard/deep, + L3 blind critic for deep) and local repair on exam Markdown."""
+    outcome = VerificationOutcome(
+        quality_mode=quality_mode,
+        blueprint_used=blueprint is not None,
+    )
+    if quality_mode == "fast":
+        return markdown, outcome
+
+    current_md = markdown
+    effective_critic = critic_target or gen_target
+
+    if on_stage:
+        on_stage("verifying", "正在执行试题体检与本地数学/代码验算…", 72, gen_target.display_label)
+
+    # L1 structural audit
+    issues = audit_exam_structure(current_md, answer_mode=answer_mode)
+    outcome.l1_issues_found = len(issues)
+
+    # L2 deterministic SymPy / Python / SQL sandbox verification (0ms skip if pure prose!)
+    modalities = _detect_verifiable_modalities(current_md, blueprint)
+    if modalities:
+        l2_issues = await _run_l2_sandbox_verification(current_md, modalities, gen_target, outcome)
+        issues.extend(l2_issues)
+
+    # L3 independent blind Critic & Solve (deep mode only)
+    if quality_mode == "deep":
+        if on_stage:
+            on_stage("critic", "正在由独立审题视角进行无答案盲解核验…", 80, effective_critic.display_label)
+        l3_issues = await _run_l3_blind_critic_exam(current_md, effective_critic, outcome)
+        issues.extend(l3_issues)
+
+    # Targeted local repair (up to 1 round for standard, 2 for deep; 0 calls when clean!)
+    max_repairs = 2 if quality_mode == "deep" else 1
+    round_idx = 0
+    while issues and round_idx < max_repairs:
+        round_idx += 1
+        if on_stage:
+            on_stage(
+                "repairing",
+                f"发现 {len(issues)} 处问题，正在执行第 {round_idx} 轮定向纠偏…",
+                86,
+                gen_target.display_label,
+            )
+        repaired_md, repaired_qs = await _repair_exam_markdown(current_md, issues, gen_target)
+        if not repaired_qs or repaired_md == current_md:
+            break
+        current_md = repaired_md
+        outcome.repair_rounds += 1
+        outcome.repaired_questions = sorted(set(outcome.repaired_questions) | set(repaired_qs))
+
+        # Repair may also change previously verified calculations.
+        outcome._checked.clear()
+        new_issues = audit_exam_structure(current_md, answer_mode=answer_mode)
+        modalities = _detect_verifiable_modalities(current_md, blueprint)
+        if modalities:
+            new_issues.extend(
+                await _run_l2_sandbox_verification(current_md, modalities, gen_target, outcome, max_checks=6)
+            )
+        if quality_mode == "deep":
+            new_issues.extend(await _run_l3_blind_critic_exam(current_md, effective_critic, outcome))
+        pending = _unrechecked_conflicts(issues, new_issues, outcome)
+        issues = new_issues + pending
+        if pending:
+            break
+
+    outcome.remaining_issues = [
+        {"question_number": i.question_number, "layer": i.layer, "summary": i.summary}
+        for i in issues
+    ]
+    outcome.passed = not issues and outcome.l2_status != "incomplete" and outcome.l3_status != "incomplete"
+    return current_md, outcome
+
+
+async def verify_and_repair_quiz_questions(
+    questions: list[QuizQuestion],
+    *,
+    quality_mode: QualityMode,
+    blueprint: PropositionBlueprint | None,
+    gen_target: ForgeRuntimeTarget,
+    critic_target: ForgeRuntimeTarget | None = None,
+    on_stage: Callable[[str, str, int, str | None], None] | None = None,
+) -> tuple[list[QuizQuestion], VerificationOutcome]:
+    """Run L1 (+ L2 sandbox for standard/deep, + L3 blind critic for deep) and local repair on QuizQuestion list."""
+    outcome = VerificationOutcome(
+        quality_mode=quality_mode,
+        blueprint_used=blueprint is not None,
+    )
+    if quality_mode == "fast" or not questions:
+        return questions, outcome
+
+    current_qs = list(questions)
+    effective_critic = critic_target or gen_target
+
+    if on_stage:
+        on_stage("verifying", "正在执行测验体检与本地数学/代码验算…", 72, gen_target.display_label)
+
+    issues = audit_quiz_structure(current_qs)
+    outcome.l1_issues_found = len(issues)
+
+    serialized = json.dumps(
+        [
+            {
+                "question_number": idx + 1,
+                "type": q.type,
+                "stem": q.stem,
+                "options": q.options,
+                "answer": q.answer,
+                "explanation": q.explanation,
+            }
+            for idx, q in enumerate(current_qs)
+        ],
+        ensure_ascii=False,
+    )
+    modalities = _detect_verifiable_modalities(serialized, blueprint)
+    if modalities:
+        l2_issues = await _run_l2_sandbox_verification(serialized, modalities, gen_target, outcome)
+        issues.extend(l2_issues)
+
+    if quality_mode == "deep":
+        if on_stage:
+            on_stage("critic", "正在由独立审题视角进行无答案盲解核验…", 80, effective_critic.display_label)
+        l3_issues = await _run_l3_blind_critic_quiz(current_qs, effective_critic, outcome)
+        issues.extend(l3_issues)
+
+    max_repairs = 2 if quality_mode == "deep" else 1
+    round_idx = 0
+    while issues and round_idx < max_repairs:
+        round_idx += 1
+        if on_stage:
+            on_stage(
+                "repairing",
+                f"发现 {len(issues)} 处问题，正在执行第 {round_idx} 轮定向纠偏…",
+                86,
+                gen_target.display_label,
+            )
+        repaired_qs, repaired_nums = await _repair_quiz_questions(current_qs, issues, gen_target)
+        if not repaired_nums:
+            break
+        current_qs = repaired_qs
+        outcome.repair_rounds += 1
+        outcome.repaired_questions = sorted(set(outcome.repaired_questions) | set(repaired_nums))
+
+        outcome._checked.clear()
+        new_issues = audit_quiz_structure(current_qs)
+        re_serialized = json.dumps(
+            [
+                {
+                    "question_number": idx + 1,
+                    "type": q.type,
+                    "stem": q.stem,
+                    "options": q.options,
+                    "answer": q.answer,
+                    "explanation": q.explanation,
+                }
+                for idx, q in enumerate(current_qs)
+            ],
+            ensure_ascii=False,
+        )
+        modalities = _detect_verifiable_modalities(re_serialized, blueprint)
+        if modalities:
+            new_issues.extend(
+                await _run_l2_sandbox_verification(
+                    re_serialized, modalities, gen_target, outcome, max_checks=6
+                )
+            )
+        if quality_mode == "deep":
+            new_issues.extend(await _run_l3_blind_critic_quiz(current_qs, effective_critic, outcome))
+        pending = _unrechecked_conflicts(issues, new_issues, outcome)
+        issues = new_issues + pending
+        if pending:
+            break
+
+    outcome.remaining_issues = [
+        {"question_number": i.question_number, "layer": i.layer, "summary": i.summary}
+        for i in issues
+    ]
+    outcome.passed = not issues and outcome.l2_status != "incomplete" and outcome.l3_status != "incomplete"
+    return current_qs, outcome

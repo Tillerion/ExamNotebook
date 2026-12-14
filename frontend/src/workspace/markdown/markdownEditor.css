@@ -1,0 +1,77 @@
+.sn-reader-cm-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  font-size: var(--sn-type-row, 13.5px);
+  background: var(--sn-surface-elevated, #ffffff);
+  color: var(--sn-ink, #16211e);
+}
+
+[data-theme="dark"] .sn-reader-cm-wrap {
+  background: #282c34;
+  color: #abb2bf;
+}
+
+.sn-reader-cm-wrap .cm-editor {
+  height: 100%;
+  font-family: "JetBrains Mono", "Cascadia Code", Consolas, "Noto Sans SC", monospace;
+}
+
+.sn-reader-code-mirror {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.sn-reader-cm-wrap .cm-scroller { overscroll-behavior: contain; }
+
+.sn-reader-edit-display {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 5px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--sn-border);
+}
+
+.sn-reader-cm-wrap.is-live-preview :is(.cm-editor, .cm-scroller) {
+  font-family: inherit;
+}
+
+.sn-reader-cm-wrap.is-live-preview .cm-content {
+  padding: 10px 12px 26px;
+}
+
+.sn-cm-heading {
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.sn-cm-heading-1 { font-size: 1.65em; }
+.sn-cm-heading-2 { font-size: 1.4em; }
+.sn-cm-heading-3 { font-size: 1.23em; }
+.sn-cm-heading-4, .sn-cm-heading-5, .sn-cm-heading-6 { font-size: 1.08em; }
+.sn-cm-emphasis { font-style: italic; }
+.sn-cm-strong { font-weight: 700; }
+.sn-cm-strike { text-decoration: line-through; }
+.sn-cm-inline-code {
+  padding-inline: 2px;
+  background: var(--sn-surface-rail);
+  border-radius: 3px;
+  font-family: "JetBrains Mono", Consolas, monospace;
+}
+
+.sn-cm-quote {
+  border-inline-start: 2px solid var(--sn-border-strong);
+}
+
+.sn-cm-rendered-block {
+  cursor: text;
+  white-space: normal;
+  margin-block: 6px;
+}
+
+.sn-cm-rendered-formula { cursor: text; }
+.sn-cm-bullet { color: var(--sn-accent); }
+
+.sn-reader-cm-wrap :is(.cm-editor.cm-focused, .cm-content:focus-visible) { outline: none; }

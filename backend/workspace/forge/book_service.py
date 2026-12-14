@@ -1,0 +1,3086 @@
+"""V2-6b Interactive Study Book (交互式精讲教材) planning, on-demand compilation, block rewrite & reader-state service."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+from typing import Any, Callable, Literal
+import uuid
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..common import WorkspaceError, require_notebook
+from ..db import WorkspaceStore, utc_now
+from ..preferences import (
+    build_tutor_and_personalization_instructions,
+    resolve_effective_learning_profile,
+)
+from .flashcard_service import create_flashcard
+from .grounding import CONDENSED_TYPESETTING_RULES, collect_course_evidence
+from . import llm_bridge
+from .llm_bridge import (
+    ForgeRuntimeTarget,
+    resolve_forge_provider_runtime,
+    try_parse_json_object,
+)
+from .models import FlashcardCreateRequest, ForgeModelSelectionMixin
+from .report_pdf import HandoutStyle, compile_report_pdf
+
+_LOGGER = logging.getLogger(__name__)
+
+BookDepthPreset = Literal["exam_sprint", "standard", "deep"]
+BookWritingStyle = Literal[
+    "follow_personalization",
+    "beginner_vivid",
+    "evolution_story",
+    "socratic_dialogue",
+    "patient_mentor",
+    "rigorous_academic",
+    "engineering_case",
+    "exam_master",
+    "dense_handout",
+]
+BookStatus = Literal["outline_draft", "active", "compiling", "paused_error", "completed"]
+ChapterStatus = Literal["pending", "skipped", "compiling", "ready", "failed"]
+ChapterPriority = Literal["normal", "focus"]
+BookBlockType = Literal[
+    "intro",
+    "concept",
+    "worked_example",
+    "checkpoint_quiz",
+    "flashcards",
+    "looseleaf_ref",
+]
+BlockRewritePreset = Literal["simplify", "condense", "deepen", "restyle", "custom"]
+
+BOOK_WRITING_STYLE_META: dict[BookWritingStyle, dict[str, str]] = {
+    "follow_personalization": {
+        "label": "跟随设置",
+        "short": "跟随设置",
+        "group": "intuitive",
+        "hint": "同步学习个性化里的讲解风格、推导深度与背景设定",
+        "prompt": "",
+    },
+    "beginner_vivid": {
+        "label": "费曼通俗",
+        "short": "费曼通俗",
+        "group": "intuitive",
+        "hint": "先生活类比再引术语，零基础也能摸得着",
+        "prompt": (
+            "【写作风格 · 费曼通俗（零基础直觉优先）】默认读者第一次接触本章主题，严禁一上来抛冰冷定义或跳跃公式。"
+            "每个核心概念都必须先用贴近日常生活的形象比喻或具象画面建立直觉，把“它到底在干嘛”说成大白话，再自然落回规范术语与公式，读感亲切通透。"
+        ),
+    },
+    "evolution_story": {
+        "label": "演进故事",
+        "short": "演进故事",
+        "group": "intuitive",
+        "hint": "按「遇到痛点→前人探索→设计诞生」的时间线娓娓道来",
+        "prompt": (
+            "【写作风格 · 演进故事（问题驱动叙事）】不要直接把现成结论摆在桌面，而是像科普经典与技术演进史那样写："
+            "按「最初遇到了什么棘手痛点 → 最直观的朴素办法为何失灵 → 前人如何一步步逼出今天这套精妙机制」的因果时间线推进，让读者彻底记住设计动机与来龙去脉。"
+        ),
+    },
+    "socratic_dialogue": {
+        "label": "苏格拉底",
+        "short": "苏格拉底",
+        "group": "intuitive",
+        "hint": "师徒问答推进，替你问出最容易卡壳的关键追问",
+        "prompt": (
+            "【写作风格 · 苏格拉底（双人思辨体）】正文以自然流畅的「**问** / **答**」或「**读者追问** / **讲师拆解**」交替推进（穿插必要图表与公式小结）。"
+            "由发问方专门替读者提出那些看似基础、实则最容易卡壳或踩坑的关键疑问，回答方借机一针见血拆穿直觉误区并提炼规律，消除长段落阅读疲劳。"
+        ),
+    },
+    "patient_mentor": {
+        "label": "循循善诱",
+        "short": "循循善诱",
+        "group": "mastery",
+        "hint": "先抛悬念顺着因果层层推导，彻底打通底层脉络",
+        "prompt": (
+            "【写作风格 · 循循善诱（名师启发精讲）】像一对一顶级公开课名师授课：每小节先抛引发思考的悬念问题（为什么要这样做？改个前提会怎样？），"
+            "顺着严密但温和的逻辑链条层层铺垫、自然推导，辅以清晰反例与小结，让读者知其然更知其所以然，真正融会贯通。"
+        ),
+    },
+    "rigorous_academic": {
+        "label": "严谨学术",
+        "short": "严谨学术",
+        "group": "mastery",
+        "hint": "经典大学教材笔法，定义严密、前提与边界清晰",
+        "prompt": (
+            "【写作风格 · 严谨学术（经典专著精读）】采用经典大学精装教材与学术专著的沉稳笔法：定义精确、符号体系规范、"
+            "定理与命题的适用前提、边界约束与推论显式交代，论证环环相扣、零口水话，注重概念之间的形式化联系与理论边界。"
+        ),
+    },
+    "engineering_case": {
+        "label": "案例实战",
+        "short": "案例实战",
+        "group": "mastery",
+        "hint": "紧扣真实工程、代码故障或现实案例拆解落地应用",
+        "prompt": (
+            "【写作风格 · 案例实战（工程/现实场景驱动）】弱化空泛纸面推演，每讲完一个核心原理立刻切入具体的真实工程场景、"
+            "代码/系统故障排障、数据实例或现实商业/行业案例，用第一视角拆解「线上怎么用、参数怎么选、违背它会导致什么真实事故」。"
+        ),
+    },
+    "exam_master": {
+        "label": "做题大师",
+        "short": "做题大师",
+        "group": "exam",
+        "hint": "开门见山给结论、拿分公式、速判口诀与考场坑点",
+        "prompt": (
+            "【写作风格 · 做题大师（考场拿分导向）】省去冗长背景寒暄，每小节开头直接亮出核心结论、判定条件、拿分公式与速判口诀。"
+            "重点围绕「这道知识点常怎么出题、干扰项爱在哪挖坑、不同题型如何 30 秒速判」组织对比表与典型变式拆解。"
+        ),
+    },
+    "dense_handout": {
+        "label": "极简讲义",
+        "short": "极简讲义",
+        "group": "exam",
+        "hint": "高密度提炼核心定义、性质对比与易混辨析，一眼抓全貌",
+        "prompt": (
+            "【写作风格 · 极简讲义（学霸高密度提纲流）】砍掉一切叙事铺垫与过渡闲话，用极高信息密度组织每小节："
+            "精炼给出「核心定义 → 关键性质/公式 → 横向对比表 → 易混点辨析」，结构工整紧凑，让读者考前扫一眼即可迅速抓牢整章骨架。"
+        ),
+    },
+}
+
+BOOK_DEPTH_META: dict[BookDepthPreset, dict[str, Any]] = {
+    "exam_sprint": {
+        "label": "考前速通版",
+        "hint": "提纲挈领、直击高频考点与易错辨析，按本章信息密度自然分节，不设硬性字数限制",
+        "block_range": "按需自然分节",
+        "section_range": "按知识点密度自然划分（不设硬上限）",
+        "word_range": "不限字数，讲清考点即止",
+        "minutes": 6,
+        "prompt": "考前速通版：提纲挈领、省去冗余铺垫，直击高频考点、拿分公式与考场易错辨析；不限定字数与小节数，按本章实际考点密度自然划分正文小节（concept，例题按需自然融入），配 1 块导语定锚（intro）、1 块章末轻测（checkpoint_quiz）与 1 块按需记忆卡（flashcards），信息密度拉满、拒绝空话。",
+    },
+    "standard": {
+        "label": "标准精讲版",
+        "hint": "系统讲透、图文与例题均衡；内容少则凝练、内容多则充分展开，不因字数上限压缩干货",
+        "block_range": "按需自然分节",
+        "section_range": "按本章主题自然划分（不设硬上限）",
+        "word_range": "不限字数，按内容复杂度充分展开",
+        "minutes": 12,
+        "prompt": "标准精讲版（推荐）：以流畅连续的实体教材正文为主体，不限定字数上限与死板小节数——若本章内容精简则凝练收束，若本章知识点密集则充分展开绝不强行压缩；按逻辑自然划分正文小节（concept，自然穿插必要配图、对比表、典型例题与至多 1–2 个难点交互组件），配 1 块导语定锚（intro）、1 块章末轻测（checkpoint_quiz）与 1 块按需记忆卡（flashcards）。",
+    },
+    "deep": {
+        "label": "深度研读版",
+        "hint": "全面深挖、公式推导与边界辨析拉满，不设字数上限，对标经典精装教材深度",
+        "block_range": "按需自然分节",
+        "section_range": "按深度专题充分划分（不设硬上限）",
+        "word_range": "不限字数，对标精装专著深度",
+        "minutes": 18,
+        "prompt": "深度研读版：系统深入、推导严密，彻底不设字数上限与小节数枷锁；充分呈现完整公式推导、定理前提、边界特例、反例辨析、多维对比表、清晰配图、综合例题剖析与至多 2 个难点交互组件，配 1 块导语定锚（intro）、1 块章末轻测（checkpoint_quiz）与 1 块按需记忆卡（flashcards）。",
+    },
+}
+
+MAX_CONSECUTIVE_COMPILE_FAILURES = 2
+
+
+def _normalize_writing_style(raw: Any) -> BookWritingStyle:
+    val = str(raw or "").strip().lower()
+    if val in BOOK_WRITING_STYLE_META:
+        return val  # type: ignore[return-value]
+    return "follow_personalization"
+
+
+def _build_writing_style_directives(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    writing_style: BookWritingStyle,
+    *,
+    custom_style_note: str = "",
+) -> tuple[str, bool, bool]:
+    """Resolve writing style prompt + (allow_visuals, allow_interactive_widgets) respecting user personalization."""
+    profile = resolve_effective_learning_profile(conn, notebook_id)
+    allow_visuals = profile.visual_preference != "text_first"
+    allow_interactive = (
+        profile.visual_preference != "text_first"
+        and getattr(profile, "interactive_preference", "auto") != "off"
+    )
+    clean_custom_note = str(custom_style_note or "").strip()[:160]
+
+    if writing_style == "follow_personalization":
+        raw_lines = build_tutor_and_personalization_instructions(profile)
+        # Drop chat-persona opener & closing-followup rules that do not fit a multi-chapter book
+        kept = [
+            ln
+            for ln in raw_lines
+            if not ln.startswith("Core persona:")
+            and not ln.startswith("End cleanly once the question")
+            and not ln.startswith("At the very end, optionally add 1 short self-check")
+        ]
+        directive = (
+            "【写作风格 · 跟随个性化设置】请将以下学习者个人偏好自然融入整章教材的行文语气、结构组织与详略节奏中：\n"
+            + "\n".join(f"- {ln}" for ln in kept)
+        )
+        if clean_custom_note:
+            directive += f"\n- 读者自定义风格补充：{clean_custom_note}"
+        return directive, allow_visuals, allow_interactive
+
+    meta = BOOK_WRITING_STYLE_META[writing_style]
+    extra_constraints: list[str] = []
+    if clean_custom_note:
+        extra_constraints.append(f"读者自定义风格补充（高优先级融入）：{clean_custom_note}")
+    if profile.global_background_notes.strip():
+        extra_constraints.append(f"读者背景补充：{profile.global_background_notes.strip()}")
+    if profile.course_instruction.strip():
+        extra_constraints.append(f"本课专属要求：{profile.course_instruction.strip()}")
+    if not allow_visuals:
+        extra_constraints.append("学习者偏好纯文本优先：除非极有必要，否则少插额外图表，专注清晰文字讲解。")
+    if not allow_interactive:
+        extra_constraints.append("学习者已关闭交互微件偏好：本章不要输出 ```widget 或 ```spec 交互代码块。")
+
+    directive = meta["prompt"]
+    if extra_constraints:
+        directive = directive + "\n" + "\n".join(f"- {c}" for c in extra_constraints)
+    return directive, allow_visuals, allow_interactive
+
+
+# ---------- Pydantic Schemas ----------
+
+
+class BookOutlineCreateRequest(ForgeModelSelectionMixin):
+    title: str = Field(default="", max_length=120)
+    depth_preset: BookDepthPreset = "standard"
+    writing_style: BookWritingStyle = "follow_personalization"
+    custom_style_note: str = Field(default="", max_length=160)
+    chapter_count_hint: int | None = Field(default=None, ge=2, le=20)
+    source_ids: list[str] | None = None
+    conversation_ids: list[str] | None = None
+    extra_prompt: str = Field(default="", max_length=2000)
+    allow_free_generation: bool = False
+    focus_weak_points: bool = False
+
+
+class BookConfigUpdateRequest(BaseModel):
+    writing_style: BookWritingStyle | None = None
+    custom_style_note: str | None = Field(default=None, max_length=160)
+    depth_preset: BookDepthPreset | None = None
+
+
+class BookChapterStyleSwitchRequest(BaseModel):
+    writing_style: BookWritingStyle
+
+
+class BookChapterOutlinePatchItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str | None = Field(default=None, max_length=80)
+    title: str = Field(min_length=1, max_length=120)
+    goal: str = Field(default="", max_length=400)
+    priority_flag: ChapterPriority = "normal"
+    skipped: bool = False
+    estimated_minutes: int = Field(default=10, ge=3, le=60)
+    key_concepts: list[str] = Field(default_factory=list)
+
+
+class BookOutlineUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    subtitle: str | None = Field(default=None, max_length=240)
+    depth_preset: BookDepthPreset | None = None
+    writing_style: BookWritingStyle | None = None
+    custom_style_note: str | None = Field(default=None, max_length=160)
+    source_ids: list[str] | None = None
+    chapters: list[BookChapterOutlinePatchItem] = Field(min_length=1, max_length=20)
+
+
+class BookChapterGoalSuggestInput(BaseModel):
+    index: int = Field(ge=1, le=30)
+    title: str = Field(min_length=1, max_length=120)
+    hint: str = Field(default="", max_length=400)
+
+
+class BookChapterGoalSuggestRequest(ForgeModelSelectionMixin):
+    book_title: str = Field(default="", max_length=120)
+    outline_titles: list[str] = Field(default_factory=list, max_length=20)
+    chapters: list[BookChapterGoalSuggestInput] = Field(min_length=1, max_length=20)
+
+
+class BookChapterGoalSuggestItem(BaseModel):
+    index: int
+    title: str
+    goal: str
+    key_concepts: list[str] = Field(default_factory=list)
+    estimated_minutes: int = 10
+
+
+class BookChapterGoalSuggestResponse(BaseModel):
+    items: list[BookChapterGoalSuggestItem] = Field(default_factory=list)
+    model: str = ""
+    provider_name: str = ""
+
+
+class BookConfirmRequest(ForgeModelSelectionMixin):
+    compile_first_chapter: bool = True
+    chapter_ids: list[str] | None = None
+
+
+class BookChapterCompileRequest(ForgeModelSelectionMixin):
+    book_id: str | None = Field(default=None, max_length=80)
+    chapter_id: str | None = Field(default=None, max_length=80)
+    force: bool = False
+    extra_instruction: str = Field(default="", max_length=1000)
+    writing_style: BookWritingStyle | None = None
+    custom_style_note: str | None = Field(default=None, max_length=160)
+    save_as_book_default: bool = False
+
+
+class BookCompileAllRequest(ForgeModelSelectionMixin):
+    book_id: str | None = Field(default=None, max_length=80)
+    chapter_ids: list[str] | None = None
+    confirm_outline: bool = False
+    force_compiled: bool = False
+    retry_failed: bool = True
+    writing_style: BookWritingStyle | None = None
+
+
+class BookBlockRewriteRequest(ForgeModelSelectionMixin):
+    preset: BlockRewritePreset = "simplify"
+    instruction: str = Field(default="", max_length=1000)
+    writing_style: BookWritingStyle | None = None
+    custom_style_note: str | None = Field(default=None, max_length=160)
+
+
+class BookCompanionTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class BookCompanionAskRequest(ForgeModelSelectionMixin):
+    selected_text: str = Field(min_length=1, max_length=2000)
+    question: str = Field(default="", max_length=1500)
+    section_title: str = Field(default="", max_length=160)
+    section_markdown: str = Field(default="", max_length=4500)
+    round_history: list[BookCompanionTurn] = Field(default_factory=list, max_length=8)
+
+
+class BookCompanionAskResponse(BaseModel):
+    answer_markdown: str
+    companion_conversation_id: str
+    companion_conversation_title: str
+    user_message_id: str
+    assistant_message_id: str
+    model: str
+    provider_name: str
+
+
+class BookBlockManualUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    content: dict[str, Any]
+
+
+class BookLooseleafAddRequest(BaseModel):
+    asset_kind: Literal[
+        "exam_paper",
+        "report",
+        "mindmap",
+        "interactive_html",
+        "presentation",
+        "audio_overview",
+        "quiz",
+    ]
+    asset_id: str = Field(min_length=1, max_length=120)
+    asset_title: str = Field(min_length=1, max_length=160)
+    note: str = Field(default="", max_length=400)
+    after_block_id: str | None = Field(default=None, max_length=80)
+
+
+class BookReaderStatePatchRequest(BaseModel):
+    last_chapter_id: str | None = Field(default=None, max_length=80)
+    completed_chapters: list[str] | None = None
+    chapter_doubts: dict[str, str | None] | None = None
+    quiz_answers: dict[str, Any] | None = None
+    block_notes: dict[str, list[dict[str, Any]]] | None = None
+
+
+class BookSaveMistakeRequest(BaseModel):
+    question_id: str = Field(min_length=1, max_length=80)
+    user_answer: str = Field(default="", max_length=500)
+
+
+class BookSaveFlashcardRequest(BaseModel):
+    card_id: str = Field(min_length=1, max_length=80)
+
+
+class BookBlockResponse(BaseModel):
+    id: str
+    chapter_id: str
+    book_id: str
+    block_index: int
+    block_type: BookBlockType
+    title: str
+    content: dict[str, Any]
+    source_refs: list[str] = Field(default_factory=list)
+    revision: int = 1
+    created_at: str
+    updated_at: str
+
+
+class BookChapterResponse(BaseModel):
+    id: str
+    book_id: str
+    chapter_index: int
+    title: str
+    goal: str
+    status: ChapterStatus
+    priority_flag: ChapterPriority
+    estimated_minutes: int
+    key_concepts: list[str] = Field(default_factory=list)
+    error_message: str = ""
+    compiled_model: str = ""
+    revision: int = 1
+    blocks: list[BookBlockResponse] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+
+
+class BookReaderStateResponse(BaseModel):
+    last_chapter_id: str | None = None
+    completed_chapters: list[str] = Field(default_factory=list)
+    chapter_doubts: dict[str, str] = Field(default_factory=dict)
+    quiz_answers: dict[str, Any] = Field(default_factory=dict)
+    block_notes: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    saved_mistakes: list[str] = Field(default_factory=list)
+    saved_flashcards: list[str] = Field(default_factory=list)
+    updated_at: str = ""
+
+
+class BookSummaryResponse(BaseModel):
+    id: str
+    notebook_id: str
+    title: str
+    subtitle: str
+    depth_preset: BookDepthPreset
+    status: BookStatus
+    total_chapters: int
+    ready_chapters: int
+    skipped_chapters: int
+    failed_chapters: int
+    revision: int
+    meta: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+    updated_at: str
+
+
+class BookDetailResponse(BaseModel):
+    id: str
+    notebook_id: str
+    title: str
+    subtitle: str
+    depth_preset: BookDepthPreset
+    status: BookStatus
+    config: dict[str, Any] = Field(default_factory=dict)
+    meta: dict[str, Any] = Field(default_factory=dict)
+    source_ids: list[str] = Field(default_factory=list)
+    conversation_ids: list[str] = Field(default_factory=list)
+    revision: int
+    chapters: list[BookChapterResponse] = Field(default_factory=list)
+    reader_state: BookReaderStateResponse
+    created_at: str
+    updated_at: str
+
+
+# ---------- LLM JSON Schemas ----------
+
+
+_OUTLINE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "subtitle": {"type": "string"},
+        "chapters": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "priority_flag": {"type": "string", "enum": ["normal", "focus"]},
+                    "estimated_minutes": {"type": "integer"},
+                    "key_concepts": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["title", "goal", "priority_flag", "estimated_minutes", "key_concepts"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["title", "subtitle", "chapters"],
+    "additionalProperties": False,
+}
+
+_CHAPTER_GOAL_SUGGEST_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "goal": {"type": "string"},
+                    "key_concepts": {"type": "array", "items": {"type": "string"}},
+                    "estimated_minutes": {"type": "integer"},
+                },
+                "required": ["index", "goal", "key_concepts", "estimated_minutes"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["items"],
+    "additionalProperties": False,
+}
+
+_BLOCK_ITEM_PROPERTIES: dict[str, Any] = {
+    "block_type": {
+        "type": "string",
+        "enum": ["intro", "concept", "worked_example", "checkpoint_quiz", "flashcards"],
+    },
+    "title": {"type": "string"},
+    "source_refs": {"type": "array", "items": {"type": "string"}},
+    "summary_markdown": {"type": "string"},
+    "learning_goals": {"type": "array", "items": {"type": "string"}},
+    "prerequisite_hint": {"type": "string"},
+    "markdown": {"type": "string"},
+    "key_takeaway": {"type": "string"},
+    "visual_kind": {"type": "string", "enum": ["none", "mermaid", "chart"]},
+    "visual_code": {"type": "string"},
+    "problem_markdown": {"type": "string"},
+    "hint": {"type": "string"},
+    "steps": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "body_markdown": {"type": "string"},
+            },
+            "required": ["title", "body_markdown"],
+            "additionalProperties": False,
+        },
+    },
+    "final_answer_markdown": {"type": "string"},
+    "intro": {"type": "string"},
+    "questions": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "question_type": {
+                    "type": "string",
+                    "enum": ["single_choice", "true_false", "short_answer"],
+                },
+                "stem": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "string"}},
+                "answer": {"type": "string"},
+                "explanation": {"type": "string"},
+                "knowledge_point": {"type": "string"},
+            },
+            "required": ["question_type", "stem", "options", "answer", "explanation", "knowledge_point"],
+            "additionalProperties": False,
+        },
+    },
+    "cards": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "card_type": {"type": "string", "enum": ["qa", "cloze"]},
+                "front": {"type": "string"},
+                "back": {"type": "string"},
+                "hint": {"type": "string"},
+            },
+            "required": ["card_type", "front", "back", "hint"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+_CHAPTER_BLOCKS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "blocks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": _BLOCK_ITEM_PROPERTIES,
+                "required": list(_BLOCK_ITEM_PROPERTIES.keys()),
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["blocks"],
+    "additionalProperties": False,
+}
+
+_REWRITE_BLOCK_PROPERTIES: dict[str, Any] = {
+    k: v for k, v in _BLOCK_ITEM_PROPERTIES.items() if k != "block_type"
+}
+
+_SINGLE_BLOCK_REWRITE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": _REWRITE_BLOCK_PROPERTIES,
+    "required": list(_REWRITE_BLOCK_PROPERTIES.keys()),
+    "additionalProperties": False,
+}
+
+
+# ---------- Normalization Helpers ----------
+
+
+def _normalize_raw_block(raw: dict[str, Any], *, fallback_type: BookBlockType | None = None) -> tuple[BookBlockType, str, dict[str, Any], list[str]] | None:
+    if isinstance(raw.get("content"), dict):
+        raw = {**raw["content"], **raw}
+    btype = str(raw.get("block_type") or fallback_type or "concept").strip().lower()
+    if btype not in ("intro", "concept", "worked_example", "checkpoint_quiz", "flashcards"):
+        btype = fallback_type or "concept"
+    title = str(raw.get("title") or "").strip()[:120]
+    refs = [str(r).strip()[:160] for r in (raw.get("source_refs") or []) if str(r).strip()][:6]
+
+    if btype == "intro":
+        goals = [str(g).strip()[:200] for g in (raw.get("learning_goals") or []) if str(g).strip()][:6]
+        content = {
+            "summary_markdown": str(raw.get("summary_markdown") or raw.get("markdown") or "").strip()[:3000],
+            "learning_goals": goals,
+            "prerequisite_hint": str(raw.get("prerequisite_hint") or "").strip()[:400],
+        }
+        return "intro", title or "本章导学与学习目标", content, refs
+
+    if btype == "concept":
+        md = str(raw.get("markdown") or raw.get("summary_markdown") or "").strip()[:40000]
+        if not md:
+            return None
+        vkind = str(raw.get("visual_kind") or "none").strip().lower()
+        vcode = str(raw.get("visual_code") or "").strip()[:12000]
+        if vkind not in ("mermaid", "chart") or not vcode:
+            vkind = "none"
+            vcode = ""
+        content = {
+            "markdown": md,
+            "key_takeaway": str(raw.get("key_takeaway") or "").strip()[:320],
+            "visual_kind": vkind,
+            "visual_code": vcode,
+        }
+        return "concept", title or "核心概念精讲", content, refs
+
+    if btype == "worked_example":
+        prob = str(raw.get("problem_markdown") or raw.get("markdown") or "").strip()[:4000]
+        steps: list[dict[str, str]] = []
+        for idx, st in enumerate(raw.get("steps") or [], 1):
+            if not isinstance(st, dict):
+                continue
+            body = str(st.get("body_markdown") or st.get("detail") or "").strip()[:3000]
+            if not body:
+                continue
+            steps.append({
+                "title": str(st.get("title") or f"第 {idx} 步").strip()[:100],
+                "body_markdown": body,
+            })
+        if not prob and not steps:
+            return None
+        content = {
+            "problem_markdown": prob,
+            "hint": str(raw.get("hint") or "").strip()[:400],
+            "steps": steps[:8],
+            "final_answer_markdown": str(raw.get("final_answer_markdown") or "").strip()[:2500],
+        }
+        return "worked_example", title or "典型例题分步推导", content, refs
+
+    if btype == "checkpoint_quiz":
+        questions: list[dict[str, Any]] = []
+        for qi, q in enumerate(raw.get("questions") or [], 1):
+            if not isinstance(q, dict):
+                continue
+            stem = str(q.get("stem") or "").strip()[:2000]
+            if not stem:
+                continue
+            qt = str(q.get("question_type") or "single_choice").strip().lower()
+            if qt not in ("single_choice", "true_false", "short_answer"):
+                qt = "single_choice"
+            opts = [str(o).strip()[:300] for o in (q.get("options") or []) if str(o).strip()][:6]
+            if qt == "true_false" and not opts:
+                opts = ["正确", "错误"]
+            questions.append({
+                "id": str(q.get("id") or f"q-{qi}-{uuid.uuid4().hex[:6]}"),
+                "question_type": qt,
+                "stem": stem,
+                "options": opts,
+                "answer": str(q["answer"] if q.get("answer") is not None else "").strip()[:600],
+                "explanation": str(q.get("explanation") or "").strip()[:2000],
+                "knowledge_point": str(q.get("knowledge_point") or title or "").strip()[:40],
+            })
+        if not questions:
+            return None
+        content = {
+            "intro": str(raw.get("intro") or "检验本章核心理解，做错的题可按需手动收入错题本。").strip()[:300],
+            "questions": questions[:8],
+        }
+        return "checkpoint_quiz", title or "随堂快检", content, refs
+
+    if btype == "flashcards":
+        cards: list[dict[str, str]] = []
+        for ci, c in enumerate(raw.get("cards") or [], 1):
+            if not isinstance(c, dict):
+                continue
+            front = str(c.get("front") or "").strip()[:1000]
+            back = str(c.get("back") or "").strip()[:1600]
+            if not front or not back:
+                continue
+            ct = "cloze" if str(c.get("card_type") or "qa").strip().lower() == "cloze" else "qa"
+            cards.append({
+                "id": str(c.get("id") or f"fc-{ci}-{uuid.uuid4().hex[:6]}"),
+                "card_type": ct,
+                "front": front,
+                "back": back,
+                "hint": str(c.get("hint") or "").strip()[:120],
+            })
+        if not cards:
+            return None
+        content = {
+            "intro": str(raw.get("intro") or "点击卡片翻面自测，觉得有价值的卡片可一键加入本课 FSRS 闪卡盒。").strip()[:300],
+            "cards": cards[:20],
+        }
+        return "flashcards", title or "重点记忆卡", content, refs
+
+    return None
+
+
+def _recompute_book_status(conn: sqlite3.Connection, book_id: str, *, paused_error: bool = False) -> BookStatus:
+    book_row = conn.execute("SELECT status FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+    if book_row is None:
+        return "active"
+    if str(book_row["status"]) == "outline_draft":
+        return "outline_draft"
+    rows = conn.execute(
+        "SELECT status FROM forge_book_chapters WHERE book_id = ?", (book_id,)
+    ).fetchall()
+    statuses = [str(r["status"]) for r in rows]
+    active_statuses = [s for s in statuses if s != "skipped"]
+    if paused_error:
+        next_status: BookStatus = "paused_error"
+    elif active_statuses and all(s == "ready" for s in active_statuses):
+        next_status = "completed"
+    elif any(s == "compiling" for s in statuses):
+        next_status = "compiling"
+    else:
+        next_status = "active"
+    conn.execute(
+        "UPDATE forge_books SET status = ?, updated_at = ? WHERE id = ?",
+        (next_status, utc_now(), book_id),
+    )
+    return next_status
+
+
+def _ensure_reader_state_row(conn: sqlite3.Connection, book_id: str, notebook_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM forge_book_reader_state WHERE book_id = ? AND notebook_id = ?",
+        (book_id, notebook_id),
+    ).fetchone()
+    if row is not None:
+        return row
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO forge_book_reader_state (
+            book_id, notebook_id, last_chapter_id, completed_chapters_json,
+            quiz_answers_json, block_notes_json, saved_mistakes_json, saved_flashcards_json, updated_at
+        ) VALUES (?, ?, NULL, '[]', '{}', '{}', '[]', '[]', ?)
+        """,
+        (book_id, notebook_id, now),
+    )
+    row = conn.execute(
+        "SELECT * FROM forge_book_reader_state WHERE book_id = ? AND notebook_id = ?",
+        (book_id, notebook_id),
+    ).fetchone()
+    assert row is not None
+    return row
+
+
+_CHAPTER_DOUBTS_KEY = "__chapter_doubts__"
+
+
+def _row_to_reader_state(row: sqlite3.Row | None) -> BookReaderStateResponse:
+    if row is None:
+        return BookReaderStateResponse()
+    raw_quiz = json.loads(row["quiz_answers_json"] or "{}")
+    if not isinstance(raw_quiz, dict):
+        raw_quiz = {}
+    raw_doubts = raw_quiz.get(_CHAPTER_DOUBTS_KEY)
+    chapter_doubts: dict[str, str] = {}
+    if isinstance(raw_doubts, dict):
+        for k, v in raw_doubts.items():
+            if k:
+                chapter_doubts[str(k)] = str(v or "")[:240]
+    clean_quiz = {k: v for k, v in raw_quiz.items() if k != _CHAPTER_DOUBTS_KEY}
+    return BookReaderStateResponse(
+        last_chapter_id=row["last_chapter_id"],
+        completed_chapters=json.loads(row["completed_chapters_json"] or "[]"),
+        chapter_doubts=chapter_doubts,
+        quiz_answers=clean_quiz,
+        block_notes=json.loads(row["block_notes_json"] or "{}"),
+        saved_mistakes=json.loads(row["saved_mistakes_json"] or "[]"),
+        saved_flashcards=json.loads(row["saved_flashcards_json"] or "[]"),
+        updated_at=str(row["updated_at"] or ""),
+    )
+
+
+def _serialize_chapter_blocks_snapshot(conn: sqlite3.Connection, chapter_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, block_index, block_type, title, content_json, source_refs_json,
+               revision, created_at, updated_at
+        FROM forge_book_blocks
+        WHERE chapter_id = ? AND block_type != 'looseleaf_ref'
+        ORDER BY block_index ASC, id ASC
+        """,
+        (chapter_id,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        out.append(
+            {
+                "id": str(r["id"]),
+                "block_index": int(r["block_index"]),
+                "block_type": str(r["block_type"]),
+                "title": str(r["title"] or ""),
+                "content": json.loads(r["content_json"] or "{}"),
+                "source_refs": json.loads(r["source_refs_json"] or "[]"),
+                "revision": int(r["revision"] or 1),
+                "created_at": str(r["created_at"] or ""),
+                "updated_at": str(r["updated_at"] or ""),
+            }
+        )
+    return out
+
+
+def _upsert_chapter_style_snapshot(
+    bmeta: dict[str, Any],
+    chapter_id: str,
+    style_key: BookWritingStyle,
+    blocks: list[dict[str, Any]],
+    *,
+    compiled_model: str,
+    updated_at: str,
+) -> None:
+    if not blocks:
+        return
+    all_variants = dict(bmeta.get("chapter_style_variants") or {})
+    ch_variants = dict(all_variants.get(chapter_id) or {})
+    ch_variants[style_key] = {
+        "style": style_key,
+        "compiled_model": compiled_model,
+        "updated_at": updated_at,
+        "blocks": blocks,
+    }
+    all_variants[chapter_id] = ch_variants
+    bmeta["chapter_style_variants"] = all_variants
+
+
+def _sync_active_chapter_snapshot_if_needed(
+    conn: sqlite3.Connection,
+    book_id: str,
+    chapter_id: str,
+    *,
+    now: str,
+) -> None:
+    """Keep active style snapshot synced after per-block rewrite or manual edit."""
+    brow = conn.execute(
+        "SELECT config_json, meta_json FROM forge_books WHERE id = ?", (book_id,)
+    ).fetchone()
+    if brow is None:
+        return
+    bmeta = json.loads(brow["meta_json"] or "{}")
+    all_variants = bmeta.get("chapter_style_variants")
+    if not isinstance(all_variants, dict) or chapter_id not in all_variants:
+        return
+    bcfg = json.loads(brow["config_json"] or "{}")
+    ch_styles = bmeta.get("chapter_styles") or {}
+    active_style = _normalize_writing_style(ch_styles.get(chapter_id) or bcfg.get("writing_style"))
+    crow = conn.execute(
+        "SELECT compiled_model FROM forge_book_chapters WHERE id = ?", (chapter_id,)
+    ).fetchone()
+    compiled_model = str(crow["compiled_model"] or "") if crow else ""
+    snap = _serialize_chapter_blocks_snapshot(conn, chapter_id)
+    if snap:
+        _upsert_chapter_style_snapshot(
+            bmeta,
+            chapter_id,
+            active_style,
+            snap,
+            compiled_model=compiled_model,
+            updated_at=now,
+        )
+        conn.execute(
+            "UPDATE forge_books SET meta_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(bmeta, ensure_ascii=False), now, book_id),
+        )
+
+
+def _sanitize_book_meta_for_response(
+    raw_meta: dict[str, Any],
+    *,
+    chapter_rows: list[sqlite3.Row] | None = None,
+    default_style: BookWritingStyle = "follow_personalization",
+) -> dict[str, Any]:
+    """Strip heavy block snapshots from meta while exposing lightweight chapter_available_styles."""
+    clean_meta = {k: v for k, v in raw_meta.items() if k != "chapter_style_variants"}
+    if chapter_rows is None:
+        return clean_meta
+    raw_variants = raw_meta.get("chapter_style_variants")
+    if not isinstance(raw_variants, dict):
+        raw_variants = {}
+    ch_styles = raw_meta.get("chapter_styles")
+    if not isinstance(ch_styles, dict):
+        ch_styles = {}
+
+    available_map: dict[str, list[dict[str, str]]] = {}
+    for cr in chapter_rows:
+        cid = str(cr["id"])
+        status = str(cr["status"] or "pending")
+        ch_v = raw_variants.get(cid)
+        items_by_style: dict[str, dict[str, str]] = {}
+        if isinstance(ch_v, dict):
+            for sk, sv in ch_v.items():
+                if not isinstance(sv, dict) or not sv.get("blocks"):
+                    continue
+                norm_s = _normalize_writing_style(sk)
+                items_by_style[norm_s] = {
+                    "style": norm_s,
+                    "compiled_model": str(sv.get("compiled_model") or ""),
+                    "updated_at": str(sv.get("updated_at") or ""),
+                }
+        if status == "ready":
+            active_s = _normalize_writing_style(ch_styles.get(cid) or default_style)
+            if active_s not in items_by_style:
+                items_by_style[active_s] = {
+                    "style": active_s,
+                    "compiled_model": str(cr["compiled_model"] or ""),
+                    "updated_at": str(cr["updated_at"] or ""),
+                }
+        if items_by_style:
+            available_map[cid] = list(items_by_style.values())
+    clean_meta["chapter_available_styles"] = available_map
+    return clean_meta
+
+
+def list_books(conn: sqlite3.Connection, notebook_id: str) -> list[BookSummaryResponse]:
+    require_notebook(conn, notebook_id)
+    rows = conn.execute(
+        """
+        SELECT * FROM forge_books
+        WHERE notebook_id = ?
+        ORDER BY updated_at DESC, id DESC
+        """,
+        (notebook_id,),
+    ).fetchall()
+    out: list[BookSummaryResponse] = []
+    for r in rows:
+        bid = str(r["id"])
+        ch_rows = conn.execute(
+            "SELECT status FROM forge_book_chapters WHERE book_id = ?", (bid,)
+        ).fetchall()
+        statuses = [str(c["status"]) for c in ch_rows]
+        out.append(
+            BookSummaryResponse(
+                id=bid,
+                notebook_id=notebook_id,
+                title=str(r["title"]),
+                subtitle=str(r["subtitle"] or ""),
+                depth_preset=str(r["depth_preset"] or "standard"),  # type: ignore[arg-type]
+                status=str(r["status"] or "outline_draft"),  # type: ignore[arg-type]
+                total_chapters=len(statuses),
+                ready_chapters=sum(1 for s in statuses if s == "ready"),
+                skipped_chapters=sum(1 for s in statuses if s == "skipped"),
+                failed_chapters=sum(1 for s in statuses if s == "failed"),
+                revision=int(r["revision"] or 1),
+                meta=_sanitize_book_meta_for_response(json.loads(r["meta_json"] or "{}")),
+                created_at=str(r["created_at"]),
+                updated_at=str(r["updated_at"]),
+            )
+        )
+    return out
+
+
+def get_book_detail(conn: sqlite3.Connection, notebook_id: str, book_id: str) -> BookDetailResponse:
+    row = conn.execute(
+        "SELECT * FROM forge_books WHERE id = ? AND notebook_id = ?",
+        (book_id, notebook_id),
+    ).fetchone()
+    if row is None:
+        raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的交互式精讲教材。")
+
+    ch_rows = conn.execute(
+        """
+        SELECT * FROM forge_book_chapters
+        WHERE book_id = ? AND notebook_id = ?
+        ORDER BY chapter_index ASC, id ASC
+        """,
+        (book_id, notebook_id),
+    ).fetchall()
+    blk_rows = conn.execute(
+        """
+        SELECT * FROM forge_book_blocks
+        WHERE book_id = ? AND notebook_id = ?
+        ORDER BY block_index ASC, id ASC
+        """,
+        (book_id, notebook_id),
+    ).fetchall()
+    blocks_by_ch: dict[str, list[BookBlockResponse]] = {}
+    for br in blk_rows:
+        cid = str(br["chapter_id"])
+        blocks_by_ch.setdefault(cid, []).append(
+            BookBlockResponse(
+                id=str(br["id"]),
+                chapter_id=cid,
+                book_id=book_id,
+                block_index=int(br["block_index"]),
+                block_type=str(br["block_type"]),  # type: ignore[arg-type]
+                title=str(br["title"] or ""),
+                content=json.loads(br["content_json"] or "{}"),
+                source_refs=json.loads(br["source_refs_json"] or "[]"),
+                revision=int(br["revision"] or 1),
+                created_at=str(br["created_at"]),
+                updated_at=str(br["updated_at"]),
+            )
+        )
+
+    chapters: list[BookChapterResponse] = []
+    for cr in ch_rows:
+        cid = str(cr["id"])
+        chapters.append(
+            BookChapterResponse(
+                id=cid,
+                book_id=book_id,
+                chapter_index=int(cr["chapter_index"]),
+                title=str(cr["title"]),
+                goal=str(cr["goal"] or ""),
+                status=str(cr["status"] or "pending"),  # type: ignore[arg-type]
+                priority_flag=str(cr["priority_flag"] or "normal"),  # type: ignore[arg-type]
+                estimated_minutes=int(cr["estimated_minutes"] or 10),
+                key_concepts=json.loads(cr["key_concepts_json"] or "[]"),
+                error_message=str(cr["error_message"] or ""),
+                compiled_model=str(cr["compiled_model"] or ""),
+                revision=int(cr["revision"] or 1),
+                blocks=blocks_by_ch.get(cid, []),
+                created_at=str(cr["created_at"]),
+                updated_at=str(cr["updated_at"]),
+            )
+        )
+
+    rs_row = conn.execute(
+        "SELECT * FROM forge_book_reader_state WHERE book_id = ? AND notebook_id = ?",
+        (book_id, notebook_id),
+    ).fetchone()
+    cfg = json.loads(row["config_json"] or "{}")
+    raw_meta = json.loads(row["meta_json"] or "{}")
+    default_style = _normalize_writing_style(cfg.get("writing_style"))
+
+    return BookDetailResponse(
+        id=book_id,
+        notebook_id=notebook_id,
+        title=str(row["title"]),
+        subtitle=str(row["subtitle"] or ""),
+        depth_preset=str(row["depth_preset"] or "standard"),  # type: ignore[arg-type]
+        status=str(row["status"] or "outline_draft"),  # type: ignore[arg-type]
+        config=cfg,
+        meta=_sanitize_book_meta_for_response(
+            raw_meta, chapter_rows=ch_rows, default_style=default_style
+        ),
+        source_ids=json.loads(row["source_ids_json"] or "[]"),
+        conversation_ids=json.loads(row["conversation_ids_json"] or "[]"),
+        revision=int(row["revision"] or 1),
+        chapters=chapters,
+        reader_state=_row_to_reader_state(rs_row),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+    )
+
+
+def delete_book(conn: sqlite3.Connection, notebook_id: str, book_id: str) -> None:
+    changed = conn.execute(
+        "DELETE FROM forge_books WHERE id = ? AND notebook_id = ?",
+        (book_id, notebook_id),
+    ).rowcount
+    if not changed:
+        raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的交互式精讲教材。")
+
+
+# ---------- Step 1: Outline Generation & User Gate ----------
+
+
+def _has_explicit_model_selection(req: ForgeModelSelectionMixin | None) -> bool:
+    if req is None:
+        return False
+    return bool(
+        (req.provider_kind or "").strip()
+        or (req.provider_id or "").strip()
+        or (req.model or "").strip()
+    )
+
+
+def _runtime_to_model_config(
+    target: ForgeRuntimeTarget,
+    *,
+    actual_model: str | None = None,
+) -> dict[str, Any]:
+    """Build a complete, lossless 4-tuple model config so future chapters inherit exact model + reasoning effort."""
+    resolved_kind = "codex_siwc" if target.kind == "codex_siwc" else "hub"
+    resolved_provider_id = target.cfg.id if target.cfg is not None else None
+    # A gateway can report an upstream alias that is not selectable in this workspace.
+    resolved_model = (target.model_id or actual_model or "").strip() or None
+    resolved_effort = (target.reasoning_effort or "").strip() or None
+    return {
+        "provider_kind": resolved_kind,
+        "provider_id": resolved_provider_id,
+        "model": resolved_model,
+        "reasoning_effort": resolved_effort,
+    }
+
+
+def resolve_book_runtime_target(
+    conn: sqlite3.Connection,
+    book_config: dict[str, Any],
+    req: ForgeModelSelectionMixin | None = None,
+    *,
+    prefer_fast: bool = False,
+) -> ForgeRuntimeTarget:
+    """Resolve runtime for a book operation without mixing new model with stale provider/effort."""
+    if _has_explicit_model_selection(req):
+        assert req is not None
+        if not req.provider_kind and not req.provider_id:
+            raise WorkspaceError(422, "model_selection_invalid", "请重新选择教材模型及其厂商。")
+        return resolve_forge_provider_runtime(
+            conn,
+            provider_kind=req.provider_kind,
+            provider_id=req.provider_id,
+            model=req.model,
+            reasoning_effort=req.reasoning_effort,
+            prefer_fast=False,
+        )
+    book_kind = book_config.get("provider_kind") or None
+    book_pid = book_config.get("provider_id") or None
+    book_model = book_config.get("model") or None
+    book_effort = (
+        (req.reasoning_effort if req and req.reasoning_effort else None)
+        or book_config.get("reasoning_effort")
+        or None
+    )
+    if book_kind or book_pid or book_model:
+        if not book_kind and not book_pid:
+            raise WorkspaceError(422, "model_selection_invalid", "教材未记录模型厂商，请重新选择模型。")
+        return resolve_forge_provider_runtime(
+            conn,
+            provider_kind=book_kind,
+            provider_id=book_pid,
+            model=book_model,
+            reasoning_effort=book_effort,
+            prefer_fast=False,
+        )
+    return resolve_forge_provider_runtime(
+        conn,
+        reasoning_effort=book_effort,
+        prefer_fast=prefer_fast and not bool(book_effort),
+    )
+
+
+def _format_target_label(target: ForgeRuntimeTarget) -> str:
+    label = target.display_label or target.model_id or "默认 AI 模型"
+    if target.reasoning_effort and f"({target.reasoning_effort})" not in label:
+        return f"{label} ({target.reasoning_effort})"
+    return label
+
+
+async def create_book_outline(
+    store: WorkspaceStore,
+    notebook_id: str,
+    req: BookOutlineCreateRequest,
+    *,
+    on_stage: Any = None,
+) -> BookDetailResponse:
+    if on_stage:
+        on_stage("collecting", "正在通读所选课程资料并规划交互教材章节目录…", 18, "")
+
+    with store.transaction(write=False) as conn:
+        require_notebook(conn, notebook_id)
+        effective_source_ids = (
+            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
+        )
+        query_hint = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
+        bundle = collect_course_evidence(
+            conn,
+            notebook_id,
+            source_ids=effective_source_ids,
+            conversation_ids=req.conversation_ids,
+            allow_empty_evidence=req.allow_free_generation,
+            max_chunks=26,
+            query_hint=query_hint or None,
+        )
+        explicit_sel = _has_explicit_model_selection(req) or bool(req.reasoning_effort)
+        target: ForgeRuntimeTarget = resolve_forge_provider_runtime(
+            conn,
+            provider_kind=req.provider_kind,
+            provider_id=req.provider_id,
+            model=req.model,
+            reasoning_effort=req.reasoning_effort,
+            prefer_fast=not explicit_sel,
+        )
+        weakness_prompt = ""
+        if req.focus_weak_points:
+            from ..learning_profile import build_forge_weakness_focus_prompt
+
+            weakness_prompt = build_forge_weakness_focus_prompt(conn, notebook_id)
+        writing_style = _normalize_writing_style(req.writing_style)
+        style_meta = BOOK_WRITING_STYLE_META[writing_style]
+
+    depth_meta = BOOK_DEPTH_META[req.depth_preset]
+    chapter_rule = (
+        f"请规划正好 {req.chapter_count_hint} 章（逻辑由浅入深、前后衔接；若用户补充说明中明确提到考试总章数多于当前已有资料，请一并为缺失资料的后续章节预留占位章并写出清晰学习目标，方便用户日后补传资料后再编排）。"
+        if req.chapter_count_hint
+        else "请依据本次资料的实际知识体量与用户补充要求自主规划 3–20 章（若原件为完整大教材可自然对应其章节结构；若用户明确提到考试范围包含尚未上传资料的后续章节，请一并预留占位章并写好学习目标；绝不无故凑水章也不强行压缩遗漏核心章节）。"
+    )
+    grounding_rule = (
+        "自由创作模式：按用户给定主题规划清晰系统的精讲教材章节目录。"
+        if req.allow_free_generation
+        else "优先严格依据下方课程资料规划目录；若用户在「补充要求」中明确指定了尚未上传资料的考试章节（例如共考 9 章当前仅上传前 7 章），请忠实保留这些待补资料的预留章节并写出贴合课程体系的「本章学习目标」与核心概念，其余部分不得随意编造无关章节。"
+    )
+    sys_prompt = (
+        "你是大学课程首席教材策划与教学设计专家，擅长将零散的课件、教材与笔记整理为循序渐进的交互式精讲教材目录。\n\n"
+        f"{grounding_rule}\n"
+        f"【教材档位】{depth_meta['label']}：{depth_meta['prompt']}\n"
+        f"【目标写作风格】{style_meta['label']}（{style_meta['hint']}）\n"
+        + (f"【自定义风格补充】{req.custom_style_note.strip()[:160]}\n" if req.custom_style_note.strip() else "")
+        + f"【章节数量】{chapter_rule}\n"
+        "请严格输出 JSON Schema（包含书名 `title`、一句话副标题 `subtitle` 和 `chapters` 列表；其中高频重点或薄弱章 `priority_flag` 设为 `focus`，常规章设为 `normal`）。"
+    )
+    if weakness_prompt:
+        sys_prompt = f"{sys_prompt}\n\n{weakness_prompt}"
+
+    user_title = req.title.strip() or f"{bundle.notebook_title} · 交互精讲教材"
+    user_prompt = (
+        f"课程名称：{bundle.notebook_title}\n"
+        f"建议书名：{user_title}\n"
+        f"教材档位：{depth_meta['label']}\n"
+        + (f"用户补充要求：{req.extra_prompt.strip()}\n" if req.extra_prompt.strip() else "")
+        + "\n"
+        + bundle.render_prompt_context(max_chars=11000)
+    )
+
+    if on_stage:
+        on_stage("generating", f"正在由 {target.display_label} 规划章节目录…", 52, _format_target_label(target))
+
+    llm_res = await llm_bridge.call_forge_llm_with_runtime(
+        target,
+        system_instructions=sys_prompt,
+        user_prompt=user_prompt,
+        json_schema=_OUTLINE_JSON_SCHEMA,
+        schema_name="forge_book_outline",
+        timeout_seconds=180.0,
+        generation_params={"max_tokens": 6144},
+    )
+    parsed = try_parse_json_object(llm_res.text) or {}
+    raw_chapters = parsed.get("chapters") if isinstance(parsed.get("chapters"), list) else []
+    clean_chapters: list[dict[str, Any]] = []
+    for raw in raw_chapters[:20]:
+        if not isinstance(raw, dict):
+            continue
+        ctitle = str(raw.get("title") or "").strip()[:120]
+        if not ctitle:
+            continue
+        pflag = "focus" if str(raw.get("priority_flag") or "").strip().lower() == "focus" else "normal"
+        mins = max(4, min(45, int(raw.get("estimated_minutes") or depth_meta["minutes"])))
+        kcs = [str(k).strip()[:60] for k in (raw.get("key_concepts") or []) if str(k).strip()][:8]
+        clean_chapters.append({
+            "title": ctitle,
+            "goal": str(raw.get("goal") or "").strip()[:360],
+            "priority_flag": pflag,
+            "estimated_minutes": mins,
+            "key_concepts": kcs,
+        })
+    if not clean_chapters:
+        raise WorkspaceError(502, "forge_invalid_model_output", f"模型「{llm_res.model}」未返回有效的教材章节目录，请重试。")
+
+    book_title = req.title.strip() or str(parsed.get("title") or "").strip()[:120] or user_title
+    book_subtitle = str(parsed.get("subtitle") or f"{bundle.notebook_title} · {depth_meta['label']}").strip()[:220]
+    book_id = str(uuid.uuid4())
+    now = utc_now()
+
+    config_payload = {
+        "depth_preset": req.depth_preset,
+        "writing_style": writing_style,
+        "custom_style_note": req.custom_style_note.strip()[:160],
+        "extra_prompt": req.extra_prompt,
+        "allow_free_generation": req.allow_free_generation,
+        "focus_weak_points": req.focus_weak_points,
+        **_runtime_to_model_config(target, actual_model=llm_res.model),
+    }
+    meta_payload = {
+        "provider": llm_res.provider_name,
+        "model": llm_res.model,
+        "source_filenames": bundle.source_filenames,
+        "consecutive_failures": 0,
+        "editorial_version": 2,
+    }
+
+    with store.transaction(write=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO forge_books (
+                id, notebook_id, title, subtitle, depth_preset, status,
+                config_json, meta_json, source_ids_json, conversation_ids_json,
+                revision, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'outline_draft', ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                book_id,
+                notebook_id,
+                book_title,
+                book_subtitle,
+                req.depth_preset,
+                json.dumps(config_payload, ensure_ascii=False),
+                json.dumps(meta_payload, ensure_ascii=False),
+                json.dumps(bundle.source_ids, ensure_ascii=False),
+                json.dumps(bundle.conversation_ids, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        for idx, ch in enumerate(clean_chapters, 1):
+            conn.execute(
+                """
+                INSERT INTO forge_book_chapters (
+                    id, book_id, notebook_id, chapter_index, title, goal, status,
+                    priority_flag, estimated_minutes, key_concepts_json,
+                    error_message, compiled_model, revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, '', '', 1, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    book_id,
+                    notebook_id,
+                    idx,
+                    ch["title"],
+                    ch["goal"],
+                    ch["priority_flag"],
+                    ch["estimated_minutes"],
+                    json.dumps(ch["key_concepts"], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+        _ensure_reader_state_row(conn, book_id, notebook_id)
+        return get_book_detail(conn, notebook_id, book_id)
+
+
+def update_book_outline(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    req: BookOutlineUpdateRequest,
+) -> BookDetailResponse:
+    current = get_book_detail(conn, notebook_id, book_id)
+    now = utc_now()
+    existing_by_id = {c.id: c for c in current.chapters}
+    kept_ids: set[str] = set()
+
+    next_title = req.title.strip() if (req.title and req.title.strip()) else current.title
+    next_subtitle = req.subtitle.strip() if req.subtitle is not None else current.subtitle
+    next_depth = req.depth_preset or current.depth_preset
+    cfg = dict(current.config)
+    cfg["depth_preset"] = next_depth
+    if req.writing_style is not None:
+        cfg["writing_style"] = _normalize_writing_style(req.writing_style)
+    if req.custom_style_note is not None:
+        cfg["custom_style_note"] = req.custom_style_note.strip()[:160]
+
+    next_source_ids_json: str | None = None
+    next_source_filenames: list[str] | None = None
+    if req.source_ids is not None:
+        clean_sids = list(dict.fromkeys(str(s).strip() for s in req.source_ids if str(s).strip()))
+        if clean_sids:
+            placeholders = ",".join("?" for _ in clean_sids)
+            srows = conn.execute(
+                f"SELECT id, filename FROM sources WHERE notebook_id = ? AND id IN ({placeholders})",
+                (notebook_id, *clean_sids),
+            ).fetchall()
+            found_map = {str(r["id"]): str(r["filename"]) for r in srows}
+            valid_sids = [sid for sid in clean_sids if sid in found_map]
+            next_source_ids_json = json.dumps(valid_sids, ensure_ascii=False)
+            next_source_filenames = [found_map[sid] for sid in valid_sids]
+        else:
+            next_source_ids_json = "[]"
+            next_source_filenames = []
+
+    if next_source_ids_json is not None:
+        brow_meta = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+        bmeta_src = json.loads((brow_meta["meta_json"] if brow_meta else None) or "{}")
+        bmeta_src["source_filenames"] = next_source_filenames or []
+        conn.execute(
+            """
+            UPDATE forge_books
+            SET title = ?, subtitle = ?, depth_preset = ?, config_json = ?,
+                source_ids_json = ?, meta_json = ?, revision = revision + 1, updated_at = ?
+            WHERE id = ? AND notebook_id = ?
+            """,
+            (
+                next_title,
+                next_subtitle,
+                next_depth,
+                json.dumps(cfg, ensure_ascii=False),
+                next_source_ids_json,
+                json.dumps(bmeta_src, ensure_ascii=False),
+                now,
+                book_id,
+                notebook_id,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE forge_books
+            SET title = ?, subtitle = ?, depth_preset = ?, config_json = ?, revision = revision + 1, updated_at = ?
+            WHERE id = ? AND notebook_id = ?
+            """,
+            (next_title, next_subtitle, next_depth, json.dumps(cfg, ensure_ascii=False), now, book_id, notebook_id),
+        )
+
+    for idx, item in enumerate(req.chapters, 1):
+        if item.id and item.id in existing_by_id:
+            old = existing_by_id[item.id]
+            kept_ids.add(old.id)
+            next_status: ChapterStatus = (
+                "skipped"
+                if item.skipped
+                else ("pending" if old.status == "skipped" else old.status)
+            )
+            conn.execute(
+                """
+                UPDATE forge_book_chapters
+                SET chapter_index = ?, title = ?, goal = ?, status = ?, priority_flag = ?,
+                    estimated_minutes = ?, key_concepts_json = ?, updated_at = ?
+                WHERE id = ? AND book_id = ? AND notebook_id = ?
+                """,
+                (
+                    idx,
+                    item.title.strip()[:120],
+                    item.goal.strip()[:400],
+                    next_status,
+                    item.priority_flag,
+                    item.estimated_minutes,
+                    json.dumps([k.strip()[:60] for k in item.key_concepts if k.strip()][:8], ensure_ascii=False),
+                    now,
+                    old.id,
+                    book_id,
+                    notebook_id,
+                ),
+            )
+        else:
+            new_cid = str(uuid.uuid4())
+            kept_ids.add(new_cid)
+            conn.execute(
+                """
+                INSERT INTO forge_book_chapters (
+                    id, book_id, notebook_id, chapter_index, title, goal, status,
+                    priority_flag, estimated_minutes, key_concepts_json,
+                    error_message, compiled_model, revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 1, ?, ?)
+                """,
+                (
+                    new_cid,
+                    book_id,
+                    notebook_id,
+                    idx,
+                    item.title.strip()[:120],
+                    item.goal.strip()[:400],
+                    "skipped" if item.skipped else "pending",
+                    item.priority_flag,
+                    item.estimated_minutes,
+                    json.dumps([k.strip()[:60] for k in item.key_concepts if k.strip()][:8], ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+
+    removed_ids = [old_id for old_id in existing_by_id if old_id not in kept_ids]
+    for old_id in removed_ids:
+        conn.execute(
+            "DELETE FROM forge_book_chapters WHERE id = ? AND book_id = ? AND notebook_id = ?",
+            (old_id, book_id, notebook_id),
+        )
+    if removed_ids:
+        brow = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+        if brow is not None:
+            bmeta = json.loads(brow["meta_json"] or "{}")
+            ch_styles = dict(bmeta.get("chapter_styles") or {})
+            ch_variants = dict(bmeta.get("chapter_style_variants") or {})
+            for rid in removed_ids:
+                ch_styles.pop(rid, None)
+                ch_variants.pop(rid, None)
+            bmeta["chapter_styles"] = ch_styles
+            bmeta["chapter_style_variants"] = ch_variants
+            conn.execute(
+                "UPDATE forge_books SET meta_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(bmeta, ensure_ascii=False), now, book_id),
+            )
+
+    if current.status != "outline_draft":
+        _recompute_book_status(conn, book_id)
+    return get_book_detail(conn, notebook_id, book_id)
+
+
+async def suggest_book_chapter_goals(
+    store: WorkspaceStore,
+    notebook_id: str,
+    book_id: str,
+    req: BookChapterGoalSuggestRequest,
+) -> BookChapterGoalSuggestResponse:
+    """AI-fill learning goals, key concepts, and estimated study minutes for newly added or placeholder chapters."""
+    with store.transaction(write=False) as conn:
+        book = get_book_detail(conn, notebook_id, book_id)
+        target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=True)
+        query_hint = " ".join(f"{c.title} {c.hint}".strip() for c in req.chapters)
+        bundle = collect_course_evidence(
+            conn,
+            notebook_id,
+            source_ids=book.source_ids,
+            conversation_ids=book.conversation_ids,
+            allow_empty_evidence=True,
+            max_chunks=12,
+            query_hint=query_hint or book.title,
+        )
+
+    depth_meta = BOOK_DEPTH_META.get(book.depth_preset, BOOK_DEPTH_META["standard"])
+    effective_book_title = req.book_title.strip() or book.title
+    toc_titles = req.outline_titles or [c.title for c in book.chapters]
+    toc_preview = "\n".join(f"  第 {i} 章：{t}" for i, t in enumerate(toc_titles, 1))
+    requested_lines = "\n".join(
+        f"- 第 {c.index} 章《{c.title.strip()}》" + (f"（用户提示：{c.hint.strip()}）" if c.hint.strip() else "")
+        for c in req.chapters
+    )
+    sys_prompt = (
+        "你是大学课程教材策划专家。用户正在交互式精讲教材目录中补充或预留新的章节（部分章节可能尚未上传对应课件）。\n"
+        "请结合教材整体脉络、既有目录与课程资料，为下面指定的每一章补写：\n"
+        "1. `goal`：1–2 句具体清晰的「本章核心学习目标」（点明核心原理、关键方法与常考边界，避免泛泛空话，不超过 120 字）；\n"
+        "2. `key_concepts`：3–6 个精准的核心概念/术语词条；\n"
+        "3. `estimated_minutes`：结合教材档位给出的建议阅读分钟数（4–45 的整数）。\n"
+        "请严格按照 JSON Schema 输出 `items` 数组，每一项的 `index` 与输入章节序号一一对应。"
+    )
+    user_prompt = (
+        f"教材名称：{effective_book_title}\n"
+        f"教材档位：{depth_meta['label']}\n"
+        f"当前全书目录上下文：\n{toc_preview}\n\n"
+        f"需要补全学习目标与核心概念的章节：\n{requested_lines}\n\n"
+        + bundle.render_prompt_context(max_chars=6000)
+    )
+    llm_res = await llm_bridge.call_forge_llm_with_runtime(
+        target,
+        system_instructions=sys_prompt,
+        user_prompt=user_prompt,
+        json_schema=_CHAPTER_GOAL_SUGGEST_SCHEMA,
+        schema_name="forge_book_chapter_goal_suggest",
+        timeout_seconds=120.0,
+        generation_params={"max_tokens": 3072},
+    )
+    parsed = try_parse_json_object(llm_res.text) or {}
+    raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
+    by_idx: dict[int, dict[str, Any]] = {}
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            r_idx = int(raw.get("index") or 0)
+        except (TypeError, ValueError):
+            continue
+        if r_idx > 0:
+            by_idx[r_idx] = raw
+
+    items: list[BookChapterGoalSuggestItem] = []
+    for req_ch in req.chapters:
+        matched = by_idx.get(req_ch.index)
+        goal = str((matched or {}).get("goal") or "").strip()[:360]
+        if not goal:
+            goal = f"系统掌握《{req_ch.title.strip()}》的核心概念、关键机制与典型应用场景。"
+        kcs = [
+            str(k).strip()[:60]
+            for k in ((matched or {}).get("key_concepts") or [])
+            if str(k).strip()
+        ][:8]
+        try:
+            mins = max(4, min(45, int((matched or {}).get("estimated_minutes") or depth_meta["minutes"])))
+        except (TypeError, ValueError):
+            mins = int(depth_meta["minutes"])
+        items.append(
+            BookChapterGoalSuggestItem(
+                index=req_ch.index,
+                title=req_ch.title.strip()[:120],
+                goal=goal,
+                key_concepts=kcs,
+                estimated_minutes=mins,
+            )
+        )
+    return BookChapterGoalSuggestResponse(
+        items=items,
+        model=llm_res.model,
+        provider_name=llm_res.provider_name,
+    )
+
+
+def update_book_config(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    req: BookConfigUpdateRequest,
+) -> BookDetailResponse:
+    """Update book default writing style, custom style note, or depth preset (for future chapters & companion Q&A)."""
+    current = get_book_detail(conn, notebook_id, book_id)
+    cfg = dict(current.config)
+    next_depth = current.depth_preset
+    if req.writing_style is not None:
+        cfg["writing_style"] = _normalize_writing_style(req.writing_style)
+    if req.custom_style_note is not None:
+        cfg["custom_style_note"] = req.custom_style_note.strip()[:160]
+    if req.depth_preset is not None:
+        next_depth = req.depth_preset
+        cfg["depth_preset"] = next_depth
+    now = utc_now()
+    conn.execute(
+        """
+        UPDATE forge_books
+        SET depth_preset = ?, config_json = ?, updated_at = ?
+        WHERE id = ? AND notebook_id = ?
+        """,
+        (next_depth, json.dumps(cfg, ensure_ascii=False), now, book_id, notebook_id),
+    )
+    return get_book_detail(conn, notebook_id, book_id)
+
+
+def switch_book_chapter_style(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    req: BookChapterStyleSwitchRequest,
+) -> BookDetailResponse:
+    """Instant zero-LLM switch to an already-generated style snapshot of this chapter, preserving current edits."""
+    brow = conn.execute(
+        "SELECT config_json, meta_json FROM forge_books WHERE id = ? AND notebook_id = ?",
+        (book_id, notebook_id),
+    ).fetchone()
+    if brow is None:
+        raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的交互式精讲教材。")
+    crow = conn.execute(
+        "SELECT id, status, compiled_model FROM forge_book_chapters WHERE id = ? AND book_id = ? AND notebook_id = ?",
+        (chapter_id, book_id, notebook_id),
+    ).fetchone()
+    if crow is None:
+        raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
+    if str(crow["status"] or "") != "ready":
+        raise WorkspaceError(409, "forge_chapter_not_ready", "本章尚未编译完成，请先按所选风格编排本章。")
+
+    target_style = _normalize_writing_style(req.writing_style)
+    bcfg = json.loads(brow["config_json"] or "{}")
+    bmeta = json.loads(brow["meta_json"] or "{}")
+    ch_styles = dict(bmeta.get("chapter_styles") or {})
+    current_style = _normalize_writing_style(ch_styles.get(chapter_id) or bcfg.get("writing_style"))
+    if target_style == current_style:
+        return get_book_detail(conn, notebook_id, book_id)
+
+    all_variants = dict(bmeta.get("chapter_style_variants") or {})
+    ch_variants = dict(all_variants.get(chapter_id) or {})
+    target_variant = ch_variants.get(target_style)
+    if not isinstance(target_variant, dict) or not target_variant.get("blocks"):
+        style_label = BOOK_WRITING_STYLE_META[target_style]["label"]
+        raise WorkspaceError(
+            404,
+            "forge_style_variant_not_found",
+            f"本章尚未生成「{style_label}」版本，请先调用 AI 生成。",
+        )
+
+    now = utc_now()
+    # Snapshot current active blocks (with any user edits/rewrites) before switching away!
+    current_blocks = _serialize_chapter_blocks_snapshot(conn, chapter_id)
+    if current_blocks:
+        _upsert_chapter_style_snapshot(
+            bmeta,
+            chapter_id,
+            current_style,
+            current_blocks,
+            compiled_model=str(crow["compiled_model"] or ""),
+            updated_at=now,
+        )
+
+    existing_looseleaf = conn.execute(
+        """
+        SELECT id FROM forge_book_blocks
+        WHERE chapter_id = ? AND block_type = 'looseleaf_ref'
+        ORDER BY block_index ASC
+        """,
+        (chapter_id,),
+    ).fetchall()
+    conn.execute(
+        "DELETE FROM forge_book_blocks WHERE chapter_id = ? AND block_type != 'looseleaf_ref'",
+        (chapter_id,),
+    )
+
+    next_idx = 1
+    for blk in target_variant["blocks"]:
+        if not isinstance(blk, dict):
+            continue
+        b_id = str(blk.get("id") or uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO forge_book_blocks (
+                id, chapter_id, book_id, notebook_id, block_index, block_type,
+                title, content_json, source_refs_json, revision, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                b_id,
+                chapter_id,
+                book_id,
+                notebook_id,
+                next_idx,
+                str(blk.get("block_type") or "concept"),
+                str(blk.get("title") or ""),
+                json.dumps(blk.get("content") or {}, ensure_ascii=False),
+                json.dumps(blk.get("source_refs") or [], ensure_ascii=False),
+                int(blk.get("revision") or 1),
+                str(blk.get("created_at") or now),
+                str(blk.get("updated_at") or now),
+            ),
+        )
+        next_idx += 1
+
+    for lr in existing_looseleaf:
+        conn.execute(
+            "UPDATE forge_book_blocks SET block_index = ?, updated_at = ? WHERE id = ?",
+            (next_idx, now, str(lr["id"])),
+        )
+        next_idx += 1
+
+    ch_styles[chapter_id] = target_style
+    bmeta["chapter_styles"] = ch_styles
+    restored_model = str(target_variant.get("compiled_model") or crow["compiled_model"] or "")
+    conn.execute(
+        "UPDATE forge_book_chapters SET compiled_model = ?, updated_at = ? WHERE id = ?",
+        (restored_model, now, chapter_id),
+    )
+    conn.execute(
+        "UPDATE forge_books SET meta_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(bmeta, ensure_ascii=False), now, book_id),
+    )
+    return get_book_detail(conn, notebook_id, book_id)
+
+
+# ---------- Step 2 & 3: On-Demand Chapter Compilation & Circuit Breaker ----------
+
+
+async def compile_book_chapter(
+    store: WorkspaceStore,
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    req: BookChapterCompileRequest | None = None,
+    *,
+    on_stage: Any = None,
+) -> BookDetailResponse:
+    req = req or BookChapterCompileRequest()
+    with store.transaction(write=False) as conn:
+        book = get_book_detail(conn, notebook_id, book_id)
+        chapter = next((c for c in book.chapters if c.id == chapter_id), None)
+        if chapter is None:
+            raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
+        if chapter.status == "ready" and not req.force and chapter.blocks:
+            return book
+        prev_status = chapter.status
+        had_blocks = bool(chapter.blocks)
+        target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=False)
+        query_hint = " ".join(
+            p for p in (chapter.title, chapter.goal, " ".join(chapter.key_concepts), req.extra_instruction.strip()) if p
+        )
+        bundle = collect_course_evidence(
+            conn,
+            notebook_id,
+            source_ids=book.source_ids,
+            conversation_ids=book.conversation_ids,
+            allow_empty_evidence=True,
+            max_chunks=20,
+            query_hint=query_hint or book.title,
+        )
+        effective_style = _normalize_writing_style(req.writing_style or book.config.get("writing_style"))
+        effective_custom_note = (
+            req.custom_style_note
+            if req.custom_style_note is not None
+            else str(book.config.get("custom_style_note") or "")
+        )
+        style_directive, allow_visuals, allow_interactive = _build_writing_style_directives(
+            conn, notebook_id, effective_style, custom_style_note=effective_custom_note
+        )
+
+    # Mark compiling & clear any stale chapter error / book pause_reason immediately
+    with store.transaction(write=True) as conn:
+        now_start = utc_now()
+        conn.execute(
+            "UPDATE forge_book_chapters SET status = 'compiling', error_message = '', updated_at = ? WHERE id = ?",
+            (now_start, chapter_id),
+        )
+        if book.status in ("outline_draft", "paused_error"):
+            brow_start = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+            bmeta_start = json.loads((brow_start["meta_json"] if brow_start else None) or "{}")
+            bmeta_start["consecutive_failures"] = 0
+            bmeta_start.pop("pause_reason", None)
+            conn.execute(
+                "UPDATE forge_books SET status = 'compiling', meta_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(bmeta_start, ensure_ascii=False), now_start, book_id),
+            )
+
+    if on_stage:
+        on_stage(
+            "generating",
+            f"正在由 {target.display_label} 编排第 {chapter.chapter_index} 章《{chapter.title}》…",
+            45,
+            _format_target_label(target),
+        )
+
+    depth_meta = BOOK_DEPTH_META.get(book.depth_preset, BOOK_DEPTH_META["standard"])
+    toc_lines = "\n".join(
+        f"  第 {c.chapter_index} 章：{c.title}（{'重点深讲' if c.priority_flag == 'focus' else '常规'}｜{'跳过' if c.status == 'skipped' else '正文'}）"
+        for c in book.chapters
+    )
+    focus_note = (
+        "\n【本章标记为「重点深讲」】请适度增加易错点对比、推导步骤与典型例题的扎实程度。"
+        if chapter.priority_flag == "focus"
+        else ""
+    )
+    grounding_rule = (
+        "自由创作模式：围绕本章主题写出系统清晰的大学精讲内容。"
+        if book.config.get("allow_free_generation")
+        else "严格依据下方课程原件编写内容，公式、定义与例题条件忠于课件，每块认真填写 `source_refs` 标注出处。"
+    )
+
+    visual_rule = (
+        "仅当结构/流程/状态机/对比趋势确实用图比纯文字更直观时，直接在 `markdown` 内自然插入简洁合法的 ```` ```mermaid ````、```` ```svg ```` 或 ```` ```chart ```` 代码块，做到自然图文混排；同时将 `visual_kind` 填 `none`、`visual_code` 填 `\"\"`。注意：书页为竖向阅读布局，Mermaid 流程图请优先使用 `flowchart TD`（纵向自上而下展开）并保持节点文字简洁清晰（每节点尽量不超过 14 字，多细节用 `<br/>` 换行），避免超宽横向长蛇图导致缩放难读。"
+        if allow_visuals
+        else "学习者偏好纯文本优先：尽量通过清晰段落与精炼表格讲解，将 `visual_kind` 填 `none`、`visual_code` 填 `\"\"`。"
+    )
+    widget_rule = (
+        "【克制交互小组件（0–2 个/章）】全章只在**纯文字实在难以让人体会直觉**的 0–2 处核心难点（如动态变化、参数敏感度、状态流转、并发边界），直接在 `concept.markdown` 对应位置嵌入一个轻量自包含的 ```` ```widget ````（纯原生 HTML+CSS+JS，零外网 CDN 依赖，浅色中性纸白风配合松青强调色 `#145c52`，控件清晰无冗余外框，自动适配高度），让读者亲手拨弄感受；其余普通概念绝不硬塞交互组件！"
+        if allow_interactive
+        else "【交互组件】本章保持纯正文与静态图示，不要输出 ```` ```widget ```` 或 ```` ```spec ```` 代码块。"
+    )
+
+    sys_prompt = (
+        "你是大学精装精讲教材作者，正在逐章撰写一本像实体好书与高质量长文一样顺滑、图文自然混排、重点一眼突出的课程教材。\n"
+        "核心原则：**首先是一本读起来舒服、脉络连贯的好书**，把来源资料提炼重构为完整知识体系，绝不写成零散问答或僵硬组件堆叠。\n\n"
+        f"{grounding_rule}\n\n"
+        f"{style_directive}\n\n"
+        f"{CONDENSED_TYPESETTING_RULES}\n\n"
+        f"【教材档位】{depth_meta['label']}：{depth_meta['prompt']}{focus_note}\n"
+        f"【视觉与交互规范】\n- {visual_rule}\n- {widget_rule}\n\n"
+        "【章节内容结构（严格按以下顺序输出 `blocks` 数组，不再单独拆 `worked_example` 卡片）】\n"
+        "1. `intro`（第 1 块，必选）：\n"
+        "   - `summary_markdown`：2–3 句自然有画面感的开篇导语（契合本节写作口吻）；\n"
+        "   - `learning_goals`：严格写 **3 条**凝练的「本章 30 秒核心定锚」硬结论（直给本章最该记住的 3 个要点，禁止写“了解/熟悉/掌握……”这类空话）；\n"
+        "   - `prerequisite_hint`：一句话前置衔接（若无需前置则填 `\"\"`）。\n"
+        f"2. `concept`（连续正文小节，{depth_meta['section_range']}）：\n"
+        "   - **不设硬性字数上限**：篇幅完全由本章实际知识点复杂度决定，绝不要为了凑短或压字数而省略关键原理、推导步骤或典型例题；\n"
+        "   - `title`：简洁的小节标题（如 `1.1 为什么并发读写会互相踩脚？`）；\n"
+        "   - `markdown`：流畅完整的教材正文（善用清晰段落、**加粗术语**、LaTeX 公式 `$...$`/`$$...$$`、对比表格、`>` 易错辨析引文，以及自然融入的 `### 典型例题` 与分步思路）；\n"
+        "   - **荧光重点标记**：每小节在最核心的 **1–3 句短结论或关键概念**上使用 `==重点内容==` 标记（严禁整段标亮、严禁在公式或代码内使用 `==`）；\n"
+        "   - `key_takeaway`：可留 `\"\"`（重点已自然写在正文引文与高亮中），或写一句极短的核心辨析锚点。\n"
+        "3. `checkpoint_quiz`（章末轻测，1 块）：紧扣本章内容出 **2–4 道**简洁检测题（单选 `single_choice` / 判断 `true_false`），题干干净、解析直指关键，供读完顺手检测掌握度。\n"
+        "4. `flashcards`（折叠记忆卡，1 块）：**由你根据本章真正值得背诵的核心概念、公式、对比与易错点数量自主决定卡片张数**（轻量章 2–3 张即可，硬核大章可出 6–12 张，宁缺毋滥、不凑数也不强行删减；支持 `qa` 问答卡或 `cloze` 挖空卡用 `{{c1::关键词}}`）。\n"
+        "严格输出符合 JSON Schema 的 `blocks` 数组；其余未用字段按类型填 `\"\"` 或 `[]`。"
+    )
+
+    user_prompt = (
+        f"教材名称：{book.title}\n"
+        f"教材档位：{depth_meta['label']}（{depth_meta['word_range']}）\n"
+        f"全书目录：\n{toc_lines}\n\n"
+        f"【当前编写目标】第 {chapter.chapter_index} 章：{chapter.title}\n"
+        f"本章学习目标：{chapter.goal}\n"
+        f"本章核心概念：{', '.join(chapter.key_concepts) if chapter.key_concepts else '由资料提炼'}\n"
+        + (f"用户补充要求：{req.extra_instruction.strip() or book.config.get('extra_prompt', '')}\n" if (req.extra_instruction.strip() or book.config.get("extra_prompt")) else "")
+        + "\n"
+        + bundle.render_prompt_context(max_chars=12000)
+    )
+
+    try:
+        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            json_schema=_CHAPTER_BLOCKS_JSON_SCHEMA,
+            schema_name="forge_book_chapter_compile",
+            timeout_seconds=360.0,
+            generation_params={"max_tokens": 16384},
+        )
+        parsed = try_parse_json_object(llm_res.text) or {}
+        raw_blocks = parsed.get("blocks") if isinstance(parsed.get("blocks"), list) else []
+        normalized: list[tuple[BookBlockType, str, dict[str, Any], list[str]]] = []
+        for raw in raw_blocks[:20]:
+            if not isinstance(raw, dict):
+                continue
+            item = _normalize_raw_block(raw)
+            if item is not None:
+                normalized.append(item)
+        if not normalized:
+            raise WorkspaceError(502, "forge_invalid_model_output", f"模型「{llm_res.model}」未返回有效的章节学习块。")
+    except asyncio.CancelledError:
+        restored_status: ChapterStatus = (
+            "ready" if (prev_status == "ready" and had_blocks) else ("pending" if prev_status == "compiling" else prev_status)
+        )
+        with store.transaction(write=True) as conn:
+            conn.execute(
+                "UPDATE forge_book_chapters SET status = ?, updated_at = ? WHERE id = ?",
+                (restored_status, utc_now(), chapter_id),
+            )
+            _recompute_book_status(conn, book_id)
+        raise
+    except Exception as exc:
+        err_msg = getattr(exc, "message", None) or str(exc) or "章节编译失败"
+        with store.transaction(write=True) as conn:
+            conn.execute(
+                "UPDATE forge_book_chapters SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+                (str(err_msg)[:400], utc_now(), chapter_id),
+            )
+            _recompute_book_status(conn, book_id)
+        raise
+
+    now = utc_now()
+    compiled_model_label = f"{llm_res.provider_name} · {llm_res.model}"
+    with store.transaction(write=True) as conn:
+        brow = conn.execute(
+            "SELECT config_json, meta_json FROM forge_books WHERE id = ?", (book_id,)
+        ).fetchone()
+        bcfg = json.loads((brow["config_json"] if brow else None) or "{}")
+        bmeta = json.loads((brow["meta_json"] if brow else None) or "{}")
+        ch_styles = dict(bmeta.get("chapter_styles") or {})
+
+        # Preserve previous style version as a switchable snapshot BEFORE replacing active blocks!
+        prev_blocks_snap = _serialize_chapter_blocks_snapshot(conn, chapter_id)
+        if prev_blocks_snap:
+            prev_style = _normalize_writing_style(ch_styles.get(chapter_id) or bcfg.get("writing_style"))
+            if prev_style != effective_style:
+                prev_crow = conn.execute(
+                    "SELECT compiled_model, updated_at FROM forge_book_chapters WHERE id = ?",
+                    (chapter_id,),
+                ).fetchone()
+                _upsert_chapter_style_snapshot(
+                    bmeta,
+                    chapter_id,
+                    prev_style,
+                    prev_blocks_snap,
+                    compiled_model=str(prev_crow["compiled_model"] or "") if prev_crow else "",
+                    updated_at=str(prev_crow["updated_at"] or now) if prev_crow else now,
+                )
+
+        # Preserve any user-attached looseleaf_ref blocks across recompilation!
+        existing_looseleaf = conn.execute(
+            """
+            SELECT id, title, content_json, source_refs_json, created_at
+            FROM forge_book_blocks
+            WHERE chapter_id = ? AND block_type = 'looseleaf_ref'
+            ORDER BY block_index ASC
+            """,
+            (chapter_id,),
+        ).fetchall()
+        conn.execute(
+            "DELETE FROM forge_book_blocks WHERE chapter_id = ? AND block_type != 'looseleaf_ref'",
+            (chapter_id,),
+        )
+        next_idx = 1
+        new_blocks_snap: list[dict[str, Any]] = []
+        for btype, btitle, bcontent, brefs in normalized:
+            new_bid = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO forge_book_blocks (
+                    id, chapter_id, book_id, notebook_id, block_index, block_type,
+                    title, content_json, source_refs_json, revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    new_bid,
+                    chapter_id,
+                    book_id,
+                    notebook_id,
+                    next_idx,
+                    btype,
+                    btitle,
+                    json.dumps(bcontent, ensure_ascii=False),
+                    json.dumps(brefs, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            new_blocks_snap.append(
+                {
+                    "id": new_bid,
+                    "block_index": next_idx,
+                    "block_type": btype,
+                    "title": btitle,
+                    "content": bcontent,
+                    "source_refs": brefs,
+                    "revision": 1,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+            next_idx += 1
+
+        for lr in existing_looseleaf:
+            conn.execute(
+                "UPDATE forge_book_blocks SET block_index = ?, updated_at = ? WHERE id = ?",
+                (next_idx, now, str(lr["id"])),
+            )
+            next_idx += 1
+
+        conn.execute(
+            """
+            UPDATE forge_book_chapters
+            SET status = 'ready', error_message = '', compiled_model = ?,
+                revision = revision + 1, updated_at = ?
+            WHERE id = ?
+            """,
+            (compiled_model_label, now, chapter_id),
+        )
+        # Save newly compiled style snapshot & track active style in book meta (zero schema migration!)
+        _upsert_chapter_style_snapshot(
+            bmeta,
+            chapter_id,
+            effective_style,
+            new_blocks_snap,
+            compiled_model=compiled_model_label,
+            updated_at=now,
+        )
+        ch_styles[chapter_id] = effective_style
+        bmeta["chapter_styles"] = ch_styles
+        bmeta["editorial_version"] = 2
+        # Always persist the actual model & reasoning effort used to compile this chapter
+        # so subsequent chapters / batch compile inherit this book's exact model & effort!
+        bcfg.update(_runtime_to_model_config(target, actual_model=llm_res.model))
+        bmeta["provider"] = llm_res.provider_name
+        bmeta["model"] = llm_res.model
+        bmeta["consecutive_failures"] = 0
+        bmeta.pop("pause_reason", None)
+        if req.save_as_book_default and req.writing_style:
+            bcfg["writing_style"] = effective_style
+            if req.custom_style_note is not None:
+                bcfg["custom_style_note"] = req.custom_style_note.strip()[:160]
+        conn.execute(
+            "UPDATE forge_books SET config_json = ?, meta_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(bcfg, ensure_ascii=False), json.dumps(bmeta, ensure_ascii=False), now, book_id),
+        )
+        # Update last_chapter_id if not set
+        rs = _ensure_reader_state_row(conn, book_id, notebook_id)
+        if not rs["last_chapter_id"]:
+            conn.execute(
+                "UPDATE forge_book_reader_state SET last_chapter_id = ?, updated_at = ? WHERE book_id = ?",
+                (chapter_id, now, book_id),
+            )
+        _recompute_book_status(conn, book_id)
+        return get_book_detail(conn, notebook_id, book_id)
+
+
+async def confirm_book_outline(
+    store: WorkspaceStore,
+    notebook_id: str,
+    book_id: str,
+    req: BookConfirmRequest | None = None,
+    *,
+    on_stage: Any = None,
+) -> BookDetailResponse:
+    req = req or BookConfirmRequest()
+    selected_ids: list[str] = []
+    first_chapter_id: str | None = None
+    with store.transaction(write=True) as conn:
+        book = get_book_detail(conn, notebook_id, book_id)
+        conn.execute(
+            "UPDATE forge_books SET status = 'active', updated_at = ? WHERE id = ? AND notebook_id = ?",
+            (utc_now(), book_id, notebook_id),
+        )
+        if req.chapter_ids is not None:
+            wanted = {str(cid).strip() for cid in req.chapter_ids if str(cid).strip()}
+            selected_ids = [c.id for c in book.chapters if c.id in wanted and c.status != "skipped"]
+        for ch in book.chapters:
+            if ch.status != "skipped":
+                first_chapter_id = ch.id
+                break
+        anchor_cid = selected_ids[0] if selected_ids else first_chapter_id
+        if anchor_cid:
+            _ensure_reader_state_row(conn, book_id, notebook_id)
+            conn.execute(
+                "UPDATE forge_book_reader_state SET last_chapter_id = ?, updated_at = ? WHERE book_id = ?",
+                (anchor_cid, utc_now(), book_id),
+            )
+
+    if req.chapter_ids is not None:
+        if not selected_ids:
+            with store.transaction(write=False) as conn:
+                return get_book_detail(conn, notebook_id, book_id)
+        return await compile_all_remaining_chapters(
+            store,
+            notebook_id,
+            book_id,
+            BookCompileAllRequest(
+                book_id=book_id,
+                chapter_ids=selected_ids,
+                confirm_outline=False,
+                retry_failed=True,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            ),
+            on_stage=on_stage,
+        )
+
+    if req.compile_first_chapter and first_chapter_id:
+        return await compile_book_chapter(
+            store,
+            notebook_id,
+            book_id,
+            first_chapter_id,
+            BookChapterCompileRequest(
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            ),
+            on_stage=on_stage,
+        )
+
+    with store.transaction(write=False) as conn:
+        return get_book_detail(conn, notebook_id, book_id)
+
+
+async def compile_all_remaining_chapters(
+    store: WorkspaceStore,
+    notebook_id: str,
+    book_id: str,
+    req: BookCompileAllRequest | None = None,
+    *,
+    on_stage: Any = None,
+    on_chapter_done: Any = None,
+    on_chapter_failed: Callable[[str], None] | None = None,
+) -> BookDetailResponse:
+    """Compile selected or all remaining pending/failed chapters with consecutive-failure circuit breaker."""
+    req = req or BookCompileAllRequest()
+    with store.transaction(write=True) as conn:
+        book = get_book_detail(conn, notebook_id, book_id)
+        if book.status in ("outline_draft", "paused_error") or req.confirm_outline:
+            brow_init = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+            bmeta_init = json.loads((brow_init["meta_json"] if brow_init else None) or "{}")
+            bmeta_init["consecutive_failures"] = 0
+            bmeta_init.pop("pause_reason", None)
+            conn.execute(
+                "UPDATE forge_books SET status = 'active', meta_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(bmeta_init, ensure_ascii=False), utc_now(), book_id),
+            )
+        resolved_target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=False)
+        model_badge = resolved_target.display_label
+        if resolved_target.reasoning_effort:
+            model_badge = f"{model_badge} ({resolved_target.reasoning_effort})"
+
+        if req.chapter_ids is not None:
+            wanted = {str(cid).strip() for cid in req.chapter_ids if str(cid).strip()}
+            target_chapters = [
+                c
+                for c in book.chapters
+                if c.id in wanted
+                and c.status != "skipped"
+                and (req.force_compiled or c.status != "ready")
+            ]
+        else:
+            target_chapters = [
+                c
+                for c in book.chapters
+                if c.status == "pending" or (req.retry_failed and c.status == "failed")
+            ]
+
+        if target_chapters:
+            rs = _ensure_reader_state_row(conn, book_id, notebook_id)
+            if not rs["last_chapter_id"]:
+                conn.execute(
+                    "UPDATE forge_book_reader_state SET last_chapter_id = ?, updated_at = ? WHERE book_id = ?",
+                    (target_chapters[0].id, utc_now(), book_id),
+                )
+
+    if not target_chapters:
+        with store.transaction(write=True) as conn:
+            _recompute_book_status(conn, book_id)
+            return get_book_detail(conn, notebook_id, book_id)
+
+    consecutive_failures = 0
+    done_in_batch = 0
+    total = len(target_chapters)
+    for idx, ch in enumerate(target_chapters, 1):
+        start_pct = 10 + int(((idx - 1) / max(1, total)) * 84)
+        end_pct = 10 + int((idx / max(1, total)) * 84)
+        if on_stage:
+            on_stage(
+                "generating",
+                f"正在编排第 {ch.chapter_index} 章《{ch.title}》（{idx}/{total}）…",
+                start_pct,
+                model_badge,
+            )
+
+        def _chapter_stage(
+            _st: str,
+            _lbl: str,
+            sub_pct: int,
+            sub_model: str = "",
+            *,
+            _s: int = start_pct,
+            _e: int = end_pct,
+            _ch_idx: int = ch.chapter_index,
+            _ch_title: str = ch.title,
+            _i: int = idx,
+            _t: int = total,
+        ) -> None:
+            if not on_stage:
+                return
+            mapped = _s + int((max(0, min(100, sub_pct)) / 100.0) * max(1, _e - _s))
+            on_stage(
+                "generating",
+                f"正在编排第 {_ch_idx} 章《{_ch_title}》（{_i}/{_t}）…",
+                min(96, mapped),
+                sub_model or model_badge,
+            )
+
+        try:
+            await compile_book_chapter(
+                store,
+                notebook_id,
+                book_id,
+                ch.id,
+                BookChapterCompileRequest(
+                    force=True,
+                    writing_style=req.writing_style,
+                    provider_kind=req.provider_kind,
+                    provider_id=req.provider_id,
+                    model=req.model,
+                    reasoning_effort=req.reasoning_effort,
+                ),
+                on_stage=_chapter_stage,
+            )
+            consecutive_failures = 0
+            done_in_batch += 1
+            if on_chapter_done:
+                on_chapter_done(done_in_batch, total, ch.id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.warning("Book %s chapter %s compile failed: %s", book_id, ch.id, exc)
+            if on_chapter_failed:
+                on_chapter_failed(ch.id)
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_COMPILE_FAILURES:
+                with store.transaction(write=True) as conn:
+                    row = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+                    meta = json.loads((row["meta_json"] if row else None) or "{}")
+                    meta["consecutive_failures"] = consecutive_failures
+                    meta["pause_reason"] = f"连续 {consecutive_failures} 章编译失败，已触发保护熔断并保留已完成章节，可稍后一键续编。"
+                    conn.execute(
+                        "UPDATE forge_books SET meta_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(meta, ensure_ascii=False), utc_now(), book_id),
+                    )
+                    _recompute_book_status(conn, book_id, paused_error=True)
+                    return get_book_detail(conn, notebook_id, book_id)
+
+    with store.transaction(write=True) as conn:
+        row = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+        meta = json.loads((row["meta_json"] if row else None) or "{}")
+        meta["consecutive_failures"] = 0
+        meta.pop("pause_reason", None)
+        conn.execute(
+            "UPDATE forge_books SET meta_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(meta, ensure_ascii=False), utc_now(), book_id),
+        )
+        _recompute_book_status(conn, book_id)
+        return get_book_detail(conn, notebook_id, book_id)
+
+
+# ---------- Step 4: Single-Block Rewrite, Manual Edit & Loose-Leaf ----------
+
+
+_REWRITE_PRESET_PROMPTS: dict[BlockRewritePreset, str] = {
+    "simplify": "通俗改写并补充直观例子：用更接地气的语言和生活/工程类比把难点讲透，避免跳步，适合初学者一次看懂。",
+    "condense": "压缩为考前速览：删去冗余铺垫，提炼成精炼的考点结论、对比要点与考场避坑口诀，一眼扫完。",
+    "deepen": "深化推导与边界条件：补足关键公式推导步骤、适用前提、边界特例或反例辨析，提升学术严谨度。",
+    "restyle": "按上方指定的目标写作风格彻底重构本小节的组织顺序、讲法、例证与行文节奏（保持核心知识点准确无遗漏）。",
+    "custom": "严格按用户的自定义指令重写本块内容。",
+}
+
+
+async def rewrite_book_block(
+    store: WorkspaceStore,
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    block_id: str,
+    req: BookBlockRewriteRequest,
+) -> BookDetailResponse:
+    with store.transaction(write=False) as conn:
+        book = get_book_detail(conn, notebook_id, book_id)
+        chapter = next((c for c in book.chapters if c.id == chapter_id), None)
+        if chapter is None:
+            raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
+        block = next((b for b in chapter.blocks if b.id == block_id), None)
+        if block is None:
+            raise WorkspaceError(404, "forge_block_not_found", "未找到对应的教材学习块。")
+        if block.block_type == "looseleaf_ref":
+            raise WorkspaceError(422, "invalid_block_type", "活页引用块不支持 AI 重写。")
+        target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=False)
+        bundle = collect_course_evidence(
+            conn,
+            notebook_id,
+            source_ids=book.source_ids,
+            conversation_ids=book.conversation_ids,
+            allow_empty_evidence=True,
+            max_chunks=10,
+            query_hint=f"{chapter.title} {block.title} {req.instruction}".strip(),
+        )
+        effective_style = _normalize_writing_style(req.writing_style or book.config.get("writing_style"))
+        effective_custom_note = (
+            req.custom_style_note
+            if req.custom_style_note is not None
+            else str(book.config.get("custom_style_note") or "")
+        )
+        style_directive, _allow_vis, _allow_int = _build_writing_style_directives(
+            conn, notebook_id, effective_style, custom_style_note=effective_custom_note
+        )
+
+    preset_desc = _REWRITE_PRESET_PROMPTS.get(req.preset, _REWRITE_PRESET_PROMPTS["simplify"])
+    sys_prompt = (
+        f"你是大学精讲教材编辑。请重写下面这整一个 `{block.block_type}` 小节，保持块类型不变、忠于课程原件，严格按 JSON Schema 输出更新后的字段。\n"
+        "重要约束：若原小节正文里包含有效的配图（```` ```mermaid ```` / ```` ```svg ```` / ```` ```chart ````）或交互组件（```` ```widget ```` / ```` ```spec ````），除非用户明确要求删减，请尽量完整保留并确保代码合法；可适度使用 `==核心结论==` 标亮 1–3 处重点。\n"
+        f"{style_directive}\n"
+        f"{CONDENSED_TYPESETTING_RULES}\n"
+        f"【改写方向】{preset_desc}"
+    )
+    user_prompt = (
+        f"教材：《{book.title}》 · 第 {chapter.chapter_index} 章《{chapter.title}》\n"
+        f"原学习块类型：{block.block_type}\n"
+        f"原学习块内容：\n{json.dumps({'title': block.title, 'source_refs': block.source_refs, **block.content}, ensure_ascii=False)}\n\n"
+        + (f"用户补充改写要求：{req.instruction.strip()}\n\n" if req.instruction.strip() else "")
+        + bundle.render_prompt_context(max_chars=5500)
+    )
+    llm_res = await llm_bridge.call_forge_llm_with_runtime(
+        target,
+        system_instructions=sys_prompt,
+        user_prompt=user_prompt,
+        json_schema=_SINGLE_BLOCK_REWRITE_SCHEMA,
+        schema_name="forge_book_block_rewrite",
+        timeout_seconds=240.0,
+        generation_params={"max_tokens": 5000},
+    )
+    parsed = try_parse_json_object(llm_res.text) or {}
+    parsed["block_type"] = block.block_type
+    norm = _normalize_raw_block(parsed, fallback_type=block.block_type)
+    if norm is None:
+        raise WorkspaceError(502, "forge_invalid_model_output", "单块改写结果格式无效，请重试。")
+    _, next_title, next_content, next_refs = norm
+
+    now = utc_now()
+    with store.transaction(write=True) as conn:
+        conn.execute(
+            """
+            UPDATE forge_book_blocks
+            SET title = ?, content_json = ?, source_refs_json = ?, revision = revision + 1, updated_at = ?
+            WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?
+            """,
+            (
+                next_title,
+                json.dumps(next_content, ensure_ascii=False),
+                json.dumps(next_refs or block.source_refs, ensure_ascii=False),
+                now,
+                block_id,
+                chapter_id,
+                book_id,
+                notebook_id,
+            ),
+        )
+        conn.execute("UPDATE forge_books SET updated_at = ? WHERE id = ?", (now, book_id))
+        _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now)
+        return get_book_detail(conn, notebook_id, book_id)
+
+
+def update_book_block_manual(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    block_id: str,
+    req: BookBlockManualUpdateRequest,
+) -> BookDetailResponse:
+    row = conn.execute(
+        "SELECT title, content_json FROM forge_book_blocks WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?",
+        (block_id, chapter_id, book_id, notebook_id),
+    ).fetchone()
+    if row is None:
+        raise WorkspaceError(404, "forge_block_not_found", "未找到对应的教材学习块。")
+    merged = json.loads(row["content_json"] or "{}")
+    merged.update(req.content or {})
+    next_title = req.title.strip()[:120] if (req.title and req.title.strip()) else str(row["title"])
+    now = utc_now()
+    conn.execute(
+        """
+        UPDATE forge_book_blocks
+        SET title = ?, content_json = ?, revision = revision + 1, updated_at = ?
+        WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?
+        """,
+        (next_title, json.dumps(merged, ensure_ascii=False), now, block_id, chapter_id, book_id, notebook_id),
+    )
+    conn.execute("UPDATE forge_books SET updated_at = ? WHERE id = ?", (now, book_id))
+    _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now)
+    return get_book_detail(conn, notebook_id, book_id)
+
+
+def add_looseleaf_block(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    req: BookLooseleafAddRequest,
+) -> BookDetailResponse:
+    ch = conn.execute(
+        "SELECT id FROM forge_book_chapters WHERE id = ? AND book_id = ? AND notebook_id = ?",
+        (chapter_id, book_id, notebook_id),
+    ).fetchone()
+    if ch is None:
+        raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
+
+    rows = conn.execute(
+        "SELECT id, block_index FROM forge_book_blocks WHERE chapter_id = ? ORDER BY block_index ASC",
+        (chapter_id,),
+    ).fetchall()
+    max_idx = max((int(r["block_index"]) for r in rows), default=0)
+    insert_idx = max_idx + 1
+    if req.after_block_id:
+        for r in rows:
+            if str(r["id"]) == req.after_block_id:
+                insert_idx = int(r["block_index"]) + 1
+                conn.execute(
+                    "UPDATE forge_book_blocks SET block_index = block_index + 1 WHERE chapter_id = ? AND block_index >= ?",
+                    (chapter_id, insert_idx),
+                )
+                break
+
+    now = utc_now()
+    content = {
+        "asset_kind": req.asset_kind,
+        "asset_id": req.asset_id,
+        "asset_title": req.asset_title.strip()[:160],
+        "note": req.note.strip()[:400],
+    }
+    conn.execute(
+        """
+        INSERT INTO forge_book_blocks (
+            id, chapter_id, book_id, notebook_id, block_index, block_type,
+            title, content_json, source_refs_json, revision, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'looseleaf_ref', ?, ?, '[]', 1, ?, ?)
+        """,
+        (
+            str(uuid.uuid4()),
+            chapter_id,
+            book_id,
+            notebook_id,
+            insert_idx,
+            req.asset_title.strip()[:120],
+            json.dumps(content, ensure_ascii=False),
+            now,
+            now,
+        ),
+    )
+    conn.execute("UPDATE forge_books SET updated_at = ? WHERE id = ?", (now, book_id))
+    _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now)
+    return get_book_detail(conn, notebook_id, book_id)
+
+
+def delete_book_block(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    block_id: str,
+) -> BookDetailResponse:
+    changed = conn.execute(
+        "DELETE FROM forge_book_blocks WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?",
+        (block_id, chapter_id, book_id, notebook_id),
+    ).rowcount
+    if not changed:
+        raise WorkspaceError(404, "forge_block_not_found", "未找到对应的教材学习块。")
+    now = utc_now()
+    conn.execute("UPDATE forge_books SET updated_at = ? WHERE id = ?", (now, book_id))
+    _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now)
+    return get_book_detail(conn, notebook_id, book_id)
+
+
+# ---------- Non-Leaving Side Companion Q&A (Silent Background Persistence) ----------
+
+
+def _ensure_companion_conversation(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    book_title: str,
+    meta: dict[str, Any],
+) -> tuple[str, str]:
+    """Lazily find or create a dedicated non-primary companion conversation for this Study Book."""
+    existing_id = str(meta.get("companion_conversation_id") or "").strip()
+    if existing_id:
+        row = conn.execute(
+            "SELECT id, title FROM conversations WHERE id = ? AND notebook_id = ?",
+            (existing_id, notebook_id),
+        ).fetchone()
+        if row is not None:
+            return str(row["id"]), str(row["title"])
+
+    conv_id = str(uuid.uuid4())
+    conv_title = f"伴读 · {book_title[:70]}".strip()
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO conversations (id, notebook_id, title, is_primary, created_at, updated_at)
+        VALUES (?, ?, ?, 0, ?, ?)
+        """,
+        (conv_id, notebook_id, conv_title, now, now),
+    )
+    next_meta = dict(meta)
+    next_meta["companion_conversation_id"] = conv_id
+    conn.execute(
+        "UPDATE forge_books SET meta_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(next_meta, ensure_ascii=False), now, book_id),
+    )
+    return conv_id, conv_title
+
+
+async def ask_book_companion(
+    store: WorkspaceStore,
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    req: BookCompanionAskRequest,
+) -> BookCompanionAskResponse:
+    """Focused single-round side Q&A in Study Book; silently records Q&A in a companion conversation."""
+    with store.transaction(write=False) as conn:
+        book = get_book_detail(conn, notebook_id, book_id)
+        chapter = next((c for c in book.chapters if c.id == chapter_id), None)
+        if chapter is None:
+            raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
+        target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=True)
+        ch_styles = book.meta.get("chapter_styles") if isinstance(book.meta, dict) else None
+        active_ch_style = ch_styles.get(chapter_id) if isinstance(ch_styles, dict) else None
+        effective_style = _normalize_writing_style(active_ch_style or book.config.get("writing_style"))
+        style_directive, _av, _ai = _build_writing_style_directives(
+            conn,
+            notebook_id,
+            effective_style,
+            custom_style_note=str(book.config.get("custom_style_note") or ""),
+        )
+        query_text = f"{chapter.title} {req.selected_text[:180]} {req.question}".strip()
+        bundle = collect_course_evidence(
+            conn,
+            notebook_id,
+            source_ids=book.source_ids,
+            conversation_ids=book.conversation_ids,
+            allow_empty_evidence=True,
+            max_chunks=8,
+            query_hint=query_text,
+        )
+
+    clean_quote = req.selected_text.strip()[:1600]
+    clean_question = (
+        req.question.strip()
+        if req.question.strip()
+        else "结合这一章的语境，帮我用更直观易懂的方式讲透这段内容，并举一个贴切的小例子。"
+    )
+    history_lines: list[str] = []
+    for turn in req.round_history[-6:]:
+        prefix = "读者追问" if turn.role == "user" else "伴读助教"
+        history_lines.append(f"{prefix}：{turn.text.strip()[:1200]}")
+
+    sys_prompt = (
+        "你是嵌入在 ExamNotebook 交互书侧边小窗里的伴读助教。\n"
+        "读者正在沉浸阅读教材，划中了一段文字向你提问。你的目标是**不打断阅读节奏**：\n"
+        "- 直接、自然、清晰地回答读者的困惑（控制在 150–450 字为宜，除非推导确实需要更长）；\n"
+        "- 紧扣划中片段、当前章节上下文与本课原始资料，必要时给一个直观类比或小算例；\n"
+        "- 禁止套话寒暄和繁琐的「一、二、三」报告模板，像坐在身旁轻声点拨的好老师。\n"
+        f"{style_directive}\n"
+        f"{CONDENSED_TYPESETTING_RULES}"
+    )
+
+    user_parts = [
+        f"当前教材：《{book.title}》 · 第 {chapter.chapter_index} 章《{chapter.title}》",
+    ]
+    if chapter.goal:
+        user_parts.append(f"本章脉络：{chapter.goal}")
+    if req.section_title.strip():
+        user_parts.append(f"所在小节：{req.section_title.strip()}")
+    if req.section_markdown.strip():
+        user_parts.append(f"小节上下文节选：\n{req.section_markdown.strip()[:1800]}")
+    user_parts.append(f"读者划中片段：\n> {clean_quote}")
+    if history_lines:
+        user_parts.append("本轮小窗前序交流：\n" + "\n".join(history_lines))
+    user_parts.append(f"读者当前提问：{clean_question}")
+    ev_ctx = bundle.render_prompt_context(max_chars=4500)
+    if ev_ctx.strip():
+        user_parts.append(ev_ctx)
+
+    llm_res = await llm_bridge.call_forge_llm_with_runtime(
+        target,
+        system_instructions=sys_prompt,
+        user_prompt="\n\n".join(user_parts),
+        timeout_seconds=180.0,
+        generation_params={"max_tokens": 2200},
+    )
+    answer_text = (llm_res.text or "").strip()
+    if not answer_text:
+        raise WorkspaceError(502, "forge_invalid_model_output", "伴读模型未返回有效回答，请重试。")
+
+    # Silently persist this Q&A turn into the book's dedicated non-primary companion conversation
+    user_logged = (
+        f"【第 {chapter.chapter_index} 章 · {chapter.title}】\n"
+        f"> {clean_quote[:400]}{'…' if len(clean_quote) > 400 else ''}\n\n"
+        f"{clean_question}"
+    )
+    now = utc_now()
+    user_msg_id = str(uuid.uuid4())
+    asst_msg_id = str(uuid.uuid4())
+
+    with store.transaction(write=True) as conn:
+        brow = conn.execute(
+            "SELECT title, meta_json FROM forge_books WHERE id = ? AND notebook_id = ?",
+            (book_id, notebook_id),
+        ).fetchone()
+        if brow is None:
+            raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的交互式精讲教材。")
+        meta = json.loads(brow["meta_json"] or "{}")
+        conv_id, conv_title = _ensure_companion_conversation(
+            conn, notebook_id, book_id, str(brow["title"]), meta
+        )
+        # Track gentle per-chapter companion Q&A count in raw book meta
+        latest_meta_row = conn.execute(
+            "SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)
+        ).fetchone()
+        latest_meta = json.loads((latest_meta_row["meta_json"] if latest_meta_row else None) or "{}")
+        ask_counts = dict(latest_meta.get("companion_ask_counts") or {})
+        ask_counts[chapter_id] = int(ask_counts.get(chapter_id) or 0) + 1
+        latest_meta["companion_ask_counts"] = ask_counts
+        conn.execute(
+            "UPDATE forge_books SET meta_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(latest_meta, ensure_ascii=False), now, book_id),
+        )
+        max_pos_row = conn.execute(
+            "SELECT COALESCE(MAX(position), 0) AS max_pos FROM messages WHERE conversation_id = ?",
+            (conv_id,),
+        ).fetchone()
+        next_pos = int(max_pos_row["max_pos"]) + 1
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, position, role, content_json, created_at, status) "
+            "VALUES (?, ?, ?, 'user', ?, ?, 'complete')",
+            (user_msg_id, conv_id, next_pos, json.dumps({"text": user_logged}, ensure_ascii=False), now),
+        )
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, position, role, content_json, created_at, status) "
+            "VALUES (?, ?, ?, 'assistant', ?, ?, 'complete')",
+            (
+                asst_msg_id,
+                conv_id,
+                next_pos + 1,
+                json.dumps(
+                    {"text": answer_text},
+                    ensure_ascii=False,
+                ),
+                now,
+            ),
+        )
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ? AND notebook_id = ?",
+            (now, conv_id, notebook_id),
+        )
+
+    return BookCompanionAskResponse(
+        answer_markdown=answer_text,
+        companion_conversation_id=conv_id,
+        companion_conversation_title=conv_title,
+        user_message_id=user_msg_id,
+        assistant_message_id=asst_msg_id,
+        model=llm_res.model,
+        provider_name=llm_res.provider_name,
+    )
+
+
+# ---------- Reader State & Explicit Manual Mistake / Flashcard Integration ----------
+
+
+def patch_book_reader_state(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    req: BookReaderStatePatchRequest,
+) -> BookReaderStateResponse:
+    book_exists = conn.execute(
+        "SELECT 1 FROM forge_books WHERE id = ? AND notebook_id = ?", (book_id, notebook_id)
+    ).fetchone()
+    if book_exists is None:
+        raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的交互式精讲教材。")
+    row = _ensure_reader_state_row(conn, book_id, notebook_id)
+    last_ch = req.last_chapter_id if req.last_chapter_id is not None else row["last_chapter_id"]
+    completed = req.completed_chapters if req.completed_chapters is not None else json.loads(row["completed_chapters_json"] or "[]")
+    quiz_ans = dict(json.loads(row["quiz_answers_json"] or "{}"))
+    if req.quiz_answers is not None:
+        for qk, qv in req.quiz_answers.items():
+            if qk != _CHAPTER_DOUBTS_KEY:
+                quiz_ans[qk] = qv
+    if req.chapter_doubts is not None:
+        doubts_map = dict(quiz_ans.get(_CHAPTER_DOUBTS_KEY) or {}) if isinstance(quiz_ans.get(_CHAPTER_DOUBTS_KEY), dict) else {}
+        for cid, note in req.chapter_doubts.items():
+            if note is None:
+                doubts_map.pop(cid, None)
+            else:
+                doubts_map[cid] = str(note).strip()[:240]
+        quiz_ans[_CHAPTER_DOUBTS_KEY] = doubts_map
+    block_notes = dict(json.loads(row["block_notes_json"] or "{}"))
+    if req.block_notes is not None:
+        block_notes.update(req.block_notes)
+    now = utc_now()
+    conn.execute(
+        """
+        UPDATE forge_book_reader_state
+        SET last_chapter_id = ?, completed_chapters_json = ?, quiz_answers_json = ?,
+            block_notes_json = ?, updated_at = ?
+        WHERE book_id = ? AND notebook_id = ?
+        """,
+        (
+            last_ch,
+            json.dumps(completed, ensure_ascii=False),
+            json.dumps(quiz_ans, ensure_ascii=False),
+            json.dumps(block_notes, ensure_ascii=False),
+            now,
+            book_id,
+            notebook_id,
+        ),
+    )
+    updated = conn.execute(
+        "SELECT * FROM forge_book_reader_state WHERE book_id = ? AND notebook_id = ?",
+        (book_id, notebook_id),
+    ).fetchone()
+    return _row_to_reader_state(updated)
+
+
+def save_book_quiz_to_mistake(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    block_id: str,
+    req: BookSaveMistakeRequest,
+) -> dict[str, Any]:
+    """Explicitly & manually save a single in-book checkpoint quiz question into the course Mistake Book."""
+    book = get_book_detail(conn, notebook_id, book_id)
+    target_ch: BookChapterResponse | None = None
+    target_blk: BookBlockResponse | None = None
+    for ch in book.chapters:
+        for b in ch.blocks:
+            if b.id == block_id:
+                target_ch = ch
+                target_blk = b
+                break
+    if target_ch is None or target_blk is None or target_blk.block_type != "checkpoint_quiz":
+        raise WorkspaceError(404, "forge_block_not_found", "未找到对应的随堂快检块。")
+
+    q = next(
+        (item for item in (target_blk.content.get("questions") or []) if str(item.get("id")) == req.question_id),
+        None,
+    )
+    if not isinstance(q, dict):
+        raise WorkspaceError(404, "forge_question_not_found", "未找到对应的随堂快检题目。")
+
+    from .quiz_service import canonical_retry_answer
+
+    qtype_raw = str(q.get("question_type") or "single_choice")
+    db_qtype = qtype_raw if qtype_raw in ("single_choice", "true_false") else "review_only"
+    options = q.get("options") or []
+    answer = canonical_retry_answer(db_qtype, options, q.get("answer"))
+    if answer is None:
+        db_qtype, answer = "review_only", q.get("answer") or ""
+    elif db_qtype == "true_false":
+        options = ["正确", "错误"]
+    stem = str(q.get("stem") or "").strip()
+    fp = hashlib.sha256(f"{db_qtype}::{re.sub(r'\\s+', ' ', stem)}".encode("utf-8")).hexdigest()[:32]
+    # Keep a matching legacy record reachable, including archived entries.
+    legacy = conn.execute(
+        "SELECT options_json, answer_json FROM forge_mistakes WHERE notebook_id = ? AND question_fingerprint = ?",
+        (notebook_id, fp),
+    ).fetchone()
+    if legacy is not None:
+        old_options = json.loads(legacy["options_json"] or "[]")
+        old_answer = canonical_retry_answer(db_qtype, old_options, json.loads(legacy["answer_json"] or "null"))
+        if db_qtype == "true_false" and old_answer is not None:
+            old_options = ["正确", "错误"]
+    if legacy is None or old_options != options or old_answer != answer:
+        identity = json.dumps([fp, options, answer], ensure_ascii=False, separators=(",", ":"))
+        fp = "book:v2:" + hashlib.sha256(identity.encode()).hexdigest()
+    citation = f"《{book.title}》第 {target_ch.chapter_index} 章 · {target_ch.title}"
+    now = utc_now()
+    mid = str(uuid.uuid4())
+    res = conn.execute(
+        """
+        INSERT INTO forge_mistakes (
+            id, notebook_id, question_fingerprint, question_type, stem,
+            options_json, answer_json, explanation, knowledge_point, source_citation,
+            difficulty, created_at, updated_at, wrong_option_counts_json, wrong_count_offset
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'default', ?, ?, '{}', 0)
+        ON CONFLICT(notebook_id, question_fingerprint) DO UPDATE SET
+            is_removed = 0,
+            updated_at = excluded.updated_at
+        WHERE forge_mistakes.is_removed = 1
+        """,
+        (
+            mid,
+            notebook_id,
+            fp,
+            db_qtype,
+            stem,
+            json.dumps(options, ensure_ascii=False),
+            json.dumps(answer, ensure_ascii=False),
+            str(q.get("explanation") or "").strip(),
+            str(q.get("knowledge_point") or target_ch.title)[:40],
+            citation[:200],
+            now,
+            now,
+        ),
+    )
+    added = res.rowcount > 0
+
+    rs = _ensure_reader_state_row(conn, book_id, notebook_id)
+    saved_list = list(json.loads(rs["saved_mistakes_json"] or "[]"))
+    key = f"{block_id}:{req.question_id}"
+    if key not in saved_list:
+        saved_list.append(key)
+        conn.execute(
+            "UPDATE forge_book_reader_state SET saved_mistakes_json = ?, updated_at = ? WHERE book_id = ?",
+            (json.dumps(saved_list, ensure_ascii=False), now, book_id),
+        )
+    return {"saved": True, "added": added, "key": key, "saved_mistakes": saved_list}
+
+
+def save_book_card_to_flashcards(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    book_id: str,
+    block_id: str,
+    req: BookSaveFlashcardRequest,
+) -> dict[str, Any]:
+    """Explicitly & manually add a single in-book flashcard into the course FSRS Flashcard Deck."""
+    book = get_book_detail(conn, notebook_id, book_id)
+    target_ch: BookChapterResponse | None = None
+    target_blk: BookBlockResponse | None = None
+    for ch in book.chapters:
+        for b in ch.blocks:
+            if b.id == block_id:
+                target_ch = ch
+                target_blk = b
+                break
+    if target_ch is None or target_blk is None or target_blk.block_type != "flashcards":
+        raise WorkspaceError(404, "forge_block_not_found", "未找到对应的记忆卡块。")
+
+    card = next(
+        (item for item in (target_blk.content.get("cards") or []) if str(item.get("id")) == req.card_id),
+        None,
+    )
+    if not isinstance(card, dict):
+        raise WorkspaceError(404, "forge_card_not_found", "未找到对应的记忆卡。")
+
+    front = str(card.get("front") or "").strip()
+    back = str(card.get("back") or "").strip()
+    exists = conn.execute(
+        "SELECT id FROM forge_flashcards WHERE notebook_id = ? AND front = ? LIMIT 1",
+        (notebook_id, front),
+    ).fetchone()
+    added = False
+    if exists is None:
+        create_flashcard(
+            conn,
+            notebook_id,
+            FlashcardCreateRequest(
+                card_type="cloze" if card.get("card_type") == "cloze" else "qa",
+                front=front,
+                back=back,
+                hint=str(card.get("hint") or "")[:100],
+                source_citation=f"《{book.title}》第 {target_ch.chapter_index} 章",
+                tags=[target_ch.title[:24]],
+            ),
+        )
+        added = True
+
+    rs = _ensure_reader_state_row(conn, book_id, notebook_id)
+    saved_list = list(json.loads(rs["saved_flashcards_json"] or "[]"))
+    key = f"{block_id}:{req.card_id}"
+    now = utc_now()
+    if key not in saved_list:
+        saved_list.append(key)
+        conn.execute(
+            "UPDATE forge_book_reader_state SET saved_flashcards_json = ?, updated_at = ? WHERE book_id = ?",
+            (json.dumps(saved_list, ensure_ascii=False), now, book_id),
+        )
+    return {"saved": True, "added": added, "key": key, "saved_flashcards": saved_list}
+
+
+# ---------- Markdown & Typst PDF Export ----------
+
+
+_FENCE_WIDGET_RE = re.compile(
+    r"```(?:widget|spec)\b[^\n]*\n[\s\S]*?```",
+    flags=re.IGNORECASE,
+)
+
+
+def _sanitize_markdown_for_export(md: str) -> str:
+    """Convert book ==highlights== to bold outside code blocks & replace raw widget fences with static note."""
+    if not md:
+        return ""
+    # Replace raw interactive widget/spec fences with a clean printable note
+    cleaned = _FENCE_WIDGET_RE.sub(
+        "> *【交互演示组件】请在 ExamNotebook 交互式精讲教材中在线交互体验。*",
+        md,
+    )
+    # Split on fenced code blocks so == inside code is untouched
+    parts = re.split(r"(```[\s\S]*?```)", cleaned)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+            continue
+        # Also protect inline code `...` and math $...$
+        subparts = re.split(r"(`[^`\n]+`|\$\$[\s\S]*?\$\$|\$[^$\n]+\$)", part)
+        converted: list[str] = []
+        for sidx, sp in enumerate(subparts):
+            if sidx % 2 == 1:
+                converted.append(sp)
+            else:
+                converted.append(re.sub(r"==([^=\n][^=\n]*?)==", r"**\1**", sp))
+        out.append("".join(converted))
+    return "".join(out)
+
+
+def render_book_markdown(book: BookDetailResponse, *, chapter_id: str | None = None) -> str:
+    depth_meta = BOOK_DEPTH_META.get(book.depth_preset, BOOK_DEPTH_META["standard"])
+    lines: list[str] = [f"# {book.title}", ""]
+    if book.subtitle:
+        lines.extend([f"> {book.subtitle} · {depth_meta['label']}", ""])
+
+    chapters = [c for c in book.chapters if (not chapter_id or c.id == chapter_id) and c.status != "skipped"]
+    notes_map = book.reader_state.block_notes or {}
+
+    for ch in chapters:
+        lines.extend(["---", "", f"## 第 {ch.chapter_index} 章：{ch.title}", ""])
+        if ch.goal:
+            lines.extend([f"**本章目标**：{ch.goal}", ""])
+        if ch.status != "ready" or not ch.blocks:
+            lines.extend(["*（本章尚未编译正文）*", ""])
+            continue
+        for blk in ch.blocks:
+            if blk.block_type == "looseleaf_ref":
+                continue
+            c = blk.content or {}
+            lines.append(f"### {blk.title}")
+            lines.append("")
+            if blk.block_type == "intro":
+                if c.get("summary_markdown"):
+                    lines.extend([_sanitize_markdown_for_export(str(c["summary_markdown"])), ""])
+                for g in c.get("learning_goals") or []:
+                    lines.append(f"- {g}")
+                if c.get("prerequisite_hint"):
+                    lines.extend(["", f"> **前置衔接**：{c['prerequisite_hint']}"])
+                lines.append("")
+            elif blk.block_type == "concept":
+                if c.get("markdown"):
+                    lines.extend([_sanitize_markdown_for_export(str(c["markdown"])), ""])
+                if c.get("visual_kind") in ("mermaid", "chart") and c.get("visual_code"):
+                    lang = "chart" if c["visual_kind"] == "chart" else "mermaid"
+                    lines.extend([f"```{lang}", str(c["visual_code"]).strip(), "```", ""])
+                if c.get("key_takeaway"):
+                    lines.extend([f"> **核心提示**：{c['key_takeaway']}", ""])
+            elif blk.block_type == "worked_example":
+                if c.get("problem_markdown"):
+                    lines.extend([f"**例题**：{_sanitize_markdown_for_export(str(c['problem_markdown']))}", ""])
+                if c.get("hint"):
+                    lines.extend([f"> **思路提示**：{c['hint']}", ""])
+                for si, st in enumerate(c.get("steps") or [], 1):
+                    lines.extend([
+                        f"**步骤 {si} · {st.get('title', '')}**",
+                        "",
+                        _sanitize_markdown_for_export(str(st.get("body_markdown", ""))),
+                        "",
+                    ])
+                if c.get("final_answer_markdown"):
+                    lines.extend([f"**最终结论**：{_sanitize_markdown_for_export(str(c['final_answer_markdown']))}", ""])
+            elif blk.block_type == "checkpoint_quiz":
+                for qi, q in enumerate(c.get("questions") or [], 1):
+                    lines.append(f"{qi}. {q.get('stem', '')}")
+                    for opt in q.get("options") or []:
+                        lines.append(f"   - {opt}")
+                    lines.append(f"   - **参考答案**：{q.get('answer', '')}")
+                    if q.get("explanation"):
+                        lines.append(f"   - **解析**：{q['explanation']}")
+                    lines.append("")
+            elif blk.block_type == "flashcards":
+                for fc in c.get("cards") or []:
+                    lines.append(f"- **问**：{fc.get('front', '')}")
+                    lines.append(f"  **答**：{fc.get('back', '')}")
+                lines.append("")
+
+            if blk.source_refs:
+                lines.extend([f"*资料溯源：{' ｜ '.join(blk.source_refs)}*", ""])
+
+            blk_notes = notes_map.get(blk.id) or []
+            if blk_notes:
+                lines.append("> **我的批注**：")
+                for n in blk_notes:
+                    txt = str(n.get("text") or "").strip()
+                    if txt:
+                        lines.append(f"> - {txt}")
+                lines.append("")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def _safe_filename(title: str, ext: str) -> str:
+    clean = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (title or "study_book").strip())[:80].strip(" ._")
+    return f"{clean or 'study_book'}.{ext}"
+
+
+def export_book_markdown(book: BookDetailResponse, *, chapter_id: str | None = None) -> tuple[bytes, str]:
+    md = render_book_markdown(book, chapter_id=chapter_id)
+    suffix = ""
+    if chapter_id:
+        ch = next((c for c in book.chapters if c.id == chapter_id), None)
+        if ch:
+            suffix = f"_第{ch.chapter_index}章"
+    return md.encode("utf-8"), _safe_filename(f"{book.title}{suffix}", "md")
+
+
+def export_book_pdf(
+    book: BookDetailResponse, *, chapter_id: str | None = None, style: HandoutStyle = HandoutStyle(),
+    diagnostics: dict[str, bool] | None = None,
+) -> tuple[bytes, str]:
+    if chapter_id is not None and not any(c.id == chapter_id and c.status != "skipped" for c in book.chapters):
+        raise WorkspaceError(404, "book_chapter_not_found", "找不到要导出的章节。")
+    md = render_book_markdown(book, chapter_id=chapter_id)
+    try:
+        pdf_bytes, fallback = compile_report_pdf(book.title, md, handout=style)
+    except ValueError as exc:
+        raise WorkspaceError(422, "handout_layout_failed", "讲义排版失败，请检查教材内容。") from exc
+    suffix = ""
+    if chapter_id:
+        ch = next((c for c in book.chapters if c.id == chapter_id), None)
+        if ch:
+            suffix = f"_第{ch.chapter_index}章"
+    if diagnostics is not None:
+        diagnostics["fallback"] = fallback
+    return pdf_bytes, _safe_filename(f"{book.title}{suffix}", "pdf")

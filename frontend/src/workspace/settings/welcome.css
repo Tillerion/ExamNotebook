@@ -1,0 +1,56 @@
+.sn-workspace .sn-first-mark { width: 60px; margin: 0 auto 16px; }
+.sn-workspace .sn-welcome {
+  margin: auto; width: min(680px,94vw); max-height: 90dvh; padding: 0; border-radius: 18px;
+  border: 1px solid var(--sn-border); color: var(--sn-text); background: var(--sn-surface-elevated);
+  box-shadow: var(--sn-shadow-sheet); font-size: calc(14px * var(--sn-scale)); overflow: hidden;
+}
+.sn-welcome::backdrop { background: #071c2552; backdrop-filter: blur(4px); }
+.sn-workspace .sn-welcome[open] { display:flex; flex-direction:column; }
+.sn-welcome-brand,.sn-welcome h2,.sn-workspace .sn-welcome footer {
+  display: flex; gap: 10px; align-items:center; font-weight: 650;
+}
+.sn-welcome-brand { padding: 20px 26px; font-size: 17px; }
+.sn-welcome-brand button { margin-left: auto; }
+.sn-welcome-step-compact { display: none; }
+.sn-welcome ol {
+  background: var(--sn-surface-rail); display:flex; flex-wrap:wrap; justify-content:space-between; margin:0;
+  padding: 6px 20px; list-style:none; gap: 4px;
+}
+.sn-welcome li button { padding: 8px; cursor:pointer; color:var(--sn-text-secondary); border:none; background:none; font-size: .93em; border-radius:8px; }
+.sn-welcome li[aria-current] button,.sn-welcome li button:hover { color: var(--sn-accent); background:var(--sn-accent-soft); }
+.sn-welcome section { padding: 22px 30px; line-height: 1.75; min-height:0; overflow:auto; overflow-wrap:anywhere; }
+.sn-welcome h2 { font-size: 1.42em; margin: 0 0 14px; }
+.sn-welcome h2 svg { color:var(--sn-accent); }
+.sn-welcome p { color:var(--sn-text-secondary); margin: 10px 0; }
+.sn-welcome section .sn-btn { margin: 8px 8px 6px 0; height:auto; max-width:100%; white-space:normal; }
+.sn-welcome section .sn-btn:not(.sn-btn-primary) { border-color: var(--sn-border-strong); background: var(--sn-surface-rail); color: var(--sn-text); }
+.sn-welcome section .sn-btn:not(.sn-btn-primary):hover:not(:disabled) { background: var(--sn-surface-hover); }
+.sn-welcome-actions { display:flex; flex-wrap:wrap; align-items:center; gap: 8px; margin: 12px 0 4px; }
+.sn-welcome section .sn-welcome-actions .sn-btn { margin: 0; }
+.sn-welcome-row { display:grid; grid-template-columns: minmax(8em, 11.5em) minmax(0, 1fr); gap: 4px 16px; align-items: baseline; border-bottom:1px solid var(--sn-border); padding:12px 0; }
+.sn-welcome-row > * { min-width: 0; }
+:is(.sn-guide-copy,.sn-welcome) summary { padding: 12px 0; cursor:pointer; font-weight:600; color:var(--sn-accent); }
+.sn-guide-copy details { border-bottom: 1px solid var(--sn-border); }
+.sn-workspace .sn-welcome footer { flex-wrap:wrap; justify-content:flex-end; padding:16px 24px; border-top:1px solid var(--sn-border); }
+.sn-welcome [role=alert] { color:var(--sn-icon-red); }
+@media(max-width:580px){
+  .sn-welcome-brand { padding: 12px 14px; font-size: 15.5px; }
+  .sn-welcome ol { display: none; }
+  .sn-welcome-step-compact {
+    display: flex; align-items: center; gap: 8px; padding: 7px 14px;
+    background: var(--sn-surface-rail); border-block: 1px solid var(--sn-border);
+    font-size: 13px; white-space: nowrap; min-width: 0;
+  }
+  .sn-welcome-step-count { color: var(--sn-accent); font-weight: 600; flex: none; }
+  .sn-welcome-step-compact strong { color: var(--sn-text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .sn-welcome-step-dots { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; }
+  .sn-welcome-step-dots i { width: 14px; height: 4px; border-radius: 999px; background: var(--sn-border-strong); }
+  .sn-welcome-step-dots i.is-done { background: var(--sn-accent); }
+  .sn-welcome section { padding: 12px 14px; line-height: 1.55; }
+  .sn-welcome h2 { font-size: 1.25em; margin-bottom: 8px; }
+  .sn-welcome p { margin: 6px 0; }
+  .sn-welcome-row { grid-template-columns:1fr; gap: 2px; padding: 8px 0; }
+  .sn-workspace .sn-welcome footer { padding: 10px 12px; gap: 6px; flex-wrap: nowrap; }
+  .sn-welcome .sn-btn { min-height:40px; }
+  .sn-workspace .sn-welcome footer .sn-btn { padding: 6px 10px; font-size: 13px; white-space: nowrap; }
+}
