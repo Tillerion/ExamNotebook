@@ -334,7 +334,7 @@ async def _generate_podcast_script(
         user_prompt=user_prompt,
         json_schema=_SCRIPT_JSON_SCHEMA,
         schema_name="forge_audio_script",
-        timeout_seconds=240.0,
+        timeout_seconds=360.0,
         generation_params={"max_tokens": 5000},
     )
     parsed = try_parse_json_object(res.text) or {}

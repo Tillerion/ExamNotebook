@@ -8,8 +8,8 @@
 <p>Organize course handouts, notes, grounded Q&A, interactive study books, verified mock exams,<br />mistake logs, and FSRS flashcards — with built-in Pandas learning analytics and plugin-free Obsidian sync.</p>
 
 <p>
-  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.0">
-    <img src="https://img.shields.io/badge/Release-v1.0.0-0f5f53?style=flat-square" alt="Release v1.0.0" />
+  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.1">
+    <img src="https://img.shields.io/badge/Release-v1.0.1-0f5f53?style=flat-square" alt="Release v1.0.1" />
   </a>
   <a href="https://github.com/Tillerion/ExamNotebook/releases">
     <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%2B%20Android%20APK-1d7a6c?style=flat-square" alt="Windows x64 + Android APK" />
@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ Download v1.0.0 (Windows Portable + Android APK)</a></strong>
+  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ Download v1.0.1 (Windows Portable + Android APK)</a></strong>
   &nbsp;·&nbsp;
   <a href="#feature-highlights">Feature Highlights</a>
   &nbsp;·&nbsp;
@@ -111,7 +111,7 @@ Switch effortlessly between calibrated light and dark palettes, custom accent co
 
 ## Connect a phone or tablet
 
-Open **Settings → Workspace & Account** in the Windows desktop app and switch to personal networking without restarting. You can minimize to the tray on close. Keep the PC awake and join both devices to the same private Tailscale network, then scan the QR code in a browser or connect via the **ExamNotebook Android v1.0.0 APK**. See the [setup and troubleshooting guide (Chinese)](docs/PERSONAL_SYNC_GUIDE.md).
+Open **Settings → Workspace & Account** in the Windows desktop app and switch to personal networking without restarting. You can minimize to the tray on close. Keep the PC awake and join both devices to the same private Tailscale network, then scan the QR code in a browser or connect via the **ExamNotebook Android APK**. See the [setup and troubleshooting guide (Chinese)](docs/PERSONAL_SYNC_GUIDE.md).
 
 - **Lightweight GMS-Free Android Client**: Requires no Google Play Services. Supports **local offline QR scanning** to pre-fill and review your PC's HTTPS address before connecting, removes the persistent top bar once connected for full-screen reading, and keeps address switching inside **Settings → Workspace & Account**.
 - **Lockscreen Keystore Offline Key Custody**: On Android devices with a system lockscreen, offline course caches can be protected by Android Keystore (fingerprint, face, or device PIN/password) so you don't need to invent or re-enter a 12-character passphrase (browsers and devices without a lockscreen fall back to passphrase encryption).

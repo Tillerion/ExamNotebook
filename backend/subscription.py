@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -23,6 +24,24 @@ from pydantic import Field
 
 from .messages import Contract, Message, ProbeAnswer
 from .workspace.common import WorkspaceError
+
+_LOGGER = logging.getLogger(__name__)
+_REASONING_DELTA_EVENT_TYPES = frozenset(
+    {
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_text.delta",
+    }
+)
+_ACTIVITY_EVENT_TYPES = frozenset(
+    {
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.output_item.done",
+        "response.reasoning_summary_part.added",
+        "response.content_part.added",
+    }
+)
 
 DIRECTORY = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ExamNotebook/phase0"
 RESULT = DIRECTORY / "last-live.json"
@@ -954,6 +973,27 @@ def _is_rate_limit_event(event: Mapping[str, Any]) -> bool:
     return False
 
 
+def _invoke_sse_callback(
+    cb: Callable[[str], None] | None,
+    value: str,
+    *,
+    label: str,
+) -> None:
+    """Run an SSE progress/delta callback while never breaking a healthy stream on UI errors."""
+    if cb is None:
+        return
+    try:
+        cb(value)
+    except (AuthorizationRequired, Unavailable, asyncio.CancelledError):
+        raise
+    except Exception:
+        _LOGGER.debug(
+            "Codex SIWC SSE callback (%s) ignored error",
+            label,
+            exc_info=True,
+        )
+
+
 def _handle_sse_data(
     raw_data: str,
     *,
@@ -962,7 +1002,10 @@ def _handle_sse_data(
     max_output_bytes: int,
     disallowed_item_message: str,
     on_text_delta: Callable[[str], None] | None = None,
+    on_reasoning_delta: Callable[[str], None] | None = None,
+    on_activity: Callable[[str], None] | None = None,
     timing_out: dict[str, float] | None = None,
+    stats_out: dict[str, Any] | None = None,
 ) -> ResponsesResult | Literal["done"] | None:
     value = raw_data.strip()
     if not value:
@@ -973,17 +1016,35 @@ def _handle_sse_data(
     if not isinstance(event, Mapping):
         raise Unavailable(502, "订阅服务连接或返回格式异常。")
     event_type = event.get("type")
+    if isinstance(event_type, str) and stats_out is not None:
+        stats_out["sse_events"] = int(stats_out.get("sse_events", 0)) + 1
+        stats_out["last_event_type"] = event_type.replace("\r", "").replace("\n", "")[:64]
     if event_type in ("error", "response.failed", "response.incomplete"):
         if _is_rate_limit_event(event):
             raise Unavailable(429, "已达到用量限制，请在 ChatGPT 用量设置中查看。")
         raise Unavailable(502, "订阅服务未完成本次生成。")
+    if isinstance(event_type, str) and event_type in _ACTIVITY_EVENT_TYPES:
+        _invoke_sse_callback(on_activity, event_type, label="activity")
+        return None
+    if isinstance(event_type, str) and event_type in _REASONING_DELTA_EVENT_TYPES:
+        delta_text = event.get("delta")
+        if isinstance(delta_text, str) and delta_text:
+            if stats_out is not None:
+                stats_out["thinking_chars"] = int(stats_out.get("thinking_chars", 0)) + len(delta_text)
+            if timing_out is not None and "t_upstream_first_thinking" not in timing_out:
+                timing_out["t_upstream_first_thinking"] = time.perf_counter()
+            _invoke_sse_callback(on_reasoning_delta, delta_text, label="reasoning_delta")
+            _invoke_sse_callback(on_activity, event_type, label="activity")
+        return None
     if event_type == "response.output_text.delta":
         delta_text = event.get("delta")
         if isinstance(delta_text, str) and delta_text:
+            if stats_out is not None:
+                stats_out["text_chars"] = int(stats_out.get("text_chars", 0)) + len(delta_text)
             if timing_out is not None and "t_upstream_first_text" not in timing_out:
                 timing_out["t_upstream_first_text"] = time.perf_counter()
-            if on_text_delta is not None:
-                on_text_delta(delta_text)
+            _invoke_sse_callback(on_text_delta, delta_text, label="text_delta")
+            _invoke_sse_callback(on_activity, event_type, label="activity")
         return None
     if event_type == "response.completed":
         return extract_completed_output(
@@ -1005,7 +1066,10 @@ async def _consume_bounded_responses_sse(
     max_output_bytes: int,
     disallowed_item_message: str,
     on_text_delta: Callable[[str], None] | None = None,
+    on_reasoning_delta: Callable[[str], None] | None = None,
+    on_activity: Callable[[str], None] | None = None,
     timing_out: dict[str, float] | None = None,
+    stats_out: dict[str, Any] | None = None,
 ) -> ResponsesResult:
     decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
     total_bytes = 0
@@ -1026,7 +1090,10 @@ async def _consume_bounded_responses_sse(
             max_output_bytes=max_output_bytes,
             disallowed_item_message=disallowed_item_message,
             on_text_delta=on_text_delta,
+            on_reasoning_delta=on_reasoning_delta,
+            on_activity=on_activity,
             timing_out=timing_out,
+            stats_out=stats_out,
         )
 
     def process_line(line: str) -> ResponsesResult | Literal["done"] | None:
@@ -1059,6 +1126,8 @@ async def _consume_bounded_responses_sse(
 
     async for chunk in stream.aiter_bytes():
         total_bytes += len(chunk)
+        if stats_out is not None:
+            stats_out["sse_bytes"] = total_bytes
         if total_bytes > max_sse_bytes:
             raise Unavailable(502, "回复超出大小上限。")
         text = decoder.decode(chunk, final=False)
@@ -1119,7 +1188,10 @@ async def run_structured_response(
     reasoning_effort: str | None = None,
     require_vision: bool = False,
     on_text_delta: Callable[[str], None] | None = None,
+    on_reasoning_delta: Callable[[str], None] | None = None,
+    on_activity: Callable[[str], None] | None = None,
     timing_out: dict[str, float] | None = None,
+    stream_stats_out: dict[str, Any] | None = None,
 ) -> ResponsesResult:
     """Call /v1/models and /v1/responses with optional strict JSON schema and zero tools."""
     if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
@@ -1134,14 +1206,39 @@ async def run_structured_response(
         if account is None:
             _check_current(resolved_account)
 
-    def guarded_delta(delta):
+    def guarded_delta(delta: str) -> None:
         check_current()
-        on_text_delta(delta)
+        _invoke_sse_callback(on_text_delta, delta, label="text_delta")
+
+    def guarded_reasoning_delta(delta: str) -> None:
+        check_current()
+        _invoke_sse_callback(on_reasoning_delta, delta, label="reasoning_delta")
+
+    def guarded_activity(event_type: str) -> None:
+        check_current()
+        _invoke_sse_callback(on_activity, event_type, label="activity")
 
     token = str(resolved_account["access_token"]).strip()
     start = time.monotonic()
     effective_overall = max(0.05, float(overall_timeout))
     effective_request = min(float(request_timeout), effective_overall)
+    stream_stats: dict[str, Any] = {
+        "elapsed_s": 0.0,
+        "sse_events": 0,
+        "sse_bytes": 0,
+        "thinking_chars": 0,
+        "text_chars": 0,
+        "last_event_type": "",
+    }
+    response_connected = False
+
+    def _sync_stream_stats() -> float:
+        elapsed_s = round(max(0.0, time.monotonic() - start), 3)
+        stream_stats["elapsed_s"] = elapsed_s
+        if stream_stats_out is not None:
+            stream_stats_out.clear()
+            stream_stats_out.update(stream_stats)
+        return elapsed_s
 
     client_kwargs: dict[str, Any] = {
         "headers": {"Authorization": f"Bearer {token}"},
@@ -1223,6 +1320,7 @@ async def run_structured_response(
             ) as stream:
                 check_current()
                 check_http(stream)
+                response_connected = True
                 if timing_out is not None:
                     timing_out["t_upstream_connect"] = time.perf_counter()
                 result = await _consume_bounded_responses_sse(
@@ -1233,9 +1331,15 @@ async def run_structured_response(
                     max_output_bytes=max_output_bytes,
                     disallowed_item_message=disallowed_item_message,
                     on_text_delta=guarded_delta if on_text_delta else None,
+                    on_reasoning_delta=(
+                        guarded_reasoning_delta if on_reasoning_delta else None
+                    ),
+                    on_activity=guarded_activity if on_activity else None,
                     timing_out=timing_out,
+                    stats_out=stream_stats,
                 )
                 check_current()
+                _sync_stream_stats()
                 return ResponsesResult(
                     model=result.model,
                     output_text=result.output_text,
@@ -1245,16 +1349,83 @@ async def run_structured_response(
                     reasoning_effort=resolved_effort,
                 )
     except Unavailable as exc:
+        _sync_stream_stats()
         if exc.status == 401 and account is None and not isinstance(exc, AuthorizationRequired):
             await asyncio.to_thread(_reject_local_grant, resolved_account)
         raise
     except WorkspaceError as error:
+        _sync_stream_stats()
         raise Unavailable(error.status, error.message) from None
     except httpx.ProxyError:
+        _sync_stream_stats()
         raise Unavailable(502, PROXY_MESSAGE) from None
-    except (TimeoutError, httpx.TimeoutException) as error:
-        raise Unavailable(504, "订阅请求超时，可手动重试。") from error
+    except httpx.ReadTimeout as error:
+        elapsed_s = _sync_stream_stats()
+        req_s = max(1, int(round(effective_request)))
+        shown_elapsed = max(1, int(round(elapsed_s)))
+        _LOGGER.warning(
+            "Codex SIWC read timeout: elapsed_s=%.2f request_timeout=%.1f overall_timeout=%.1f "
+            "sse_events=%d sse_bytes=%d thinking_chars=%d text_chars=%d last_event=%s",
+            elapsed_s,
+            effective_request,
+            effective_overall,
+            int(stream_stats["sse_events"]),
+            int(stream_stats["sse_bytes"]),
+            int(stream_stats["thinking_chars"]),
+            int(stream_stats["text_chars"]),
+            str(stream_stats["last_event_type"] or "none"),
+        )
+        raise Unavailable(
+            504,
+            f"订阅服务连续 {req_s} 秒无新响应（已等待 {shown_elapsed} 秒），请检查网络或重试。",
+        ) from error
+    except httpx.TimeoutException as error:
+        elapsed_s = _sync_stream_stats()
+        shown_elapsed = max(1, int(round(elapsed_s)))
+        _LOGGER.warning(
+            "Codex SIWC transport timeout (%s): elapsed_s=%.2f request_timeout=%.1f overall_timeout=%.1f",
+            type(error).__name__,
+            elapsed_s,
+            effective_request,
+            effective_overall,
+        )
+        raise Unavailable(
+            504,
+            f"连接订阅服务超时（已等待 {shown_elapsed} 秒），请检查网络或重试。",
+        ) from error
+    except TimeoutError as error:
+        elapsed_s = _sync_stream_stats()
+        shown_elapsed = max(1, int(round(elapsed_s)))
+        overall_s = max(1, int(round(effective_overall)))
+        thinking_chars = int(stream_stats["thinking_chars"])
+        text_chars = int(stream_stats["text_chars"])
+        sse_events = int(stream_stats["sse_events"])
+        _LOGGER.warning(
+            "Codex SIWC overall timeout: elapsed_s=%.2f overall_timeout=%.1f request_timeout=%.1f "
+            "sse_events=%d sse_bytes=%d thinking_chars=%d text_chars=%d last_event=%s",
+            elapsed_s,
+            effective_overall,
+            effective_request,
+            sse_events,
+            int(stream_stats["sse_bytes"]),
+            thinking_chars,
+            text_chars,
+            str(stream_stats["last_event_type"] or "none"),
+        )
+        if text_chars > 0:
+            phase_hint = f"正在输出正文，已接收 {text_chars:,} 字"
+        elif thinking_chars > 0:
+            phase_hint = f"处于深度思考阶段，已思考 {thinking_chars:,} 字"
+        elif sse_events > 0 or response_connected:
+            phase_hint = "已持续流式连接并等待模型完成"
+        else:
+            phase_hint = "等待订阅服务响应"
+        raise Unavailable(
+            504,
+            f"订阅任务已运行 {shown_elapsed} 秒（达到 {overall_s} 秒总时长上限，{phase_hint}）仍未完成，建议调低思考档位、精简单次任务范围或重试。",
+        ) from error
     except (httpx.RequestError, ValueError, KeyError, TypeError) as error:
+        _sync_stream_stats()
         raise Unavailable(502, "订阅服务连接或返回格式异常。") from error
 
 

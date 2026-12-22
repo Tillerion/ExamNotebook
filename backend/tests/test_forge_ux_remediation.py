@@ -326,7 +326,7 @@ def test_codex_siwc_call_overrides_35s_default_request_timeout(monkeypatch):
 
     async def _fake_run_structured_response(**kwargs):
         captured_kwargs.update(kwargs)
-        return SimpleNamespace(output_text='{"markdown":"# ok"}', model="gpt-6.2-sol")
+        return SimpleNamespace(output_text="# ok", model="gpt-6.2-sol")
 
     monkeypatch.setattr(
         "backend.workspace.forge.llm_bridge.subscription.run_structured_response",
@@ -347,6 +347,9 @@ def test_codex_siwc_call_overrides_35s_default_request_timeout(monkeypatch):
         )
     )
     assert res.text == "# ok"
+    assert captured_kwargs["json_schema"] is None
+    assert captured_kwargs["schema_name"] is None
+    assert captured_kwargs["instructions"] == "sys"
     assert captured_kwargs["overall_timeout"] == 900.0
     assert float(captured_kwargs["request_timeout"]) >= 90.0
     assert float(captured_kwargs["request_timeout"]) == 300.0

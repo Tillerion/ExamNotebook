@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -37,6 +38,7 @@ from ..providers.registry import (
 )
 from .models import ForgeCodexStatus, ForgeModelOption, ForgeModelsResponse, ForgeProviderKind
 
+_LOGGER = logging.getLogger(__name__)
 _CODEX_CATALOG_FETCH_TIMEOUT_SECONDS = 12.0
 _CODEX_CATALOG_SNAPSHOT_MAX_BYTES = 256 * 1024
 _CODEX_CATALOG_SNAPSHOT_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -153,14 +155,86 @@ async def _get_forge_codex_catalog(
     return None, "error", notice
 
 
-_MARKDOWN_WRAPPER_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "markdown": {"type": "string"},
-    },
-    "required": ["markdown"],
-    "additionalProperties": False,
-}
+_HIGH_REASONING_EFFORTS = frozenset({"high", "xhigh", "max", "ultra", "persistent"})
+
+
+def is_high_reasoning_effort(reasoning_effort: str | None) -> bool:
+    """Return True when the selected reasoning effort is a heavy/deep tier."""
+    return (reasoning_effort or "").strip().lower() in _HIGH_REASONING_EFFORTS
+
+
+def _build_stage_stream_callbacks(
+    display_label: str,
+) -> tuple[
+    Callable[[str], None] | None,
+    Callable[[str], None] | None,
+    Callable[[str], None] | None,
+]:
+    """Build throttled stage-progress callbacks for both Codex SIWC and Provider Hub."""
+    stage_cb = _ACTIVE_STAGE_CALLBACK.get()
+    if stage_cb is None:
+        return None, None, None
+
+    started_at = time.monotonic()
+    state: dict[str, Any] = {
+        "text_chars": 0,
+        "thinking_chars": 0,
+        "last_emit": 0.0,
+        "last_phase": "",
+    }
+
+    def _emit_live(phase: str) -> None:
+        now_m = time.monotonic()
+        phase_changed = phase != state["last_phase"]
+        if not phase_changed and (now_m - float(state["last_emit"]) < 0.65):
+            return
+        state["last_emit"] = now_m
+        state["last_phase"] = phase
+        elapsed = max(1, int(now_m - started_at))
+        if phase == "thinking":
+            pct = min(56, 26 + int(state["thinking_chars"] / 180))
+            label = f"深度思考中（已思考 {state['thinking_chars']:,} 字 / 已耗时 {elapsed}s）"
+        elif phase == "activity":
+            pct = min(36, 24 + int(elapsed / 12))
+            label = f"深度思考中（已耗时 {elapsed}s）"
+        else:
+            pct = min(84, 38 + int(state["text_chars"] / 380))
+            label = f"正在生成（已输出 {state['text_chars']:,} 字）"
+        try:
+            stage_cb("generating", label, pct, display_label)
+        except (subscription.AuthorizationRequired, subscription.Unavailable, asyncio.CancelledError):
+            raise
+        except Exception:
+            _LOGGER.debug("Forge stage progress callback ignored error", exc_info=True)
+
+    def _on_think(piece: str) -> None:
+        if not piece:
+            return
+        state["thinking_chars"] += len(piece)
+        _emit_live("thinking")
+
+    def _on_text(piece: str) -> None:
+        if not piece:
+            return
+        state["text_chars"] += len(piece)
+        _emit_live("text")
+
+    def _on_activity(event_type: str) -> None:
+        if state["text_chars"] > 0:
+            return
+        if event_type in (
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.reasoning_summary_part.added",
+            "response.content_part.added",
+        ):
+            if state["thinking_chars"] > 0:
+                _emit_live("thinking")
+            else:
+                _emit_live("activity")
+
+    return _on_text, _on_think, _on_activity
 
 
 @dataclass(frozen=True, slots=True)
@@ -670,24 +744,21 @@ async def call_forge_llm_with_runtime(
         policy.enabled()
         if target.kind == "codex_siwc":
             policy.require_inference()
+    on_text_delta, on_thinking_delta, on_activity = _build_stage_stream_callbacks(
+        target.display_label
+    )
     if target.kind == "codex_siwc":
-        use_wrapper = json_schema is None
         wire_schema = (
-            _MARKDOWN_WRAPPER_SCHEMA
-            if use_wrapper
-            else _strictify_schema(json_schema)  # type: ignore[arg-type]
+            _strictify_schema(json_schema) if json_schema is not None else None
         )
-        effective_instructions = (
-            system_instructions
-            + ("\n\n请将最终完整的 Markdown 正文放在 JSON 字段 `markdown` 中返回。" if use_wrapper else "")
-        )
+        effective_schema_name = schema_name if wire_schema is not None else None
         # Allow deep reasoning models up to 5 min silent thinking per chunk and up to 20 min total
         effective_request_timeout = min(300.0, max(90.0, timeout_seconds))
         try:
             res = await subscription.run_structured_response(
                 input_items=[{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
-                instructions=effective_instructions,
-                schema_name=schema_name,
+                instructions=system_instructions,
+                schema_name=effective_schema_name,
                 json_schema=wire_schema,
                 selected_model=target.model_id or None,
                 reasoning_effort=target.reasoning_effort,
@@ -695,6 +766,9 @@ async def call_forge_llm_with_runtime(
                 request_timeout=effective_request_timeout,
                 max_sse_bytes=32_000_000,
                 max_output_bytes=512_000,
+                on_text_delta=on_text_delta,
+                on_reasoning_delta=on_thinking_delta,
+                on_activity=on_activity,
             )
         except subscription.AuthorizationRequired as exc:
             raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
@@ -711,11 +785,6 @@ async def call_forge_llm_with_runtime(
         raw_text = (res.output_text or "").strip()
         if not raw_text:
             raise WorkspaceError(502, "forge_empty_output", "AI 模型返回了空内容，请重试或切换模型。")
-        if use_wrapper:
-            parsed = try_parse_json_object(raw_text)
-            md = parsed.get("markdown") if isinstance(parsed, dict) else None
-            if isinstance(md, str) and md.strip():
-                raw_text = md.strip()
         return ForgeLLMResult(
             text=raw_text,
             generation_mode="llm",
@@ -724,46 +793,6 @@ async def call_forge_llm_with_runtime(
         )
 
     cfg, model_id = target.cfg, target.model_id
-    stage_cb = _ACTIVE_STAGE_CALLBACK.get()
-    on_text_delta: Callable[[str], None] | None = None
-    on_thinking_delta: Callable[[str], None] | None = None
-    if stage_cb is not None:
-        started_at = time.monotonic()
-        state = {"text_chars": 0, "thinking_chars": 0, "last_emit": 0.0}
-
-        def _emit_live(phase: str) -> None:
-            now_m = time.monotonic()
-            if now_m - state["last_emit"] < 0.65:
-                return
-            state["last_emit"] = now_m
-            elapsed = max(1, int(now_m - started_at))
-            if phase == "thinking":
-                pct = min(56, 26 + int(state["thinking_chars"] / 180))
-                stage_cb(
-                    "generating",
-                    f"思考中 · 已思考 {state['thinking_chars']:,} 字",
-                    pct,
-                    target.display_label,
-                )
-            else:
-                pct = min(84, 38 + int(state["text_chars"] / 380))
-                stage_cb(
-                    "generating",
-                    f"输出中 · 已生成 {state['text_chars']:,} 字",
-                    pct,
-                    target.display_label,
-                )
-
-        def _on_think(piece: str) -> None:
-            state["thinking_chars"] += len(piece)
-            _emit_live("thinking")
-
-        def _on_text(piece: str) -> None:
-            state["text_chars"] += len(piece)
-            _emit_live("text")
-
-        on_thinking_delta = _on_think
-        on_text_delta = _on_text
 
     res = await run_hub_completion(
         cfg,

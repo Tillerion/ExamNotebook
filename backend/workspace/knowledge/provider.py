@@ -633,6 +633,18 @@ async def get_model_catalog_response(
     )
 
 
+def resolve_codex_chat_timeouts(reasoning_effort: str | None) -> tuple[float, float]:
+    """Return (request_timeout, overall_timeout) in seconds for Codex main-chat turns."""
+    effort = (reasoning_effort or "").strip().lower()
+    if effort in ("xhigh", "max", "ultra", "persistent"):
+        return 300.0, 600.0
+    if effort == "high":
+        return 180.0, 360.0
+    if effort == "medium":
+        return 90.0, 180.0
+    return 60.0, float(subscription.DEFAULT_OVERALL_TIMEOUT_SECONDS)
+
+
 async def _generate_responses_answer(
     question: str,
     mode: TurnMode,
@@ -810,11 +822,15 @@ async def _generate_responses_answer(
     resolved_transport = (
         transport if transport is not None else DEFAULT_RESPONSES_TRANSPORT
     )
+    default_request_timeout, default_overall_timeout = resolve_codex_chat_timeouts(
+        reasoning_effort
+    )
     overall_timeout = (
-        subscription.DEFAULT_OVERALL_TIMEOUT_SECONDS
+        default_overall_timeout
         if timeout_seconds is None
         else float(timeout_seconds)
     )
+    request_timeout = min(default_request_timeout, overall_timeout)
 
     raw_delta_cb: Callable[[str], None] | None = None
     if on_text_delta is not None:
@@ -840,6 +856,7 @@ async def _generate_responses_answer(
             account=account if grant_loader is not None else None,
             transport=resolved_transport,
             overall_timeout=overall_timeout,
+            request_timeout=request_timeout,
             max_output_bytes=max_output_bytes,
             required_model=required_model,
             selected_model=explicit_model,

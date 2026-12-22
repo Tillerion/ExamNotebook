@@ -7189,7 +7189,7 @@ export function Workspace({
               setSeedByTool(prev=>({...prev,[item.id]:newForge}))
               handleOpenStudioItem(item,{preferCreate:true})
               setNewForge(undefined)
-            }}><StudioKindIcon kind={item.iconKind} size={21}/>{COMPACT_TILE_LABELS[item.id]}</button>)}</div>
+            }}><StudioKindIcon kind={item.iconKind} size={21}/><span>{COMPACT_TILE_LABELS[item.id]}</span></button>)}</div>
 
         </ChatSheet>}
         {fusion!=="desktop" && audioPlayer?.isConnected && !audioPlayer.paused &&

@@ -302,7 +302,7 @@ async def generate_exam_blueprint(
             system_instructions=sys_prompt,
             user_prompt="\n\n".join(user_parts),
             schema_name="forge_exam_blueprint",
-            timeout_seconds=120.0,
+            timeout_seconds=240.0,
             generation_params={"max_tokens": 4096},
         )
         parsed = try_parse_json_object(res.text)
@@ -353,7 +353,7 @@ async def generate_quiz_blueprint(
             system_instructions=sys_prompt,
             user_prompt="\n\n".join(user_parts),
             schema_name="forge_quiz_blueprint",
-            timeout_seconds=90.0,
+            timeout_seconds=240.0,
             generation_params={"max_tokens": 3500},
         )
         parsed = try_parse_json_object(res.text)

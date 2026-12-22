@@ -22,7 +22,11 @@ from .html_bundler import (
     sanitize_source_html,
 )
 from .html_verifier import HtmlVerificationReport, verify_bundled_html_async
-from .llm_bridge import call_forge_llm_with_runtime, resolve_forge_provider_runtime
+from .llm_bridge import (
+    call_forge_llm_with_runtime,
+    is_high_reasoning_effort,
+    resolve_forge_provider_runtime,
+)
 from .models import (
     InteractiveHtmlArtifactResponse,
     InteractiveHtmlCreateRequest,
@@ -370,7 +374,7 @@ async def _verify_and_auto_repair_html(
             target,
             system_instructions="你是前端排错专家，请只输出最小精确的 SEARCH/REPLACE 局部补丁修复脚本或渲染故障，切勿重复输出未改动的整页代码。",
             user_prompt=repair_prompt,
-            timeout_seconds=180.0,
+            timeout_seconds=300.0,
             generation_params={"max_tokens": repair_max_tokens},
         )
         patched_html, patch_count = apply_search_replace_patches(clean_html, res.text)
@@ -485,11 +489,12 @@ async def create_interactive_html_artifact(
     is_fast_mode = (target.reasoning_effort or "").lower() in ("off", "none")
     non_think_cap = 8192 if "deepseek-chat" in (target.model_id or "").lower() else 16384
     html_max_tokens = non_think_cap if is_fast_mode else 65536
+    html_timeout = 1200.0 if is_high_reasoning_effort(target.reasoning_effort) else 900.0
     llm_res = await call_forge_llm_with_runtime(
         target,
         system_instructions=system_instructions,
         user_prompt=user_prompt,
-        timeout_seconds=360.0,
+        timeout_seconds=html_timeout,
         generation_params={"max_tokens": html_max_tokens},
     )
     raw_html = extract_html_document(llm_res.text)
@@ -639,11 +644,12 @@ async def refine_interactive_html_artifact(
     is_fast_refine = (target.reasoning_effort or "").lower() in ("off", "none")
     non_think_refine_cap = 8192 if "deepseek-chat" in (target.model_id or "").lower() else 16384
     refine_max_tokens = non_think_refine_cap if is_fast_refine else 65536
+    refine_timeout = 1200.0 if is_high_reasoning_effort(target.reasoning_effort) else 900.0
     llm_res = await call_forge_llm_with_runtime(
         target,
         system_instructions=system_instructions,
         user_prompt=user_prompt,
-        timeout_seconds=360.0,
+        timeout_seconds=refine_timeout,
         generation_params={"max_tokens": refine_max_tokens},
     )
     patched_html, patch_count = apply_search_replace_patches(art.current_html, llm_res.text)

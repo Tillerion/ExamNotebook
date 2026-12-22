@@ -126,7 +126,12 @@ from .memory import (
     record_turn_memory_sync,
     retrieve_course_memories,
 )
-from .provider import InvalidProviderAnswerError, ProviderUnavailableError, is_responses_available
+from .provider import (
+    InvalidProviderAnswerError,
+    ProviderUnavailableError,
+    is_responses_available,
+    resolve_codex_chat_timeouts,
+)
 from .retrieval import (
     build_direct_read_blocks,
     build_source_structure_digest,
@@ -154,6 +159,21 @@ from .vision import (
 
 DEFAULT_MAX_CONCURRENT_RUNS = 2
 DEFAULT_TURN_TIMEOUT_SECONDS = 90.0
+
+
+def resolve_turn_timeout_seconds(
+    base_timeout: float,
+    *,
+    reasoning_effort: str | None = None,
+    provider: str | None = None,
+) -> float:
+    """Protect deep-reasoning live chat turns without slowing down nimble/test timeouts."""
+    if base_timeout < DEFAULT_TURN_TIMEOUT_SECONDS:
+        return base_timeout
+    if provider is not None and not is_live_provider(provider):
+        return base_timeout
+    _, effort_overall = resolve_codex_chat_timeouts(reasoning_effort)
+    return max(base_timeout, effort_overall)
 DEFAULT_TERMINAL_TTL_SECONDS = 300.0
 DEFAULT_MAX_TERMINAL_ENTRIES = 128
 DEFAULT_MIN_SCORE = 0.12
@@ -2425,7 +2445,12 @@ class TurnService:
             await asyncio.gather(*committing_tasks, return_exceptions=True)
 
     async def _execute_run(self, run: _ActiveRun, manager: WorkspaceManager) -> None:
-        deadline = self._monotonic() + self._turn_timeout_seconds
+        effective_turn_timeout = resolve_turn_timeout_seconds(
+            self._turn_timeout_seconds,
+            reasoning_effort=run.reasoning_effort,
+            provider=run.provider,
+        )
+        deadline = self._monotonic() + effective_turn_timeout
         try:
             evidence: list[ProviderEvidence] = []
             citations_by_id: dict[str, CitationSnapshot] = {}

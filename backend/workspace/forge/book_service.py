@@ -1909,6 +1909,11 @@ async def compile_book_chapter(
         + bundle.render_prompt_context(max_chars=12000)
     )
 
+    chapter_timeout = (
+        1200.0
+        if llm_bridge.is_high_reasoning_effort(target.reasoning_effort)
+        else 900.0
+    )
     try:
         llm_res = await llm_bridge.call_forge_llm_with_runtime(
             target,
@@ -1916,7 +1921,7 @@ async def compile_book_chapter(
             user_prompt=user_prompt,
             json_schema=_CHAPTER_BLOCKS_JSON_SCHEMA,
             schema_name="forge_book_chapter_compile",
-            timeout_seconds=360.0,
+            timeout_seconds=chapter_timeout,
             generation_params={"max_tokens": 16384},
         )
         parsed = try_parse_json_object(llm_res.text) or {}
@@ -2377,7 +2382,7 @@ async def rewrite_book_block(
         user_prompt=user_prompt,
         json_schema=_SINGLE_BLOCK_REWRITE_SCHEMA,
         schema_name="forge_book_block_rewrite",
-        timeout_seconds=240.0,
+        timeout_seconds=420.0,
         generation_params={"max_tokens": 5000},
     )
     parsed = try_parse_json_object(llm_res.text) or {}

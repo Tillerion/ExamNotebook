@@ -40,7 +40,7 @@
   display:block;touch-action:none;background:transparent;border:0;margin:0 auto;min-height:28px;width:84px;flex:none;grid-column:1/-1
 }
 .fusion-grip::after {content:"";display:block;height:4px;border-radius:4px;width:40px;margin:auto;background:currentColor;opacity:.35}
-.fusion-create>div button {display:flex;align-items:center;flex-direction:column;gap:8px;min-height:72px}
+.fusion-create>div button {display:flex;align-items:center;justify-content:center;flex-direction:column;text-align:center;gap:8px;min-height:72px;line-height:1.25}
 .fusion-create>div button svg {color:var(--sn-accent)}
 .fusion-create>div button:nth-child(3n) svg {color:#9566ca}
 .fusion-create>div button:nth-child(3n+1) svg {color:#3674b8}
@@ -206,9 +206,10 @@
     & .sn-forge-zone-tools>div:first-child>:first-child{display:flex;justify-content:space-between;align-items:center;font-size:15px}
     & .sn-forge-zone-tools>div:first-child>:last-child,& .sn-home-tools,& .sn-library-tabs,& .sn-forge-foot{display:none!important}
     & .sn-icon-btn[title="自定义常用工具"]{width:auto;min-height:44px;gap:8px;color:inherit;font-size:14px}
-    & .sn-forge-tool-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+    & .sn-forge-zone-tools,& .sn-studio-section{min-width:0;max-width:100%}
+    & .sn-forge-tool-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;min-width:0;max-width:100%}
     & .sn-forge-tool-tile{flex-direction:column;justify-content:center;align-items:center;gap:8px;height:auto;min-height:87px;border-radius:13px;border:0;background:var(--fusion-soft)}
-    & .sn-forge-tool-tile-title{font-size:14px;flex:none;text-align:center}
+    & .sn-forge-tool-tile-title{font-size:14px;flex:none;text-align:center;line-height:1.25}
     & .sn-forge-tool-tile-icon svg{width:21px;height:21px}
     & .fusion-links{display:flex;gap:8px;margin-top:14px}
     & .fusion-links button{display:flex;align-items:center;gap:6px;padding:0 10px;border:0;background:none;min-height:44px;font-size:14px}
@@ -230,7 +231,31 @@ dialog.fusion-create[aria-label="新建 Forge"]{
   & h3{font-size:16px;font-weight:600;margin:0 auto 0 0}
   & header button{background:none;font-size:23px;width:44px}
   &>div{margin:20px;gap:8px}
-  &>div button{min-height:87px;border-radius:13px;background:color-mix(in srgb,currentColor 4%,Canvas);font-size:14px}
+  &>div button{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:8px;padding:10px 6px;min-height:87px;border-radius:13px;background:color-mix(in srgb,currentColor 4%,Canvas);font-size:14px;line-height:1.25}
+  &>div button svg{flex:none;display:block}
+  &>div button span{display:block;max-width:100%;line-height:1.25}
+}
+.sn-workspace[data-fusion=phone][data-layout=compact] .sn-forge-two-zone:has(.fusion-title) .sn-forge-tool-grid:has(> :nth-child(4)){
+  display:grid;
+  grid-auto-flow:column;
+  grid-template-columns:none;
+  grid-auto-columns:calc((100% - 24px) / 3.22);
+  gap:8px;
+  overflow-x:auto;
+  overflow-y:hidden;
+  scroll-snap-type:x proximity;
+  overscroll-behavior-x:contain;
+  -webkit-overflow-scrolling:touch;
+  touch-action:pan-x pan-y;
+  scrollbar-width:none;
+  scroll-padding-inline:2px;
+}
+.sn-workspace[data-fusion=phone][data-layout=compact] .sn-forge-two-zone:has(.fusion-title) .sn-forge-tool-grid:has(> :nth-child(4))::-webkit-scrollbar{
+  display:none;
+}
+.sn-workspace[data-fusion=phone][data-layout=compact] .sn-forge-two-zone:has(.fusion-title) .sn-forge-tool-grid:has(> :nth-child(4)) > .sn-forge-tool-tile{
+  scroll-snap-align:start;
+  min-width:0;
 }
 .sn-workspace[data-fusion=tablet] .sn-mobile-nav button:is(:nth-of-type(4),:nth-of-type(7),:nth-of-type(9)){border-top:1px solid var(--sn-border);padding-top:10px}
 

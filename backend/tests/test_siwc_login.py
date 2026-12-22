@@ -84,8 +84,13 @@ class MockIssuer(BaseHTTPRequestHandler):
             body = json.loads(data)
             assert body["model"] == "synthetic" and body["tools"] == []
             mock.turns += 1
-            payload = {"markdown": "合成练习"} if body["text"]["format"]["name"] == "forge_output" else {
-                "parts": [{"origin": "general", "markdown": "合成回答", "citation_ids": []}]}
+            schema_name = ((body.get("text") or {}).get("format") or {}).get("name")
+            if body.get("instructions") == "test" and schema_name is None:
+                payload = "合成练习"
+            elif schema_name == "forge_output":
+                payload = {"markdown": "合成练习"}
+            else:
+                payload = {"parts": [{"origin": "general", "markdown": "合成回答", "citation_ids": []}]}
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()

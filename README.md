@@ -8,8 +8,8 @@
 <p>按课程组织讲义、笔记、防幻觉问答、精讲教材、验算模拟卷、错题本与 FSRS 闪卡，<br />内置 Pandas 学情分析，并与本地 Obsidian 知识库零插件双向融合。</p>
 
 <p>
-  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.0">
-    <img src="https://img.shields.io/badge/Release-v1.0.0-0f5f53?style=flat-square" alt="Release v1.0.0" />
+  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.1">
+    <img src="https://img.shields.io/badge/Release-v1.0.1-0f5f53?style=flat-square" alt="Release v1.0.1" />
   </a>
   <a href="https://github.com/Tillerion/ExamNotebook/releases">
     <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%2B%20Android%20APK-1d7a6c?style=flat-square" alt="Windows x64 + Android APK" />
@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ 下载 v1.0.0 桌面便携版与安卓 APK</a></strong>
+  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ 下载 v1.0.1 桌面便携版与安卓 APK</a></strong>
   &nbsp;·&nbsp;
   <a href="#核心功能一览">核心功能一览</a>
   &nbsp;·&nbsp;
@@ -111,7 +111,7 @@
 
 ## 用手机或平板连接电脑
 
-在 Windows 桌面版「设置 → 工作区与账号」热切换到个人联网，可选关闭窗口时最小化到托盘。电脑与手机加入同一 Tailscale 私人网络后，扫码用浏览器打开，或使用 **ExamNotebook Android v1.0.0 轻量客户端（APK）** 直接接入。[四步设置与排错](docs/PERSONAL_SYNC_GUIDE.md)
+在 Windows 桌面版「设置 → 工作区与账号」热切换到个人联网，可选关闭窗口时最小化到托盘。电脑与手机加入同一 Tailscale 私人网络后，扫码用浏览器打开，或使用 **ExamNotebook Android 轻量客户端（APK）** 直接接入。[四步设置与排错](docs/PERSONAL_SYNC_GUIDE.md)
 
 - **无 GMS 依赖的安卓轻量壳**：不依赖 Google Play 服务，支持**本地离线扫码**自动回填并核对电脑 HTTPS 网址；连接工作区后**自动隐藏原生顶栏**，沉浸铺满屏幕，切址与重置收拢至「设置 → 工作区与账号」。
 - **系统锁屏 Keystore 免手编离线口令**：在安卓端下载「整课离线只读缓存」时，支持通过系统指纹、面容或锁屏密码配合 Android Keystore 托管离线课程密钥，无需反复输入 12 位离线口令（未设系统锁屏或浏览器端仍可使用独立口令模式）。

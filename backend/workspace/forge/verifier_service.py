@@ -480,7 +480,7 @@ async def _run_l2_sandbox_verification(
             user_prompt=user_prompt,
             json_schema=_L2_CHECKS_JSON_SCHEMA,
             schema_name="forge_l2_sandbox_scripts",
-            timeout_seconds=120.0,
+            timeout_seconds=240.0,
             generation_params={"max_tokens": 4096},
         )
         parsed = None if res.truncated else _parse_verification_object(res.text)
@@ -652,7 +652,7 @@ async def _run_l3_blind_critic_exam(
             system_instructions=blind_sys,
             user_prompt=stems_only[:20_000],
             schema_name="forge_l3_blind_solve",
-            timeout_seconds=150.0,
+            timeout_seconds=300.0,
             generation_params={"max_tokens": 4096},
         )
         blind_parsed = None if blind_res.truncated else _parse_verification_object(blind_res.text)
@@ -698,7 +698,7 @@ async def _run_l3_blind_critic_exam(
                 user_prompt=cmp_user,
                 schema_name="forge_l3_reconcile",
                 json_schema=_REVIEW_SCHEMA,
-                timeout_seconds=90.0,
+                timeout_seconds=240.0,
                 generation_params={"max_tokens": 4096},
             )
             cmp_parsed = None if cmp_res.truncated else _parse_verification_object(cmp_res.text)
@@ -763,7 +763,7 @@ async def _run_l3_blind_critic_quiz(
             system_instructions=blind_sys,
             user_prompt=json.dumps(stems_payload, ensure_ascii=False),
             schema_name="forge_l3_quiz_blind_solve",
-            timeout_seconds=120.0,
+            timeout_seconds=300.0,
             generation_params={"max_tokens": 3500},
         )
         parsed = None if res.truncated else _parse_verification_object(res.text)
@@ -910,7 +910,7 @@ async def _repair_exam_markdown(
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
         schema_name="forge_exam_local_repair",
-        timeout_seconds=150.0,
+        timeout_seconds=300.0,
         generation_params={"max_tokens": 8192},
     )
     if res.truncated:
@@ -1000,7 +1000,7 @@ async def _repair_quiz_questions(
         system_instructions=sys_prompt,
         user_prompt=json.dumps(target_payload, ensure_ascii=False),
         schema_name="forge_quiz_local_repair",
-        timeout_seconds=120.0,
+        timeout_seconds=300.0,
         generation_params={"max_tokens": 4096},
     )
     parsed = None if res.truncated else _parse_verification_object(res.text)

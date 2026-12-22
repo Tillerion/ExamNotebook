@@ -850,7 +850,7 @@ async def _create_quiz_session(
                 on_stage("generating", f"已生成 {len(questions)}/{total_requested} 题，正在补充下一批", pct, runtime_target.display_label)
             before = len(questions)
             try:
-                res = await generate(batch, questions, 300.0)
+                res = await generate(batch, questions, 480.0)
             except WorkspaceError as exc:
                 raise WorkspaceError(
                     exc.status, exc.code,
