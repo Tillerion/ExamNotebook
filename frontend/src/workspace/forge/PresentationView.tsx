@@ -1,3 +1,11 @@
+import { documentPinch } from "../documentPinch"
+import { CustomOptions } from "./CustomOptions"
+import { LayoutTemplate, Settings2 } from "lucide-react"
+import {ReaderDelete, ReaderSlot, ReaderSubpage, useTouchWorkspace} from "../ReaderBar"
+import { usePageSwipe } from "../usePageSwipe"
+import { useTabWork } from "../tabs/tabProtection"
+import { usePaneActive } from "./paneActive"
+import { Choice } from "./../Choice"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreviewDraft } from "./usePreviewDraft"
@@ -209,7 +217,10 @@ function ScaledSlideViewport({
       ref={hostRef}
       className={`sn-ppt-scale-host${interactive ? " is-interactive" : ""} ${className}`}
       style={{ height: `${Math.max(48, Math.round(LOGICAL_H * scale))}px` }}
-      onClick={onStageClick}
+      onClick={event=>{
+        if(Number(event.currentTarget.parentElement?.dataset.documentScale)>1)return
+        onStageClick?.()
+      }}
     >
       <div
         className="sn-ppt-scale-inner"
@@ -745,6 +756,7 @@ export function PresentationView({
   const [revealedSteps, setRevealedSteps] = useState(1)
   const [quizRevealed, setQuizRevealed] = useState(false)
   const [showNotes, setShowNotes] = useState(true)
+  const touchReader=useTouchWorkspace()
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [exportingFormat, setExportingFormat] = useState<"pptx" | "pdf" | "md" | null>(null)
@@ -788,6 +800,7 @@ export function PresentationView({
   const [focusWeakPoints, setFocusWeakPoints] = useState(false)
   const [confirmOutlineFirst, setConfirmOutlineFirst] = useState(false)
   const [outlineDraft, setOutlineDraft, beginPreview] = usePreviewDraft<PresentationOutlineItem[]>()
+  useTabWork(loadingOutline || !!outlineDraft)
   const [refineText, setRefineText] = useState("")
 
   const stageRef = useRef<HTMLDivElement>(null)
@@ -843,6 +856,7 @@ export function PresentationView({
     }
   }, [focusMode, focusNonce, focusAssetId])
 
+  const paneActive = usePaneActive()
   const activeDeck = useMemo(
     () => decks.find((d) => d.id === (focusAssetId ?? activeId)) ?? null,
     [decks, activeId, focusAssetId],
@@ -894,9 +908,10 @@ export function PresentationView({
       setCurrentSlideIdx((i) => i - 1)
     }
   }, [activeDeck, isOutlineOnlyDeck, stepMode, revealedSteps, activeSlide?.layout, currentSlideIdx])
+  const swipe=usePageSwipe(delta=>delta>0?handleAdvance():handleRetreat())
 
   useEffect(() => {
-    if (creatingMode || !activeDeck || isOutlineOnlyDeck) return
+    if (!paneActive || creatingMode || !activeDeck || isOutlineOnlyDeck) return
     const onKeyDown = (ev: KeyboardEvent) => {
       const tag = (ev.target as HTMLElement | null)?.tagName
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return
@@ -912,7 +927,7 @@ export function PresentationView({
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [creatingMode, activeDeck, isOutlineOnlyDeck, isFullscreen, handleAdvance, handleRetreat])
+  }, [paneActive, creatingMode, activeDeck, isOutlineOnlyDeck, isFullscreen, handleAdvance, handleRetreat])
 
   const refineJob = forgeJobs?.find((j) => j.target_asset_id === activeDeck?.id && isActiveForgeJob(j))
   const refining = submittingRefine || Boolean(refineJob)
@@ -1135,10 +1150,10 @@ export function PresentationView({
       await downloadForgeFileBlob(presentationExportUrl(notebookId, activeDeck.id, format), fallback)
       setNotice(
         format === "md"
-          ? "已导出深度 Markdown 大纲（.md），可直接上传给 AiPPT / Gamma / Kimi 或交给专业 PPT Agent。"
+          ? "已发起保存深度 Markdown 大纲（.md），可直接上传给 AiPPT / Gamma / Kimi 或交给专业 PPT Agent。"
           : format === "pptx"
-            ? "已导出可编辑 PowerPoint (.pptx)，含页间平滑过渡与逐项渐入动画。"
-            : "已导出 16:9 高清 PDF 讲义。",
+            ? "已发起保存可编辑 PowerPoint (.pptx)，含页间平滑过渡与逐项渐入动画。"
+            : "已发起保存 16:9 高清 PDF 讲义。",
       )
     } catch (err) {
       setNotice(null)
@@ -1171,7 +1186,7 @@ export function PresentationView({
       data-testid="forge-ppt-view"
       ref={stageRef}
     >
-      <header className="sn-forge-header">
+      <ReaderSlot group="manage"><header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-presentation">
             <Presentation size={16} />
@@ -1204,7 +1219,7 @@ export function PresentationView({
               })}
             </div>
           )}
-          <Button data-new-only={!activeDeck || undefined}
+          <ReaderSlot group="new"><Button data-new-only={!activeDeck || undefined}
             type="button"
             size="sm"
             variant={creatingMode ? "secondary" : "default"}
@@ -1213,9 +1228,9 @@ export function PresentationView({
           >
             <Plus size={13} />
             <span>{creatingMode && activeDeck ? "返回当前视图" : "新建 PPT"}</span>
-          </Button>
+          </Button></ReaderSlot>
         </div>
-      </header>
+      </header></ReaderSlot>
 
       {error && <div className="sn-forge-alert is-error" role="alert">{error}</div>}
       {notice && <div className="sn-forge-alert is-info" role="status">{notice}</div>}
@@ -1232,6 +1247,7 @@ export function PresentationView({
               <p>16:9 · {PPT_THEME_OPTIONS.find(p => p.value === theme)?.label} · {PPT_DENSITY_OPTIONS.find(p => p.value === density)?.label}</p>
               {outlineDraft?.map((slide,i) => <p key={i}>{i+1}. {slide.title}</p>)}
             </CreationPlan>
+            <ForgeModelPicker disabled={busy} onChange={handleModelChange} />
             <ForgeSourcePicker compact
                 notebookId={notebookId}
                 label="内容依据来源"
@@ -1239,12 +1255,8 @@ export function PresentationView({
                 selectedSourceIds={selectedSourceIds}
                 onChange={setSelectedSourceIds}
               />
-            <div className="sn-forge-form-group">
-              <div className="sn-forge-group-head">
-                <h3 className="sn-forge-group-title">输出模式与版式</h3>
-                <p className="sn-forge-group-desc">支持直接制作可放映教学 PPT（.pptx / PDF / .md 三导出），或仅生成深度融合 Markdown 大纲交给专业 PPT Agent 精修</p>
-              </div>
-
+            <section className="sn-core-option">
+            <h3><LayoutTemplate size={17} aria-hidden="true"/>输出模式</h3>
               <div className="sn-ppt-mode-cards" role="radiogroup" aria-label="PPT 输出模式" data-testid="ppt-output-mode-selector">
                 <button
                   type="button"
@@ -1256,9 +1268,9 @@ export function PresentationView({
                 >
                   <div className="sn-ppt-mode-head">
                     <Presentation size={16} />
-                    <strong>完整教学 PPT 课件</strong>
+                    <strong>完整课件</strong>
                   </div>
-                  <span>内置 16:9 放映画布、三段式紧凑卡片与主题图示，支持 .pptx / 高清 PDF / Markdown 大纲导出</span>
+                  <span>16:9 放映，支持 PPTX、高清 PDF 和 Markdown 导出</span>
                 </button>
                 <button
                   type="button"
@@ -1274,58 +1286,16 @@ export function PresentationView({
                 >
                   <div className="sn-ppt-mode-head">
                     <FileCode2 size={16} />
-                    <strong>仅生成深度大纲（Markdown）</strong>
+                    <strong>Markdown 大纲</strong>
                   </div>
-                  <span>纯内容结构化输出：聚焦原件融合、逐页资料溯源与讲稿，不限定配色与版式，直接交给专业 PPT 工具自由排版</span>
+                  <span>逐页列出内容、出处与讲稿，不含配色和版式</span>
                 </button>
               </div>
-
-
-              <label className="sn-forge-field">
-                <span>演示标题（可选）</span>
-                <input
-                  type="text"
-                  className="sn-forge-input"
-                  placeholder={`${notebookTitle} · ${outputMode === "outline_only" ? "PPT 深度大纲" : "核心考点精讲"}`}
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                />
-              </label>
-
-              <div className="sn-forge-field">
-                <span>演示场景</span>
-                <div className="sn-ppt-preset-grid" role="radiogroup" aria-label="演示场景">
-                  {PPT_PURPOSE_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={purpose === opt.value}
-                      className={`sn-ppt-preset-chip${purpose === opt.value ? " is-active" : ""}`}
-                      onClick={() => setPurpose(opt.value)}
-                      data-testid={`ppt-purpose-${opt.value}`}
-                    >
-                      <strong>{opt.label}</strong>
-                      <small>{opt.hint}</small>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="sn-forge-form-grid">
+            </section>
+            <section className="sn-core-option secondary">
+            <h3><Settings2 size={17} aria-hidden="true"/>篇幅</h3>
                 <div className="sn-forge-field">
-                  <span>信息密度 / 详略度</span>
-                  <NotchSlider
-                    showHint
-                    ariaLabel="信息密度"
-                    value={density}
-                    options={PPT_DENSITY_OPTIONS}
-                    onChange={setDensity}
-                  />
-                </div>
-
-                <div className="sn-forge-field">
-                  <span>篇幅与页数控制</span>
+                  <span>页数</span>
                   <div className="sn-ppt-length-grid" role="radiogroup" aria-label="篇幅控制">
                     {PPT_LENGTH_OPTIONS.map((opt) => (
                       <button
@@ -1357,8 +1327,48 @@ export function PresentationView({
                     </div>
                   )}
                 </div>
-              </div>
+            </section>
+            <CustomOptions error={error} preview={outlineDraft} tags={[!!title && "标题",purpose!=="lecture" && "场景",density!=="balanced" && "密度",theme!=="academic_blue" && "配色",allowFreeGen && "自由制作",confirmOutlineFirst && "先看页序",!!extraPrompt && "补充要求",focusWeakPoints && "薄弱点"]}>
+              <label className="sn-forge-field">
+                <span>演示标题（可选）</span>
+                <input
+                  type="text"
+                  className="sn-forge-input"
+                  placeholder={`${notebookTitle} · ${outputMode === "outline_only" ? "PPT 深度大纲" : "核心考点精讲"}`}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                />
+              </label>
 
+              <div className="sn-forge-field">
+                <span>演示场景</span>
+                <div className="sn-ppt-preset-grid" role="radiogroup" aria-label="演示场景">
+                  {PPT_PURPOSE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={purpose === opt.value}
+                      className={`sn-ppt-preset-chip${purpose === opt.value ? " is-active" : ""}`}
+                      onClick={() => setPurpose(opt.value)}
+                      data-testid={`ppt-purpose-${opt.value}`}
+                    >
+                      <strong>{opt.label}</strong>
+                      <small>{opt.hint}</small>
+                    </button>
+                  ))}
+                </div>
+              </div>
+                <div className="sn-forge-field">
+                  <span>信息密度</span>
+                  <NotchSlider
+                    showHint
+                    ariaLabel="信息密度"
+                    value={density}
+                    options={PPT_DENSITY_OPTIONS}
+                    onChange={setDensity}
+                  />
+                </div>
               {outputMode === "full_deck" && (
                 <div className="sn-forge-field" data-testid="ppt-theme-picker-field">
                   <span>视觉配色主题</span>
@@ -1381,8 +1391,6 @@ export function PresentationView({
                   </div>
                 </div>
               )}
-            </div>
-
             <div className="sn-forge-form-group">
               <div className="sn-forge-group-head">
                 <h3 className="sn-forge-group-title">资料依据与个性化要求</h3>
@@ -1497,9 +1505,6 @@ export function PresentationView({
                 />
               </label>
             </div>
-
-            <details className="sn-plan-model">
-              <summary>高级设置与模型 <small>{modelAvailable ? "已选择模型" : "检查可用模型"}</small></summary>
               <label className="sn-forge-free-toggle">
                 <input
                   type="checkbox"
@@ -1511,8 +1516,7 @@ export function PresentationView({
                   <small>自动加大本课未掌握知识点的讲授与对比篇幅</small>
                 </span>
               </label>
-              <ForgeModelPicker disabled={busy} onChange={handleModelChange} />
-            </details>
+            </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{lengthPreset === "custom" ? customSlideCount + " 页" : PPT_LENGTH_OPTIONS.find(p => p.value === lengthPreset)?.rangeHint ?? "自动规划"}</PlanSummary>
               <Button
@@ -1549,7 +1553,7 @@ export function PresentationView({
       ) : isOutlineOnlyDeck ? (
         /* DEDICATED OUTLINE REVIEW & EDIT STUDIO */
         <div className="sn-forge-body sn-ppt-outline-studio" data-testid="ppt-outline-studio">
-          <div className="sn-forge-paper-meta">
+          <ReaderSlot group="read"><div className="sn-forge-paper-meta">
             <div className="sn-forge-paper-badges">
               <Badge variant="accent">PPT 深度大纲</Badge>
               <Badge variant="secondary" className="sn-mono">
@@ -1613,6 +1617,7 @@ export function PresentationView({
                 variant="default"
                 disabled={Boolean(exportingFormat)}
                 onClick={() => void triggerDownload("md")}
+                data-exam-export="md"
                 data-testid="ppt-outline-export-md-btn"
               >
                 {exportingFormat === "md" ? <Loader2 size={13} className="sn-spin" /> : <Download size={13} />}
@@ -1635,16 +1640,18 @@ export function PresentationView({
                 <span>{convertingDeck ? "转换中…" : "转为完整 PPT"}</span>
               </Button>
 
-              <button
+              <ReaderSlot group="manage"><ReaderDelete key={activeDeck.id} title={activeDeck.title} remove={() => void handleDelete(activeDeck.id)}>{request=>(
+<button
                 type="button"
                 aria-label="删除大纲"
                 className="sn-forge-icon-btn is-danger"
-                onClick={() => void handleDelete(activeDeck.id)}
+                onClick={request}
               >
                 <Trash2 size={14} />
               </button>
+)}</ReaderDelete></ReaderSlot>
             </div>
-          </div>
+          </div></ReaderSlot>
 
           <div className="sn-ppt-outline-surface">
             {outlineEditorMode === "edit" ? (
@@ -1665,7 +1672,7 @@ export function PresentationView({
             )}
           </div>
 
-          <div className="sn-forge-refine-bar">
+          <ReaderSlot group="edit"><div className="sn-forge-refine-bar">
             <div className="sn-ppt-refine-top">
               <ForgeModelPicker compact disabled={refining} onChange={handleModelChange} />
               <span className="sn-ppt-outline-refine-hint">
@@ -1697,18 +1704,18 @@ export function PresentationView({
                 <span>{refining ? "精修中…" : "AI 精修大纲"}</span>
               </Button>
             </div>
-          </div>
+          </div></ReaderSlot>
         </div>
       ) : (
         /* FULL 16:9 PLAYABLE PRESENTATION STAGE */
         <div className="sn-forge-body sn-ppt-player-body">
-          <div className="sn-forge-paper-meta">
+          <ReaderSlot group="read"><div className="sn-forge-paper-meta">
             <div className="sn-forge-paper-badges">
               <Badge variant="accent">{activeDeck.title}</Badge>
               <Badge variant="secondary" className="sn-mono">
                 {activeDeck.slide_count} 页 · v{activeDeck.revision}
               </Badge>
-              <select
+              <Choice
                 aria-label="切换 PPT 配色主题"
                 className="sn-forge-select sn-forge-select-sm sn-ppt-theme-select"
                 value={activeDeck.theme}
@@ -1719,7 +1726,7 @@ export function PresentationView({
                     主题：{t.label}
                   </option>
                 ))}
-              </select>
+              </Choice>
             </div>
 
             <div className="sn-forge-paper-ops">
@@ -1755,12 +1762,14 @@ export function PresentationView({
                 type="button"
                 size="sm"
                 variant="outline"
+                data-testid="ppt-fullscreen"
                 onClick={() => setIsFullscreen((v) => !v)}
               >
                 {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
                 <span>{isFullscreen ? "退出全屏" : "全屏放映"}</span>
               </Button>
-              <SplitActionButton
+              {isFullscreen && <SlideOrientation/>}
+              <ReaderSlot group="manage"><SplitActionButton
                 variant="default"
                 size="sm"
                 label={
@@ -1772,7 +1781,7 @@ export function PresentationView({
                         ? "导出大纲…"
                         : "导出 .pptx"
                 }
-                doneLabel="已导出"
+                doneLabel="已发起保存"
                 icon={exportingFormat ? <Loader2 size={13} className="sn-spin" /> : <Download size={13} />}
                 disabled={Boolean(exportingFormat)}
                 menuAriaLabel="选择 PPT 导出格式"
@@ -1786,12 +1795,14 @@ export function PresentationView({
                   },
                   {
                     id: "export-pdf",
+                    exportFormat: "pdf",
                     label: "高清 16:9 PDF 讲义版",
                     icon: <FileText size={13} />,
                     onSelect: () => void triggerDownload("pdf"),
                   },
                   {
                     id: "export-md",
+                    exportFormat: "md",
                     label: "导出深度 Markdown 大纲 (.md · 交给专业 PPT Agent)",
                     icon: <FileCode2 size={13} />,
                     onSelect: () => void triggerDownload("md"),
@@ -1803,20 +1814,22 @@ export function PresentationView({
                     onSelect: () => void handleCopyMarkdown(),
                   },
                 ]}
-              />
-              <button
+              /></ReaderSlot>
+              <ReaderSlot group="manage"><ReaderDelete key={activeDeck.id} title={activeDeck.title} remove={() => void handleDelete(activeDeck.id)}>{request=>(
+<button
                 type="button"
                 aria-label="删除 PPT"
                 className="sn-forge-icon-btn is-danger"
-                onClick={() => void handleDelete(activeDeck.id)}
+                onClick={request}
               >
                 <Trash2 size={14} />
               </button>
+)}</ReaderDelete></ReaderSlot>
             </div>
-          </div>
+          </div></ReaderSlot>
 
           <div className="sn-ppt-stage-layout">
-            <aside className="sn-ppt-thumb-rail" aria-label="幻灯片缩略预览列表">
+            <ReaderSlot group="read"><ReaderSubpage label="浏览幻灯片"><aside className="sn-ppt-thumb-rail" aria-label="幻灯片缩略预览列表">
               {activeDeck.slides.map((s, idx) => (
                 <button
                   key={`${activeDeck.id}-${s.index}`}
@@ -1826,7 +1839,7 @@ export function PresentationView({
                   title={`${idx + 1}. ${s.title}`}
                 >
                   <div className="sn-ppt-mini-preview-box">
-                    <ScaledSlideViewport>
+                    {paneActive && <ScaledSlideViewport>
                       <SlideStageCanvas
                         slide={s}
                         theme={activeDeck.theme}
@@ -1835,17 +1848,17 @@ export function PresentationView({
                         totalSlides={activeDeck.slides.length}
                         thumbnail
                       />
-                    </ScaledSlideViewport>
+                    </ScaledSlideViewport>}
                     <span className="sn-ppt-mini-badge sn-mono">{idx + 1}</span>
                   </div>
                   <span className="sn-ppt-mini-label">{s.title}</span>
                 </button>
               ))}
-            </aside>
+            </aside></ReaderSubpage></ReaderSlot>
 
-            <div className="sn-ppt-stage-main">
-              {activeSlide && (
-                <div key={`${activeDeck.id}-${currentSlideIdx}`} className="sn-ppt-slide-transition-frame">
+            <div {...swipe} className="sn-ppt-stage-main">
+              {paneActive && activeSlide && (
+                <div key={`${activeDeck.id}-${currentSlideIdx}`} ref={documentPinch} className="sn-ppt-slide-transition-frame">
                   <ScaledSlideViewport interactive onStageClick={handleAdvance}>
                     <SlideStageCanvas
                       slide={activeSlide}
@@ -1865,6 +1878,17 @@ export function PresentationView({
                 </div>
               )}
 
+              {activeSlide && <details className="fusion-slide" key={currentSlideIdx}>
+                <summary>本页要点 · {activeSlide.title}</summary>
+                <SafeMarkdownContent content={[
+                  activeSlide.subtitle,...activeSlide.bullets,
+                  ...(activeSlide.cards??[]).flatMap(c=>[c.title,c.body,...(c.points??[])]),
+                  ...(activeSlide.steps??[]).map(s=>s.title+" "+s.detail),
+                  ...(activeSlide.metrics??[]).map(m=>m.label+" "+m.value+" "+m.detail),
+                  ...[activeSlide.left_column,activeSlide.right_column].flatMap(c=>c?[c.heading,...c.points]:[]),
+                  activeSlide.takeaway,
+                ].filter(Boolean).join("\n\n")}/>
+              </details>}
               <div className="sn-ppt-nav-bar">
                 <Button
                   type="button"
@@ -1904,7 +1928,7 @@ export function PresentationView({
               </div>
 
               {showNotes && activeSlide?.speaker_notes && (
-                <div className="sn-ppt-notes-box" data-testid="ppt-speaker-notes">
+                <ReaderSlot group="read"><div className="sn-ppt-notes-box" data-testid="ppt-speaker-notes">
                   <strong>演讲者备注：</strong>
                   <span>{activeSlide.speaker_notes}</span>
                   {activeSlide.source_refs && activeSlide.source_refs.length > 0 && (
@@ -1913,13 +1937,13 @@ export function PresentationView({
                       <span>{activeSlide.source_refs.join(" ｜ ")}</span>
                     </div>
                   )}
-                </div>
+                </div></ReaderSlot>
               )}
             </div>
           </div>
 
-          {!isFullscreen && (
-            <div className="sn-forge-refine-bar">
+          {(!isFullscreen || touchReader) && (
+            <ReaderSlot group="edit"><div className="sn-forge-refine-bar">
               <div className="sn-ppt-refine-top">
                 <ForgeModelPicker compact disabled={refining} onChange={handleModelChange} />
                 <div className="sn-forge-seg sn-ppt-refine-scope" role="radiogroup" aria-label="修订范围">
@@ -1968,7 +1992,7 @@ export function PresentationView({
                   <span>{refining ? "修订中…" : refineScope === "current" ? `修订第 ${currentSlideIdx + 1} 页` : "修订整套 PPT"}</span>
                 </Button>
               </div>
-            </div>
+            </div></ReaderSlot>
           )}
         </div>
       )}
@@ -2022,4 +2046,34 @@ export function PresentationView({
       )}
     </div>
   )
+}
+
+function SlideOrientation() {
+  const [locked,setLocked] = useState(false)
+  const [hint,setHint] = useState("")
+  const active = useRef(false)
+  const ownsLock = useRef(false)
+  useEffect(()=>{
+    active.current=true
+    return ()=>{
+      active.current=false
+      if (ownsLock.current) screen.orientation.unlock()
+    }
+  },[])
+  if (typeof screen.orientation?.lock !== "function") return <span className="fusion-direction">请使用系统旋转</span>
+  return <span className="fusion-direction">
+    <button type="button" className="sn-btn" onClick={async()=>{
+      try {
+        if (locked) screen.orientation.unlock()
+        else {
+          await screen.orientation.lock("landscape")
+          if (!active.current) {screen.orientation.unlock();return}
+        }
+        ownsLock.current=!locked
+        setLocked(!locked)
+        setHint("")
+      } catch {setHint("浏览器未允许，请使用系统旋转。")}
+    }}>{locked?"取消横屏锁定":"尝试锁定横屏"}</button>
+    <span role="status">{hint}</span>
+  </span>
 }

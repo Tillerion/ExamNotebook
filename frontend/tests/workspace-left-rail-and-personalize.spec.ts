@@ -205,24 +205,16 @@ test.describe("V2-4 Task 4: Left Rail Segmented Drawer, Anti-Tab-Explosion, Inte
     await page.getByRole("button", { name: "设置", exact: true }).click()
     await page.getByRole("tab", { name: /个性化/ }).click()
     const personalize = page.getByTestId("learning-personalization-panel")
-    await expect(personalize.locator('[data-personalize-section="guidance"]')).toBeVisible()
-    await expect(personalize.locator('[data-personalize-section="presentation"]')).toBeVisible()
-    await expect(personalize.locator('[data-personalize-section="memory"]')).toBeVisible()
-    await expect(personalize.locator('[data-personalize-section="workbench"]')).toBeVisible()
-
-    const uiRichness = personalize.getByTestId("ui-preference-select")
-    await uiRichness.selectOption("proactive")
-    await expect(personalize.getByRole("status")).toContainText("已保存全局设置")
-
-    // Expand course memory entry manager right inside section 3
-    await personalize.getByRole("button", { name: /查看 \/ 管理.*记忆/ }).click()
-    await expect(personalize.getByTestId("personalize-memory-drawer")).toBeVisible()
+    await expect(personalize.getByRole("slider")).toHaveCount(3)
+    await personalize.getByLabel("举例与图示",{exact:true}).press("End")
+    await personalize.getByText("保存学习偏好").click()
+    await expect(personalize.getByRole("status")).toHaveText("已保存")
     await page.getByRole("button", { name: "关闭设置" }).click()
 
     // 8. Dark mode & 390px narrow mobile nav shows 来源 / 对话 without horizontal overflow
     await page.setViewportSize({ width: 390, height: 844 })
-    await expect(page.getByRole("button", { name: "来源 / 对话" })).toBeVisible()
-    await page.getByRole("button", { name: "来源 / 对话" }).click()
+    await expect(page.locator(".sn-mobile-nav").getByRole("button", { name: "来源" })).toBeVisible()
+    await page.locator(".sn-mobile-nav").getByRole("button", { name: "来源" }).click()
     await expect(page.getByTestId("left-conversations-drawer")).toBeVisible()
     const hasOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth > document.documentElement.clientWidth,

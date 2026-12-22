@@ -1,3 +1,4 @@
+import { HotPreview } from "../HotPreview"
 import { useCallback, useEffect, useState } from "react"
 import { Bookmark, Trash2 } from "lucide-react"
 import { SafeMarkdownContent } from "../markdown"
@@ -75,7 +76,7 @@ export function BookmarksView({
       )}
 
       {loading ? (
-        <div className="sn-forge-empty">正在加载收藏摘录…</div>
+        <HotPreview course={notebookId} resource="forge/bookmarks"><div className="sn-forge-empty">正在加载收藏摘录…</div></HotPreview>
       ) : items.length === 0 ? (
         <div className="sn-forge-empty">
           <div>尚未收藏任何段落。</div>

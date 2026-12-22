@@ -9,7 +9,11 @@ from typing import Any
 import httpx
 
 from ...common import WorkspaceError
-from ...providers.public_network import PublicSyncTransport, public_egress_enabled
+from ...providers.public_network import (
+    PublicSyncTransport,
+    public_egress_enabled,
+    service_options,
+)
 from ...providers.registry import validate_base_url
 from ..contracts import (
     DocxLocator,
@@ -174,7 +178,7 @@ class DoclingParser:
         if DEFAULT_DOCLING_TRANSPORT is not None:
             kwargs["transport"] = DEFAULT_DOCLING_TRANSPORT
         elif public_egress_enabled():
-            kwargs.update(transport=PublicSyncTransport(), trust_env=False)
+            kwargs.update(service_options(PublicSyncTransport))
         try:
             with httpx.Client(**kwargs) as client:
                 with file_path.open("rb") as fh:

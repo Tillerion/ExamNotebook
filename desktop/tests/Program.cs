@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using ExamNotebook;
+using System.Net;
+using Status = Microsoft.Web.WebView2.Core.CoreWebView2WebErrorStatus;
 
 internal static class Checks
 {
@@ -12,10 +14,157 @@ internal static class Checks
         Console.WriteLine($"PASS {++count} {name}");
     }
 
+    static async Task NetworkChecks(string root, string path)
+    {
+        using (var child = new Backend())
+        {
+            var fixture = new Layout(root, Environment.ProcessPath!, root, "fixture");
+            var (process, _) = await child.Launch(fixture, ["catalog-fixture"]);
+            var reader = child.ReadCatalogReplies(process.StandardOutput);
+            var first = child.Catalog("catalog:" + new string('a', 32));
+            var other = child.Catalog("catalog:" + new string('b', 32));
+            var results = await Task.WhenAll(first, other).WaitAsync(TimeSpan.FromSeconds(5));
+            Check(results is [true, false], "private pipe correlates out-of-order replies");
+            Check(await child.Catalog("verify:" + new string('a', 32)).WaitAsync(TimeSpan.FromSeconds(5)),
+                "private pipe accepts second stage with same ticket");
+            await child.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            await reader;
+            Check(!await child.Catalog("catalog:" + new string('c', 32)), "closed pipe refuses refresh");
+        }
+        var args = WebProxyOptions.Manual("http=localhost:8000;https=localhost:8001",
+            "<local>;*.example.test;<-loopback>", false).AdditionalBrowserArguments;
+        Check(args == "--proxy-server=http=localhost:8000;https=localhost:8001 --proxy-bypass-list=<local>;*.example.test;localhost;127.0.0.1;[::1];*.ts.net;100.64.0.0/10",
+            "manual per-protocol proxy, original exclusions and implicit loopback");
+        Check(new[] { WebProxyOptions.Manual(null, null, false), WebProxyOptions.Manual("localhost:80", null, true),
+            WebProxyOptions.Manual("http://user:pass@localhost", null, false),
+            WebProxyOptions.Manual("localhost:80 --bad", null, false) }
+            .All(o => string.IsNullOrEmpty(o.AdditionalBrowserArguments)), "native discovery, PAC and unsafe inputs");
+        var ip = "100.64.1.1";
+        PersonalHost.ValidateDns([IPAddress.Parse(ip)], ip);
+        foreach (var address in new[] { "198.18.0.0", "198.19.255.255", "100.64.1.2", "127.0.0.1" })
+        {
+            try { PersonalHost.ValidateDns([IPAddress.Parse(address)], ip); throw new Exception(); }
+            catch (HostError e) { Check(e.Message.Contains("Fake-IP") == address.StartsWith("198."), "reject " + address); }
+        }
+        Directory.CreateDirectory(Path.Combine(root, "logs"));
+        var stderr = Path.Combine(root, "logs", "stderr.log");
+        var noise = Encoding.UTF8.GetBytes("ERROR: https://private.invalid/password\n" +
+            "  File C:/private/sentinel, in relay\nTimeoutError: Bearer secret 对话\n" +
+            new string('x', 2_000_000) + "\nConnectionResetError: sentinel\n");
+        foreach (var output in new string?[] { stderr, root, null })
+        {
+            using var input = new MemoryStream(noise);
+            await Backend.DrainErrors(input, output).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(input.Position == input.Length, "stderr drained to EOF even without a writable log");
+        }
+        Check(File.ReadAllLines(stderr).SequenceEqual(new[] { "sidecar stderr server-error",
+            "sidecar stderr frame relay", "sidecar stderr timeout", "sidecar stderr reset" }),
+            "stderr only records fixed categories and safe frames");
+        var codes = new[] { Status.ValidProxyAuthenticationRequired, Status.CannotConnect, Status.Timeout,
+            Status.CertificateExpired, Status.HostNameNotResolved };
+        foreach (var code in codes)
+        {
+            Check(PersonalStartup.Navigation(code).Contains(code.ToString()), "navigation " + code);
+            PersonalStartup.Log(root, PersonalStartup.Stage.Navigation, PersonalStartup.Failure.Error, code);
+        }
+        Check(File.ReadAllLines(Path.Combine(root, "logs", "desktop.log"))
+            .SequenceEqual(codes.Select(code => "Navigation " + code)), "diagnostics only contain stage and code");
+
+        // Exercise a real stalled stdout pipe and Job Object without running Python or Tailscale.
+        var oldLocal = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        Environment.SetEnvironmentVariable("LOCALAPPDATA", root);
+        var host = new PersonalHost(new Layout(root, Environment.ProcessPath!, root, "fixture"));
+        Environment.SetEnvironmentVariable("LOCALAPPDATA", oldLocal);
+        var watch = Stopwatch.StartNew();
+        using var foreground = new CancellationTokenSource();
+        int attempts = 0;
+        try
+        {
+            await PersonalStartup.Detect(false, foreground, async connected =>
+            {
+                if (++attempts == 1) throw new HostError(PersonalHost.Offline);
+                return await host.Prepare(new HostMode("personal"), true, () => throw new Exception(),
+                    foreground.Token, connected);
+            }, () => throw new Exception());
+            throw new Exception();
+        }
+        catch (OperationCanceledException)
+        {
+            Check(attempts == 2 && watch.ElapsedMilliseconds is >= 3400 and < 4000,
+                $"foreground retry and stalled probe {watch.ElapsedMilliseconds} ms");
+        }
+        var local = HostMode.Load(path) with { Mode = "local" };
+        local.Preference(true).Save(path);
+        Check(!local.Online && HostMode.Load(path).Online, "temporary local retains personal preference");
+        using var background = new CancellationTokenSource();
+        watch.Restart();
+        var pending = new TaskCompletionSource<Endpoint>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detection = PersonalStartup.Detect(true, background, _ => pending.Task, () => throw new Exception());
+        Check(PersonalStartup.Budget(true).TotalSeconds == 90 && !detection.IsCompleted, "background waiting window");
+        background.Cancel();
+        pending.SetResult(new Endpoint(new Uri("https://example.test"), null));
+        try { await detection; throw new Exception(); }
+        catch (OperationCanceledException) { Check(watch.ElapsedMilliseconds < 1000, "skip rejects late success"); }
+    }
+
     [STAThread]
     static void Main(string[] args)
     {
+        if (args is ["--webview-probe", var proxy, var target, var profile, var bypass])
+        {
+            ProxyProbe.Run(ushort.Parse(proxy), ushort.Parse(target), profile, bool.Parse(bypass));
+            return;
+        }
+        if (args is ["--proxy-fixture", var portText] && ushort.TryParse(portText, out var proxyPort))
+        {
+            Console.WriteLine(WebProxyOptions.Manual($"127.0.0.1:{proxyPort}", "excluded.test", false).AdditionalBrowserArguments);
+            return;
+        }
+        if (args is ["--hotswitch", var project, var evidence])
+        {
+            HotSwitch.Run(project, evidence);
+            return;
+        }
+        if (args is ["--security", var tree, var outputDir, var python])
+        {
+            HotSwitch.Run(tree, outputDir, python);
+            return;
+        }
+        if (args is ["-I", "-B", "-X", "utf8", _, "catalog-fixture"])
+        {
+            Console.ReadLine();
+            var a = Console.ReadLine()!.Split(':')[1];
+            var b = Console.ReadLine()!.Split(':')[1];
+            Console.WriteLine($"DIRECTORY {b} error");
+            Console.WriteLine($"DIRECTORY {a} ok");
+            if (Console.ReadLine() == "verify:" + a) Console.WriteLine($"DIRECTORY {a} ok");
+            Console.ReadLine();
+            return;
+        }
+        if (args is ["-I", "-B", "-X", "utf8", _, "reconfigure"])
+        {
+            Console.ReadLine();
+            Thread.Sleep(10000);
+            return;
+        }
+        if (args is ["-I", "-B", "-X", "utf8", _, "consent"])
+        {
+            Console.ReadLine();
+            Console.WriteLine("https://auth.openai.com/api/accounts/authorize?state=pipe-fixture");
+            Console.Out.Flush();
+            Thread.Sleep(300);
+            return;
+        }
         if (args is ["--wait"]) { Thread.Sleep(10000); return; }
+        if (args is ["--exports", var directory, var interpreter, var destination])
+        {
+            Application.EnableVisualStyles();
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            var isolated = Layout.Resolve(["--dev", directory]) with { Python = interpreter };
+            Application.Run(new MainWindow(isolated, _ => throw new InvalidOperationException(),
+                destination == "native" ? null : name => Path.Combine(destination, Path.GetFileName(name))));
+            return;
+        }
         if (args is ["--window", var root, var output])
         {
             // Integration fixture: exercise the real WebView, intercept only the
@@ -23,13 +172,53 @@ internal static class Checks
             Application.EnableVisualStyles();
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.Run(new MainWindow(Layout.Resolve(["--dev", root]),
-                uri => File.AppendAllText(Path.Combine(output, "routes.txt"), uri.OriginalString + "\n"),
+                uri => File.AppendAllText(Path.Combine(output, "routes.txt"), (uri.Host == "auth.openai.com" ? uri.GetLeftPart(UriPartial.Path) : uri.OriginalString) + "\n"),
                 name => Path.Combine(output, Path.GetFileName(name))));
             return;
         }
+        using (var occupied = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+        {
+            occupied.Start();
+            int port = ((System.Net.IPEndPoint)occupied.LocalEndpoint).Port;
+            try { PersonalHost.RequireFree(port); throw new Exception("missed occupied port"); }
+            catch (HostError) { Check(occupied.Server.IsBound, "foreign listener left intact"); }
+        }
         var origin = new Uri("http://127.0.0.1:49152/");
+        var nonce = Guid.NewGuid().ToString("N");
+        var home = origin.AbsoluteUri;
+        string? Read(string command, string? url = null, string? expected = null, bool online = true, bool codex = true) =>
+            DesktopCommands.Read(origin, home, url ?? home, expected ?? nonce, nonce + ":" + command, online, codex);
+        foreach (var command in new[] {"login", "local", "proxy", "codex", "tray", "mode"})
+            Check(Read(command) == command && DesktopCommands.Question(command, new("personal")) != null, "confirmed " + command);
+        foreach (var command in new[] {"login:x", "logs", "Login", "logout", "status", "refresh", "open", "write", "token"})
+            Check(Read(command) == null, "no online command " + command);
+        Check(Read("reset-password", online:false) == "reset-password" && Read("reset-password") == "reset-password" &&
+            DesktopCommands.Question("reset-password", new()) != null, "local and online reset requires confirmation");
+        Check(Read("reset-password", "https://foreign.test/") == null &&
+            Read("reset-password", expected:Guid.NewGuid().ToString("N")) == null &&
+            Read("reset-password:x") == null, "reject foreign, stale or malformed password command");
+        Check(Read("login", online:false) == null && Read("login", codex:false) == null, "no unmanaged or disabled login");
+        Check(Read("login", expected:Guid.NewGuid().ToString("N")) == null, "previous document rejected");
+        foreach (var url in new[] {home + "#other", home + "preview", home + "?query", "https://example.test/", "http://127.0.0.1:49151/"})
+            Check(Read("login", url) == null, "reject mismatched source " + url);
+        foreach (var action in new[] { "catalog", "verify" })
+        {
+            var request = action + ":" + Guid.NewGuid().ToString("N");
+            Check(Read(request) == request, "private directory " + action);
+            Check(Read(request, online:false) == null && Read(request, codex:false) == null &&
+                Read(request, expected:Guid.NewGuid().ToString("N")) == null, "disabled or stale " + action);
+            Check(Read(request, home + "preview") == null && Read(request, "https://foreign.test/") == null &&
+                Read(request + "x") == null && Read(action) == null && Read(request[..^1] + "'") == null,
+                "foreign or malformed " + action);
+        }
+        const string authorize = "https://auth.openai.com/api/accounts/authorize?state=synthetic";
+        Check(DesktopCommands.ConsentUrl(authorize) != null, "official system browser handoff");
+        foreach (var url in new[] {authorize + "#x", authorize.Replace(".com/", ".com.example/"),
+            authorize.Replace("https:", "http:"), authorize.Replace("authorize", "token"), "file:///test"})
+            Check(DesktopCommands.ConsentUrl(url) == null, "reject non-consent target");
         Check(Links.Workspace(origin, origin + "#a"), "workspace");
         Check(!Links.Workspace(origin, origin + "api/v1/anything"), "no top-level document preview");
+        Check(!Links.Workspace(origin, "file:///C:/lesson.pdf"), "reject file navigation");
         Check(Links.Download(origin, "blob:" + origin + "file"), "own blob");
         Check(!Links.Download(origin, "blob:http://127.0.0.1:49153/file"), "foreign blob");
         Check(Links.External(origin, "https://docs.example.org/path") != null, "web");
@@ -44,6 +233,24 @@ internal static class Checks
         var dir = Directory.CreateTempSubdirectory();
         try
         {
+            var path = Path.Combine(dir.FullName, "mode.json");
+            Check(!Links.Download(origin, "data:image/png;base64,AAAA") &&
+                !Links.Workspace(origin, "data:text/html,test"), "data navigation and download denied");
+            Check(!MainWindow.SavedFile(path, path, 1, null), "missing file");
+            File.WriteAllBytes(path, [1, 2]);
+            Check(MainWindow.SavedFile(path, path, 2, 2) && !MainWindow.SavedFile(path, path, 0, null) &&
+                !MainWindow.SavedFile(path, path, 1, 1) && !MainWindow.SavedFile(path, path, 2, 3) &&
+                !MainWindow.SavedFile(path, path + ".other", 2, 2), "verify selected path, disk and transfer sizes");
+            var online = new HostMode("personal", false, true, false);
+            online.Save(path);
+            NetworkChecks(dir.FullName, path).GetAwaiter().GetResult();
+            Check(HostMode.Load(path) == online, "atomic preference round trip");
+            File.WriteAllText(path, "{\"mode\":\"personal\"}");
+            Check(HostMode.Load(path) == new HostMode(), "partial preferences fail closed");
+            var managed = new Uri("https://node.example.ts.net:8443/");
+            Check(!Links.Workspace(managed,"https://node.example.ts.net/") &&
+                !Links.Workspace(managed,"https://node.example.ts.net.evil.test:8443/") &&
+                !Links.Workspace(managed,"http://node.example.ts.net:8443/"), "exact origin");
             var data = Path.Combine(dir.FullName, "Data");
             var id = Layout.ScopeFor(data);
             Directory.CreateDirectory(data);

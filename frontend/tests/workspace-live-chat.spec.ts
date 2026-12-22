@@ -793,7 +793,18 @@ test.describe("Phase 2 第二轮：真实文本对话、多轮上下文与摘录
         expect(pdfId).toMatch(/^S[1-9]\d*$/)
         const pdfCite = await citationButton(thread, new RegExp("^定位引用 " + pdfId + "：数据清洗\\.pdf 第 1 页$"))
         await expect(pdfCite).toBeVisible()
-        await pdfCite.click({ timeout: 5000 })
+        if(format==="v4"){
+          await page.setViewportSize({width:390,height:844})
+          await pdfCite.click()
+          const excerpt=page.getByRole("dialog",{name:"引用原文"})
+          await expect(excerpt).toContainText("数据清洗.pdf")
+          await page.screenshot({path:testInfo.outputPath("citation-390.png")})
+          await excerpt.getByText("定位原件").click()
+          await page.getByRole("button",{name:"文字重排"}).click()
+          await expect(page.locator(".fusion-pdf-text")).toContainText("fillna")
+          await page.getByRole("button",{name:"回到原页"}).click()
+          await page.setViewportSize({width:1440,height:900})
+        } else await pdfCite.click({ timeout: 5000 })
         await expect(page.getByLabel("数据清洗.pdf 第 1 页", { exact: true })).toBeVisible()
 
         // 2. Real follow-up wording ("它具体怎么用？") on same source set -> reuses Turn 1 context + fresh retrieval + monospace code block!
@@ -853,7 +864,7 @@ test.describe("Phase 2 第二轮：真实文本对话、多轮上下文与摘录
         await input.fill("慢速停止测试")
         await sendBtn.click()
         await expect(statusBar).toBeVisible()
-        await statusBar.getByRole("button", { name: "停止", exact: true }).click()
+        await thread.getByRole("button", { name: "停止", exact: true }).click()
         await expect(statusBar).toContainText("已停止本次回答")
 
         await page.screenshot({
@@ -873,7 +884,11 @@ test.describe("Phase 2 第二轮：真实文本对话、多轮上下文与摘录
 
         // 7. Narrow viewport check
         await page.setViewportSize({ width: 390, height: 844 })
-        await page.getByRole("button", { name: "设置", exact: true }).click()
+        await page.getByTestId("composer-attach-trigger").click()
+        await page.getByRole("button", { name: "更多对话操作" }).click()
+        await page.getByText("显示或收起工作区标签").click()
+        await page.locator(".sn-settings-trigger").click()
+        await page.locator(".sn-settings-nav-btn").filter({hasText:"外观"}).click()
         await page.getByRole("button", { name: "深色", exact: true }).click()
         await page.getByRole("button", { name: "关闭设置", exact: true }).click()
         await tableRegion.scrollIntoViewIfNeeded()

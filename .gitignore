@@ -20,3 +20,7 @@ uploads/
 /desktop/**/obj/
 docs/AUDIT_REVIEW_2026_11_28.md
 course_submission/
+*.jks
+*.keystore
+*.p12
+keystore.properties

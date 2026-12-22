@@ -935,8 +935,14 @@ def list_forge_assets(
     conn: sqlite3.Connection,
     notebook_id: str,
     kind: str | None = None,
+    asset_id: str | None = None,
 ) -> list[ForgeAssetResponse]:
-    if kind:
+    if kind and asset_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM forge_assets WHERE notebook_id = ? AND kind = ? AND id = ?",
+            (notebook_id, kind, asset_id),
+        ).fetchall()
+    elif kind:
         rows = conn.execute(
             """
             SELECT * FROM forge_assets

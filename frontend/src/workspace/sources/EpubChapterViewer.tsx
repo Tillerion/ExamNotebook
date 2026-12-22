@@ -1,3 +1,6 @@
+import { documentPinch } from "../documentPinch"
+import { Choice } from "./../Choice"
+import { WorkspaceLink } from "../../cloud/Media"
 import { useEffect, useMemo, useState } from "react"
 import { IconDownload, SourceKindIcon } from "../icons"
 import { TideRingLoader } from "../motion"
@@ -121,7 +124,7 @@ export function EpubChapterViewer({
               >
                 上一章
               </button>
-              <select
+              <Choice
                 aria-label="选择 EPUB 章节"
                 className="sn-reader-btn"
                 style={{ maxWidth: 220 }}
@@ -133,7 +136,7 @@ export function EpubChapterViewer({
                     {ch.index}. {ch.title}
                   </option>
                 ))}
-              </select>
+              </Choice>
               <button
                 type="button"
                 className="sn-reader-btn"
@@ -148,7 +151,7 @@ export function EpubChapterViewer({
               </button>
             </>
           )}
-          <a
+          <WorkspaceLink
             href={downloadUrl}
             download={filename}
             className="sn-reader-btn sn-reader-download"
@@ -156,7 +159,7 @@ export function EpubChapterViewer({
           >
             <IconDownload size={14} />
             <span>原件</span>
-          </a>
+          </WorkspaceLink>
         </div>
       </div>
 
@@ -250,7 +253,7 @@ export function EpubChapterViewer({
             </aside>
           )}
           <div
-            className="sn-reader-scroll"
+            key={activeChapter.index} ref={documentPinch} className="sn-reader-scroll"
             style={{ flex: "1 1 auto", minWidth: 0, overflowY: "auto" }}
           >
             <div style={{ maxWidth: 820, margin: "0 auto", padding: "24px 32px 64px" }}>

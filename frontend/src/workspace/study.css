@@ -204,6 +204,7 @@
   z-index: -1;
 }
 .sn-card-stack::before { inset: 20px 24px -11px; box-shadow: 0 8px 22px #142e2312; }
+.sn-card-slide {transform-style:preserve-3d}
 .sn-card-leaf {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

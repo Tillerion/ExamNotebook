@@ -1,0 +1,13 @@
+**
+!frontend/
+!frontend/dist/
+!frontend/dist/**
+!backend/
+!backend/**
+backend/tests/
+backend/**/__pycache__/
+backend/**/*.sqlite*
+backend/**/*.key
+backend/**/.env*
+!deploy/
+!deploy/office-offline

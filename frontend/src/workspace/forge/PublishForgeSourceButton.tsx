@@ -1,3 +1,4 @@
+import { Choice } from "./../Choice"
 import { useEffect, useState } from "react"
 import { BookPlus } from "lucide-react"
 import { Button } from "../../components/ui/button"
@@ -126,11 +127,11 @@ export function PublishForgeSourceDialog({
               {selection.kind === "exam_paper" && (
                 <label className="sn-forge-action-choice">
                   <span>试卷内容</span>
-                  <select value={selection.exam_mode ?? "student"} disabled={busy}
+                  <Choice value={selection.exam_mode ?? "student"} disabled={busy}
                     onChange={(event) => setSelection({ ...selection, exam_mode: event.target.value === "teacher" ? "teacher" : "student" })}>
                     <option value="student">学生卷（不含答案）</option>
                     <option value="teacher">完整版（含答案与解析）</option>
-                  </select>
+                  </Choice>
                 </label>
               )}
             </>

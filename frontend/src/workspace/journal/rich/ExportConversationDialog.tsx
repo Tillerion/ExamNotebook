@@ -132,8 +132,8 @@ export function ExportConversationDialog({
 
       setDoneMessage(
         result.kind === "zip"
-          ? `已导出「${result.filename}」（含正文与 ${result.attachmentCount} 个媒体/交互附件，位于「${attachmentFolder.trim() || "附件"}/」目录）。`
-          : `已导出单个 Markdown 文件「${result.filename}」。`,
+          ? `已发起保存「${result.filename}」（含正文与 ${result.attachmentCount} 个媒体/交互附件，位于「${attachmentFolder.trim() || "附件"}/」目录）。`
+          : `已发起保存单个 Markdown 文件「${result.filename}」。`,
       )
       onExported?.({
         filename: result.filename,
@@ -363,6 +363,7 @@ export function ExportConversationDialog({
             className="sn-journal-btn sn-journal-btn-primary"
             data-testid="export-confirm-btn"
             disabled={exporting || selectedTurns.length === 0}
+            data-exam-export="md"
             onClick={() => void handleExport()}
           >
             {exporting ? "正在打包导出…" : `导出 ${selectedTurns.length} 轮`}

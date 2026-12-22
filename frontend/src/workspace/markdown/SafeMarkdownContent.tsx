@@ -1,10 +1,12 @@
-import { safeWebUrl } from "../journal/WebSearch"
+import { ReadingTable } from "../ReadingTable"
+import { WorkspaceImage } from "../../cloud/Media"
+import { safeWebUrl, WebReferenceContext } from "../journal/WebReferences"
 import katex, { type KatexOptions } from "katex"
 import "katex/dist/katex.min.css"
 import { cjk } from "@streamdown/cjk"
 import { code as streamdownCode } from "@streamdown/code"
 import {
-  Children,
+  lazy, Suspense, Children,
   cloneElement,
   createContext,
   isValidElement,
@@ -344,15 +346,22 @@ export const KatexMath = memo(function KatexMath({
   const spanRef = useRef<HTMLSpanElement>(null)
   const [copied, setCopied] = useState(false)
 
+  const [inMessage,setInMessage]=useState(false)
   const useBlockElement = displayMode && !inlineContainer
 
   useIsomorphicLayoutEffect(() => {
     const el = useBlockElement ? blockRef.current : spanRef.current
     if (!el) return
+    if(useBlockElement) setInMessage(!!el.closest(".sn-journal-message"))
     const rendered = renderKatexHtml(expression, displayMode)
     if (rendered.ok) {
       el.innerHTML = rendered.html
       el.setAttribute("data-math-rendered", "katex")
+      // Only KaTeX top-level bases are break opportunities. Never reparse a
+      // substring: fractions, environments, delimiters and scripts stay intact.
+      const row = el.querySelector<HTMLElement>(".katex-html")
+      if (row && row.children.length>1 && !row.querySelector(":scope > .tag"))
+        row.classList.add("fusion-math-row")
       el.removeAttribute("data-math-fallback")
     } else {
       el.textContent = raw
@@ -360,6 +369,85 @@ export const KatexMath = memo(function KatexMath({
       el.removeAttribute("data-math-rendered")
     }
   }, [displayMode, expression, raw, useBlockElement])
+
+  useEffect(() => {
+    const el = useBlockElement ? blockRef.current : spanRef.current
+    if (!el || !el.closest("[data-fusion]") || typeof ResizeObserver === "undefined") return
+    const parent = el.parentElement
+    if (!parent) return
+    const measure = () => {
+      const row=el.querySelector<HTMLElement>(".katex-html")
+      if (!row) return
+      const width=Array.from(row.children).reduce((s,child)=>s+child.getBoundingClientRect().width,0)
+      const long = width > parent.clientWidth && parent.clientWidth > 0
+      el.classList.toggle("fusion-long",long)
+      if (long && el.closest("[data-fusion]:not([data-fusion=desktop])") && !el.closest("button,a")) {
+        el.tabIndex = 0
+        el.setAttribute("aria-haspopup","dialog")
+      } else {
+        el.removeAttribute("tabindex")
+        el.removeAttribute("aria-haspopup")
+      }
+    }
+    const observer=new ResizeObserver(measure)
+    observer.observe(parent)
+    measure()
+    let activeDialog:HTMLDialogElement|undefined
+    const open=()=>{
+      if (!el.closest("[data-fusion]:not([data-fusion=desktop])") || el.closest("button,a")) return
+      const dialog=document.createElement("dialog")
+      activeDialog=dialog
+      dialog.className="fusion-formula"
+      dialog.setAttribute("aria-label","查看公式")
+      const content=document.createElement("div")
+      const math=el.querySelector(".katex")
+      if(math) content.append(math.cloneNode(true))
+      else content.textContent=raw
+      const scale=document.createElement("input")
+      scale.type="range";scale.min="80";scale.max="300";scale.value="140"
+      scale.setAttribute("aria-label","公式缩放")
+      content.style.fontSize="140%"
+      scale.oninput=()=>{content.style.fontSize=scale.value+"%"}
+      const close=document.createElement("button")
+      close.textContent="关闭"
+      close.onclick=()=>dialog.close()
+      const copy=document.createElement("button")
+      copy.textContent="复制 LaTeX"
+      copy.onclick=async()=>{
+        try {await navigator.clipboard.writeText(expression);copy.textContent="已复制"}
+        catch {content.textContent=expression}
+      }
+      dialog.append(close)
+      if (!el.closest(".sn-journal-message")) dialog.append(copy)
+      if (el.hasAttribute("aria-haspopup")) dialog.append(scale)
+      dialog.append(content)
+      dialog.onclose=()=>dialog.remove()
+      el.closest("[data-fusion]")!.append(dialog)
+      dialog.showModal()
+    }
+    const activate = (event: Event) => {
+      if (event instanceof KeyboardEvent && event.key === "Enter" && el.tabIndex === 0) {
+        event.preventDefault()
+        open()
+      }
+    }
+    const tap=()=>{if(el.tabIndex===0 && !activeDialog?.open && !window.getSelection()?.toString())open()}
+    el.addEventListener("click",tap)
+    el.addEventListener("keydown",activate)
+    const menu=(event:MouseEvent)=>{
+      if (!el.closest("[data-fusion]:not([data-fusion=desktop])") || el.closest("button,a"))return
+      event.preventDefault()
+      if (!activeDialog?.open)open()
+    }
+    el.addEventListener("contextmenu",menu)
+    return ()=>{
+      observer.disconnect()
+      el.removeEventListener("click",tap)
+      el.removeEventListener("keydown",activate)
+      el.removeEventListener("contextmenu",menu)
+      activeDialog?.remove()
+    }
+  },[expression,raw,useBlockElement])
 
   async function handleCopyLatex() {
     try {
@@ -374,6 +462,14 @@ export const KatexMath = memo(function KatexMath({
   if (useBlockElement) {
     return (
       <div className="sn-math-block-wrap">
+        {!inMessage && <CopyMorphButton
+          className="sn-math-copy-btn"
+          label="复制 LaTeX"
+          copiedLabel="已复制 LaTeX"
+          ariaLabel="复制 LaTeX 公式"
+          copied={copied}
+          onCopy={handleCopyLatex}
+        />}
         <div
           ref={blockRef}
           className="sn-math-block sn-journal-math-block"
@@ -381,14 +477,6 @@ export const KatexMath = memo(function KatexMath({
         >
           {raw}
         </div>
-        <CopyMorphButton
-          className="sn-math-copy-btn"
-          label="复制 LaTeX"
-          copiedLabel="已复制 LaTeX"
-          ariaLabel="复制 LaTeX 公式"
-          copied={copied}
-          onCopy={handleCopyLatex}
-        />
       </div>
     )
   }
@@ -732,8 +820,10 @@ function mapChildrenWithMathTokens(
   messageId?: string,
   citationDisplay: CitationDisplayMode = "inline",
   proseCodeLang?: string | null,
+  web?: React.ContextType<typeof WebReferenceContext>,
 ): ReactNode {
   if (
+    !web &&
     !tokenPattern &&
     !matchTerms?.length &&
     citationDisplay !== "hidden" &&
@@ -745,8 +835,8 @@ function mapChildrenWithMathTokens(
   }
   return Children.map(children, (child, idx) => {
     if (typeof child === "string") {
-      return replacePlaceholdersInText(
-        child,
+      const render = (text: string) => replacePlaceholdersInText(
+        text,
         tokens,
         tokenPattern,
         `${keyPrefix}-${idx}`,
@@ -757,6 +847,14 @@ function mapChildrenWithMathTokens(
         citationDisplay,
         proseCodeLang,
       )
+      if (!web || !child.includes("[W")) return render(child)
+      return child.split(/(\[W\d+\])/g).map((part, i) => {
+        const ref = i % 2 && web.refs.find(item => item.citation_id === part.slice(1, -1))
+        if (!ref) return render(part)
+        return <button type="button" className="sn-web-inline" key={i}
+          aria-controls={web.panelId} title={ref.title + " · " + ref.domain}
+          onClick={() => web.reveal(ref.citation_id)}>{part}</button>
+      })
     }
     if (isValidElement<{ children?: ReactNode }>(child)) {
       if (
@@ -782,6 +880,7 @@ function mapChildrenWithMathTokens(
             messageId,
             citationDisplay,
             proseCodeLang,
+            child.type === StableAnchor || child.type === "a" ? null : web,
           ),
         })
       }
@@ -826,6 +925,7 @@ const MarkdownRenderContext = createContext<MarkdownRenderCtxValue>({
 
 function useFormattedChildren(children: ReactNode, tag: string): ReactNode {
   const ctx = useContext(MarkdownRenderContext)
+  const web = useContext(WebReferenceContext)
   const palette = useCodePalette()
   const proseCodeLang =
     !ctx.streaming && palette.proseInlineEnabled ? palette.courseLanguage : null
@@ -840,6 +940,7 @@ function useFormattedChildren(children: ReactNode, tag: string): ReactNode {
     ctx.messageId,
     ctx.citationDisplay,
     proseCodeLang,
+    web,
   )
 }
 
@@ -919,12 +1020,12 @@ function StableTh({ children, style }: { children?: ReactNode; style?: React.CSS
     </th>
   )
 }
+const MarkdownChart=lazy(()=>import("../journal/v4/registry").then(module=>({default:module.EChartPanel})))
 function StableTable({ children, node }: { children?: ReactNode; node?: unknown }) {
   const ctx = useContext(MarkdownRenderContext)
   return (
-    <div className="sn-markdown-table-scroll" role="region" aria-label="表格" tabIndex={0}>
-      <table {...ctx.getCitationAttrs(node as BlockNode | undefined)}>{children}</table>
-    </div>
+    <ReadingTable><table {...ctx.getCitationAttrs(node as BlockNode | undefined)}>{children}</table>
+    </ReadingTable>
   )
 }
 function StablePre({ children, node }: { children?: ReactNode; node?: unknown }) {
@@ -950,6 +1051,19 @@ function StablePre({ children, node }: { children?: ReactNode; node?: unknown })
               .map((part) => (typeof part === "string" ? part : ""))
               .join("")
           : ""
+    if(language==="chart" && !ctx.streaming && rawCode.length<100000){
+      try {
+        const data=JSON.parse(rawCode)
+        if(Array.isArray(data?.categories) && data.categories.length<=300 && data.categories.every((s:unknown)=>typeof s==="string") &&
+          Array.isArray(data.series) && data.series.length<=20 && data.series.every((s:{values?:unknown[]})=>
+            Array.isArray(s?.values) && s.values.length===data.categories.length && s.values.every(Number.isFinite))){
+          return decorate(<Suspense fallback={<p>正在绘图…</p>}><MarkdownChart
+            title={data.title} categories={data.categories} chartType={typeof data.chartType==="string"?data.chartType:"bar"}
+            xLabel={data.xLabel} yLabel={data.yLabel} yUnit={data.yUnit}
+            series={data.series.map(({name,values}:{name:string,values:number[]})=>({name,values}))}/></Suspense>)
+        }
+      }catch{/* Preserve malformed input as code. */}
+    }
     if (language === "mermaid" && rawCode.trim()) {
       if (ctx.streaming) {
         return decorate(
@@ -1004,7 +1118,7 @@ function StableImg({ src, alt }: { src?: string; alt?: string }) {
         title={`点击放大查看：${cleanAlt}`}
         onClick={() => ctx.onZoomLocalImage?.(src, cleanAlt)}
       >
-        <img src={src} alt={cleanAlt} className="sn-note-inline-img" loading="lazy" />
+        <WorkspaceImage src={src} alt={cleanAlt} className="sn-note-inline-img" loading="lazy" />
       </button>
     </span>
   )
@@ -1323,7 +1437,7 @@ export const SafeMarkdownContent = memo(function SafeMarkdownContent({
             aria-label={zoomedImg.alt}
             onClick={() => setZoomedImg(null)}
           >
-            <img src={zoomedImg.src} alt={zoomedImg.alt} className="sn-note-img-lightbox-pic" />
+            <WorkspaceImage src={zoomedImg.src} alt={zoomedImg.alt} className="sn-note-img-lightbox-pic" />
             <span className="sn-note-img-lightbox-caption">{zoomedImg.alt}（点击任意处关闭）</span>
           </div>,
           document.body,

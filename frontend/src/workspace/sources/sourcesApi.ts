@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from "../../cloud/client"
 import {
   DEFAULT_COL_PAGE_SIZE,
   DEFAULT_ROW_PAGE_SIZE,
@@ -500,6 +501,15 @@ export async function createSourceFolder(
     throw await parseErrorResponse(response, "创建文件夹失败。")
   }
   return (await response.json()) as SourceFolder
+}
+
+export async function renameWorkspaceSource(notebookId:string, item:SourceItem, filename:string):Promise<SourceItem>{
+  const response=await fetch(sourceUrl(notebookId,item.id),{
+    method:"PATCH",headers:{"Content-Type":"application/json","X-ExamNotebook-Action":"workspace"},
+    body:JSON.stringify({filename,expected_name:item.filename}),credentials:"same-origin",
+  })
+  if(!response.ok)throw await parseErrorResponse(response,"重命名失败")
+  return response.json()
 }
 
 export async function renameSourceFolder(

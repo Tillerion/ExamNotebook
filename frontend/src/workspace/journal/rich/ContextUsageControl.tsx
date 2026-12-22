@@ -65,6 +65,7 @@ export function ContextUsageControl({
       <button
         type="button"
         className={`sn-context-pill ${toneClass}${open ? " is-open" : ""}`}
+        aria-label={`上下文用量 ${percent}%`}
         aria-expanded={open}
         aria-controls={popoverId}
         title="查看当前会话上下文窗口用量，或执行 /compact 压缩历史上下文"

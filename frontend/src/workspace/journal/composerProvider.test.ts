@@ -1,0 +1,94 @@
+// @vitest-environment jsdom
+import { act, createElement } from "react"
+import { createRoot } from "react-dom/client"
+import { afterEach, expect, it, vi } from "vitest"
+import { apiFetch } from "../../cloud/client"
+import { loadConversationComposerState, saveConversationComposerState, saveGlobalComposerLocalPref } from "../settings/learningPersonalizationApi"
+import { saveDraftRecipient } from "./useConversationDraft"
+import { ConversationThreadView } from "./ConversationThreadView"
+
+vi.mock("../../cloud/client", async importOriginal => ({
+  ...await importOriginal<typeof import("../../cloud/client")>(),
+  remote: true,
+  supports: (feature: string) => feature === "desktop_preferences",
+  apiFetch: vi.fn(),
+}))
+
+afterEach(() => {
+  localStorage.clear()
+  sessionStorage.clear()
+  vi.resetAllMocks()
+  vi.unstubAllGlobals()
+})
+
+async function checkProvider(expected: "hub" | "responses", delayed: "providers" | "knowledge/provider") {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  const container = document.createElement("div")
+  const root = createRoot(container)
+  const initial = loadConversationComposerState("chat")
+  const writes: unknown[] = []
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  vi.mocked(apiFetch).mockImplementation(async (path, init) => {
+    if (path.endsWith("/" + delayed)) await pending
+    if (path.endsWith("/providers")) return Response.json({
+      slots: [], providers: [{
+        id: "api", name: "Test API", enabled: true, preset_id: "custom_openai",
+        protocol: "openai_compat", models: [{id: "fixture", display_name: "Fixture"}],
+      }],
+    })
+    if (path.endsWith("/knowledge/provider")) return Response.json({responses_available: false})
+    if (path.endsWith("/composer-defaults")) {
+      if (init?.method === "PUT") writes.push(JSON.parse(String(init.body)))
+      return Response.json({source_selection_customized: true, source_ids: [], mode: "free"})
+    }
+    if (path.endsWith("/context")) return Response.json({usage_ratio: 0})
+    if (path.endsWith("/settings/learning")) return Response.json({})
+    return Response.json([])
+  })
+  try {
+    await act(async () => root.render(createElement(ConversationThreadView, {
+      notebookId: "nb", conversationId: "chat", conversationTitle: "Test",
+    })))
+    const earlyWrites = writes.slice()
+    const beforeResolution = loadConversationComposerState("chat")
+    await act(async () => release())
+    expect(writes.length).toBeGreaterThan(0)
+    for (const write of writes) expect(write).toMatchObject({provider: expected, mode: "free"})
+    expect(loadConversationComposerState("chat")).toMatchObject({
+      provider: expected, providerId: expected === "hub" ? "api" : null,
+    })
+    expect(earlyWrites).toEqual([])
+    expect(beforeResolution).toEqual(initial)
+    expect(container.querySelector('[data-testid="composer-model-trigger"]')?.textContent)
+      .toContain(expected === "hub" ? "Fixture" : "模型不可用")
+  } finally {
+    act(() => root.unmount())
+  }
+}
+
+it("waits for Hub before persisting the effective remote provider without a model preference", async () => {
+  await checkProvider("hub", "providers")
+})
+
+it("recovers an implicit legacy responses thread without saving the unresolved channel", async () => {
+  saveConversationComposerState("chat", {mode: "free", provider: "responses", sourceIds: []})
+  await checkProvider("hub", "knowledge/provider")
+})
+
+it("keeps an explicitly selected unavailable subscription even when Hub loads first", async () => {
+  saveGlobalComposerLocalPref({provider: "responses", model: null, reasoningEffort: null})
+  await checkProvider("responses", "knowledge/provider")
+})
+
+it("preserves a concrete subscription model saved on the conversation", async () => {
+  saveConversationComposerState("chat", {mode: "free", provider: "responses", model: "fixture-sub", sourceIds: []})
+  await checkProvider("responses", "providers")
+  expect(loadConversationComposerState("chat")?.model).toBe("fixture-sub")
+})
+
+it("never redirects a subscription draft to an available API provider", async () => {
+  sessionStorage.setItem("sn.draft:nb:chat", "Unsent")
+  saveDraftRecipient("nb", "chat", {provider: "responses"})
+  await checkProvider("responses", "knowledge/provider")
+})

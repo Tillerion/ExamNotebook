@@ -1,3 +1,4 @@
+import { SheetGrip } from "../journal/ChatSheet"
 import { useEffect, useRef, useState } from "react"
 import { BookMarked, ExternalLink, Loader2, Send, Sparkles, X } from "lucide-react"
 import { SafeMarkdownContent } from "../markdown"
@@ -119,6 +120,7 @@ export function BookSideCompanion({
       aria-label="侧边伴读小窗"
       data-testid="book-side-companion"
     >
+      <SheetGrip/>
       <div className="sn-book-qa-head">
         <div className="sn-book-qa-head-left">
           <Sparkles size={14} className="sn-book-qa-icon" />

@@ -1,3 +1,4 @@
+import { Choice } from "./../Choice"
 import { useEffect, useState } from "react"
 import { BookMarked, CheckCircle2, Eye, Loader2, Settings, UploadCloud, X } from "lucide-react"
 import { Button } from "../../components/ui/button"
@@ -246,7 +247,7 @@ export function ObsidianSyncDialog({
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 <label className="sn-obs-field">
                   <span>目标 Obsidian 笔记库</span>
-                  <select
+                  <Choice
                     className="sn-obs-select"
                     disabled={busy}
                     value={selectedVaultId}
@@ -258,7 +259,7 @@ export function ObsidianSyncDialog({
                         {v.name}{v.enabled ? "" : "（已停用）"}
                       </option>
                     ))}
-                  </select>
+                  </Choice>
                 </label>
 
                 <label className="sn-obs-field">

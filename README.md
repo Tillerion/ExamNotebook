@@ -8,11 +8,11 @@
 <p>按课程组织讲义、笔记、防幻觉问答、精讲教材、验算模拟卷、错题本与 FSRS 闪卡，<br />内置 Pandas 学情分析，并与本地 Obsidian 知识库零插件双向融合。</p>
 
 <p>
-  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v0.9.0-pre">
-    <img src="https://img.shields.io/badge/Release-v0.9.0--pre-0f5f53?style=flat-square" alt="Pre-release v0.9.0-pre" />
+  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.0">
+    <img src="https://img.shields.io/badge/Release-v1.0.0-0f5f53?style=flat-square" alt="Release v1.0.0" />
   </a>
-  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v0.9.0-pre">
-    <img src="https://img.shields.io/badge/Platform-Windows%20x64%20Portable-1d7a6c?style=flat-square" alt="Windows x64 Portable" />
+  <a href="https://github.com/Tillerion/ExamNotebook/releases">
+    <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%2B%20Android%20APK-1d7a6c?style=flat-square" alt="Windows x64 + Android APK" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-2b6cb0?style=flat-square" alt="License MIT" />
@@ -28,11 +28,15 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v0.9.0-pre">⬇ 下载 Windows 便携版 (.exe)</a></strong>
+  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ 下载 v1.0.0 桌面便携版与安卓 APK</a></strong>
   &nbsp;·&nbsp;
   <a href="#核心功能一览">核心功能一览</a>
   &nbsp;·&nbsp;
+  <a href="#用手机或平板连接电脑">多端同步与安卓离线</a>
+  &nbsp;·&nbsp;
   <a href="#快速上手">快速上手</a>
+  &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">更新日志</a>
   &nbsp;·&nbsp;
   <a href="快速开始.html">离线新手指南</a>
 </p>
@@ -66,8 +70,8 @@
   <img src="docs/screenshots/03-interactive-book.png" alt="书本化交互精讲教材" width="96%" />
 </p>
 
-### 2. Forge 研习内容工坊与多级验算
-从右栏一键将课程资料加工为**全真模拟试卷**、**随堂交互测验**、**思维导图**、**交互式学习网页**、**精选 PDF 报告**、**16:9 教学 PPT** 与**双人音频播客**。针对理科与编程命题，支持先预览命题蓝图，再调用本地 `SymPy` 数学验算、隔离 Python / Pandas / SQL 沙箱实跑校验与独立 AI 审题纠偏，并可随时输入指令微调卷面结构与留白。
+### 2. Forge 9 类学习工坊与多级验算
+从右栏一键将课程资料加工为 **9 类学习成果**：**精讲教材**、**模拟试卷**、**随堂测验**、**FSRS 记忆卡**、**精选 PDF 报告**、**思维导图**、**16:9 教学 PPT**、**双人音频概览**与**交互式学习网页**。针对理科与编程命题，支持先预览命题蓝图，再调用本地 `SymPy` 数学验算、隔离 Python / Pandas / SQL 沙箱实跑校验与独立 AI 审题纠偏，并可随时输入指令微调卷面结构与留白。
 
 <p align="center">
   <img src="docs/screenshots/04-forge-exam-and-mindmap.png" alt="Forge 模拟试卷与微调工坊" width="96%" />
@@ -105,14 +109,24 @@
 
 ---
 
+## 用手机或平板连接电脑
+
+在 Windows 桌面版「设置 → 工作区与账号」热切换到个人联网，可选关闭窗口时最小化到托盘。电脑与手机加入同一 Tailscale 私人网络后，扫码用浏览器打开，或使用 **ExamNotebook Android v1.0.0 轻量客户端（APK）** 直接接入。[四步设置与排错](docs/PERSONAL_SYNC_GUIDE.md)
+
+- **无 GMS 依赖的安卓轻量壳**：不依赖 Google Play 服务，支持**本地离线扫码**自动回填并核对电脑 HTTPS 网址；连接工作区后**自动隐藏原生顶栏**，沉浸铺满屏幕，切址与重置收拢至「设置 → 工作区与账号」。
+- **系统锁屏 Keystore 免手编离线口令**：在安卓端下载「整课离线只读缓存」时，支持通过系统指纹、面容或锁屏密码配合 Android Keystore 托管离线课程密钥，无需反复输入 12 位离线口令（未设系统锁屏或浏览器端仍可使用独立口令模式）。
+- **流式离线阅读与全格式双指缩放**：离线缓存采用流式分块进度与单文件 80 MiB 安全护栏，大文件自动安全跳过不卡顿；手机和平板支持对 PDF、Markdown、Office 讲义与表格进行纯内容平滑双指缩放。
+- **远程访问密码**：只保护远程登录。忘记时可在电脑同一设置页免旧密码重置，原资料保留，其他设备要重新登录。退出、切换或重置前先同步未提交的修改。
+- **离线刷卡/记笔记暂存包**：支持断网刷待练卡或改笔记，联网后手动同步回电脑。忘记独立口令可清除暂存包并重设，未同步的修改会丢失；与「整课离线只读缓存」的清理互不影响。
+
 ## 快速上手
 
 ### 方式一：下载 Windows 绿色便携版（推荐）
 
 > [!NOTE]
-> **当前为 `v0.9.0-pre` 预发布体验版**：开箱即用、无需安装 Python 或 Node.js，仅依赖 Windows 10/11 系统自带的 WebView2 运行时。正式 `v1.0` 版本敬请期待。
+> Windows 便携版无需安装 Python 或 Node.js，使用 Windows 10/11 的 WebView2 运行时。
 
-1. 前往 **[GitHub Releases (v0.9.0-pre)](https://github.com/Tillerion/ExamNotebook/releases/tag/v0.9.0-pre)** 下载 `ExamNotebook-v0.9.0-pre-win-x64-portable.zip`（建议顺手核对同页的 `SHA256SUMS.txt`）。
+1. 前往 **[GitHub Releases](https://github.com/Tillerion/ExamNotebook/releases)** 下载 Windows x64 便携压缩包（建议顺手核对同页的 `SHA256SUMS.txt`）。
 2. 将压缩包解压到任意非系统只读目录（例如 `D:\Apps\ExamNotebook`）。
 3. 双击目录内的 **`ExamNotebook.exe`** 即可无黑框启动桌面端。
 4. 尚未配置 AI 密钥时，也可以立即**新建课程 → 拖入 PDF / Markdown / 课件 → 离线阅读与写笔记**；需要 AI 问答或出题时，点击右上角「设置 → 模型与厂商」填入任意模型 API 或连接本机 Ollama 即可。
@@ -161,9 +175,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_desktop_po
 
 #### 4. 常用环境变量与安全出站模式
 
+Windows 源码版可在欢迎向导的 AI 步骤选择「使用 Codex / ChatGPT 订阅」，也可从「设置 → 模型与厂商 → 智能体与订阅」登录。请在同一台电脑的系统浏览器完成官方授权。若浏览器拦截弹窗，可点「重新打开授权页」或复制临时链接到本机浏览器，不要分享链接。回到工作台检查订阅模型数。没有可用 API 时可直接在对话和 Forge 使用，已有模型分工仍保留。换号前先确认退出本机登录。可用性取决于 OpenAI 为账号授予的权限与模型目录。
+
 | 环境变量 | 说明 |
 | :--- | :--- |
 | `EXAMNOTEBOOK_DATA_DIR` / `EXAMNOTEBOOK_CONFIG_DIR` | 自定义工作区数据目录与配置密钥目录（支持多环境隔离）。 |
+| `EXAMNOTEBOOK_WORKSPACE_RESPONSES=0` | 关闭工作区订阅登录和调用。未设置时自动识别本机有效授权。 |
 | `EXAMNOTEBOOK_MAX_UPLOAD_MIB` | 单文件导入体积上限（默认 `1024` MiB，设为 `0` 不限固定字节上限）。 |
 | `EXAMNOTEBOOK_SOFFICE` | 显式指定本机 LibreOffice `soffice.com` 路径，用于 DOC/DOCX/PPT/PPTX 分页预览。 |
 | `EXAMNOTEBOOK_TESSERACT_PATH` / `EXAMNOTEBOOK_TESSERACT_LANG` | 自定义图片 OCR 可执行路径与语言包（默认 `chi_sim+eng`，Windows 默认优先使用系统本机 OCR）。 |

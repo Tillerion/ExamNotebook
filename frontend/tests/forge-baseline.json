@@ -1,0 +1,412 @@
+{
+  "audio": [
+    {
+      "kind": "audio_overview",
+      "title": "学习规划 audio · 双人播客",
+      "payload": {
+        "source_ids": [
+          "source"
+        ],
+        "format_mode": "duo_podcast",
+        "style_tone": "conversational",
+        "target_minutes": 3,
+        "extra_prompt": "",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture",
+        "tts": {
+          "engine": "openai_compat",
+          "provider_id": "fixture",
+          "model_id": "fixture",
+          "host_voice": "a",
+          "guest_voice": "b",
+          "speed": 1
+        }
+      }
+    },
+    {
+      "kind": "audio_overview",
+      "title": "学习规划 audio · 双人播客",
+      "payload": {
+        "source_ids": [
+          "source"
+        ],
+        "format_mode": "duo_podcast",
+        "style_tone": "conversational",
+        "target_minutes": 3,
+        "extra_prompt": "强化极限",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture",
+        "tts": {
+          "engine": "openai_compat",
+          "provider_id": "fixture",
+          "model_id": "fixture",
+          "host_voice": "a",
+          "guest_voice": "b",
+          "speed": 1
+        }
+      }
+    }
+  ],
+  "exam-paper": [
+    {
+      "kind": "exam_paper",
+      "title": "学习规划 exam-paper · 模拟训练卷",
+      "payload": {
+        "source_ids": [
+          "source"
+        ],
+        "difficulty": "default",
+        "creativity_level": 2,
+        "paper_count": 1,
+        "exam_style": "training",
+        "answer_mode": "blank_plus_key",
+        "smart_whitespace": "standard",
+        "structure_mode": "mimic_past_exam",
+        "duration_minutes": 120,
+        "extra_prompt": "",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "quality_mode": "standard",
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    },
+    {
+      "kind": "exam_paper",
+      "title": "学习规划 exam-paper · 模拟训练卷",
+      "payload": {
+        "source_ids": [
+          "source"
+        ],
+        "difficulty": "default",
+        "creativity_level": 2,
+        "paper_count": 1,
+        "exam_style": "training",
+        "answer_mode": "blank_plus_key",
+        "smart_whitespace": "standard",
+        "structure_mode": "mimic_past_exam",
+        "duration_minutes": 120,
+        "extra_prompt": "强化极限",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "quality_mode": "standard",
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    }
+  ],
+  "flashcards": [
+    {
+      "kind": "flashcards",
+      "title": "学习规划 flashcards · FSRS 闪卡 (AI 按需定数)",
+      "payload": {
+        "count": 200,
+        "count_mode": "auto",
+        "focus_tags": [
+          "core_keypoints"
+        ],
+        "card_types": [
+          "qa",
+          "cloze"
+        ],
+        "source_ids": [
+          "source"
+        ],
+        "difficulty": "default",
+        "extra_prompt": "",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    },
+    {
+      "kind": "flashcards",
+      "title": "学习规划 flashcards · FSRS 闪卡 (AI 按需定数)",
+      "payload": {
+        "count": 200,
+        "count_mode": "auto",
+        "focus_tags": [
+          "core_keypoints"
+        ],
+        "card_types": [
+          "qa",
+          "cloze"
+        ],
+        "source_ids": [
+          "source"
+        ],
+        "difficulty": "default",
+        "extra_prompt": "强化极限",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    }
+  ],
+  "interactive-html": [
+    {
+      "kind": "interactive_html",
+      "title": "学习规划 interactive-html · 交互式网页",
+      "payload": {
+        "prompt": "",
+        "page_type": "auto",
+        "depth": "detailed",
+        "visual_style": "lab",
+        "features": [
+          "interactive_charts",
+          "sliders",
+          "quiz"
+        ],
+        "source_ids": [
+          "source"
+        ],
+        "allow_free_generation": false,
+        "auto_verify": true,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    },
+    {
+      "kind": "interactive_html",
+      "title": "学习规划 interactive-html · 交互式网页",
+      "payload": {
+        "prompt": "强化极限",
+        "page_type": "auto",
+        "depth": "detailed",
+        "visual_style": "lab",
+        "features": [
+          "interactive_charts",
+          "sliders",
+          "quiz"
+        ],
+        "source_ids": [
+          "source"
+        ],
+        "allow_free_generation": false,
+        "auto_verify": true,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    }
+  ],
+  "mindmap": [
+    {
+      "kind": "mindmap",
+      "title": "学习规划 mindmap · 交互思维导图",
+      "payload": {
+        "difficulty": "default",
+        "layout": "mindMap",
+        "style_mode": "card",
+        "source_ids": [
+          "source"
+        ],
+        "extra_prompt": "",
+        "allow_free_generation": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    },
+    {
+      "kind": "mindmap",
+      "title": "学习规划 mindmap · 交互思维导图",
+      "payload": {
+        "difficulty": "default",
+        "layout": "mindMap",
+        "style_mode": "card",
+        "source_ids": [
+          "source"
+        ],
+        "extra_prompt": "强化极限",
+        "allow_free_generation": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    }
+  ],
+  "quiz": [
+    {
+      "kind": "quiz",
+      "title": "学习规划 quiz · 即时刷题 (10 题)",
+      "payload": {
+        "mode": "instant",
+        "allow_mock_hints": false,
+        "difficulty": "default",
+        "creativity_level": 3,
+        "source_ids": [
+          "source"
+        ],
+        "counts": {
+          "single_choice": 4,
+          "multiple_choice": 2,
+          "true_false": 2,
+          "fill_blank": 2
+        },
+        "extra_prompt": "",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "quality_mode": "fast",
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    },
+    {
+      "kind": "quiz",
+      "title": "学习规划 quiz · 即时刷题 (10 题)",
+      "payload": {
+        "mode": "instant",
+        "allow_mock_hints": false,
+        "difficulty": "default",
+        "creativity_level": 3,
+        "source_ids": [
+          "source"
+        ],
+        "counts": {
+          "single_choice": 4,
+          "multiple_choice": 2,
+          "true_false": 2,
+          "fill_blank": 2
+        },
+        "extra_prompt": "强化极限",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "quality_mode": "fast",
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    }
+  ],
+  "report": [
+    {
+      "kind": "report",
+      "title": "学习规划 report · 核心考点精讲报告",
+      "payload": {
+        "preset": "core_keypoints",
+        "difficulty": "default",
+        "source_ids": [
+          "source"
+        ],
+        "extra_prompt": "",
+        "allow_free_generation": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    },
+    {
+      "kind": "report",
+      "title": "学习规划 report · 核心考点精讲报告",
+      "payload": {
+        "preset": "core_keypoints",
+        "difficulty": "default",
+        "source_ids": [
+          "source"
+        ],
+        "extra_prompt": "强化极限",
+        "allow_free_generation": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    }
+  ],
+  "slides": [
+    {
+      "kind": "presentation",
+      "title": "学习规划 slides · 教学 PPT",
+      "payload": {
+        "source_ids": [
+          "source"
+        ],
+        "output_mode": "full_deck",
+        "purpose": "lecture",
+        "density": "balanced",
+        "length_preset": "auto",
+        "theme": "academic_blue",
+        "slide_count": null,
+        "extra_prompt": "",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    },
+    {
+      "kind": "presentation",
+      "title": "学习规划 slides · 教学 PPT",
+      "payload": {
+        "source_ids": [
+          "source"
+        ],
+        "output_mode": "full_deck",
+        "purpose": "lecture",
+        "density": "balanced",
+        "length_preset": "auto",
+        "theme": "academic_blue",
+        "slide_count": null,
+        "extra_prompt": "强化极限",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    }
+  ],
+  "study-book": [
+    {
+      "kind": "study_book_outline",
+      "title": "精讲教材目录 · 学习规划 study-book",
+      "payload": {
+        "depth_preset": "standard",
+        "writing_style": "follow_personalization",
+        "chapter_count_hint": null,
+        "source_ids": [
+          "source"
+        ],
+        "extra_prompt": "",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    },
+    {
+      "kind": "study_book_outline",
+      "title": "精讲教材目录 · 学习规划 study-book",
+      "payload": {
+        "depth_preset": "standard",
+        "writing_style": "follow_personalization",
+        "chapter_count_hint": null,
+        "source_ids": [
+          "source"
+        ],
+        "extra_prompt": "强化极限",
+        "allow_free_generation": false,
+        "focus_weak_points": false,
+        "provider_kind": "hub",
+        "provider_id": "fixture",
+        "model": "fixture"
+      }
+    }
+  ]
+}

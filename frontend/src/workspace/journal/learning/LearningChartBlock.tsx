@@ -1,3 +1,4 @@
+import {GraphicPreview} from "../../WideViewer"
 import { useMemo, useState } from "react"
 import type { ChartLearningBlock, ChartSeries } from "./types"
 
@@ -205,7 +206,7 @@ export function LearningChartBlock({
         </div>
       </div>
 
-      <div className="sn-learning-svg-wrap">
+      <GraphicPreview className="sn-learning-svg-wrap">
         <svg
           className="sn-learning-svg"
           viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
@@ -400,7 +401,7 @@ export function LearningChartBlock({
             />
           ))}
         </svg>
-      </div>
+      </GraphicPreview>
 
       {/* Compact local category selector & value readout (keyboard accessible, zero API calls) */}
       <div className="sn-learning-chart-readout" aria-live="polite">

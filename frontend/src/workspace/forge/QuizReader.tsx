@@ -1,3 +1,7 @@
+import { usePageSwipe } from "../usePageSwipe"
+import { useTabWork } from "../tabs/tabProtection"
+import { ChatSheet } from "../journal/ChatSheet"
+import { storage as scopedStorage } from "../../cloud/client"
 import { useContext, useEffect, useRef, useState, type CSSProperties } from "react"
 import {
   ArrowRight, BookmarkCheck, BookmarkPlus, CheckCircle2, ChevronLeft, SlidersHorizontal,
@@ -46,7 +50,7 @@ function loadProgress(key: string, session: QuizSession) {
   const drafts: Drafts = {}
   let position = 0
   try {
-    const stored = JSON.parse(sessionStorage.getItem(key) ?? "{}")
+    const stored = JSON.parse(scopedStorage("sessionStorage").getItem(key) ?? "{}")
     if (session.questions[stored.position] && Number.isInteger(stored.position)) position = stored.position
     for (const q of session.questions) {
       if (session.answers[q.index] || session.status === "completed") continue
@@ -76,36 +80,60 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
   const key = `examnotebook.quiz.v1:${session.notebook_id}:${session.id}`
   const [{ position, drafts }, setProgress] = useState(() => loadProgress(key, session))
   const { instant, setInstant } = useContext(GradingContext)
+  const [sheet,setSheet]=useState(false)
   const [showSources] = useForgeShowSources()
   const scroll = useRef<HTMLDivElement>(null)
   const { questions, answers, total_count: total } = session
   const mock = session.mode === "mock"
   const pending = mock && session.status !== "completed"
+  useTabWork(busy || pending || (session.status !== "completed" &&
+    (Object.keys(answers).length > 0 || Object.values(drafts).some(hasAnswer) || position > 0)))
   const answered = questions.filter(q => answers[q.index] || (pending && hasAnswer(drafts[q.index]))).length
   const accuracy = quizAccuracy(session)
-  const shown = mock && !pending ? questions : questions.slice(position, position + 1)
+  const [byItem,setByItem]=useState(false)
+  const [confirmSubmit,setConfirmSubmit]=useState(false)
+  const continuous=mock && !pending && !byItem
+  const shown = continuous ? questions : questions.slice(position, position + 1)
 
   useEffect(() => {
     try {
       const ungraded = Object.fromEntries(Object.entries(drafts).filter(([idx]) => !answers[idx] && !session.pending_short?.[idx]))
-      sessionStorage.setItem(key, JSON.stringify({ position, drafts: ungraded }))
+      scopedStorage("sessionStorage").setItem(key, JSON.stringify({ position, drafts: ungraded }))
     } catch { /* Keep the live in-memory draft. */ }
   }, [key, drafts, position, answers, session.pending_short])
 
   function navigate(next: number) {
+    if(busy)return
+    if(continuous)setByItem(true)
+    setSheet(false)
     setProgress(prev => ({ ...prev, position: next }))
     scroll.current?.scrollTo(0, 0)
     scroll.current?.focus({ preventScroll: true })
   }
 
+  const swipe=usePageSwipe(delta=>{
+    const next=position+delta
+    if(!busy && !continuous && next>=0 && next<questions.length)navigate(next)
+  },true,!busy && !continuous && !sheet && !confirmSubmit)
+  const numbers=<nav className="sn-study-nav" aria-label="测验题号">
+          {questions.map((q, n) => {
+            const result = pending ? undefined : answers[q.index]
+            const state = result ? result.is_correct ? "correct" : "wrong" : ""
+            return <button key={q.index} type="button" aria-current={position === n ? "step" : undefined}
+              data-state={pending && hasAnswer(drafts[q.index]) ? "selected" : state} aria-label={`第 ${n + 1} 题${result ? result.is_correct ? "，回答正确" : "，回答错误" : ""}`}
+              onClick={() => navigate(n)}>{n + 1}</button>
+          })}
+        </nav>
   return (
-    <div className="sn-forge-body sn-study-body" ref={scroll} tabIndex={-1}>
+    <div {...swipe} className="sn-forge-body sn-study-body" ref={scroll} tabIndex={-1}>
       <div className="sn-study-doc" data-testid="quiz-content-zoom-layer" style={zoom}>
         <div className="sn-study-heading">
           <h3>{session.title}</h3>
           {!mock && <button type="button" className="sn-judge-mode" onClick={() => setInstant(!instant)}
             title="切换单选与判断题的判题方式"><SlidersHorizontal size={16}/>{instant ? "点选即判" : "确认后判题"}</button>}
         </div>
+        {busy && <p role="status">正在保存…</p>}
+        {mock && !pending && <div> {continuous?"连续回看 · 上下滚动":"逐题回看"} <button type="button" onClick={()=>{setByItem(continuous);scroll.current?.scrollTo(0,0)}}>{continuous?"逐题回看":"连续回看"}</button></div>}
         <progress className="sn-study-meter" aria-label="测验作答进度" value={answered} max={total} />
         {shown.map(q => {
           const i = q.index
@@ -196,7 +224,7 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
                 sourceId={resolveSourceIdFromCitation(q.source_citation, sources)} onOpenSource={onOpenSource} />}
             </section>}
             <div className="sn-study-row sn-study-actions">
-              {(!mock || pending) && position > 0 && <button type="button" onClick={() => navigate(position - 1)}>
+              {!continuous && position > 0 && <button type="button" onClick={() => navigate(position - 1)}>
                 <ChevronLeft size={16}/>上一题</button>}
               {onAskTutor && !pending && <StudyQuestionTutor selection={{ kind: "quiz", item_id: session.id, question_index: i }}
                 stem={stripInlineCitationNoise(q.stem)} options={options}
@@ -204,22 +232,25 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
                 testId={`quiz-ask-ai-${i}`} onAsk={onAskTutor} />}
               {confirm ? <Button type="button" disabled={!hasAnswer(draft) || busy} onClick={() => onGrade(i, draft)}>
                 {multi ? "确认多选答案" : fill ? "提交判定" : "确认答案"}</Button>
-                : (!mock || pending) && position + 1 < total && <Button type="button" disabled={busy} onClick={() => navigate(position + 1)}>
+                : !continuous && position + 1 < total && <Button type="button" disabled={busy} onClick={() => navigate(position + 1)}>
                   <ArrowRight size={16}/>下一题</Button>}
             </div>
           </article>
         })}
-        {(!mock || pending) && total > 1 && <nav className="sn-study-nav" aria-label="测验题号">
-          {questions.map((q, n) => {
-            const result = pending ? undefined : answers[q.index]
-            const state = result ? result.is_correct ? "correct" : "wrong" : ""
-            return <button key={q.index} type="button" aria-current={position === n ? "step" : undefined}
-              data-state={pending && hasAnswer(drafts[q.index]) ? "selected" : state} aria-label={`第 ${n + 1} 题${result ? result.is_correct ? "，回答正确" : "，回答错误" : ""}`}
-              onClick={() => navigate(n)}>{n + 1}</button>
-          })}
-        </nav>}
+        {total > 1 && <>
+          <button type="button" className="fusion-answers" onClick={()=>setSheet(true)}>答题卡 · {answered}/{total}</button>
+          {sheet ? <ChatSheet dismiss={()=>setSheet(false)} className="fusion-create" aria-label="答题卡">
+            <h3>答题卡</h3>{numbers}
+            <button type="button" onClick={()=>setSheet(false)}>关闭</button>
+          </ChatSheet> : <div className="fusion-inline-numbers">{numbers}</div>}
+        </>}
+        {pending && confirmSubmit && <ChatSheet className="fusion-create" aria-label="确认交卷" dismiss={()=>setConfirmSubmit(false)}>
+          <p>还有 {total-answered} 题未作答，交卷后不能修改。</p>
+          <button type="button" onClick={()=>setConfirmSubmit(false)}>继续检查</button>
+          <button type="button" disabled={busy} onClick={()=>{setConfirmSubmit(false);onSubmit(drafts)}}>确认交卷</button>
+        </ChatSheet>}
         {pending && <p className="sn-exam-caption">交卷前可改选，交卷后统一判分。还有 {total - answered} 题未作答。</p>}
-        {pending && <Button type="button" disabled={busy} onClick={() => onSubmit(drafts)} data-testid="quiz-mock-submit-btn">
+        {pending && <Button type="button" disabled={busy} onClick={e => e.currentTarget.closest("[data-fusion=desktop]") ? onSubmit(drafts) : setConfirmSubmit(true)} data-testid="quiz-mock-submit-btn">
           {busy ? "正在统一判分…" : "提交模拟小测并查看解析"}</Button>}
         <footer className="sn-study-row sn-study-stats">
           <span>进度 {answered} / {total} · {forgeDifficultyLabel(session.difficulty)}</span>

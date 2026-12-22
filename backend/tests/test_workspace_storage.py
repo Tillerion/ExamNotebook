@@ -824,24 +824,42 @@ def test_desktop_preferences_isolated_validated_and_ordered(tmp_path):
         initial = result.json()
         assert initial["preferences"] is None and initial["revision"] == 0
         prefs = dict(themeMode="system", accentColor="custom", customAccentHex="#316abc",
-                     readingWidth="wide", readingSize=20.5, readingSpacing=2.1, readingPaper="warm",
+                     readingWidth="wide", shortcuts={"chat": "Alt+P"}, readingSize=17.6, readingSpacing=1.71, readingPaper="warm",
                      instantGrade=False, uiScale=1.17, courseArt=False, forgeNewTab=False,
                      leftWidth=270, rightWidth=320, leftCollapsed=False, rightCollapsed=True)
         payload = dict(scope=initial["scope"], revision=2, preferences=prefs)
         assert first.put(api, json=payload).status_code == 403
         for patch in ({"token": "invalid"}, {"forgeTools": []}, {"customAccentHex": "bad"},
                       {"uiScale": 2.01}, {"readingSize": 14}, {"readingSpacing": 3},
+                      {"readingSpacing": 1.711}, {"readingSize": 17.61}, {"shortcuts": {"chat": "Alt+1"}},
+                      {"shortcuts": {"chat": "Ctrl+W"}},
                       {"instantGrade": 0}, {"readingPaper": "pink"}, {"themeMode": "auto"}):
             invalid = dict(payload, preferences={**prefs, **patch})
             assert first.put(api, headers=headers, json=invalid).status_code == 422
         assert first.get(api).json() == initial
-        assert first.put(api, headers=headers, json=payload).is_success
-        assert first.put(api, headers=headers, json=payload).is_success
-        for revision in (1, 2):
+        assert first.put(api, headers=headers, json=payload).status_code == 409
+        start = dict(payload, revision=1, preferences=dict(prefs, themeMode="dark"))
+        assert first.put(api, headers=headers, json=start).json() == start
+        assert first.put(api, headers=headers, json=payload).json() == payload
+        # Lost receipt and redundant writes return the actual confirmed version.
+        for revision in (2, 3):
+            assert first.put(api, headers=headers, json=dict(payload, revision=revision)).json() == payload
+        for revision in (1, 2, 4):
             stale = dict(payload, revision=revision, preferences=dict(prefs, themeMode="light"))
             assert first.put(api, headers=headers, json=stale).status_code == 409
     with client("a") as again:
         assert again.get(api).json() == payload
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [
+                pool.submit(again.put, api, headers=headers,
+                            json=dict(payload, revision=3, preferences=dict(prefs, themeMode=mode)))
+                for mode in ("dark", "light")
+            ]
+            results = [task.result() for task in attempts]
+        assert sorted(r.status_code for r in results) == [200, 409]
+        assert again.get(api).json() == next(r.json() for r in results if r.is_success)
     with client("b") as other:
         assert other.put(api, headers=headers, json=payload).status_code == 409
         assert other.get(api).json()["preferences"] is None

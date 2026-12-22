@@ -1,3 +1,4 @@
+import { Choice } from "./../Choice"
 import { useEffect, useState } from "react"
 import { BookMarked, ExternalLink, Loader2, RefreshCw, Settings, X } from "lucide-react"
 import { Button } from "../../components/ui/button"
@@ -217,7 +218,7 @@ export function ObsidianMountDialog({
             <>
               <label className="sn-obs-field">
                 <span>选择 Obsidian 笔记库</span>
-                <select
+                <Choice
                   className="sn-obs-select"
                   disabled={saving}
                   value={selectedVaultId}
@@ -229,7 +230,7 @@ export function ObsidianMountDialog({
                       {v.name}（{v.note_count} 篇）
                     </option>
                   ))}
-                </select>
+                </Choice>
               </label>
 
               <label className="sn-obs-check-row">

@@ -15,10 +15,10 @@ from ..common import WorkspaceError
 from ..web_citations import WebCitation
 from .web_search import snapshots
 from ..knowledge.contracts import ProviderVisualAttachment
-from .public_network import PublicAsyncTransport, public_egress_enabled
+from .public_network import PublicAsyncTransport, public_egress_enabled, service_options
 from .registry import (
     DIRECT_SEARCH_MODELS,
-    OPENROUTER_REQUIRED_REASONING,
+    requires_reasoning,
     PRESET_BY_ID,
     InputModality,
     OutputModality,
@@ -197,7 +197,7 @@ def _build_client(
     if resolved_transport is not None:
         kwargs["transport"] = resolved_transport
     elif public_egress_enabled():
-        kwargs.update(transport=PublicAsyncTransport(), trust_env=False)
+        kwargs.update(service_options(PublicAsyncTransport))
     return httpx.AsyncClient(**kwargs)
 
 
@@ -405,13 +405,13 @@ async def _run_openai_compat(
         if not include_reasoning or not reasoning_effort:
             return None
         eff = reasoning_effort.strip().lower()
-        if not eff:
+        if eff in ("", "auto", "default"):
             return None
         pid = (cfg.preset_id or "").strip().lower()
         model_l = (model or "").lower()
         if pid == "openrouter":
             # Saved turns and non-chat callers can still request the old off option.
-            if eff in ("off", "none") and model_l in OPENROUTER_REQUIRED_REASONING:
+            if eff in ("off", "none") and requires_reasoning(model_l):
                 eff = "low"
             if eff in ("off", "none"):
                 body["reasoning"] = {"enabled": False}
@@ -420,7 +420,7 @@ async def _run_openai_compat(
                 body["reasoning"] = {"enabled": True}
                 return "on"
             if eff in ("minimal", "low", "medium", "high", "xhigh"):
-                mapped = "low" if eff == "minimal" else eff
+                mapped = eff
                 body["reasoning"] = {"effort": mapped}
                 return mapped
         elif pid in ("openai", "xai"):
@@ -889,7 +889,7 @@ async def _run_anthropic(
         if include_thinking and eff_l in ("low", "medium", "high", "xhigh"):
             model_l = (model or "").lower()
             is_adaptive_claude = any(
-                ver in model_l for ver in ("4-6", "4.6", "4-7", "4.7", "claude-5")
+                ver in model_l for ver in ("4-6", "4.6", "4-7", "4.7", "4.8", "4-8", "4-9", "4.9", "claude-5", "opus-5", "sonnet-5")
             )
             if is_adaptive_claude:
                 mapped_eff = "max" if eff_l == "xhigh" else eff_l
@@ -1360,6 +1360,10 @@ async def run_hub_completion(
     optional_search: bool = False,
 ) -> HubCompletionResult:
     """Execute a streaming or structured completion against any Provider Hub protocol."""
+    from ...cloud import policy
+    policy.check_model(cfg, model, optional_search)
+    if (reasoning_effort or "").strip().lower() in ("", "auto", "default"):
+        reasoning_effort = None
     if not cfg.enabled:
         raise WorkspaceError(503, "provider_unavailable", f"模型厂商「{cfg.name}」当前已禁用。")
     preset = PRESET_BY_ID.get(cfg.preset_id)
@@ -1482,6 +1486,8 @@ async def run_hub_embeddings(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[list[float]]:
     """Compute vector embeddings via OpenAI-Compatible or Gemini embedding endpoints."""
+    from ...cloud import policy
+    policy.check_model(cfg, model)
     if not texts:
         return []
     if not cfg.enabled:
@@ -1710,6 +1716,10 @@ async def fetch_provider_models(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[ProviderModelEntry]:
     """Fetch available models from a provider's list-models endpoint with full modality & vendor metadata."""
+    from ...cloud import policy
+    policy.provider(cfg.protocol, cfg.base_url)
+    if policy.CLOUD and not cfg.api_key:
+        policy.forbidden()
     if cfg.protocol == "local_cli":
         from .local_cli import fetch_local_cli_models
 

@@ -205,6 +205,8 @@ def _build_writing_style_directives(
 
     if writing_style == "follow_personalization":
         raw_lines = build_tutor_and_personalization_instructions(profile)
+        if not raw_lines and not clean_custom_note:
+            return "", allow_visuals, allow_interactive
         # Drop chat-persona opener & closing-followup rules that do not fit a multi-chapter book
         kept = [
             ln

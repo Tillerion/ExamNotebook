@@ -1,3 +1,4 @@
+import {GraphicPreview} from "../../WideViewer"
 import { useId, useMemo, useRef } from "react"
 import {
   buildMonotoneCubicPath,
@@ -148,12 +149,11 @@ function FlowchartSvg({
   }, [block.nodes, count, gap, isVertical, nodeH, nodeW])
 
   return (
-    <div className="sn-rich-svg-scroll">
+    <GraphicPreview className="sn-rich-svg-scroll">
       <svg
         ref={svgRef}
         className="sn-rich-diagram-svg"
         viewBox={`0 0 ${layout.width} ${layout.height}`}
-        style={{ minWidth: Math.round(layout.width * 0.75) }}
         role="img"
         aria-label={`流程图：${block.title}`}
       >
@@ -275,7 +275,7 @@ function FlowchartSvg({
           )
         })}
       </svg>
-    </div>
+    </GraphicPreview>
   )
 }
 
@@ -440,7 +440,7 @@ function CoordinateSvg({
   const hasZeroX = axes.x.min < 0 && axes.x.max > 0
 
   return (
-    <div className="sn-rich-svg-scroll">
+    <GraphicPreview className="sn-rich-svg-scroll">
       <svg
         ref={svgRef}
         className="sn-rich-diagram-svg"
@@ -725,7 +725,7 @@ function CoordinateSvg({
           )
         })}
       </svg>
-    </div>
+    </GraphicPreview>
   )
 }
 
@@ -799,6 +799,7 @@ export function RichDiagramBlock({
           <button
             type="button"
             className="sn-rich-action-btn"
+            data-exam-export="svg"
             onClick={handleDownloadSvg}
           >
             导出 SVG

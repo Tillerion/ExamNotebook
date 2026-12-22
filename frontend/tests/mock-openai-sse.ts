@@ -28,6 +28,14 @@ export function startMockOpenAISseServer(
       } catch {
         requests.push({ headers: req.headers, body: {} })
       }
+      if (req.url?.endsWith("/audio/speech") && requests.at(-1)?.body.model==="fixture-tts") {
+        // Same synthetic silent MP3 frames as test_v2_6d_multimedia.py.
+        const frame=Buffer.alloc(417)
+        frame.set([255,251,144,0])
+        res.writeHead(200, {"Content-Type":"audio/mpeg"})
+        res.end(Buffer.concat(Array(30).fill(frame)))
+        return
+      }
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache",

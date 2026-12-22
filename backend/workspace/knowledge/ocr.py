@@ -250,6 +250,8 @@ def prepare_ocr_png_from_bytes(
 
 
 def _find_powershell() -> str | None:
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
+        return None
     if sys.platform != "win32":
         return None
     return shutil.which("powershell.exe") or shutil.which("powershell")

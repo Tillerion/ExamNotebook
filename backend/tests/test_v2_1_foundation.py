@@ -307,6 +307,93 @@ def test_mineru_fallback_sanitizes_errors(isolated_client, monkeypatch, tmp_path
     assert all(url.host != "redirect.example.test" for url in calls)
 
 
+def test_local_provider_address_change_preserves_key_on_blank_input(isolated_client):
+    client, _ = isolated_client
+    created = client.post(
+        "/api/v1/providers",
+        headers=WRITE,
+        json={
+            "name": "Local fixture",
+            "preset_id": "custom_openai",
+            "base_url": "https://models.example/v1",
+            "api_key": "synthetic-local-key-1234",
+        },
+    )
+    assert created.status_code == 201
+    provider = created.json()
+    new_url = "https://alternate.example/v1"
+    patched = client.patch(
+        f"/api/v1/providers/{provider['id']}",
+        headers=WRITE,
+        json={"base_url": new_url, "api_key": " \t "},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["base_url"] == new_url
+    assert patched.json()["has_api_key"] is True
+    assert patched.json()["api_key_masked"] == provider["api_key_masked"]
+
+
+def _chat_slot(client):
+    return next(s for s in client.get("/api/v1/providers/slots").json()["slots"] if s["slot"] == "chat")
+
+
+def test_first_provider_concurrent_chat_default(isolated_client):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    client, _ = isolated_client
+    barrier = Barrier(2)
+
+    def add(name):
+        barrier.wait(timeout=5)
+        response = client.post("/api/v1/providers", headers=WRITE, json={
+            "preset_id": "ollama", "name": name, "models": [
+                {"id": "off", "display_name": "off", "enabled": False},
+                {"id": "picture", "display_name": "picture", "output_modalities": ["image"]},
+                {"id": name, "display_name": name}, {"id": "last", "display_name": "last"},
+            ],
+        })
+        assert response.status_code == 201
+        return response.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        providers = list(pool.map(add, ["alpha", "beta"]))
+    slot = _chat_slot(client)
+    assert (slot["provider_id"], slot["model_id"]) in [(p["id"], p["name"]) for p in providers]
+    assert client.get("/api/v1/settings/welcome").json()["chat_model"] == slot["model_id"]
+    assert client.patch("/api/v1/providers/" + slot["provider_id"], headers=WRITE, json={"name": "edited"}).is_success
+    assert _chat_slot(client) == dict(slot, provider_name="edited")
+
+
+@pytest.mark.parametrize("case", ["disabled", "no_text", "bound", "second", "missing_key", "empty_slot"])
+def test_first_provider_binding_boundaries(isolated_client, case):
+    client, _ = isolated_client
+    api = "/api/v1/providers"
+    payload = {"preset_id": "ollama", "name": "Local"}
+    if case in ("bound", "empty_slot"):
+        slot = {"slot": "chat"}
+        if case == "bound":
+            slot.update(provider_kind="codex_siwc", model_id="existing")
+        assert client.put(api + "/slots", headers=WRITE, json={"slots": [slot]}).is_success
+    if case == "second":
+        assert client.post(api, headers=WRITE, json=dict(payload, enabled=False)).is_success
+    if case == "no_text":
+        payload["models"] = [{"id": "vector", "display_name": "vector", "slots": ["embedding"]}]
+    if case == "disabled":
+        payload["enabled"] = False
+    if case == "missing_key":
+        payload["preset_id"] = "deepseek"
+    before = _chat_slot(client)
+    created = client.post(api, headers=WRITE, json=payload)
+    assert created.status_code == 201
+    if case == "empty_slot":
+        assert _chat_slot(client)["provider_id"] == created.json()["id"]
+    else:
+        assert _chat_slot(client) == before
+        assert client.patch(api + "/" + created.json()["id"], headers=WRITE, json={"enabled": True}).is_success
+        assert _chat_slot(client) == before
+
+
 def test_crypto_and_provider_hub_crud_masking_and_slots(isolated_client):
     client, _mgr = isolated_client
 
@@ -1227,6 +1314,13 @@ def test_followup_suggestion_toggle_and_empty_conversation_cleanup(tmp_path: Pat
         assert client.get(
             f"/api/v1/notebooks/{other['id']}/conversations/{other_draft['id']}/messages"
         ).status_code == 200
+        safe = client.post("/api/v1/conversations/cleanup-empty", headers=WRITE, json={
+            "notebook_id": nb["id"],
+            "exclude_ids": [c_empty_open["id"]],
+            "candidates": {row["id"]: row["updated_at"] for row in (c_keep, c_empty_closed, c_empty_open, other_draft)},
+        })
+        assert safe.json()["deleted_ids"] == [c_empty_closed["id"]]
+        remaining_ids.remove(c_empty_closed["id"])
 
     # A restart preserves drafts as well as committed history.
     with TestClient(backend_app.app, base_url="http://127.0.0.1") as client2:
@@ -1615,7 +1709,7 @@ def test_openrouter_modality_parsing_auto_select_and_forge_filtering(isolated_cl
 
     # Verify API reasoning_efforts auto-enrichment & web_search_mode semantics
     claude_opt = next(m for m in forge_models if m["model_id"] == "anthropic/claude-sonnet-4.5")
-    assert claude_opt["reasoning_efforts"] == ["off", "low", "medium", "high", "xhigh"]
+    assert claude_opt["reasoning_efforts"] == ["off", "low", "medium", "high"]
     assert claude_opt["default_reasoning_effort"] == "medium"
 
     from backend.workspace.providers.registry import ProviderModelEntry, enrich_model_entry
@@ -1724,6 +1818,20 @@ def test_anthropic_and_gemini_reasoning_400_fallback_and_honest_telemetry():
     assert "thinkingConfig" not in (gem_bodies[1].get("generationConfig") or {})
     assert gem_res.output_text == "Gemini fallback ok"
     assert gem_res.reasoning_effort is None
+    for cfg, model, handler, requests in (
+        (gem_cfg, "gemini-3-pro-preview", gem_handler, gem_bodies),
+        (anth_cfg, "claude-opus-4-7", anth_handler, anth_bodies),
+        (anth_cfg, "claude-sonnet-4-5", anth_handler, anth_bodies),
+    ):
+        for value in (None, "", "auto", "default"):
+            before = len(requests)
+            asyncio.run(run_hub_completion(
+                cfg, model=model, instructions="system", user_prompt="复杂证明" * 100,
+                reasoning_effort=value, transport=httpx.MockTransport(handler),
+            ))
+            assert len(requests) == before + 1
+            assert not {"thinking", "output_config", "reasoning"} & requests[-1].keys()
+            assert "thinkingConfig" not in requests[-1].get("generationConfig", {})
 
     # 3. P1-03 truthful effort tiers, legacy saved catalog healing, and honest wire telemetry
     from backend.workspace.providers.registry import ProviderModelEntry, enrich_model_entry

@@ -1506,6 +1506,36 @@ MIGRATIONS: tuple[tuple[int, str, tuple[str, ...]], ...] = (
             "CREATE INDEX IF NOT EXISTS idx_note_save_receipts_note ON note_save_receipts(note_id)",
         ),
     ),
+    (
+        37,
+        "0037_message_answer_versions",
+        (
+            "ALTER TABLE messages ADD COLUMN active_version_index INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE answer_turns ADD COLUMN request_meta_json TEXT",
+            """
+            CREATE TABLE IF NOT EXISTS message_versions (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                version_index INTEGER NOT NULL CHECK (version_index >= 0),
+                style TEXT NOT NULL DEFAULT 'original' CHECK (
+                    style IN ('original', 'retry', 'shorter', 'detailed', 'simpler', 'rigorous')
+                ),
+                run_id TEXT,
+                content_json TEXT NOT NULL,
+                ui_state_json TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (message_id, conversation_id)
+                    REFERENCES messages(id, conversation_id) ON DELETE CASCADE,
+                UNIQUE (message_id, version_index)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_message_versions_conv_msg "
+            "ON message_versions(conversation_id, message_id, version_index ASC)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_message_versions_run "
+            "ON message_versions(conversation_id, run_id) WHERE run_id IS NOT NULL",
+        ),
+    ),
 )
 
 
@@ -1615,6 +1645,7 @@ _VERIFIED_TABLES = (
     "conversations",
     "conversation_compactions",
     "messages",
+    "message_versions",
     "answer_turns",
     "workspace_settings",
     "notebook_learning_overrides",
@@ -1862,20 +1893,24 @@ class WorkspaceStore:
             conn.execute("PRAGMA busy_timeout = 30000")
             if write:
                 conn.execute("BEGIN IMMEDIATE")
+                from ..cloud import policy
+                if policy.CLOUD:
+                    before = policy.pages(conn)
             else:
                 conn.execute("PRAGMA query_only = ON")
                 conn.execute("BEGIN")
             try:
                 yield conn
+                if write and conn.in_transaction:
+                    if policy.CLOUD:
+                        policy.check_commit(conn, before)
+                    conn.commit()
+                elif conn.in_transaction:
+                    conn.rollback()
             except Exception:
                 if conn.in_transaction:
                     conn.rollback()
                 raise
-            else:
-                if write and conn.in_transaction:
-                    conn.commit()
-                elif conn.in_transaction:
-                    conn.rollback()
         finally:
             conn.close()
 
@@ -1942,6 +1977,13 @@ class WorkspaceManager:
 
         if self._config_lock:
             self._root_lock = instance_lock(active_root)
+        if self._config_lock and os.environ.get("EXAMNOTEBOOK_CLOUD") == "1" and os.environ.get("EXAM_CLOUD_PROFILE") == "personal":
+            from ..cloud.personal import check_pair, directories
+            from .providers.crypto import pin_personal_key
+
+            if directories() != (self.config_root, active_root):
+                raise RuntimeError("personal workspace path mismatch")
+            pin_personal_key(check_pair(self.config_root, active_root))
         if self._pending_file.exists():
             self._store = WorkspaceStore(active_root, max_upload_bytes=self._max_upload_bytes)
             self.new_workspace = False
@@ -2603,7 +2645,8 @@ class WorkspaceManager:
         if source and _overlaps(target_resolved, origin.root):
             raise WorkspaceError(422, "overlapping_path", "副本与来源不能相互包含。")
         self._check_free_space(space_anchor, store=origin)
-        target_lock = instance_lock(target_resolved)
+        # A missing parent must not be created by FileLock before staging succeeds.
+        target_lock = instance_lock(target_resolved) if target_resolved.parent.exists() else None
 
         staging_parent = space_anchor.parent if space_anchor == target_resolved else space_anchor
         staging_root: Path | None = None
@@ -2643,6 +2686,10 @@ class WorkspaceManager:
 
             if target_resolved.resolve() != target_resolved:
                 raise WorkspaceError(409, "storage_redirected", "目标路径已改变，请重新检查。")
+            if target_lock is None:
+                self._ensure_missing_parents(target_resolved.parent, created_dirs)
+                target_lock = instance_lock(target_resolved)
+                self._validate_target(target_resolved)
             self._ensure_missing_parents(target_resolved, created_dirs)
             self._publish_staged_workspace(
                 staging_root, target_resolved, created_dirs, created_files

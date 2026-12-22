@@ -309,7 +309,7 @@ test("50%/100%/200% 缩放保持原件缩放独立，且桌面与移动端布局
     expect(desktopNoOverflow).toBe(true)
 
     if (expectedDesktopMode === "compact") {
-      await page.getByRole("button", { name: "来源 / 对话", exact: true }).click()
+      await page.locator(".sn-mobile-nav").getByRole("button", { name: "来源", exact: true }).click()
       await expect(page.locator("#sn-sources-pane")).toBeVisible()
       await page.getByRole("button", { name: "Forge", exact: true }).click()
       await expect(page.locator("#sn-studio-pane")).toBeVisible()
@@ -326,7 +326,7 @@ test("50%/100%/200% 缩放保持原件缩放独立，且桌面与移动端布局
     // 2. Mobile 390x844
     await page.setViewportSize({ width: 390, height: 844 })
     await expect(workspace).toHaveAttribute("data-layout", "compact")
-    await page.getByRole("button", { name: "来源 / 对话", exact: true }).click()
+    await page.locator(".sn-mobile-nav").getByRole("button", { name: "来源", exact: true }).click()
     await expect(page.locator("#sn-sources-pane")).toBeVisible()
     await page.getByRole("button", { name: "Forge", exact: true }).click()
     await expect(page.locator("#sn-studio-pane")).toBeVisible()

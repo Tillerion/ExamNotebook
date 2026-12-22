@@ -1,3 +1,8 @@
+import { CustomOptions } from "./CustomOptions"
+import { LayoutTemplate, Settings2 } from "lucide-react"
+import {ReaderDelete, ReaderSlot} from "../ReaderBar"
+import { useTabWork } from "../tabs/tabProtection"
+import { Choice } from "./../Choice"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreviewDraft } from "./usePreviewDraft"
@@ -143,6 +148,7 @@ export function AudioOverviewView({
   const [focusWeakPoints, setFocusWeakPoints] = useState(false)
   const [reviewScriptFirst, setReviewScriptFirst] = useState(false)
   const [scriptDraft, setScriptDraft, beginPreview] = usePreviewDraft<AudioScriptTurn[]>()
+  useTabWork(loadingScript || !!scriptDraft)
   const draftingOnly = reviewScriptFirst && !scriptDraft
 
   // Player state (IDM-proof same-origin Blob playback)
@@ -489,7 +495,7 @@ export function AudioOverviewView({
 
   return (
     <div className="sn-forge-view sn-audio-view" data-testid="forge-audio-view">
-      <header className="sn-forge-header">
+      <ReaderSlot group="manage"><header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-audio">
             <Headphones size={16} />
@@ -519,7 +525,7 @@ export function AudioOverviewView({
               ))}
             </div>
           )}
-          <Button data-new-only={!activeAudio || undefined}
+          <ReaderSlot group="new"><Button data-new-only={!activeAudio || undefined}
             type="button"
             size="sm"
             variant={creatingMode ? "secondary" : "default"}
@@ -528,9 +534,9 @@ export function AudioOverviewView({
           >
             <Plus size={13} />
             <span>{creatingMode && activeAudio ? "返回当前播客" : "新建播客"}</span>
-          </Button>
+          </Button></ReaderSlot>
         </div>
-      </header>
+      </header></ReaderSlot>
 
       {error && <div className="sn-forge-alert is-error" role="alert">{error}</div>}
       {notice && <div className="sn-forge-alert is-info" role="status">{notice}</div>}
@@ -546,6 +552,27 @@ export function AudioOverviewView({
                 <p className="sn-plan-card" key={i}>{i ? "嘉宾" : "主持人"} · {selectedTtsModel?.voices.find(item => item.id === v)?.label || "待选音色"}</p>)}
               {scriptDraft ? scriptDraft.slice(0,4).map((t,i) => <p key={i}>{t.text}</p>) : <small>讲稿结构示意 · 引入 → 讲解 → 回顾</small>}
             </CreationPlan>
+            <h3 className="sn-forge-group-title">脚本模型</h3>
+            <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
+            <div className="sn-forge-form-group" data-testid="audio-tts-panel">
+              <div className="sn-forge-group-head">
+                <h3 className="sn-forge-group-title">配音与试听</h3>
+              </div>
+              <ForgeTtsModelPicker
+                models={ttsModels}
+                selectedKey={selectedTtsKey}
+                disabled={busy}
+                refreshing={refreshingTts}
+                onSelect={handleSelectTtsModel}
+                onRefresh={() => void loadTtsOptions(true)}
+              />
+              {ttsNotice && <small className="sn-forge-field-hint" role="status">{ttsNotice}</small>}
+              {ttsModels.length === 1 && ttsModels[0].engine === "edge_tts" && (
+                <small className="sn-forge-field-hint">
+                  如需其他语音模型，请在「设置 → 模型与厂商」启用。
+                </small>
+              )}
+            </div>
             <ForgeSourcePicker compact
                 notebookId={notebookId}
                 label="串讲依据来源"
@@ -553,25 +580,8 @@ export function AudioOverviewView({
                 selectedSourceIds={selectedSourceIds}
                 onChange={setSelectedSourceIds}
               />
-            <div className="sn-forge-form-group">
-              <div className="sn-forge-group-head">
-                <h3 className="sn-forge-group-title">讲述形式</h3>
-                <p className="sn-forge-group-desc">两阶段口语化写稿（提炼悬念钩子 → 真人聊天对谈），公式与代码自动口语转译</p>
-              </div>
-              <div className="sn-forge-form-grid">
-                <label className="sn-forge-field">
-                  <span>播客标题（可选）</span>
-                  <input
-                    type="text"
-                    className="sn-forge-input"
-                    placeholder={`${notebookTitle} · 双人播客精讲`}
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                  />
-                </label>
-
-                <div className="sn-forge-field">
-                  <span>节目形式</span>
+            <section className="sn-core-option">
+            <h3><LayoutTemplate size={17} aria-hidden="true"/>节目形式</h3>
                   <div className="sn-forge-seg">
                     <button
                       type="button"
@@ -590,29 +600,9 @@ export function AudioOverviewView({
                       单人语音串讲
                     </button>
                   </div>
-                </div>
-
-                <div className="sn-forge-field">
-                  <span>讲述风格</span>
-                  <div className="sn-forge-seg">
-                    {STYLE_TONE_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        className={styleTone === opt.value ? "is-active" : ""}
-                        onClick={() => setStyleTone(opt.value)}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                  <span className="sn-forge-field-hint">
-                    {STYLE_TONE_OPTIONS.find((o) => o.value === styleTone)?.hint}
-                  </span>
-                </div>
-
-                <div className="sn-forge-field">
-                  <span>目标时长</span>
+            </section>
+            <section className="sn-core-option secondary">
+            <h3><Settings2 size={17} aria-hidden="true"/>目标时长</h3>
                   <NumberStepper
                     value={targetMinutes}
                     onChange={setTargetMinutes}
@@ -623,34 +613,14 @@ export function AudioOverviewView({
                     defaultValue={3}
                     ariaLabel="目标播客时长"
                   />
-                </div>
-              </div>
-            </div>
-
-            <div className="sn-forge-form-group" data-testid="audio-tts-panel">
-              <div className="sn-forge-group-head">
-                <h3 className="sn-forge-group-title">语音合成引擎、音色与试听</h3>
-              </div>
-              <ForgeTtsModelPicker
-                models={ttsModels}
-                selectedKey={selectedTtsKey}
-                disabled={busy}
-                refreshing={refreshingTts}
-                onSelect={handleSelectTtsModel}
-                onRefresh={() => void loadTtsOptions(true)}
-              />
-              {ttsNotice && <small className="sn-forge-field-hint" role="status">{ttsNotice}</small>}
-              {ttsModels.length === 1 && ttsModels[0].engine === "edge_tts" && (
-                <small className="sn-forge-field-hint">
-                  如需其他语音模型，请在「设置 → 模型与厂商」启用。
-                </small>
-              )}
+            </section>
+            <CustomOptions error={error} preview={scriptDraft} tags={[!!title && "标题",styleTone!=="conversational" && "风格",ttsSpeed!==1 && "语速",allowFreeGen && "自由串讲",reviewScriptFirst && "先审稿",!!extraPrompt && "补充要求"]}>
               <div className="sn-forge-form-grid">
 
                 <div className="sn-forge-field">
                   <span>{formatMode === "duo_podcast" ? "主讲人音色（晓晓）" : "主讲音色"}</span>
                   <div className="sn-audio-voice-row">
-                    <select
+                    <Choice
                       className="sn-forge-select"
                       value={hostVoice}
                       onChange={(e) => setHostVoice(e.target.value)}
@@ -659,7 +629,7 @@ export function AudioOverviewView({
                       {(selectedTtsModel?.voices ?? []).map((v) => (
                         <option key={v.id} value={v.id}>{v.label}</option>
                       ))}
-                    </select>
+                    </Choice>
                     <button
                       type="button"
                       className="sn-audio-preview-btn"
@@ -684,7 +654,7 @@ export function AudioOverviewView({
                   <div className="sn-forge-field">
                     <span>追问搭档音色（云希）</span>
                     <div className="sn-audio-voice-row">
-                      <select
+                      <Choice
                         className="sn-forge-select"
                         value={guestVoice}
                         onChange={(e) => setGuestVoice(e.target.value)}
@@ -693,7 +663,7 @@ export function AudioOverviewView({
                         {(selectedTtsModel?.voices ?? []).map((v) => (
                           <option key={v.id} value={v.id}>{v.label}</option>
                         ))}
-                      </select>
+                      </Choice>
                       <button
                         type="button"
                         className="sn-audio-preview-btn"
@@ -733,8 +703,34 @@ export function AudioOverviewView({
                   />
                 </label>
               </div>
-            </div>
-
+                <label className="sn-forge-field">
+                  <span>播客标题（可选）</span>
+                  <input
+                    type="text"
+                    className="sn-forge-input"
+                    placeholder={`${notebookTitle} · 双人播客精讲`}
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                  />
+                </label>
+                <div className="sn-forge-field">
+                  <span>讲述风格</span>
+                  <div className="sn-forge-seg">
+                    {STYLE_TONE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={styleTone === opt.value ? "is-active" : ""}
+                        onClick={() => setStyleTone(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="sn-forge-field-hint">
+                    {STYLE_TONE_OPTIONS.find((o) => o.value === styleTone)?.hint}
+                  </span>
+                </div>
             <div className="sn-forge-form-group">
               <div className="sn-forge-group-head">
                 <h3 className="sn-forge-group-title">资料依据与文稿控制</h3>
@@ -829,11 +825,7 @@ export function AudioOverviewView({
                 />
               </label>
             </div>
-
-            <details className="sn-plan-model">
-              <summary>高级设置与模型 <small>{modelAvailable ? "已选择模型" : "检查可用模型"}</small></summary>
-              <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
-            </details>
+            </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{targetMinutes + " 分钟 · " + ttsSpeed + " 倍速"}</PlanSummary>
               <Button
@@ -867,7 +859,7 @@ export function AudioOverviewView({
         </div>
       ) : (
         <div className="sn-forge-body sn-audio-player-body">
-          <div className="sn-forge-paper-meta">
+          <ReaderSlot group="manage"><div className="sn-forge-paper-meta">
             <div className="sn-forge-paper-badges">
               <Badge variant="accent">{activeAudio.title}</Badge>
               <Badge variant="secondary">
@@ -900,16 +892,18 @@ export function AudioOverviewView({
                 {downloadingMp3 ? <Loader2 size={13} className="sn-spin" /> : <Download size={13} />}
                 <span>{downloadingMp3 ? "下载中…" : "下载 MP3"}</span>
               </Button>
-              <button
+              <ReaderSlot group="manage"><ReaderDelete key={activeAudio.id} title={activeAudio.title} remove={() => void handleDelete(activeAudio.id)}>{request=>(
+<button
                 type="button"
                 aria-label="删除音频概览"
                 className="sn-forge-icon-btn is-danger"
-                onClick={() => void handleDelete(activeAudio.id)}
+                onClick={request}
               >
                 <Trash2 size={14} />
               </button>
+)}</ReaderDelete></ReaderSlot>
             </div>
-          </div>
+          </div></ReaderSlot>
 
           <div className="sn-audio-player-card" data-testid="audio-player-card">
             <audio

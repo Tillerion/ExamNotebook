@@ -38,7 +38,7 @@ describe("simpleMindMapAdapter", () => {
     expect(mrs.data.text).toContain("line-height:1.85")
     expect(mrs.data.text).toContain("padding:5px 2px")
     expect(mrs.data.plainText).toContain("无差异曲线")
-    expect(mrs.data.fillColor).toBe("#b2ebe0")
+    expect(mrs.data.fillColor).toBe("#c9eee7")
     expect(mrs.data.borderWidth).toBe(1)
     expect(mrs.children).toHaveLength(1)
     expect(mrs.children[0].data.plainText).toBe("边际替代率递减")
@@ -48,7 +48,7 @@ describe("simpleMindMapAdapter", () => {
     expect(mrs.children[0].data.borderWidth).toBe(1)
 
     // Producer branch gets second XMind palette color
-    expect(tree.children[1].data.fillColor).toBe("#ffd6d6")
+    expect(tree.children[1].data.fillColor).toBe("#ffe2e2")
 
     // XMind export strips MathML HTML back to clean plainText
     const clean = stripRichTextForXMind(tree)

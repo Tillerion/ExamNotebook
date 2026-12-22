@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { fetchForgeModels, type ForgeCodexStatus } from "./forgeApi"
-import { getSharedForgeModels, invalidateForgeModels } from "./forgeModelCatalog"
+import { getSharedForgeModels, invalidateForgeModels, publishForgeModels } from "./forgeModelCatalog"
 
 const reply = (status: ForgeCodexStatus) => ({
   ok: true,
@@ -13,6 +13,22 @@ const reply = (status: ForgeCodexStatus) => ({
 
 describe("Forge model directory refresh", () => {
   afterEach(() => vi.unstubAllGlobals())
+
+  it("protects the verified desktop list from a late in-flight read", async () => {
+    invalidateForgeModels()
+    let finish!: (result: ReturnType<typeof reply>) => void
+    const fetch = vi.fn().mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    vi.stubGlobal("fetch", fetch)
+    const old = getSharedForgeModels()
+    const fresh = { available:true, models:[], default_key:null, notice:null,
+      codex_status:"ready" as const, codex_notice:null }
+    publishForgeModels(fresh)
+    finish(reply("disabled"))
+    await old
+    expect(await getSharedForgeModels()).toBe(fresh)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    invalidateForgeModels()
+  })
 
   it("discards a late catalog from before a platform change and shares the fresh request", async () => {
     let finish!: (result: ReturnType<typeof reply>) => void

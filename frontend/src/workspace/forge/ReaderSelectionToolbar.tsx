@@ -1,3 +1,5 @@
+import { storage as scopedStorage } from "../../cloud/client"
+import { SaveToNoteDialog } from "../journal/rich/SaveToNoteDialog"
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { createBookmark, createFlashcard, type ForgeTutorAttachment } from "./forgeApi"
 import "./forge.css"
@@ -13,7 +15,7 @@ export function dispatchForgeTutorPrompt(prompt: string, notebookId?: string, ex
       examSelection,
       conversationId,
     })
-    window.sessionStorage.setItem(FORGE_PENDING_PROMPT_KEY, payload)
+    scopedStorage("sessionStorage").setItem(FORGE_PENDING_PROMPT_KEY, payload)
     window.dispatchEvent(
       new CustomEvent(FORGE_PREFILL_EVENT, {
         detail: { prompt, notebookId: notebookId ?? null },
@@ -30,7 +32,7 @@ export function consumeForgeTutorPrompt(notebookId: string): string | null {
 
 export function consumeForgeTutorDraft(notebookId: string, conversationId?: string): { prompt: string; examSelection?: ForgeTutorAttachment } | null {
   try {
-    const raw = window.sessionStorage.getItem(FORGE_PENDING_PROMPT_KEY)
+    const raw = scopedStorage("sessionStorage").getItem(FORGE_PENDING_PROMPT_KEY)
     if (!raw || !raw.trim()) return null
     try {
       const parsed = JSON.parse(raw) as { prompt?: unknown; notebookId?: unknown; examSelection?: ForgeTutorAttachment; conversationId?: string }
@@ -43,13 +45,13 @@ export function consumeForgeTutorDraft(notebookId: string, conversationId?: stri
           return null
         }
         if (parsed.conversationId && parsed.conversationId !== conversationId) return null
-        window.sessionStorage.removeItem(FORGE_PENDING_PROMPT_KEY)
+        scopedStorage("sessionStorage").removeItem(FORGE_PENDING_PROMPT_KEY)
         return { prompt: parsed.prompt, examSelection: parsed.examSelection }
       }
     } catch {
       // Legacy plain-text fallback
     }
-    window.sessionStorage.removeItem(FORGE_PENDING_PROMPT_KEY)
+    scopedStorage("sessionStorage").removeItem(FORGE_PENDING_PROMPT_KEY)
     return { prompt: raw }
   } catch {
     return null
@@ -90,7 +92,7 @@ export function ReaderTabHost({
 export interface ReaderSelectionToolbarProps {
   containerRef: RefObject<HTMLElement | null>
   notebookId: string
-  sourceId: string
+  sourceId?: string
   sourceTitle: string
   onAskTutor: (prompt: string) => void
   onForgeDataChanged?: () => void
@@ -106,6 +108,8 @@ export function ReaderSelectionToolbar({
 }: ReaderSelectionToolbarProps) {
   const [selection, setSelection] = useState<{
     text: string
+    range: Range
+    page: Element | null
     x: number
     y: number
   } | null>(null)
@@ -126,7 +130,11 @@ export function ReaderSelectionToolbar({
         return
       }
       const anchor = sel.anchorNode
-      if (!anchor || !container.contains(anchor)) {
+      if(anchor?.parentElement?.closest(".sn-reader-canvas-stage") && !anchor.parentElement.closest(".pdf-selectable span")){
+        setSelection(null)
+        return
+      }
+      if (!anchor || !container.contains(anchor) || !container.contains(sel.focusNode) || !container.getClientRects().length || container.querySelector("[data-testid=pdf-annotation-toolbar]")) {
         setSelection(null)
         return
       }
@@ -137,22 +145,34 @@ export function ReaderSelectionToolbar({
         return
       }
       setFeedback(null)
+      const page=anchor.parentElement?.closest("[data-pdf-page]")
       setSelection({
+        range:range.cloneRange(),
+        page:page?.contains(range.endContainer) && page.querySelector("[data-testid^=pdf-annotation-layer]")?page:null,
         text,
         x: Math.max(16, Math.min(window.innerWidth - 310, rect.left + rect.width / 2 - 140)),
-        y: Math.max(12, rect.top - 44),
+        y: window.innerWidth<640 ? Math.max(8,Math.min(window.innerHeight-164,rect.top>212?rect.top-164:rect.bottom+8)) : Math.max(12,rect.top-52),
       })
     }
 
     const handleScrollOrKey = () => setSelection(null)
+    const outside=(e:PointerEvent)=>{
+      if(!(e.target as Element)?.closest(".sn-selection-toolbar"))setSelection(null)
+    }
+    document.addEventListener("pointerdown",outside,true)
+    document.addEventListener("selectionchange", handleMouseUp)
     document.addEventListener("mouseup", handleMouseUp)
     document.addEventListener("keydown", handleScrollOrKey)
     return () => {
+      document.removeEventListener("pointerdown",outside,true)
+      document.removeEventListener("selectionchange", handleMouseUp)
       document.removeEventListener("mouseup", handleMouseUp)
       document.removeEventListener("keydown", handleScrollOrKey)
     }
   }, [containerRef])
 
+  const [note,setNote]=useState("")
+  if(note)return <SaveToNoteDialog notebookId={notebookId} initialTitle={sourceTitle} markdown={note} onClose={()=>setNote("")}/>
   if (!selection) return null
 
   return (
@@ -162,6 +182,7 @@ export function ReaderSelectionToolbar({
       role="toolbar"
       aria-label="划词学习工具条"
       data-testid="reader-selection-toolbar"
+      onPointerDown={e=>e.preventDefault()}
       onMouseDown={(e) => e.preventDefault()}
     >
       {feedback ? (
@@ -170,6 +191,13 @@ export function ReaderSelectionToolbar({
         </span>
       ) : (
         <>
+          <button type="button" onClick={()=>void navigator.clipboard.writeText(selection.text)
+            .then(()=>setFeedback("已复制")).catch(()=>setFeedback("请使用系统复制"))}>复制</button>
+          <button type="button" onClick={()=>{setNote(selection.text);setSelection(null)}}>笔记</button>
+          {selection.page && <button type="button" onClick={()=>{
+            selection.page?.dispatchEvent(new CustomEvent("reader-highlight",{detail:Array.from(selection.range.getClientRects())}))
+            window.getSelection()?.removeAllRanges()
+          }}>高亮</button>}
           <button
             type="button"
             onClick={() => {
@@ -190,7 +218,7 @@ export function ReaderSelectionToolbar({
           >
             解释公式
           </button>
-          <button
+          {sourceId && <button
             type="button"
             onClick={() => {
               void createFlashcard(notebookId, {
@@ -209,8 +237,8 @@ export function ReaderSelectionToolbar({
             }}
           >
             制闪卡
-          </button>
-          <button
+          </button>}
+          {sourceId && <button
             type="button"
             onClick={() => {
               void createBookmark(notebookId, {
@@ -228,7 +256,7 @@ export function ReaderSelectionToolbar({
             }}
           >
             加入收藏
-          </button>
+          </button>}
         </>
       )}
     </div>

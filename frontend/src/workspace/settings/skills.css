@@ -47,7 +47,7 @@
   padding: 3px;
   border-radius: 9px;
   border: 1px solid var(--sn-border);
-  background: var(--sn-surface-subtle, #f8fafc);
+  background: var(--sn-surface-rail);
 }
 
 .sn-skills-tab {
@@ -264,7 +264,7 @@
   overflow: auto;
   border-radius: 8px;
   border: 1px solid var(--sn-border);
-  background: var(--sn-surface-subtle, #f8fafc);
+  background: var(--sn-surface-rail);
   color: var(--sn-text);
   font-size: 12px;
   line-height: 1.55;
@@ -331,7 +331,7 @@
   padding: 10px 12px;
   border-radius: 9px;
   border: 1px solid var(--sn-border);
-  background: var(--sn-surface-subtle, #f8fafc);
+  background: var(--sn-surface-rail);
 }
 
 .sn-skill-audit-head {
@@ -369,7 +369,7 @@
   padding: 0 10px;
   border-radius: 999px;
   border: 1px solid var(--sn-border);
-  background: var(--sn-surface-subtle, #f8fafc);
+  background: var(--sn-surface-rail);
   color: var(--sn-text-secondary);
   font-size: 12px;
   font-weight: 500;
@@ -420,7 +420,7 @@
   color: var(--sn-text-secondary);
   padding: 6px 8px;
   border-radius: 7px;
-  background: var(--sn-surface-subtle, #f8fafc);
+  background: var(--sn-surface-rail);
 }
 
 .sn-course-skill-switch {

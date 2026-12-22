@@ -1,3 +1,12 @@
+import {GraphicPreview} from "../../WideViewer"
+import {useTouchWorkspace} from "../../ReaderBar"
+import { ReadingTable } from "../../ReadingTable"
+import { usePlotPinch } from "./usePlotPinch"
+import { WideTools } from "../../WideTools"
+import { usePaneActive } from "../../forge/paneActive"
+import { ChatSheet } from "../ChatSheet"
+import { Choice } from "./../../Choice"
+import { WorkspaceImage } from "../../../cloud/Media"
 import { useReadingPalette } from "../../readingPalette"
 import {
   defineRegistry,
@@ -284,7 +293,7 @@ function normalizeChartProps(rawProps: Record<string, unknown>): {
   }
 }
 
-function EChartPanel(rawProps: Record<string, unknown>) {
+export function EChartPanel(rawProps: Record<string, unknown>) {
   const {
     title,
     chartType,
@@ -297,6 +306,12 @@ function EChartPanel(rawProps: Record<string, unknown>) {
     caption,
     dataOrigin,
   } = useMemo(() => normalizeChartProps(rawProps), [rawProps])
+  const fullscreen = rawProps.fullscreen === true
+  const overview = useTouchWorkspace() && !fullscreen
+  const [zoom,setZoom]=useState(1)
+  const changeZoom=(value:number)=>setZoom(Math.min(3,Math.max(1,Math.round(value*10)/10)))
+  const pinch=usePlotPinch(zoom,changeZoom)
+  const [expandedChart, setExpandedChart] = useState(false)
   const hostRef = useRef<HTMLDivElement>(null)
   const { dark: isDark, accent, ink, labelSize } = useReadingPalette()
   const [chartFailed, setChartFailed] = useState(false)
@@ -305,20 +320,59 @@ function EChartPanel(rawProps: Record<string, unknown>) {
     safeCategories.length > 0 &&
     safeSeries.length > 0 &&
     safeSeries.some((s) => s.values.length > 0)
-  const palette = [...new Set([accent, ...(isDark ? ECHARTS_PALETTE_DARK : ECHARTS_PALETTE_LIGHT)])]
+  const palette = isDark
+    ? ["#63d9b3","#84afff","#f5b05e","#e698d4",...ECHARTS_PALETTE_DARK,accent]
+    : ["#168269","#365dc6","#bc630c","#b13984",...ECHARTS_PALETTE_LIGHT,accent]
   const [hiddenSeries, setHiddenSeries] = useState<string[]>([])
   const legends = chartType === "pie"
     ? safeCategories.map(name => ({ name, color: undefined }))
     : safeSeries
   const longest = safeCategories.reduce((max, s) => Math.max(max, s.length), 0)
-  const chartWidth = Math.min(5600, Math.max(340, chartType === "pie" ? 540 :
+  const [available,setAvailable]=useState(0)
+  // Canvas edge labels can be truncated even when its element fits exactly.
+  const compactPie=chartType==="pie" && available>0 && available<460
+  const pieTotal=compactPie ? safeCategories.reduce((sum,name,index)=>
+    hiddenSeries.includes(name) ? sum : sum + Number(safeSeries[0]?.values[index] ?? 0),0) : 0
+  const [start,setStart]=useState(0)
+  const groupWidth=Math.max(72,safeSeries.length*22,Math.min(10,longest)*labelSize+12)
+  const capacity=Math.max(1,Math.floor((available-72)/groupWidth))
+  const grouped=available>0 && chartType!=="pie" && (longest>5 || safeSeries.length>2 || safeCategories.length>4)
+  const size=grouped?capacity:safeCategories.length
+  const offset=grouped?Math.floor(Math.min(start,Math.max(0,safeCategories.length-1))/size)*size:0
+  const fitColumns = overview || grouped || chartType !== "pie" && safeCategories.length <= 4 && longest <= 5 && safeSeries.length <= 2
+  const [overflowing, setOverflowing] = useState(false)
+  const [point, setPoint] = useState("")
+  const chartWidth = fitColumns || (available && chartType==="pie") ? 0 : Math.min(5600, Math.max(340, chartType === "pie" ? 540 :
     120 + safeCategories.length * (Math.min(10, Math.max(4, longest)) * labelSize + 16)))
   const chartHeight = Math.max(250, Math.min(520, Number.isFinite(height) ? Number(height) : 280))
     + Math.min(8, Math.ceil(longest / 10)) * labelSize
 
+  const paneActive=usePaneActive()
+  const [parked,setParked]=useState(false)
+  const [outside,setOutside]=useState(false)
+  useEffect(()=>{
+    const el=hostRef.current
+    const list=el?.closest(".sn-journal-messages")
+    if(!el || !list || list.children.length<24 || !window.IntersectionObserver)return
+    const observer=new IntersectionObserver(([entry])=>setOutside(!entry.isIntersecting),{rootMargin:"900px"})
+    observer.observe(el)
+    return ()=>observer.disconnect()
+  },[hasRenderableData])
+  useEffect(()=>{
+    const el=hostRef.current
+    if(!el || typeof ResizeObserver==="undefined")return
+    const observer=new ResizeObserver(()=>{
+      const touch=el.closest("[data-fusion]:not([data-fusion=desktop])")
+      setAvailable(chartType==="pie" || touch ? el.parentElement?.clientWidth || 0 : 0)
+      setParked(!!touch && !el.getClientRects().length)
+    })
+    observer.observe(el)
+    if(el.parentElement)observer.observe(el.parentElement)
+    return ()=>observer.disconnect()
+  },[hasRenderableData,chartType])
   useEffect(() => {
     const el = hostRef.current
-    if (!el || !hasRenderableData) return
+    if (!paneActive || !el || !hasRenderableData || parked || outside || expandedChart) return
     let instance: echarts.ECharts | null = null
     let ro: ResizeObserver | null = null
     try {
@@ -341,14 +395,14 @@ function EChartPanel(rawProps: Record<string, unknown>) {
           ? {
               color: palette,
               textStyle,
-              tooltip: { trigger: "item", confine: true, renderMode: "richText", position },
+              tooltip: { triggerOn:fullscreen || window.matchMedia("(pointer: coarse)").matches?"click":"mousemove|click|mousewheel", trigger: "item", confine: true, renderMode: "richText", position },
               legend,
               series: [
                 {
                   name: safeSeries[0]?.name || title,
                   type: "pie",
                   radius: ["36%", "68%"],
-                  label: { color: ink, formatter: "{d}%" },
+                  label: { show: !compactPie, color: ink, formatter: "{d}%" },
                   data: safeCategories.map((cat, idx) => ({
                     name: cat,
                     value: Number(safeSeries[0]?.values?.[idx] ?? 0),
@@ -359,10 +413,10 @@ function EChartPanel(rawProps: Record<string, unknown>) {
           : {
               color: palette,
               textStyle,
-              tooltip: { trigger: "axis", confine: true, renderMode: "richText", position },
+              tooltip: { triggerOn:fullscreen || window.matchMedia("(pointer: coarse)").matches?"click":"mousemove|click|mousewheel", trigger: "axis", confine: true, renderMode: "richText", position },
               legend,
               grid: {
-                left: 44,
+                left: fitColumns ? 8 : 44,
                 right: 18,
                 top: 28,
                 bottom: 16,
@@ -370,11 +424,11 @@ function EChartPanel(rawProps: Record<string, unknown>) {
               },
               xAxis: {
                 type: "category",
-                data: safeCategories,
+                data: overview ? safeCategories : safeCategories.slice(offset,offset+size),
                 axisLabel: {
                   color: muted,
                   fontSize: labelSize,
-                  interval: chartWidth === 5600 ? "auto" : 0,
+                  interval: overview || chartWidth === 5600 ? "auto" : 0,
                   formatter: (label: string) => label.replace(/(.{10})(?=.)/gu, "$1\n"),
                 },
                 axisLine: { lineStyle: { color: gridLine } },
@@ -398,6 +452,8 @@ function EChartPanel(rawProps: Record<string, unknown>) {
                   type: effType === "area" ? "line" : (effType as "line" | "bar" | "scatter"),
                   stack: chartType === "stacked_bar" ? "total" : undefined,
                   barMaxWidth: isBar ? 42 : undefined,
+                  barCategoryGap: fitColumns ? "12%" : undefined,
+                  barGap: fitColumns ? "30%" : undefined,
                   areaStyle: chartType === "area" || s.type === "area" ? { opacity: 0.18 } : undefined,
                   smooth: effType === "line" || chartType === "area",
                   label:
@@ -413,20 +469,28 @@ function EChartPanel(rawProps: Record<string, unknown>) {
                     color: s.color || palette[sIdx % palette.length],
                     ...(isBar ? { borderRadius: [4, 4, 0, 0] } : {}),
                   },
-                  data: s.values,
+                  data: overview ? s.values : s.values.slice(offset,offset+size),
                 }
               }),
             }
       instance.setOption({ ...option, animation: false })
+      setPoint("")
+      instance.on("click", (event) => {
+        if (event.componentType === "series") setPoint([event.name, event.seriesName, String(event.value) + (yUnit || "")].join(" · "))
+      })
+      const checkOverflow = () => setOverflowing(el.clientWidth > (el.parentElement?.clientWidth ?? 0) + 1)
+      checkOverflow()
       if (typeof ResizeObserver !== "undefined") {
         let lastW = Math.round(el.clientWidth)
         ro = new ResizeObserver(() => {
+          checkOverflow()
           const nextW = Math.round(el.clientWidth)
           if (nextW <= 0 || Math.abs(nextW - lastW) < 2) return
           lastW = nextW
           instance?.resize({ width: nextW })
         })
         ro.observe(el)
+        if (el.parentElement) ro.observe(el.parentElement)
       }
       setChartFailed(false)
     } catch {
@@ -436,7 +500,7 @@ function EChartPanel(rawProps: Record<string, unknown>) {
       ro?.disconnect()
       instance?.dispose()
     }
-  }, [title, chartType, safeCategories, safeSeries, hasRenderableData, xLabel, yLabel, yUnit, isDark, accent, ink, labelSize, chartHeight, chartWidth, hiddenSeries])
+  }, [compactPie,overview,offset,size,paneActive,outside,parked,expandedChart,fullscreen,title, chartType, safeCategories, safeSeries, hasRenderableData, xLabel, yLabel, yUnit, isDark, accent, ink, labelSize, chartHeight, chartWidth, hiddenSeries])
 
   const env = useContext(V4EnvContext)
   return (
@@ -457,6 +521,14 @@ function EChartPanel(rawProps: Record<string, unknown>) {
           )}
         </div>
       </div>
+
+      {paneActive && expandedChart && <ChatSheet className="fusion-chart" aria-label="全屏读图" dismiss={()=>setExpandedChart(false)}>
+        <button className="sn-btn" onClick={()=>setExpandedChart(false)}>关闭</button>
+        <EChartPanel {...rawProps} fullscreen/>
+        <details><summary>查看数据</summary>
+          {safeCategories.map((category,index)=><p key={index}>{category} · {safeSeries.map(s=>s.name+" "+(s.values[index]??"—")).join("，")}</p>)}
+        </details>
+      </ChatSheet>}
       {chartFailed || !hasRenderableData ? (
         <div className="sn-v4-degraded" role="note">
           图表暂无可绘制的数值数据（{safeSeries.length} 组序列，{safeCategories.length} 项分类）。
@@ -464,21 +536,39 @@ function EChartPanel(rawProps: Record<string, unknown>) {
       ) : (
         <>
           {(yLabel || yUnit) && <div className="sn-chart-axis">{[yLabel, yUnit].filter(Boolean).join(" · ")}</div>}
-          {legends.length > 1 && (
+          {(legends.length > 1 || compactPie) && (
             <div className="sn-chart-legend" role="group" aria-label="图例" style={{ fontSize: labelSize }}>
               {legends.map(({ name, color }, index) => (
                 <button type="button" key={index} aria-pressed={!hiddenSeries.includes(name)}
                   onClick={() => setHiddenSeries(prev => prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name])}>
                   <i aria-hidden="true" style={{ backgroundColor: color || palette[index % palette.length] }} />
                   {name}
+                  {pieTotal>0 && !hiddenSeries.includes(name) &&
+                    <span>{(100*Number(safeSeries[0]?.values[index] ?? 0)/pieTotal).toFixed(2)}%</span>}
                 </button>
               ))}
             </div>
           )}
-          <div className="sn-chart-scroll" tabIndex={0} role="region" aria-label="图表绘图区">
+          {grouped && <div className="chart-pages">
+            <button disabled={!offset} onClick={()=>{setPoint("");setStart(Math.max(0,offset-size))}}>上一组</button>
+            <span>{overview && "明细 "}{offset+1}–{Math.min(offset+size,safeCategories.length)} / {safeCategories.length}</span>
+            <button disabled={offset+size>=safeCategories.length} onClick={()=>{setPoint("");setStart(offset+size)}}>下一组</button>
+          </div>}
+
+          {fullscreen && <div className="plot-zoom">
+            <button aria-label="缩小图表" onClick={()=>changeZoom(zoom-.25)}>−</button>
+            <button aria-label="复位图表" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button>
+            <button aria-label="放大图表" onClick={()=>changeZoom(zoom+.25)}>＋</button>
+          </div>}
+          {!fullscreen && <WideTools always>
+            <button className="sn-btn fusion-chart-open" aria-label="全屏读图" onClick={()=>setExpandedChart(true)}>{overflowing?"完整查看":"全屏读图"}</button>
+          </WideTools>}
+          <div {...(fullscreen?pinch:{})} className="sn-chart-scroll" tabIndex={0} role="region" aria-label="图表绘图区">
             <div ref={hostRef} className="sn-v4-echarts-host"
-              style={{ minWidth: chartWidth, height: chartHeight }} />
+              style={{width:zoom*100+"%",maxWidth:fullscreen?"none":undefined,minWidth:chartWidth*zoom,height:chartHeight*zoom}} />
           </div>
+          {grouped && safeCategories.slice(offset,offset+size).map((name,i)=><p key={i}>{name} · {safeSeries.map(s=>s.name+" "+(s.values[offset+i]??"—")+(yUnit||"")).join("，")}</p>)}
+          {point && <output className="sn-chart-point">{point}</output>}
           {xLabel && <div className="sn-chart-axis">{xLabel}</div>}
         </>
       )}
@@ -746,7 +836,7 @@ function CoordinatePlotView({
         </div>
       )}
 
-      <div className="sn-rich-svg-scroll">
+      <GraphicPreview className="sn-rich-svg-scroll">
         <svg
           className="sn-rich-diagram-svg"
           viewBox={`0 0 ${width} ${height}`}
@@ -780,7 +870,7 @@ function CoordinatePlotView({
                   strokeWidth={2.5}
                   strokeDasharray={curve.style === "dashed" ? "5 4" : undefined}
                 />
-                <text x={25} y={4} className="sn-rich-legend-label">
+                <text x={25} y={4} fill="var(--journal-text, currentColor)" className="sn-rich-legend-label">
                   <MathTspans text={curve.name} />
                 </text>
               </g>
@@ -954,7 +1044,7 @@ function CoordinatePlotView({
             )
           })}
         </svg>
-      </div>
+      </GraphicPreview>
 
       {caption && (
         <p className="sn-v4-caption">
@@ -1288,8 +1378,7 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
                 />
               )}
             </div>
-            <div className="sn-markdown-table-scroll" role="region" tabIndex={0}>
-              <table>
+            <ReadingTable><table>
                 <thead>
                   <tr>
                     {cols.map((col, idx) => (
@@ -1329,7 +1418,7 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
                   ))}
                 </tbody>
               </table>
-            </div>
+            </ReadingTable>
             {props.caption && (
               <p className="sn-v4-caption">
                 <SafePlainMathContent as="span" content={props.caption} citationDisplay={env.citationDisplay} />
@@ -1493,7 +1582,7 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
         return (
           <label className="sn-v4-control sn-v4-select" data-v4-component="Select">
             <span className="sn-v4-control-label">{props.label}</span>
-            <select
+            <Choice
               value={value}
               aria-label={props.label}
               onChange={(e) => {
@@ -1506,7 +1595,7 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
                   {opt.label}
                 </option>
               ))}
-            </select>
+            </Choice>
           </label>
         )
       }),
@@ -2044,7 +2133,7 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
                 aria-label="放大查看课程原图"
                 onClick={() => setZoomed(true)}
               >
-                <img
+                <WorkspaceImage
                   src={imageUrl}
                   alt={props.title || props.caption || `${citation.filename} ${locLabel}`}
                   className="sn-rich-image-img"
@@ -2070,7 +2159,7 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
                       关闭
                     </button>
                   </div>
-                  <img
+                  <WorkspaceImage
                     src={imageUrl}
                     alt={props.title || citation.filename}
                     className="sn-rich-lightbox-img"

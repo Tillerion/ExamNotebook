@@ -683,6 +683,15 @@ async def rebuild_index(
             parser_id=used_parser,
             parse_detail=parse_detail,
         )
+    except WorkspaceError as exc:
+        if exc.code == "disk_quota":
+            await run_in_threadpool(
+                _record_index_failure, manager, initial_root=initial_root,
+                notebook_id=nb_id, source_id=src_id, expected_version=source_version,
+                expected_sha256=source_sha256, expected_kind=source_kind,
+                expected_storage_key=source_storage_key, error_message=exc.message,
+            )
+        raise
     finally:
         if acquired_locally:
             _release_index_slot(src_id)

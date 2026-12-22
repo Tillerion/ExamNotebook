@@ -129,6 +129,12 @@ def welcome_status(request: Request) -> dict:
             slots = {row["slot"]: row["model_id"] for row in conn.execute(
                 "SELECT slot, model_id FROM capability_slots WHERE model_id <> ''"
             )}
+            from ..cloud.policy import CLOUD
+            if CLOUD:
+                return {"status": json.loads(saved[0]) if saved else "existing",
+                        "courses": courses, "channels": channels, "slots": list(slots),
+                        "chat_model": slots.get("chat"), "path": "远程工作区",
+                        "writable": True, "free_bytes": None}
             cfg = load_parser_retrieval_settings(conn)
         try:
             free = shutil.disk_usage(store.root).free
@@ -199,17 +205,50 @@ def save_forge_tools(payload: ForgeTools, request: Request) -> ForgeTools:
 _DESKTOP_PREFS_KEY = "desktop_preferences_v1"
 
 
+class ComposerChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    provider: Literal["responses", "hub", "offline"]
+    providerId: str | None = Field(None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    model: str | None = Field(None, max_length=256)
+    reasoningEffort: str | None = Field(None, max_length=32, pattern=r"^[a-zA-Z0-9_-]*$")
+
+
+class ForgeChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    key: str = Field(max_length=330, pattern=r"^(hub:[A-Za-z0-9_-]+:|codex_siwc::).+$")
+    reasoning_effort: str | None = Field(None, max_length=32, pattern=r"^[a-zA-Z0-9_-]*$")
+    fast_reasoning_effort: str | None = Field(None, max_length=32, pattern=r"^[a-zA-Z0-9_-]*$")
+
+
 class DesktopPreferences(BaseModel):
     """Only non-sensitive UI choices. Forge ordering has a separate endpoint."""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    composerModel: ComposerChoice | None = None
+    forgeModel: ForgeChoice | None = None
     themeMode: Literal["system", "light", "dark"]
     accentColor: Literal["green", "blue", "purple", "sea", "iris", "chestnut", "wine", "graphite", "custom"]
     customAccentHex: str = Field(pattern=r"^#[a-fA-F0-9]{6}$")
     readingWidth: Literal["standard", "wide", "full"]
     readingPaper: Literal["white", "warm", "parchment", "sage"]
-    readingSize: float = Field(ge=15, le=23)
-    readingSpacing: float = Field(ge=1.5, le=2.2)
+    shortcuts: dict[str, str] = Field(default_factory=dict, max_length=15)
+    @field_validator("shortcuts")
+    @classmethod
+    def check_keys(cls, keys: dict[str, str]) -> dict[str, str]:
+        defaults = dict(zip(
+            ["search", "chat", "input", "settings", "sources", "threads", "notes", "book", "forge", "theme", "focus", "exit", "help"],
+            ["Ctrl+K", "Alt+N", "Alt+L", "Ctrl+,", "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Alt+5", "Alt+Shift+D", "Alt+Shift+F", "Escape", "F1"],
+            strict=True,
+        ))
+        if keys.keys() - defaults.keys() or len(set((defaults | keys).values())) != len(defaults):
+            raise ValueError("未知操作或快捷键冲突")
+        for key in keys.values():
+            if key == "Alt+D" or not re.fullmatch(r"Escape|F1|Alt\+(Shift\+)?[0-9A-Z]|Ctrl\+(K|,|Shift\+[AFHKLMOSUXY])", key):
+                raise ValueError("不可用的快捷键")
+        return keys
+
+    readingSize: float = Field(ge=15, le=23, multiple_of=0.1)
+    readingSpacing: float = Field(ge=1.5, le=2.2, multiple_of=0.01)
     instantGrade: bool
     uiScale: float = Field(ge=0.5, le=2)
     leftWidth: int = Field(ge=200, le=420)
@@ -234,7 +273,7 @@ def _desktop_preferences(root: Path, conn) -> dict:
     row = conn.execute("SELECT value_json FROM workspace_settings WHERE key=?", (_DESKTOP_PREFS_KEY,)).fetchone()
     if not row:
         return {"scope": scope, "revision": 0, "preferences": None}
-    return DesktopPreferenceWrite(**json.loads(row[0]), scope=scope).model_dump()
+    return DesktopPreferenceWrite(**json.loads(row[0]), scope=scope).model_dump(exclude_unset=True)
 
 
 @router.get("/settings/desktop-preferences")
@@ -243,18 +282,26 @@ def desktop_preferences(request: Request) -> dict:
         return _desktop_preferences(store.root, conn)
 
 
-@router.put("/settings/desktop-preferences", dependencies=[Depends(verify_workspace_action)])
+@router.put("/settings/desktop-preferences", response_model_exclude_unset=True, dependencies=[Depends(verify_workspace_action)])
 def save_desktop_preferences(payload: DesktopPreferenceWrite, request: Request) -> DesktopPreferenceWrite:
     with get_workspace_manager(request).lease() as store, store.transaction(write=True) as conn:
         current = _desktop_preferences(store.root, conn)
-        if current == payload.model_dump():
-            return payload  # A refresh can replay a write whose receipt was lost.
-        if payload.scope != current["scope"] or payload.revision <= current["revision"]:
+        # Old desktop clients omit both fields. Preserve a newer device's choices.
+        previous = current["preferences"] or {}
+        for field in ("composerModel", "forgeModel"):
+            if field in previous and field not in payload.preferences.model_fields_set:
+                payload.preferences = DesktopPreferences(**{
+                    **payload.preferences.model_dump(exclude_unset=True), field: previous[field],
+                })
+        if payload.scope == current["scope"] and payload.preferences.model_dump(exclude_unset=True) == current["preferences"]:
+            # A lost receipt or redundant save must acknowledge the stored revision.
+            return DesktopPreferenceWrite(**current)
+        if payload.scope != current["scope"] or payload.revision != current["revision"] + 1:
             raise WorkspaceError(409, "stale_preferences", "工作区或偏好已改变，请重新读取。")
         conn.execute(
             """INSERT INTO workspace_settings(key,value_json,updated_at) VALUES(?,?,?)
                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
-            (_DESKTOP_PREFS_KEY, payload.model_dump_json(exclude={"scope"}), utc_now()),
+            (_DESKTOP_PREFS_KEY, payload.model_dump_json(exclude={"scope"}, exclude_unset=True), utc_now()),
         )
     return payload
 

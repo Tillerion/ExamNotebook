@@ -1,3 +1,5 @@
+import {ActionPanel} from "../TouchOptions"
+import { modelLabel } from "../modelLabel"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Check, ChevronDown, Search, SlidersHorizontal, Sparkles, Users } from "lucide-react"
 import { IconRefresh } from "../icons"
@@ -191,7 +193,7 @@ export function ForgeTtsModelPicker({
                 size={16}
               />
               <span className="sn-forge-model-option-main">
-                <span className="sn-forge-model-option-name">{opt.display_name}</span>
+                <span className="sn-forge-model-option-name">{modelLabel(opt.display_name || opt.model_id)}</span>
                 {showVendorHint && (
                   <span className="sn-forge-model-option-vendor">{vendorLabel}</span>
                 )}
@@ -218,6 +220,7 @@ export function ForgeTtsModelPicker({
             className={`sn-forge-model-trigger${popoverOpen ? " is-open" : ""}`}
             disabled={disabled}
             aria-label="选择配音引擎与语音模型"
+            title={activeOption ? [activeOption.provider_name, activeOption.model_id].join(" · ") : undefined}
             aria-haspopup="listbox"
             aria-expanded={popoverOpen}
             data-testid="audio-tts-model-select"
@@ -237,21 +240,22 @@ export function ForgeTtsModelPicker({
             <span className="sn-forge-model-trigger-text">
               {activeOption ? (
                 <>
-                  <span className="sn-forge-model-trigger-name">{activeOption.display_name}</span>
+                  <span className="sn-forge-model-trigger-name">{modelLabel(activeOption.display_name || activeOption.model_id)}</span>
                   <span className="sn-forge-model-trigger-provider">{activeOption.provider_name}</span>
                 </>
               ) : (
                 selectedKey ? "原语音不可用，请重新选择" : "请选择语音模型"
               )}
             </span>
-            {activeOption && <TtsCapabilityChips opt={activeOption} compact />}
             <ChevronDown
               size={14}
               className={`sn-forge-model-chevron${popoverOpen ? " is-open" : ""}`}
             />
           </button>
 
+          {activeOption && <TtsCapabilityChips opt={activeOption} compact />}
           {popoverOpen && (
+            <ActionPanel label="选择模型" dismiss={()=>setPopoverOpen(false)}>
             <div
               className="sn-forge-model-popover"
               role="listbox"
@@ -308,6 +312,7 @@ export function ForgeTtsModelPicker({
                 云端列表仅显示已在「设置 → 模型与厂商」勾选启用的语音模型；内置免费 Edge 语音开箱即用。
               </div>
             </div>
+            </ActionPanel>
           )}
         </div>
       </div>

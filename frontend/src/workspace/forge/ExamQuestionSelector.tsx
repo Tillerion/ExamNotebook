@@ -73,8 +73,8 @@ export function ExamQuestionSelector({
 
   const button = (<Button size="sm" variant={selecting ? "default" : "outline"}
           className="sn-exam-pdf-select-button" data-testid={view === "pdf" ? "exam-pdf-select-questions" : "exam-sheet-select-questions"}
-          aria-pressed={selecting} onClick={() => setSelecting(!selecting)}>
-          <ListChecks size={15} />选择题目{selecting && ` · ${selected.length}`}
+          aria-label={selecting ? `选择题目 · ${selected.length}` : "选择题目"} title="选择题目" aria-pressed={selecting} onClick={() => setSelecting(!selecting)}>
+          <ListChecks size={17} /><span>选择题目{selecting && ` · ${selected.length}`}</span>
         </Button>)
   const panel = selecting ? (
     <section className="sn-exam-question-selection" aria-label={view === "pdf" ? "PDF 选题" : "卷面选题"}>

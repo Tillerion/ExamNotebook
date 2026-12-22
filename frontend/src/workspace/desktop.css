@@ -38,11 +38,12 @@
 @container topbar (max-width: 116em) {
   .sn-workspace .sn-topbar .sn-course-actions .sn-btn-ghost { padding-inline: 6px; }
   .sn-workspace .sn-course-skill-pill { max-width: 14em; }
-  .sn-workspace .sn-topbar .sn-course-actions .sn-btn-ghost span, .sn-workspace .sn-quick-nav-btn span {
+  .sn-workspace .sn-topbar .sn-course-actions .sn-btn-ghost span {
     position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden;
   }
 }
 @container topbar (max-width: 92em) {
+  .sn-workspace .sn-quick-nav-btn span { position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden; }
   .sn-workspace[data-layout="desktop"] .sn-course-find { width: auto; }
   .sn-workspace .sn-course-find :is(span,kbd), .sn-workspace .sn-brand-name { display: none; }
 }
@@ -107,6 +108,11 @@
 .sn-workspace[data-focus] :is(.sn-pane-sources,.sn-pane-studio,.sn-resizer,.sn-restore-btn) { display: none; }
 .sn-workspace .sn-tabbar-actions button[aria-pressed="true"] { color: var(--sn-accent); background: var(--sn-accent-soft); }
 .sn-workspace .sn-rail-seg.sn-sliding-seg { flex: 0 1 auto; width: min(75%, 11em); align-items: center; background: transparent; border: none; height: 100%; padding: 0; }
+.sn-workspace .sn-rail-seg.sn-sliding-seg:has(button:nth-of-type(3)) {
+  flex:1;width:auto;grid-auto-columns:auto;
+  & .sn-rail-seg-btn {min-width:0;padding-inline:3px}
+  & .sn-rail-seg-count {overflow:hidden;text-overflow:ellipsis}
+}
 .sn-workspace .sn-rail-seg.sn-sliding-seg .sn-sliding-seg-indicator {
   background: transparent; border: none; border-bottom: 2px solid var(--sn-accent); border-radius: 0; box-shadow: none;
 }
@@ -271,7 +277,7 @@
   display: table; margin: 0; border-collapse: collapse; border: 0;
 }
 .sn-workspace :is(.sn-book-paper-prose, .sn-journal-message-markdown) table :is(th,td) {
-  min-width: 6em; padding: .45em .7em; overflow-wrap: anywhere; border-color: var(--sn-border);
+  padding: .45em .7em; overflow-wrap: anywhere; border-color: var(--sn-border);
 }
 .sn-workspace :is(.sn-book-paper-prose, .sn-journal-message-markdown) th {
   background: var(--sn-accent-soft); color: var(--sn-ink);

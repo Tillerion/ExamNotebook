@@ -212,7 +212,7 @@ testWithProvider.describe("Phase 2 第二轮：来源自动索引、删除同步
 
     // Verify narrow mobile viewport renders compact source list actions cleanly without overflow
     await page.setViewportSize({ width: 390, height: 844 })
-    await page.getByRole("button", { name: "来源 / 对话", exact: true }).click()
+    await page.locator(".sn-mobile-nav").getByRole("button", { name: "来源", exact: true }).click()
     await page.getByRole("tab", { name: /^来源/ }).click()
     await expect(sourceList.getByRole("button", { name: /弹性分析\.pdf/ })).toBeVisible()
     const hasOverflow = await page.evaluate(
@@ -249,7 +249,7 @@ test("从文件行、右键和属性选择重索引方式", async ({ page, reque
     buffer: Buffer.from("# 索引示例\n\n选择新的解析方式。"),
   })
   await expect(page.getByRole("tab", { name: "索引样例.md" })).toBeVisible()
-  await page.getByRole("button", { name: "来源 / 对话", exact: true }).click()
+  await page.locator(".sn-mobile-nav").getByRole("button", { name: "来源", exact: true }).click()
   await page.getByRole("tab", { name: /^来源/ }).click()
 
   const source = page.getByRole("list", { name: "来源文件列表" })

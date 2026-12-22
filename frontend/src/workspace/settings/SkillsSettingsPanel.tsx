@@ -1,3 +1,7 @@
+import { SafeMarkdownContent } from "../markdown/SafeMarkdownContent"
+import { BookOpen, PencilLine, Sparkles, Calculator, BrainCircuit, BriefcaseBusiness, FlaskConical, CodeXml, TrendingUp, Cpu, Landmark, Languages, Scale, Workflow, Sigma, Stethoscope, Atom, ChartColumn, type LucideIcon } from "lucide-react"
+import { Choice } from "./../Choice"
+import { remote } from "../../cloud/client"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   createSkill,
@@ -15,6 +19,22 @@ import {
 import "./skills.css"
 
 type TabFilter = "discipline" | "style" | "custom"
+
+const subjects: Record<string, [LucideIcon, string]> = {
+  accounting: [Calculator, "#187968"], "ai-bigdata": [BrainCircuit, "#9670dc"],
+  business: [BriefcaseBusiness, "#ba7621"], chemistry: [FlaskConical, "#199378"],
+  cs: [CodeXml, "#337fd1"], economics: [TrendingUp, "#c76938"],
+  electronics: [Cpu, "#008697"], finance: [Landmark, "#ad8523"],
+  "foreign-lang": [Languages, "#af5597"], law: [Scale, "#7e69cb"],
+  "management-or": [Workflow, "#4186b4"], math: [Sigma, "#4574db"],
+  medicine: [Stethoscope, "#ce5862"], physics: [Atom, "#269baf"],
+  statistics: [ChartColumn, "#628d33"],
+}
+
+function SubjectIcon({id}: {id: string}) {
+  const [Icon, color] = subjects[id.replace(/^builtin:discipline-/, "")] ?? [BookOpen, "#278172"]
+  return <Icon aria-hidden color={color} />
+}
 
 const SCOPE_LABELS: Record<SkillScope, string> = {
   chat: "对话",
@@ -258,12 +278,9 @@ export function SkillsSettingsPanel() {
     <div className="sn-skills-panel" data-testid="skills-settings-panel">
       <div className="sn-skills-header">
         <div>
-          <h3 className="sn-skills-title">技能库（SKILL.md）</h3>
-          <p className="sn-skills-subtitle">
-            专业课程会自动按课名匹配学科 Skill；测试库/杂项课及全部增效风格 Skill 默认关闭，支持随时按需开启、复制微调或导入外部 SKILL.md。
-          </p>
+
         </div>
-        <div className="sn-skills-header-actions">
+        {!remote && <div className="sn-skills-header-actions">
           <button
             type="button"
             className="sn-btn sn-btn-ghost sn-btn-sm"
@@ -293,11 +310,11 @@ export function SkillsSettingsPanel() {
           >
             + 新建 Skill
           </button>
-        </div>
+        </div>}
       </div>
 
       <div className="sn-skills-toolbar">
-        <div className="sn-skills-tabs" role="tablist" aria-label="Skill 分类">
+        <div className="sn-skills-tabs" onClick={()=>setViewing(null)} role="tablist" aria-label="Skill 分类">
           <button
             type="button"
             role="tab"
@@ -334,7 +351,7 @@ export function SkillsSettingsPanel() {
           className="sn-skills-search"
           placeholder="搜索学科、课程名或技能…"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {setViewing(null);setSearch(e.target.value)}}
         />
       </div>
 
@@ -345,49 +362,38 @@ export function SkillsSettingsPanel() {
         <div className="sn-skills-empty">正在加载技能库…</div>
       ) : filteredSkills.length === 0 ? (
         <div className="sn-skills-empty">
-          {tab === "custom"
+          {!remote && tab === "custom"
             ? "还没有自定义或外部导入的 Skill。你可以点击右上角「+ 新建 Skill」、「导入 .md / 链接」，或从内置学科点「复制并自定义」。"
             : "没有匹配该关键词的 Skill。"}
         </div>
       ) : (
+        <div className="skill-browser" data-detail={!!viewing || undefined}>
         <div className="sn-skills-grid">
           {filteredSkills.map((skill) => {
-            const isBuiltin = skill.source_kind === "builtin"
-            const canToggleGlobal = skill.category !== "discipline" && skill.id !== "builtin:task-workbench-core"
             return (
               <div
                 key={skill.id}
                 className="sn-skill-card"
                 data-testid={`skill-card-${skill.slug}`}
               >
+                <button className="skill-summary" aria-pressed={(viewing??filteredSkills[0]).id===skill.id} onClick={()=>setViewing(skill)}>
+                  {skill.source_kind==="builtin" ? skill.category==="discipline" ? <SubjectIcon id={skill.id}/> : <Sparkles color="#8659c6"/> : <PencilLine color="#cc8122"/>}
+                  <span><strong>{skill.name}</strong><small>{skill.description.split(/[。！？\n]/)[0]}</small></span>
+                </button>
+              </div>
+            )
+          })}
+        </div>
+        <article className="skill-detail">
+          {viewing && <button className="sn-btn" onClick={()=>setViewing(null)}>返回列表</button>}
+          {[filteredSkills.find(item=>item.id===viewing?.id)??filteredSkills[0]].map(skill=>{
+            const isBuiltin = skill.source_kind === "builtin"
+            const canToggleGlobal = skill.category !== "discipline" && skill.id !== "builtin:task-workbench-core"
+            return <section key={skill.id}>
+                <h3 className="skill-detail-name">{skill.name}</h3>
+                <small>{isBuiltin ? "系统内置" : "自定义"} · 适用范围 {skill.scopes.map(scope => SCOPE_LABELS[scope]).join("、") || "未指定"}</small>
                 <div className="sn-skill-card-head">
-                  <div className="sn-skill-card-identity">
-                    <span className="sn-skill-icon" aria-hidden="true">
-                      {skill.icon}
-                    </span>
-                    <div>
-                      <div className="sn-skill-name">{skill.name}</div>
-                      <div className="sn-skill-meta">
-                        <span>{skill.char_count} 字</span>
-                        <span>·</span>
-                        <span>{skill.scopes.map((sc) => SCOPE_LABELS[sc]).join(" / ")}</span>
-                        {!isBuiltin && (
-                          <>
-                            <span>·</span>
-                            <span className="sn-skill-source-pill">
-                              {skill.source_kind === "imported"
-                                ? "已导入"
-                                : skill.source_kind === "forked"
-                                  ? "衍生副本"
-                                  : "自定义"}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {canToggleGlobal && (
+                  {!remote && canToggleGlobal && (
                     <label
                       className="sn-skill-global-toggle"
                       title="全局默认开启后，所有课程默认叠加此增效 Skill（默认关闭）"
@@ -402,8 +408,6 @@ export function SkillsSettingsPanel() {
                   )}
                 </div>
 
-                <p className="sn-skill-desc">{skill.description || "无简要说明"}</p>
-
                 {skill.warnings.length > 0 && (
                   <div className="sn-skill-warn-badge">
                     ⚠ 体检提示：{skill.warnings[0]}
@@ -411,21 +415,14 @@ export function SkillsSettingsPanel() {
                 )}
 
                 <div className="sn-skill-card-actions">
-                  <button
-                    type="button"
-                    className="sn-btn sn-btn-ghost sn-btn-sm"
-                    onClick={() => setViewing(skill)}
-                  >
-                    查看全文
-                  </button>
-                  <button
+                  {!remote && <button
                     type="button"
                     className="sn-btn sn-btn-ghost sn-btn-sm"
                     onClick={() => openForkEditor(skill)}
                   >
                     复制并自定义
-                  </button>
-                  {!isBuiltin && (
+                  </button>}
+                  {!remote && !isBuiltin && (
                     <>
                       <button
                         type="button"
@@ -454,30 +451,10 @@ export function SkillsSettingsPanel() {
                     </>
                   )}
                 </div>
-              </div>
-            )
+                <SafeMarkdownContent content={skill.markdown.replace(/^---\s*\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/,"").replace(/^\s*# [^\n]+\n/,"")}/>
+            </section>
           })}
-        </div>
-      )}
-
-      {viewing && (
-        <div className="sn-skill-submodal-backdrop" onClick={() => setViewing(null)}>
-          <div className="sn-skill-submodal" onClick={(e) => e.stopPropagation()}>
-            <div className="sn-skill-submodal-head">
-              <strong>
-                {viewing.icon} {viewing.name}
-              </strong>
-              <button type="button" className="sn-btn sn-btn-ghost sn-btn-sm" onClick={() => setViewing(null)}>
-                关闭
-              </button>
-            </div>
-            <pre className="sn-skill-markdown-pre">{viewing.markdown}</pre>
-            <div className="sn-skill-submodal-foot">
-              <button type="button" className="sn-btn sn-btn-primary sn-btn-sm" onClick={() => openForkEditor(viewing)}>
-                复制一份自己改
-              </button>
-            </div>
-          </div>
+        </article>
         </div>
       )}
 
@@ -515,7 +492,7 @@ export function SkillsSettingsPanel() {
                 </label>
                 <label className="sn-skill-field">
                   <span>类型</span>
-                  <select
+                  <Choice
                     value={editing.category}
                     onChange={(e) =>
                       setEditing({ ...editing, category: e.target.value as SkillCategory })
@@ -524,7 +501,7 @@ export function SkillsSettingsPanel() {
                     <option value="style">增效风格（默认关，按需叠加）</option>
                     <option value="discipline">学科思维（可绑定到课程）</option>
                     <option value="task">任务专项</option>
-                  </select>
+                  </Choice>
                 </label>
               </div>
 

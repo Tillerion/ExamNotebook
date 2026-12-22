@@ -1,3 +1,5 @@
+import { saveBlob } from "../../cloud/Media"
+import { apiFetch as fetch } from "../../cloud/client"
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { CheckCircle2, Download, X } from "lucide-react"
 import { useReadingPalette } from "../readingPalette"
@@ -67,12 +69,7 @@ export function BookPublication({ book, chapter, onClose }: {
           setPdf(file)
         }
         if (job === "preview") setView(true)
-        else {
-          const a = document.createElement("a")
-          a.href = file.url
-          a.download = filename
-          a.click()
-        }
+        else saveBlob(file.blob, filename)
       } catch (e) {
         if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "排版失败，请重试。")
       } finally {
@@ -112,7 +109,7 @@ export function BookPublication({ book, chapter, onClose }: {
           if (view) setView(false)
           else setJob("preview")
         }}>{view ? "导出设置" : "预览排版"}</button>
-        <button type="button" disabled={!!job} onClick={() => { setError(""); setJob("save") }}>
+        <button type="button" data-exam-export="pdf" disabled={!!job} onClick={() => { setError(""); setJob("save") }}>
           <Download size={16}/>{job ? "正在排版…" : "下载 PDF"}</button>
       </footer>
     </section>

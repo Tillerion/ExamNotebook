@@ -719,10 +719,6 @@
   color: var(--sn-ink, #16211e);
 }
 
-[data-split-active="true"] .sn-reader-markdown {
-  max-width: 100%;
-  margin-inline: 0;
-}
 
 .sn-reader-markdown > :first-child {
   margin-top: 0;

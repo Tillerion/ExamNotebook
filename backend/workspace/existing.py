@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import tempfile
 from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -19,16 +18,18 @@ from .providers.crypto import can_decrypt_locally
 
 
 def instance_lock(path: Path) -> FileLock:
-    # Keep lock files outside the selected directories, including empty destinations.
+    # A temp directory may differ between the desktop and the service.
+    # Use one stable location beside the real directory, including empty targets.
+    path = path.resolve()
     name = hashlib.sha256(os.fsencode(os.path.normcase(str(path)))).hexdigest()
-    lock = FileLock(Path(tempfile.gettempdir()) / f"examnotebook-{name}.lock",
+    lock = FileLock(path.parent / f".examnotebook-{name}.lock",
                     timeout=0, thread_local=False)
     try:
         lock.acquire()
     except Timeout:
         raise WorkspaceError(409, "workspace_busy", "目录正由另一实例使用，请退出旧应用和服务后重试。") from None
     except OSError:
-        raise WorkspaceError(503, "lock_failed", "无法检查目录占用，请确认临时目录可写。") from None
+        raise WorkspaceError(503, "lock_failed", "无法检查目录占用，请确认工作区的父目录可写。") from None
     return lock
 
 

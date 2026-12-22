@@ -123,6 +123,52 @@ async function routes() {
   expect(seen).toEqual(["https://reader.example.org/a", "http://example.org/b",
                         "obsidian://open?vault=Demo&file=Notes%2Fsample.md"])
   console.log("external handoffs", seen.length)
+
+  // Dispatch native Chromium drag events into the isolated WebView (not Explorer).
+  const origin = new URL(url).origin
+  const headers = { Origin: origin, "X-ExamNotebook-Action": "workspace" }
+  const course = await (await page.request.post(origin + "/api/v1/notebooks", {
+    headers, data: { title: "桌面拖放" },
+  })).json()
+  const path = origin + "/api/v1/notebooks/" + course.id
+  const chat = await (await page.request.post(path + "/conversations", {
+    headers, data: { title: "附件课程" },
+  })).json()
+  await page.reload()
+  await button("切换课程").click()
+  await button(course.title).click()
+  await page.getByRole("tab", { name: /^对话/ }).click()
+  await page.locator('[data-conversation-row-id="' + chat.id + '"]').click()
+  const input = page.getByLabel("输入课程问题")
+  await expect(input).toBeEditable()
+  await expect(page.getByTestId("composer-attach-trigger")).toBeEnabled()
+  const cdp = await page.context().newCDPSession(page)
+  const files = ["notes.md", "teaching.pptx", "exam.pdf"].map(name => join(dir, "input", name))
+  const transfer = async (x, y, type) => cdp.send("Input.dispatchDragEvent", {
+    x, y, type, data: { items: [], files, dragOperationsMask: 1 },
+  })
+  let uploads = 0
+  page.on("request", req => {
+    if (req.method() === "POST" && req.url() === path + "/chat-attachments") uploads++
+  })
+  for (const type of ["dragEnter", "dragOver", "drop"]) await transfer(50, 28, type)
+  expect(page.url()).toBe(url)
+  expect(uploads).toBe(0)
+  const rect = await input.boundingBox()
+  const send = type => transfer(rect.x + 20, rect.y + 12, type)
+  await send("dragEnter")
+  await send("dragOver")
+  await expect(page.locator(".sn-composer-drop-hint")).toBeVisible()
+  await capture("desktop-drop")
+  await send("drop")
+  const tray = page.getByTestId("composer-pending-attachments")
+  for (const name of ["notes.md", "teaching.pptx", "exam.pdf"]) await expect(tray).toContainText(name)
+  await expect(page.locator(".sn-composer-drop-hint")).toHaveCount(0)
+  expect(uploads).toBe(1)
+  expect(page.url()).toBe(url)
+  expect(readFileSync(join(dir, "routes.txt"), "utf8").trim().split(/\r?\n/)).toEqual(seen)
+  await capture("desktop-attachments")
+  console.log("WebView drag: one batch, no navigation or extra handoff")
 }
 
 async function preferences() {
@@ -244,6 +290,64 @@ try {
   }
   if (action.startsWith("preferences-")) await preferences()
   if (action === "drafts") await drafts()
+  if (action === "siwc") {
+    const errors = []
+    page.on("pageerror", () => errors.push(true))
+    await button("开始引导").click()
+    await button("开始设置").click()
+    await button("下一步").click()
+    await button("使用 Codex / ChatGPT 订阅").click()
+    await button("重新打开授权页").waitFor()
+    const handoffs = () => existsSync(join(dir, "routes.txt")) ?
+      readFileSync(join(dir, "routes.txt"), "utf8").trim().split("\n") : []
+    const endpoint = "https://auth.openai.com/api/accounts/authorize"
+    await expect.poll(handoffs).toEqual([endpoint])
+    await button("重新打开授权页").click()
+    await expect.poll(handoffs).toEqual([endpoint, endpoint])
+    await capture("siwc-native")
+    await button("取消授权").click()
+    await expect(button("使用 Codex / ChatGPT 订阅")).toBeVisible()
+    expect(errors).toEqual([])
+    console.log("SIWC handoff twice, cancel OK")
+  }
+  if (action.startsWith("map-")) {
+    try {
+      await page.reload()
+      await button("切换课程").click()
+      await button("导出验证").click()
+      await page.locator('[data-forge-feed-kind="mindmap"]:visible').first().click()
+      await page.locator(".sn-forge-mindmap-host .smm-node-container").first().waitFor()
+      const before = page.url()
+      expect(await page.evaluate(() => [true, false].map(download => {
+        const a = document.createElement("a")
+        a.href = "data:text/plain,blocked"
+        if (download) a.download = "blocked.txt"
+        document.body.append(a)
+        const blocked = !a.dispatchEvent(new MouseEvent("click", {bubbles:true, cancelable:true}))
+        a.remove()
+        return blocked
+      }))).toEqual([true,true])
+      expect(page.url()).toBe(before)
+      console.log("data blocked navigation + download")
+      const log = join(dir, "local", "ExamNotebook-PersonalCloud", "logs", "downloads.log")
+      const states = () => existsSync(log) ? readFileSync(log, "utf8").trim().split(/\r?\n/) : []
+      for (const format of action === "map-native" ? ["png", "svg", "cancel"] : ["png", "svg"]) {
+        const n = states().length
+        await page.getByTestId("mindmap-export-menu-btn").click()
+        const kind = format === "cancel" ? "png" : format
+        await page.getByTestId("mindmap-export-" + kind + "-btn").click()
+        await expect(page.getByText(/已发起保存高清/)).toBeVisible()
+        if (action === "map-native") console.log("dialog-" + format)
+        await expect.poll(() => states().length, {timeout:15000}).toBe(n+1)
+        expect(states().at(-1)).toMatch(format === "cancel" ? / Cancelled$/ : /^blob image\/\S+ \d+ Completed \d+$/)
+        console.log(states().at(-1))
+        await capture(format)
+      }
+    } catch (error) {
+      await capture("map-error")
+      throw error
+    }
+  }
   if (action === "routes") await routes()
 } finally {
   await browser.close()

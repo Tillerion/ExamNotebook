@@ -72,6 +72,8 @@ export interface Conversation {
 }
 
 export type TurnIntent = "auto" | "diagnose" | "scaffold" | "cram"
+export type RegenerateStyle = "retry" | "shorter" | "detailed" | "simpler" | "rigorous"
+export type MessageVersionStyle = "original" | RegenerateStyle
 export type TurnMode = "sources_only" | "mixed" | "free"
 export type ProviderName = "offline" | "responses" | "hub"
 export type RetrievalMode = "direct_read" | "hybrid" | "lexical" | "pageindex"
@@ -183,6 +185,14 @@ export interface ChatAttachmentMeta {
   created_at: string
 }
 
+export interface MessageVersionSnapshot {
+  version_index: number
+  style: MessageVersionStyle
+  content_json: HistoryMessageContent
+  ui_state_json?: Record<string, unknown> | null
+  created_at: string
+}
+
 export interface HistoryMessage {
   id: string
   conversation_id: string
@@ -191,8 +201,31 @@ export interface HistoryMessage {
   content_json: HistoryMessageContent
   ui_state_json?: Record<string, unknown> | null
   attachments?: ChatAttachmentMeta[]
+  active_version_index?: number
+  versions?: MessageVersionSnapshot[]
   created_at: string
   status: string
+}
+
+export interface RegenerateTurnInput {
+  run_id: string
+  style: RegenerateStyle
+  mode?: TurnMode
+  selected_source_ids?: string[]
+  provider?: ProviderName
+  provider_id?: string
+  model?: string
+  reasoning_effort?: string
+  response_format?: "v2" | "v3" | "v4"
+  visual_review?: boolean
+  retrieval_strategy?: RetrievalStrategy
+  turn_intent?: TurnIntent
+  visual_style?: "text_first" | "auto" | "proactive"
+  active_skill_ids?: string[]
+  learning_aids?: LearningAidRequest
+  generation_params?: GenerationParams
+  web_search?: boolean
+  web_search_target?: string
 }
 
 export interface TurnInput {
@@ -309,6 +342,11 @@ export interface WorkspaceErrorDetail {
 }
 
 export interface NotesPanelProps {
+  railHost?:HTMLElement|null
+  phone?:boolean
+  editing?:boolean
+  onEditing?:(value:boolean)=>void
+  onSelected?:()=>void
   notebookId: string
   hideRailTitle?: boolean
   selectedNoteId?: string | null
@@ -332,9 +370,12 @@ export interface ThreadNavigation {
   referenceHost?: HTMLElement | null
   openSource: (id: string) => void
   mobile: boolean
+  forge?: (ids: string[]) => void
+  tabControl?: "show" | "hide" | "omit"
   showWorkspace: () => void
   create: () => void
   creating: boolean
+  manageSearch?: () => void
   manageModels: () => void
 }
 

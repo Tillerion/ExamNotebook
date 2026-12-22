@@ -453,6 +453,10 @@ def refresh_mounted_obsidian_files_fast(manager: WorkspaceManager, notebook_id: 
 
     Only re-reads and re-indexes files whose mtime_ns actually changed on disk (<2ms when unchanged).
     """
+    from ...cloud import policy
+
+    if policy.CLOUD:
+        return 0
     with manager.lease() as store:
         initial_root = store.root
         with store.transaction(write=False) as conn:
@@ -571,7 +575,9 @@ def expand_obsidian_wikilink_neighbors(
     max_neighbors: int = 2,
 ) -> tuple[list[RankedChunk], list[dict[str, str]]]:
     """Expand 1-hop [[wikilink]] forward/backlink neighbors among course-mounted Obsidian sources."""
-    if not ranked or max_neighbors <= 0:
+    from ...cloud import policy
+
+    if policy.CLOUD or not ranked or max_neighbors <= 0:
         return ranked, []
 
     with manager.lease() as store:

@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from "../../cloud/client"
 export interface StorageSettingsData {
   path: string
   default_path: string

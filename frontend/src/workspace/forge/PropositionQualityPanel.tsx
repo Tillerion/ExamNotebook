@@ -1,3 +1,5 @@
+import { DIRECTORY_READY } from "./forgeModelCatalog"
+import { Choice } from "./../Choice"
 import { useEffect, useState } from "react"
 import { ListChecks, Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react"
 import { Button } from "../../components/ui/button"
@@ -65,9 +67,11 @@ export function useCriticCatalog(qualityMode: QualityMode) {
     }
     load()
     window.addEventListener(PROVIDER_HUB_CHANGED_EVENT, load)
+    window.addEventListener(DIRECTORY_READY, load)
     return () => {
       revision++
       window.removeEventListener(PROVIDER_HUB_CHANGED_EVENT, load)
+      window.removeEventListener(DIRECTORY_READY, load)
     }
   }, [qualityMode])
   return catalog
@@ -220,7 +224,7 @@ export function PropositionQualityPanel({
       {qualityMode === "deep" && (
         <label className="sn-forge-field sn-forge-critic-field">
           <span>独立盲解审题模型（可选，默认复用当前命题模型或设置中的独立审题槽位）</span>
-          <select
+          <Choice
             className="sn-forge-select"
             disabled={disabled || loadingBlueprint}
             value={selectedCriticKey}
@@ -256,7 +260,7 @@ export function PropositionQualityPanel({
                 {m.provider_name} · {m.display_name}
               </option>
             ))}
-          </select>
+          </Choice>
         </label>
       )}
 
@@ -338,7 +342,7 @@ export function PropositionQualityPanel({
                   aria-label={`第 ${item.number} 题考点`}
                   onChange={(e) => handleUpdateItem(idx, { knowledge_point: e.target.value })}
                 />
-                <select
+                <Choice
                   className="sn-forge-select sn-forge-blueprint-diff"
                   aria-label={`第 ${item.number} 题难度`}
                   value={item.difficulty_tag}
@@ -353,7 +357,7 @@ export function PropositionQualityPanel({
                       {tag}
                     </option>
                   ))}
-                </select>
+                </Choice>
                 <span
                   className={`sn-forge-blueprint-verify is-${item.verify_kind}`}
                   title="自动核验方式"

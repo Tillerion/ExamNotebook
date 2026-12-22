@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from "../../cloud/client"
 import { WORKSPACE_ACTION_HEADER } from "../settings/storageApi"
 
 export type FactKind = "blind_spot" | "misconception" | "boundary_gap" | "strength"

@@ -79,11 +79,40 @@ TurnMode = Literal["sources_only", "mixed", "free"]
 ProviderName = Literal["offline", "responses", "hub"]
 ResponseFormat = Literal["v2", "v3", "v4"]
 TurnIntent = Literal["auto", "diagnose", "scaffold", "cram"]
+RegenerateStyle = Literal["retry", "shorter", "detailed", "simpler", "rigorous"]
+MessageVersionStyle = Literal["original", "retry", "shorter", "detailed", "simpler", "rigorous"]
 RetrievalMode = Literal["direct_read", "hybrid", "lexical", "pageindex"]
 RetrievalStrategy = Literal["auto", "hybrid", "pageindex"]
 IndexStatus = Literal["not_indexed", "indexing", "ready", "no_text", "unsupported", "failed"]
 AnswerOrigin = Literal["course", "general", "demo", "insufficient"]
 EvidenceAssetMime = Literal["image/png", "image/jpeg", "image/webp"]
+
+REGENERATE_STYLE_INSTRUCTIONS: dict[RegenerateStyle, str] = {
+    "retry": (
+        "REGENERATE STYLE — DIRECT RETRY: Re-answer the user's original question freshly "
+        "from scratch with clean structure and full factual accuracy."
+    ),
+    "shorter": (
+        "REGENERATE STYLE — SHORTER & CONCISE: Condense the answer sharply. Lead immediately "
+        "with the core conclusion and essential steps/formulas; cut filler, repetition, and "
+        "secondary tangents while keeping accuracy and required citations."
+    ),
+    "detailed": (
+        "REGENERATE STYLE — MORE DETAILED: Expand into a thorough, step-by-step explanation "
+        "with complete derivations, explicit boundary/applicability conditions, common pitfalls, "
+        "and a concrete worked example."
+    ),
+    "simpler": (
+        "REGENERATE STYLE — SIMPLER & INTUITIVE: Rewrite in plain, everyday language using "
+        "vivid real-life analogies and clear mental models before formal jargon, without "
+        "sacrificing correctness."
+    ),
+    "rigorous": (
+        "REGENERATE STYLE — MORE RIGOROUS & ACADEMIC: Present the answer using formal textbook "
+        "terminology, exact definitions/theorems, precise mathematical/academic notation, and "
+        "standard exam-grade logical structure."
+    ),
+}
 
 
 def is_live_provider(provider: str) -> bool:
@@ -511,6 +540,63 @@ class TurnInput(BaseModel):
         if mapped is None:
             raise ValueError(f"不支持的本轮意图：{value!r}。")
         return mapped
+
+
+class RegenerateTurnInput(BaseModel):
+    """Payload for in-place regeneration of an existing assistant message with a style preset."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: UUID
+    style: RegenerateStyle = "retry"
+    mode: TurnMode | None = None
+    selected_source_ids: list[UUID] | None = Field(default=None, max_length=MAX_SELECTED_SOURCES)
+    provider: ProviderName | None = None
+    provider_id: StrictStr | None = Field(default=None, max_length=80)
+    model: StrictStr | None = Field(default=None, max_length=120)
+    reasoning_effort: StrictStr | None = Field(default=None, max_length=32)
+    response_format: ResponseFormat | None = None
+    visual_review: StrictBool | None = None
+    retrieval_strategy: RetrievalStrategy | None = None
+    turn_intent: TurnIntent | None = None
+    visual_style: Literal["text_first", "auto", "proactive"] | None = None
+    active_skill_ids: list[str] | None = Field(default=None, max_length=6)
+    learning_aids: LearningAidRequest | None = None
+    generation_params: GenerationParams | None = None
+    web_search: StrictBool = False
+    web_search_target: StrictStr | None = Field(default=None, max_length=320)
+
+    @field_validator("selected_source_ids")
+    @classmethod
+    def check_unique_regen_sources(cls, values: list[UUID] | None) -> list[UUID] | None:
+        if values is not None and len(values) != len(set(values)):
+            raise ValueError("所选资料列表不能重复。")
+        return values
+
+    @field_validator("model")
+    @classmethod
+    def check_regen_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("模型名称包含非法空字符。")
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("reasoning_effort")
+    @classmethod
+    def check_regen_effort(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("推理档位包含非法空字符。")
+        cleaned = value.strip().lower()
+        return cleaned or None
+
+    @field_validator("turn_intent", mode="before")
+    @classmethod
+    def check_regen_turn_intent(cls, value: object) -> str | None:
+        return TurnInput.check_turn_intent(value)
 
 
 class AnswerPart(BaseModel):

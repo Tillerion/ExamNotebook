@@ -1,0 +1,5 @@
+.sn-welcome .sn-siwc { margin-top: 10px; }
+.sn-siwc { min-width: 0; overflow-wrap: anywhere; line-height: 1.55; }
+.sn-siwc-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.sn-siwc-actions button { height: auto; min-height: 32px; max-width: 100%; white-space: normal; }
+.sn-welcome section .sn-siwc-actions .sn-btn { margin: 0; }

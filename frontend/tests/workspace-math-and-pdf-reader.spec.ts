@@ -390,7 +390,7 @@ test.describe("Phase 2 Round 3 A · 统一安全数学渲染、离线展示与 P
 
     // Save note and confirm the Markdown editor preserves the original text.
     await page.getByRole("button", { name: "创建笔记", exact: true }).click()
-    await expect(page.getByText("已保存")).toBeVisible()
+    await expect(page.locator(".sn-journal-status").filter({hasText:"已保存"})).toBeVisible()
     await page
       .getByRole("group", { name: "笔记视图" })
       .getByRole("button", { name: "编辑", exact: true })
@@ -872,7 +872,10 @@ test.describe("Phase 2 Round 3 A · 统一安全数学渲染、离线展示与 P
     expect(gesture.raster).toBe(gesture.before.raster)
     expect(gesture.hasPixels).toBe(true)
     await expect.poll(() => firstCanvas.evaluate((node) => (node as HTMLCanvasElement).width)).toBeGreaterThan(gesture.raster)
-    await pdfReader.getByLabel("缩放比例", { exact: true }).selectOption("1")
+    const zoomSelect = pdfReader.getByRole("combobox", { name: "缩放比例", exact: true })
+    await zoomSelect.click()
+    await page.getByRole("option", { name: "100%", exact: true }).click()
+    await expect(zoomSelect).toHaveText("100%")
     await expect(
       pdfReader.locator('.sn-reader-page-slot[data-pdf-page="8"]'),
     ).toHaveAttribute("data-in-render-window", "false")
@@ -939,11 +942,11 @@ test.describe("Phase 2 Round 3 A · 统一安全数学渲染、离线展示与 P
     ).toHaveCount(0)
 
     // Fit-width zoom preserves current page 7 and adapts width to stage
-    const zoomSelect = pdfReader.getByLabel("缩放比例", { exact: true })
     const widthAt100 = (
       await pdfReader.locator('.sn-reader-page-slot[data-pdf-page="7"]').boundingBox()
     )!.width
-    await zoomSelect.selectOption("fit-width")
+    await zoomSelect.click()
+    await page.getByRole("option", { name: "适应宽度", exact: true }).click()
     await expect(pdfReader.getByRole("button", { name: "重置缩放" })).toBeVisible()
     await expect(pageInput).toHaveValue("7")
     await expect

@@ -62,6 +62,38 @@ internal sealed class Backend : IDisposable
     readonly ChildJob job = new();
     Process? child;
     Task? stopping;
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<bool>> catalogReplies = new();
+
+    internal async Task ReadCatalogReplies(StreamReader reader)
+    {
+        try
+        {
+            while (await reader.ReadLineAsync() is string line)
+                if (line.Split(' ') is ["DIRECTORY", var ticket, var result] &&
+                    catalogReplies.TryGetValue(ticket, out var reply))
+                    reply.TrySetResult(result == "ok");
+        }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
+        finally
+        {
+            foreach (var reply in catalogReplies.Values) reply.TrySetResult(false);
+        }
+    }
+
+    internal async Task<bool> Catalog(string command)
+    {
+        if (!Alive || child == null) return false;
+        var ticket = command.Split(':')[1];
+        var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!catalogReplies.TryAdd(ticket, reply)) return false;
+        try
+        {
+            await child.StandardInput.WriteLineAsync(command);
+            return await reply.Task.WaitAsync(TimeSpan.FromSeconds(25)) && Alive;
+        }
+        finally { catalogReplies.TryRemove(ticket, out _); }
+    }
     public event Action? Exited;
 
     internal static bool Matches(byte[] key, int port, string nonce, string proof)
@@ -71,7 +103,57 @@ internal sealed class Backend : IDisposable
             Encoding.ASCII.GetBytes(Convert.ToHexStringLower(expected)), Encoding.ASCII.GetBytes(proof));
     }
 
-    public async Task<Uri> StartAsync(Layout layout, CancellationToken cancel)
+    public bool Alive => child is { HasExited: false } && stopping is null;
+
+    // Ignore arbitrary text (including traceback paths and exception messages).
+    // Bound both unfinished lines and writes, even for a noisy or broken worker.
+    internal static async Task DrainErrors(Stream source, string? log)
+    {
+        var buffer = new byte[8192];
+        var line = new byte[512];
+        int length = 0;
+        var recorded = new HashSet<string>();
+        try
+        {
+            int n;
+            while ((n = await source.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+            {
+                for (var i = 0; i < n; ++i)
+                {
+                    if (buffer[i] != '\n')
+                    {
+                        if (length < line.Length) line[length++] = buffer[i];
+                        continue;
+                    }
+                    var text = Encoding.ASCII.GetString(line, 0, length).TrimEnd('\r');
+                    length = 0;
+                    if (log is null) continue;
+                    var code = text switch
+                    {
+                        _ when text.StartsWith("TimeoutError:", StringComparison.Ordinal) => "timeout",
+                        _ when text.StartsWith("httpx.RemoteProtocolError:", StringComparison.Ordinal) => "transport",
+                        _ when text.StartsWith("ConnectionResetError:", StringComparison.Ordinal) => "reset",
+                        _ when text.StartsWith("ERROR:", StringComparison.Ordinal) => "server-error",
+                        _ when text.EndsWith(", in stream_run", StringComparison.Ordinal) => "frame stream_run",
+                        _ when text.EndsWith(", in relay", StringComparison.Ordinal) => "frame relay",
+                        _ when text.EndsWith(", in proxy", StringComparison.Ordinal) => "frame proxy",
+                        _ => null
+                    };
+                    if (code is null || !recorded.Add(code)) continue;
+                    try
+                    {
+                        if (new FileInfo(log).LinkTarget is not null) continue;
+                        await File.AppendAllTextAsync(log, $"sidecar stderr {code}\n").ConfigureAwait(false);
+                    }
+                    catch (Exception) { log = null; } // Keep draining after a failed write.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
+    }
+
+    internal async Task<(Process Process, byte[] Key)> Launch(Layout layout, string[] args,
+        Action<ProcessStartInfo>? configure = null)
     {
         var start = new ProcessStartInfo(layout.Python)
         {
@@ -81,11 +163,29 @@ internal sealed class Backend : IDisposable
         };
         foreach (var arg in new[] { "-I", "-B", "-X", "utf8", Path.Combine(layout.Root, "desktop", "sidecar.py") })
             start.ArgumentList.Add(arg);
+        foreach (var arg in args) start.ArgumentList.Add(arg);
+        configure?.Invoke(start);
         child = Process.Start(start) ?? throw new InvalidOperationException();
         job.Attach(child);
-        _ = child.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        var diagnostics = args.Length > 0 && args[0] is "gateway" or "worker"
+            ? start.Environment["EXAM_CLOUD_LOG"] : null;
+        _ = DrainErrors(child.StandardError.BaseStream, diagnostics);
         var key = RandomNumberGenerator.GetBytes(32);
         await child.StandardInput.WriteLineAsync($"{job.Name} {Convert.ToHexString(key)}");
+        return (child, key);
+    }
+
+    internal void Abort() => job.Dispose();
+
+    internal void MonitorExit()
+    {
+        child!.Exited += (_, _) => Exited?.Invoke();
+        child.EnableRaisingEvents = true;
+    }
+
+    public async Task<Uri> StartAsync(Layout layout, CancellationToken cancel)
+    {
+        var (child, key) = await Launch(layout, []);
         var line = await child.StandardOutput.ReadLineAsync(cancel);
         var parts = line?.Split(' ');
         if (parts is not ["EXAM/1", var portStr, var pidStr] ||
@@ -109,8 +209,7 @@ internal sealed class Backend : IDisposable
                     !Matches(key, port, nonce, await reply.Content.ReadAsStringAsync(cancel)) ||
                     child.HasExited || python.HasExited)
                     throw new InvalidDataException();
-                child.Exited += (_, _) => Exited?.Invoke();
-                child.EnableRaisingEvents = true;
+                MonitorExit();
                 return origin;
             }
             catch (HttpRequestException) when (!child.HasExited)
@@ -119,6 +218,12 @@ internal sealed class Backend : IDisposable
             }
         }
         throw new InvalidOperationException();
+    }
+
+    internal bool Owns(int pid)
+    {
+        using var python = Process.GetProcessById(pid);
+        return job.Contains(python) && !python.HasExited;
     }
 
     internal static async Task<bool> WaitForExit(Process child, ChildJob job, TimeSpan timeout)
@@ -135,7 +240,8 @@ internal sealed class Backend : IDisposable
         if (child is null || child.HasExited) return;
         try { child.StandardInput.Close(); } // private EOF, no remotely callable stop endpoint
         catch (IOException) { } // broken pipe during concurrent child exit
-        await WaitForExit(child, job, TimeSpan.FromSeconds(10));
+        if (!await WaitForExit(child, job, TimeSpan.FromSeconds(25)))
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     public void Dispose()

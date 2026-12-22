@@ -219,6 +219,8 @@ export function hitTestItem(
 }
 
 export interface PdfAnnotationsController {
+  penOnly: boolean
+  setPenOnly: (value:boolean)=>void
   toolbarOpen: boolean
   setToolbarOpen: (open: boolean | ((prev: boolean) => boolean)) => void
   tool: AnnotationTool
@@ -257,6 +259,7 @@ export function usePdfAnnotations(
   sourceVersion: number | undefined,
   enabled: boolean,
 ): PdfAnnotationsController {
+  const [penOnly,setPenOnly]=useState(false)
   const [toolbarOpen, setToolbarOpen] = useState(false)
   const [tool, setToolState] = useState<AnnotationTool>("browse")
   const [highlighterMode, setHighlighterMode] = useState<HighlighterDrawMode>("straight")
@@ -274,7 +277,7 @@ export function usePdfAnnotations(
 
   const pagesMapRef = useRef(pagesMap)
   pagesMapRef.current = pagesMap
-  const timersRef = useRef<Map<number, number>>(new Map())
+  const timersRef = useRef(new Map<number, {tid:number; flush:()=>void}>())
 
   useEffect(() => {
     setPagesMap({})
@@ -282,10 +285,7 @@ export function usePdfAnnotations(
     setRedoStack([])
     setSaveState("idle")
     setToolState("browse")
-    for (const tid of timersRef.current.values()) {
-      window.clearTimeout(tid)
-    }
-    timersRef.current.clear()
+    setToolbarOpen(false)
 
     if (!enabled || !notebookId || !sourceId) return
     const controller = new AbortController()
@@ -305,8 +305,11 @@ export function usePdfAnnotations(
       })
     return () => {
       controller.abort()
-      for (const tid of timersRef.current.values()) {
+      // A hidden PDF pane may unmount before the debounce expires. Flush
+      // against the original notebook/source captured when the edit was made.
+      for (const {tid,flush} of timersRef.current.values()) {
         window.clearTimeout(tid)
+        flush()
       }
       timersRef.current.clear()
     }
@@ -317,16 +320,17 @@ export function usePdfAnnotations(
       if (!notebookId || !sourceId) return
       const existing = timersRef.current.get(pageNumber)
       if (existing !== undefined) {
-        window.clearTimeout(existing)
+        window.clearTimeout(existing.tid)
       }
       setSaveState("saving")
-      const tid = window.setTimeout(() => {
+      const persist = (report:boolean) => {
         timersRef.current.delete(pageNumber)
         saveSourcePageAnnotations(notebookId, sourceId, pageNumber, items)
-          .then(() => setSaveState("saved"))
-          .catch(() => setSaveState("error"))
-      }, 450)
-      timersRef.current.set(pageNumber, tid)
+          .then(() => {if(report)setSaveState("saved")})
+          .catch(() => {if(report)setSaveState("error")})
+      }
+      const tid=window.setTimeout(()=>persist(true),450)
+      timersRef.current.set(pageNumber, {tid,flush:()=>persist(false)})
     },
     [notebookId, sourceId],
   )
@@ -405,6 +409,8 @@ export function usePdfAnnotations(
     setPagesMap({})
     setUndoStack([])
     setRedoStack([])
+    for(const {tid} of timersRef.current.values())window.clearTimeout(tid)
+    timersRef.current.clear()
     setSaveState("saving")
     deleteSourceAnnotations(notebookId, sourceId)
       .then(() => setSaveState("saved"))
@@ -439,6 +445,7 @@ export function usePdfAnnotations(
   return {
     toolbarOpen,
     setToolbarOpen,
+    penOnly,setPenOnly,
     tool,
     setTool,
     highlighterMode,
@@ -469,6 +476,7 @@ export function PdfAnnotationToolbar({
 }: {
   controller: PdfAnnotationsController
 }) {
+  const [brush,showBrush]=useState(false)
   if (!controller.toolbarOpen) return null
   const palette =
     controller.tool === "highlighter" ? HIGHLIGHTER_COLORS : PEN_COLORS
@@ -504,6 +512,7 @@ export function PdfAnnotationToolbar({
   return (
     <div
       data-testid="pdf-annotation-toolbar"
+      data-brush={brush||undefined}
       role="toolbar"
       aria-label="非破坏性批注工具栏"
       style={{
@@ -519,6 +528,8 @@ export function PdfAnnotationToolbar({
       }}
     >
       <div className="sn-reader-view-switch" role="group" aria-label="批注工具">
+        <button type="button" className="sn-reader-btn fusion-pen" aria-pressed={controller.penOnly}
+          onClick={()=>controller.setPenOnly(!controller.penOnly)}>手指滚动</button>
         {toolItems.map((t) => (
           <button
             key={t.id}
@@ -534,6 +545,9 @@ export function PdfAnnotationToolbar({
         ))}
       </div>
 
+      <button className="reader-phone-only sn-reader-btn" aria-expanded={brush} onClick={()=>showBrush(!brush)}>笔刷</button>
+      <button className="reader-phone-only sn-reader-btn" disabled={!controller.canUndo} onClick={controller.undo}>撤销</button>
+      <button className="reader-phone-only sn-reader-btn" onClick={()=>{showBrush(false);controller.setTool("browse");controller.setToolbarOpen(false)}}>完成</button>
       {controller.tool === "highlighter" && (
         <>
           <div className="sn-reader-view-switch" role="group" aria-label="荧光笔绘制方式">
@@ -696,6 +710,37 @@ export function PdfPageAnnotationOverlay({
   const [openNoteId, setOpenNoteId] = useState<string | null>(null)
   const dragOriginRef = useRef<[number, number] | null>(null)
   const erasingRef = useRef(false)
+  const cancelled=useRef(false)
+  const erased=useRef(new Set<string>())
+  useEffect(()=>{
+    const host=containerRef.current?.closest<HTMLElement>("[data-pdf-page]")
+    if(!host)return
+    function highlight(event:Event){
+      const ranges=(event as CustomEvent<DOMRect[]>).detail
+      const rect=host!.getBoundingClientRect()
+      const strokes=ranges.filter(r=>r.width>1 && r.height>1).slice(0,80).map((r):StrokeAnnotation=>{
+        const y=clamp01((r.top+r.height/2-rect.top)/rect.height)
+        return {id:makeId(),type:"highlighter",color:"#facc15",width:18,opacity:.36,straight:true,
+          points:[[clamp01((r.left-rect.left)/rect.width),y],[clamp01((r.right-rect.left)/rect.width),y]]}
+      })
+      if(strokes.length)controller.updatePageItems(pageNumber,[...items,...strokes])
+    }
+    host.addEventListener("reader-highlight",highlight)
+    return ()=>host.removeEventListener("reader-highlight",highlight)
+  },[items,controller,pageNumber])
+  function cancelStroke(){
+    cancelled.current=true
+    erased.current.clear()
+    dragOriginRef.current=null
+    erasingRef.current=false
+    setDraftStroke(null);setDraftLine(null);setDraftRect(null);setDraftEllipse(null)
+  }
+  useEffect(()=>{
+    if(controller.tool==="browse")return
+    const second=(e:PointerEvent)=>{if(e.pointerType==="touch" && !e.isPrimary)cancelStroke()}
+    document.addEventListener("pointerdown",second,true)
+    return ()=>document.removeEventListener("pointerdown",second,true)
+  },[controller.tool])
 
   const getAspect = useCallback((): number => {
     const el = containerRef.current
@@ -743,6 +788,10 @@ export function PdfPageAnnotationOverlay({
       if (controller.tool === "eraser") {
         erasingRef.current = true
         e.currentTarget.setPointerCapture(e.pointerId)
+        if(e.pointerType==="touch"){
+          for(const it of items)if(hitTestItem(it,pt[0],pt[1]))erased.current.add(it.id)
+          return
+        }
         const remaining = items.filter((it) => !hitTestItem(it, pt[0], pt[1]))
         if (remaining.length !== items.length) {
           controller.updatePageItems(pageNumber, remaining)
@@ -819,6 +868,10 @@ export function PdfPageAnnotationOverlay({
       if (!pt) return
 
       if (controller.tool === "eraser" && erasingRef.current) {
+        if(e.pointerType==="touch"){
+          for(const it of items)if(hitTestItem(it,pt[0],pt[1]))erased.current.add(it.id)
+          return
+        }
         const remaining = items.filter((it) => !hitTestItem(it, pt[0], pt[1]))
         if (remaining.length !== items.length) {
           controller.updatePageItems(pageNumber, remaining)
@@ -960,17 +1013,29 @@ export function PdfPageAnnotationOverlay({
       <svg
         viewBox="0 0 1000 1000"
         preserveAspectRatio="none"
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={finishDrawing}
-        onPointerCancel={finishDrawing}
+        onPointerDown={e=>{
+          if(e.pointerType==="touch" && (controller.penOnly || !e.isPrimary))return
+          cancelled.current=false
+          if(controller.tool!=="note" || e.pointerType!=="touch")handlePointerDown(e)
+        }}
+        onPointerMove={e=>{if(!cancelled.current && (!controller.penOnly || e.pointerType!=="touch"))handlePointerMove(e)}}
+        onPointerUp={e=>{
+          if(cancelled.current || (e.pointerType==="touch" && (controller.penOnly || !e.isPrimary)))return
+          if(controller.tool==="note" && e.pointerType==="touch")handlePointerDown(e)
+          if(erased.current.size){
+            controller.updatePageItems(pageNumber,items.filter(it=>!erased.current.has(it.id)))
+            erased.current.clear()
+          }
+          finishDrawing()
+        }}
+        onPointerCancel={cancelStroke}
         style={{
           position: "absolute",
           inset: 0,
           width: "100%",
           height: "100%",
           pointerEvents: activeDrawing ? "auto" : "none",
-          touchAction: activeDrawing ? "none" : "auto",
+          touchAction: activeDrawing && !controller.penOnly ? "none" : "pan-x pan-y",
           cursor:
             controller.tool === "eraser"
               ? "cell"

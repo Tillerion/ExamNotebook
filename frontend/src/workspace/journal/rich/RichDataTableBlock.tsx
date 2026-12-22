@@ -1,3 +1,4 @@
+import {ReadingTable} from "../../ReadingTable"
 import { useMemo, useState } from "react"
 import { CopyMorphButton } from "../../motion"
 import { SafePlainMathContent } from "../SafeMarkdownContent"
@@ -124,7 +125,7 @@ export function RichDataTableBlock({
         />
       </div>
 
-      <div className="sn-rich-table-scroll">
+      <ReadingTable>
         <table className="sn-rich-sortable-table">
           <thead>
             <tr>
@@ -180,7 +181,7 @@ export function RichDataTableBlock({
             ))}
           </tbody>
         </table>
-      </div>
+      </ReadingTable>
 
       {block.caption && <p className="sn-learning-caption">{block.caption}</p>}
       {citationsSlot}

@@ -1,4 +1,6 @@
+import { createContext, useContext } from "react"
 import { useCallback, useEffect, useRef, useState } from "react"
+import { WorkContext } from "../tabs/tabProtection"
 import { ChevronDown, ChevronRight } from "lucide-react"
 import { StrokeCheckbox } from "../motion"
 import { IconFolder, IconFolderNotes, SourceKindIcon } from "../icons"
@@ -17,7 +19,10 @@ function readySources(notebookId: string) {
   return (getCachedSources(notebookId) ?? []).filter((source) => source.index_status === "ready")
 }
 
+export const ForgeSeed = createContext<{course:string; ids:string[]}|undefined>(undefined)
+
 export function useForgeSourceSelection(notebookId: string) {
+  const seed = useContext(ForgeSeed)
   const [sources, setSources] = useState(() => readySources(notebookId))
   const [selectedSourceIds, setSelection] = useState(() => sources.map((source) => source.id))
   const selectionInitialized = useRef(sources.length > 0)
@@ -44,10 +49,19 @@ export function useForgeSourceSelection(notebookId: string) {
     return subscribeSourcesCache(notebookId, sync)
   }, [notebookId])
 
+  useEffect(() => {
+    if (seed?.course !== notebookId) return
+    selectionInitialized.current = true
+    const ready = new Set(readySources(notebookId).map(source=>source.id))
+    setSelection(seed.ids.filter(id=>ready.has(id)))
+  }, [seed, notebookId])
+
+  const work = useContext(WorkContext)
   const setSelectedSourceIds = useCallback((ids: string[]) => {
+    if (work) work.draft = Symbol()
     selectionInitialized.current = true
     setSelection(ids)
-  }, [])
+  }, [work])
 
   return { sources, selectedSourceIds, setSelectedSourceIds }
 }
@@ -104,10 +118,10 @@ export function ForgeSourcePicker({
   return (
     <section className="sn-forge-sources-box" aria-label={label}>
       <div className="sn-forge-sources-head">
-        <strong>{label}</strong>
+        <strong>来源资料</strong>
         <div className="sn-forge-sources-ops">
           <span role="status">已选 {count} / {sources.length}</span>
-          {compact && <button type="button" className="sn-forge-link-btn" aria-expanded={expanded}
+          {compact && <button type="button" className="sn-forge-link-btn" data-edit-sources="" aria-expanded={expanded}
             onClick={() => setExpanded(v => !v)}>{expanded ? "收起来源" : "修改来源"}</button>}
           {(!compact || expanded) && <>
           <button type="button" className="sn-forge-link-btn" disabled={count === sources.length}
@@ -118,6 +132,7 @@ export function ForgeSourcePicker({
         </div>
       </div>
       {(!compact || expanded) && <>
+      {compact && !count && <small aria-live="polite">请选择来源资料，或开启自由生成。</small>}
       <input type="search" className="sn-forge-input" value={search}
         aria-label="搜索文件名或文件夹名" placeholder="搜索文件名或文件夹名"
         onChange={(event) => setSearch(event.currentTarget.value)} />

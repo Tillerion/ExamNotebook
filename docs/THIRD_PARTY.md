@@ -4,6 +4,7 @@
 
 | 范围 | 依据与使用方式 |
 | --- | --- |
+| 个人联网二维码 | 本地使用 [qrcode-terminal 0.12.0](https://github.com/gtanner/qrcode-terminal) 的 vendor/QRCode，Kazuhiko Arase 的 MIT 实现。转换为 ES 模块并去除 Flash 绘制，见[许可与改动](../frontend/public/QRCode-LICENSE.txt)。 |
 | SIWC | [概览](https://developers.openai.com/siwc/token-sharing-open-source)、[注册及权限](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)、[账号与凭据](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)、[预览限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。用于本地动态注册及订阅推理。 |
 | SDK | [SDK 指南](https://learn.chatgpt.com/docs/codex-sdk)、[App Server](https://learn.chatgpt.com/docs/app-server)、[0.172.0 Python API Reference](https://github.com/openai/codex/blob/rust-v0.172.0/sdk/python/docs/api-reference.md)、[同版 Getting Started](https://github.com/openai/codex/blob/rust-v0.172.0/sdk/python/docs/getting-started.md)。探针使用锁定 SDK 与配套 CLI。 |
 | Python 协议 | [Pydantic discriminated union](https://docs.pydantic.dev/latest/concepts/unions/)、[FastAPI response models](https://fastapi.tiangolo.com/tutorial/response-model/)。消息的权威契约在 Python。 |

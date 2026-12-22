@@ -141,6 +141,7 @@ for (const dirty of [false, true]) {
       await editor.press("Control+End")
       await page.keyboard.insertText("草稿改动")
     }
+    await page.getByRole("tab",{name:/^来源/}).first().click()
     await page.getByRole("button", {name: "删除 测量.md", exact:true}).click()
     await page.getByRole("button", {name: "确认删除", exact:true}).click()
     await expect.poll(async () => (await request.get(notes + "/" + note.id)).status()).toBe(404)
@@ -168,6 +169,7 @@ for (const samePage of [true, false]) {
     const other = samePage ? page : await context.newPage()
     const editor = await openNote(other, title)
     if (!samePage) await chooseCourse(page, title)
+    else await page.getByRole("tab",{name:/^来源/}).first().click()
     await page.getByRole("button", {name:/Markdown文件.*测量\.md/}).click()
     await page.getByTestId("source-edit-toggle-btn").click()
     const source = page.getByTestId("source-markdown-editor").locator(".cm-content")
@@ -205,6 +207,7 @@ test("连续保存来源时同步已打开的笔记，另一窗口删除后草�
   const path = "/api/v1/notebooks/" + course.id
   const note = await (await request.post(path + "/notes", {headers, data:{title:"原稿", markdown:"课堂记录"}})).json()
   const editor = await openNote(page, title)
+  await page.getByRole("tab",{name:/^来源/}).first().click()
   await page.getByRole("button", {name:/Markdown文件.*原稿\.md/}).click()
   const source = page.getByTestId("source-markdown-editor").locator(".cm-content")
   for (const text of ["课堂记录第一次", "课堂记录第二次"]) {

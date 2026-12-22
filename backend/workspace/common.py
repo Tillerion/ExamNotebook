@@ -150,7 +150,8 @@ def register_workspace_errors(app: FastAPI) -> None:
     async def handle_validation_error(
         request: Request, exc: RequestValidationError
     ):
-        if _is_workspace_path(request.url.path):
+        from ..cloud.policy import CLOUD
+        if CLOUD or _is_workspace_path(request.url.path):
             return JSONResponse(
                 status_code=422,
                 content={

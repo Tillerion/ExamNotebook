@@ -1,3 +1,9 @@
+import { HotPreview } from "../HotPreview"
+import { HeaderFold } from "../HeaderFold"
+import {ReaderPrimary,ReaderSlot} from "../ReaderBar"
+import { Choice } from "./../Choice"
+import { WorkspaceImage } from "../../cloud/Media"
+import { storage as scopedStorage } from "../../cloud/client"
 import { useDeferredValue, useEffect, useRef, useState } from "react"
 import { ChatImagePreview } from "../journal/ChatImagePreview"
 import { Check, RefreshCw, Save, Trash2, XCircle } from "lucide-react"
@@ -14,6 +20,7 @@ import {
   useNotebookSourcesForCitations,
 } from "./SourceChip"
 import { useForgeContentZoom } from "./useForgeContentZoom"
+import { useTouchWorkspace } from "../ReaderBar"
 import { MistakeDetailsEditor } from "./MistakeDetailsEditor"
 import { hasMistakeFilters, MistakeFilterBar } from "./MistakeFilterBar"
 import { ForgeActionDialog } from "./ForgeActionDialog"
@@ -77,7 +84,7 @@ function MistakeMetadata({ fields }: { fields: MistakeEditableFields }) {
 
 function readDrafts(notebookId: string): Record<string, MistakeDraft> {
   try {
-    const parsed = JSON.parse(localStorage.getItem(draftKey(notebookId)) ?? "{}")
+    const parsed = JSON.parse(scopedStorage("localStorage").getItem(draftKey(notebookId)) ?? "{}")
     return Object.fromEntries(Object.entries(parsed ?? {}).filter(([, value]) => {
       const draft = value as MistakeDraft | null
       return draft?.base && typeof draft.user_note === "string" && Array.isArray(draft.tags) && Array.isArray(draft.reasons)
@@ -139,6 +146,8 @@ export function MistakeBookView({
   const [browseDisplay, setBrowseDisplay] = useState(FULL_DISPLAY)
   const [zoomImage, setZoomImage] = useState<{ url: string; filename: string } | null>(null)
   const [batchDisplay, setBatchDisplay] = useState(COMPACT_DISPLAY)
+  const touchWorkspace = useTouchWorkspace()
+  const EditorGroup = touchWorkspace ? "details" : "div"
   const display = selecting ? batchDisplay : browseDisplay
   const [pickedIds, setPickedIds] = useState<string[]>([])
   const [movingIds, setMovingIds] = useState<string[]>([])
@@ -174,7 +183,7 @@ export function MistakeBookView({
     if (draft) stored[id] = draft
     else delete stored[id]
     try {
-      localStorage.setItem(draftKey(notebookId), JSON.stringify(stored))
+      scopedStorage("localStorage").setItem(draftKey(notebookId), JSON.stringify(stored))
     } catch {
       // The active session still keeps the draft when storage is unavailable.
     }
@@ -364,12 +373,13 @@ export function MistakeBookView({
           </h2>
         </div>
         <div className="sn-forge-header-actions">
+          <HeaderFold surface="mistakes" />
           {lastRemoved && <div className="sn-mistake-undo">
             <span role="status">已移出错题本</span>
             <Button type="button" size="sm" variant="outline" disabled={changingMembership}
               onClick={() => void handleUndoRemove()}>撤回</Button>
           </div>}
-          {!folderSummary && <Button
+          {!folderSummary && <ReaderPrimary><Button
             type="button"
             size="sm"
             variant="default"
@@ -379,10 +389,9 @@ export function MistakeBookView({
           >
             <RefreshCw size={13} />
             <span>{retrying ? "正在组卷…" : retrySelection ? `重练${filtered ? "筛选后" : "文件夹内"}的 ${retryIds.length} 道` : "一键重刷错题"}</span>
-          </Button>}
+          </Button></ReaderPrimary>}
         </div>
-      </header>
-      <div className="sn-collection-nav sn-collection-controls">
+        <ReaderSlot group="read"><div className="sn-collection-nav sn-collection-controls" data-organizing={selecting || undefined}>
         <div className="sn-forge-seg" role="group" aria-label="错题本浏览方式">
           <button type="button" aria-pressed={!folderMode} className={!folderMode ? "is-active" : ""}
             onClick={() => { setFolderMode(false); openFolder() }}>全部题目</button>
@@ -409,9 +418,10 @@ export function MistakeBookView({
             </label>)}
           </div>
         </details>}
-      </div>
+        </div></ReaderSlot>
+      </header>
       {folderMode && folderId && (
-        <nav className="sn-collection-nav sn-collection-controls" aria-label="错题本文件夹位置">
+        <ReaderSlot group="read"><nav className="sn-collection-nav sn-collection-controls" aria-label="错题本文件夹位置">
           <Button size="sm" variant="ghost" onClick={() => openFolder()}>返回文件夹</Button>
           <strong>{folderId === "unfiled" ? "未分类" : activeFolder?.name}</strong>
           {activeFolder && <>
@@ -420,7 +430,7 @@ export function MistakeBookView({
             <Button size="sm" variant="ghost" aria-label="删除文件夹"
               onClick={() => setFolderAction({ type: "delete", folder: activeFolder })}>删除</Button>
           </>}
-        </nav>
+        </nav></ReaderSlot>
       )}
       <div style={{ padding: "0 16px" }}>
         <ForgeHandoffBanner
@@ -435,8 +445,8 @@ export function MistakeBookView({
           }}
         />
       </div>
-      {!folderSummary && <MistakeFilterBar value={filters} facets={page?.facets ?? {}} total={waiting ? undefined : page?.total}
-        onChange={(next) => { setError(null); setFilters(next); setOffset(0); setPickedIds([]) }} />}
+      {!folderSummary && <ReaderSlot group="read"><MistakeFilterBar value={filters} facets={page?.facets ?? {}} total={waiting ? undefined : page?.total}
+        onChange={(next) => { setError(null); setFilters(next); setOffset(0); setPickedIds([]) }} /></ReaderSlot>}
 
       {error && (
         <div className="sn-forge-alert is-error" role="alert">
@@ -452,7 +462,7 @@ export function MistakeBookView({
           </div> : <p role="status">正在读取文件夹…</p>}
         </div>
       ) : waiting ? (
-        <div className="sn-forge-empty">正在加载本课错题…</div>
+        <HotPreview course={notebookId} resource="forge/mistakes/browse"><div className="sn-forge-empty">正在加载本课错题…</div></HotPreview>
       ) : !page && error ? null : !page?.items.length ? (
         <div className="sn-forge-empty">
           <div>{filtered ? "没有符合当前筛选条件的题目。" : folderMode ? "这个文件夹还没有题目。" : "本课还没有收录题目。"}</div>
@@ -546,7 +556,7 @@ export function MistakeBookView({
                       title={`点击放大查看原题配图：${img.filename}`}
                       onClick={() => setZoomImage({ url: img.url, filename: img.filename })}
                     >
-                      <img src={img.url} alt={img.filename} className="sn-mistake-image-thumb" />
+                      <WorkspaceImage src={img.url} alt={img.filename} className="sn-mistake-image-thumb" />
                     </button>
                   ))}
                 </div>
@@ -619,7 +629,8 @@ export function MistakeBookView({
                 })()}
               </div>}
 
-              {display.editor && <>
+              {display.editor && <EditorGroup className="mistake-details">
+              {touchWorkspace && <summary>错因、标签与备注{conflict ? " · 内容有更新" : dirty ? " · 未保存" : stored && !sameFields(stored,original) ? " · 可恢复草稿" : ""}</summary>}
               <MistakeDetailsEditor notebookId={notebookId} value={draft ?? original} showReasons={m.wrong_count > 0 || !m.saved_as_good}
                 disabled={savingId === m.id} onChange={(next) => setDraft(m.id, sameFields(next, original)
                   ? undefined : { ...next, base: draft?.base ?? original })} />
@@ -652,7 +663,7 @@ export function MistakeBookView({
                   <span>保存</span>
                 </Button>
               </div>
-              </>}
+              </EditorGroup>}
             </article>
           )})}
           {page.total > MISTAKE_PAGE_SIZE && <nav className="sn-collection-controls" aria-label="题目分页">
@@ -672,10 +683,10 @@ export function MistakeBookView({
       {!!movingIds.length && <ForgeActionDialog title="移动题目" onClose={() => { if (!moving) setMovingIds([]) }}>
         <label className="sn-forge-action-choice">
           <span>将 {movingIds.length} 道题移到</span>
-          <select value={moveTarget} disabled={moving || !folders} onChange={(event) => setMoveTarget(event.target.value)}>
+          <Choice value={moveTarget} disabled={moving || !folders} onChange={(event) => setMoveTarget(event.target.value)}>
             <option value="">未分类</option>
             {folders?.folders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
-          </select>
+          </Choice>
         </label>
         {moveError && <p role="alert">{moveError}</p>}
         <div className="sn-forge-action-buttons">

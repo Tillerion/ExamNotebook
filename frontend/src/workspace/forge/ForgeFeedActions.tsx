@@ -1,3 +1,5 @@
+import { remote } from "../../cloud/client"
+import { download, WorkspaceLink } from "../../cloud/Media"
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react"
 import "../workspaceContextMenu.css"
 import { Button } from "../../components/ui/button"
@@ -81,6 +83,14 @@ export function ForgeFeedActions({
   const [title, setTitle] = useState(entry.title)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  function fileAction(format: "md" | "pdf", href: string, label: string) {
+    const props = { className: "sn-sources-context-item", role: "menuitem" }
+    if (!remote) return <WorkspaceLink key={format} {...props} download href={href} onClick={dismiss}>{label}</WorkspaceLink>
+    // A remote WorkspaceLink has a placeholder href until the authenticated fetch finishes.
+    return <button key={format} {...props} type="button" data-exam-export={format}
+      onClick={() => { dismiss(); void download(href) }}>{label}</button>
+  }
+
   const selection = sourceSelection(entry)
   const remove = entry.kind === "flashcards" ? undefined : removers[entry.kind]
 
@@ -229,25 +239,21 @@ export function ForgeFeedActions({
           <button type="button" className="sn-sources-context-item" role="menuitem" onClick={() => setAction("sources")}>查看已发布来源</button>
         </>
       )}
-      {entry.kind === "report" && entry.revision && (["md", "pdf"] as const).map((format) => (
-        <a key={format} className="sn-sources-context-item" role="menuitem" download
-          href={reportExportUrl(notebookId, entry.id, entry.revision!, format)} onClick={dismiss}>
-          {format === "md" ? "下载 Markdown" : "下载 PDF"}
-        </a>
-      ))}
-      {entry.kind === "exam_paper" && (
-        <a className="sn-sources-context-item" role="menuitem" download
-          href={getExamPaperPdfUrl(notebookId, entry.id, { mode: "student" })} onClick={dismiss}>下载学生卷 PDF</a>
-      )}
+      {entry.kind === "report" && entry.revision && (["md", "pdf"] as const).map(format =>
+        fileAction(format, reportExportUrl(notebookId, entry.id, entry.revision!, format),
+          format === "md" ? "下载 Markdown" : "下载 PDF"))}
+      {entry.kind === "exam_paper" && fileAction("pdf",
+        getExamPaperPdfUrl(notebookId, entry.id, { mode: "student" }), "下载学生卷 PDF")}
       {entry.kind === "interactive_html" && (
-        <a className="sn-sources-context-item" role="menuitem" download
-          href={getInteractiveHtmlExportUrl(notebookId, entry.id, entry.revision)} onClick={dismiss}>导出离线 HTML</a>
+        <WorkspaceLink className="sn-sources-context-item" role="menuitem" download
+          href={getInteractiveHtmlExportUrl(notebookId, entry.id, entry.revision)} onClick={dismiss}>导出离线 HTML</WorkspaceLink>
       )}
       {entry.kind === "presentation" && (
         <>
           <button
             type="button"
             className="sn-sources-context-item"
+            data-exam-export="md"
             role="menuitem"
             onClick={() => {
               dismiss()
@@ -278,6 +284,7 @@ export function ForgeFeedActions({
               <button
                 type="button"
                 className="sn-sources-context-item"
+                data-exam-export="pdf"
                 role="menuitem"
                 onClick={() => {
                   dismiss()
@@ -294,14 +301,15 @@ export function ForgeFeedActions({
         </>
       )}
       {entry.kind === "audio_overview" && (
-        <a className="sn-sources-context-item" role="menuitem" download
-          href={audioOverviewDownloadUrl(notebookId, entry.id)} onClick={dismiss}>下载 MP3 音频</a>
+        <WorkspaceLink className="sn-sources-context-item" role="menuitem" download
+          href={audioOverviewDownloadUrl(notebookId, entry.id)} onClick={dismiss}>下载 MP3 音频</WorkspaceLink>
       )}
       {entry.kind === "study_book" && (
         <>
           <button
             type="button"
             className="sn-sources-context-item"
+            data-exam-export="md"
             role="menuitem"
             onClick={() => {
               dismiss()
@@ -316,6 +324,7 @@ export function ForgeFeedActions({
           <button
             type="button"
             className="sn-sources-context-item"
+            data-exam-export="pdf"
             role="menuitem"
             onClick={() => {
               dismiss()

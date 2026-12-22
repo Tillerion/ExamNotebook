@@ -93,6 +93,7 @@ export function AnswerCitations({
     else groups.set(key, [snapshot])
   }
 
+  const direct = citations.size===1 ? [...citations.values()][0] : undefined
   const pinnedSet = new Set(retrievalTrace?.pinned_source_ids ?? [])
   const isUnifiedPill = Boolean(retrievalTrace !== undefined)
 
@@ -106,6 +107,11 @@ export function AnswerCitations({
         {isUnifiedPill ? (
           <>
             <BookOpen size={13} className="sn-source-pill-icon" aria-hidden="true" />
+            {direct && onOpenCitation && !unavailable?.has(buildCitationLocatorKey(direct)) &&
+              <button type="button" className="fusion-single-citation" aria-label={"查看引用 "+direct.filename}
+                onClick={event=>{event.preventDefault();event.stopPropagation();onOpenCitation(direct,matchTerms)}}>
+                {direct.filename} ↗
+              </button>}
             <span className="sn-source-pill-label">
               {citedSourceCount > 0
                 ? `来源 · ${citedSourceCount} 份`

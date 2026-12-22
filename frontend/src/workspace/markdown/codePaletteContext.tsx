@@ -1,3 +1,4 @@
+import { apiFetch as fetch, storage as scopedStorage } from "../../cloud/client"
 import {
   createContext,
   useCallback,
@@ -57,7 +58,7 @@ const LOCAL_CACHE_KEY = "examnotebook.code_palette_v1"
 function readCachedSettings(): CodePaletteSettings {
   if (typeof window === "undefined") return DEFAULT_CODE_PALETTE_SETTINGS
   try {
-    const raw = window.localStorage.getItem(LOCAL_CACHE_KEY)
+    const raw = scopedStorage("localStorage").getItem(LOCAL_CACHE_KEY)
     if (!raw) return DEFAULT_CODE_PALETTE_SETTINGS
     const parsed = JSON.parse(raw) as Partial<CodePaletteSettings>
     return {
@@ -76,7 +77,7 @@ function readCachedSettings(): CodePaletteSettings {
 function writeCachedSettings(settings: CodePaletteSettings): void {
   if (typeof window === "undefined") return
   try {
-    window.localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(settings))
+    scopedStorage("localStorage").setItem(LOCAL_CACHE_KEY, JSON.stringify(settings))
   } catch {
     // ignore storage quota errors
   }

@@ -1,3 +1,4 @@
+import { WorkspaceLink } from "../../cloud/Media"
 import { useEffect, useId, useState } from "react"
 import { Check, Copy, Download, RefreshCw } from "lucide-react"
 import { IconClose, SourceKindIcon } from "../icons"
@@ -551,7 +552,7 @@ export function SourcePropertiesDialog({
                 <span>{reindexing || effectiveStatus === "indexing" ? "索引中…" : "重新索引"}</span>
               </button>
             )}
-            <a
+            <WorkspaceLink
               className="sn-props-action-btn"
               href={downloadHref}
               download={source.filename}
@@ -559,7 +560,7 @@ export function SourcePropertiesDialog({
             >
               <Download size={13} />
               <span>下载原件</span>
-            </a>
+            </WorkspaceLink>
           </div>
           <button
             type="button"

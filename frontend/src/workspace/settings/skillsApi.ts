@@ -1,3 +1,4 @@
+import { supports, apiFetch as fetch } from "../../cloud/client"
 export type SkillCategory = "discipline" | "style" | "task"
 export type SkillScope = "chat" | "exam" | "quiz" | "report" | "html"
 export type SkillSourceKind = "builtin" | "custom" | "imported" | "forked"
@@ -78,6 +79,7 @@ async function parseErr(response: Response, fallback: string): Promise<Error> {
 }
 
 export async function listSkills(signal?: AbortSignal): Promise<SkillItem[]> {
+  if (!supports("skills")) return []
   const res = await fetch("/api/v1/skills", {
     signal,
     cache: "no-store",
@@ -194,6 +196,11 @@ export async function getNotebookSkills(
   notebookId: string,
   signal?: AbortSignal,
 ): Promise<NotebookSkillBinding> {
+  if (!supports("skills")) return {
+    notebook_id: notebookId, discipline_enabled: false, primary_skill_id: null,
+    secondary_skill_id: null, extra_skill_ids: [], user_overridden: false,
+    auto_matched_reason: "", updated_at: "",
+  }
   const res = await fetch(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/skills`,
     {

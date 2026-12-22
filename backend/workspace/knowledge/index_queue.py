@@ -24,6 +24,7 @@ from .embeddings import (
     backfill_source_embeddings_sync,
     embeddings_disabled,
     find_sources_missing_embeddings,
+    is_local_embedding_unavailable,
     resolve_active_embedding_spec,
 )
 from .index_store import (
@@ -69,6 +70,11 @@ class IndexQueueService:
         self._owned_slots: set[str] = set()
         self._closing = False
         self._started = False
+        self._backfill_next_at: float = 0.0
+        self._backfill_backoff: float = 0.0
+        self._backfill_unavailable: bool = False
+        self._idle_wait: float = self._poll_interval
+        self._max_idle_wait: float = min(self._poll_interval * 30.0, 15.0)
 
     @property
     def active_task_count(self) -> int:
@@ -105,6 +111,12 @@ class IndexQueueService:
 
     def notify(self) -> None:
         """Wake the background dispatcher immediately (safe from any thread)."""
+        self._idle_wait = self._poll_interval
+        # Wake idle backfill when new sources finish indexing (unless model is still unavailable).
+        if not self._backfill_unavailable or not is_local_embedding_unavailable():
+            self._backfill_next_at = 0.0
+            self._backfill_backoff = 0.0
+            self._backfill_unavailable = False
         loop = self._loop
         event = self._wake_event
         if loop is None or event is None or self._is_closing() or loop.is_closed():
@@ -240,6 +252,9 @@ class IndexQueueService:
             if self._is_closing():
                 return None
             try:
+                from ...cloud import policy
+                if policy.CLOUD:
+                    policy.enabled()
                 with self._manager.lease() as store:
                     root = store.root
                     root_changed = self._last_root != root
@@ -433,10 +448,12 @@ class IndexQueueService:
     async def _run_loop(self) -> None:
         assert self._wake_event is not None
         while not self._is_closing():
+            did_work = False
             while not self._is_closing():
                 claimed = await asyncio.to_thread(self._claim_next_job)
                 if claimed is None:
                     break
+                did_work = True
                 nb_id, src_id, src_version, claimed_root = claimed
                 if self._is_closing():
                     self._release_owned_slot(src_id)
@@ -452,36 +469,72 @@ class IndexQueueService:
             if self._is_closing():
                 break
             if not self._tasks and not embeddings_disabled():
-                await asyncio.to_thread(self._backfill_one_missing_embedding_source)
+                now = time.monotonic()
+                if now >= self._backfill_next_at:
+                    status = await asyncio.to_thread(
+                        self._backfill_one_missing_embedding_source
+                    )
+                    if status == "done":
+                        did_work = True
+                        self._backfill_backoff = 0.0
+                        self._backfill_next_at = 0.0
+                        self._backfill_unavailable = False
+                    elif status == "unavailable":
+                        self._backfill_unavailable = True
+                        self._backfill_backoff = (
+                            30.0
+                            if self._backfill_backoff <= 0.0
+                            else min(self._backfill_backoff * 2.0, 300.0)
+                        )
+                        self._backfill_next_at = time.monotonic() + self._backfill_backoff
+                    else:
+                        # "empty" or "hub_active": quiet idle until notify() or 60s recheck.
+                        self._backfill_unavailable = False
+                        self._backfill_backoff = 0.0
+                        self._backfill_next_at = time.monotonic() + 60.0
             if self._is_closing():
                 break
+            if did_work or self._tasks:
+                self._idle_wait = self._poll_interval
+            else:
+                self._idle_wait = min(self._idle_wait * 2.0, self._max_idle_wait)
             self._wake_event.clear()
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(
-                    self._wake_event.wait(), timeout=self._poll_interval
+                    self._wake_event.wait(), timeout=self._idle_wait
                 )
 
-    def _backfill_one_missing_embedding_source(self) -> None:
+    def _backfill_one_missing_embedding_source(self) -> str:
         if self._manager is None or self._is_closing() or embeddings_disabled():
-            return
-        with suppress(WorkspaceError, sqlite3.Error):
+            return "unavailable"
+        if is_local_embedding_unavailable():
+            return "unavailable"
+        try:
+            from ...cloud import policy
+            if policy.CLOUD:
+                policy.enabled()
             with self._manager.lease() as store:
                 root = store.root
                 with store.transaction(write=False) as conn:
                     _, hub_runtime, _ = resolve_active_embedding_spec(conn)
                     if hub_runtime is not None:
-                        return
+                        return "hub_active"
                     missing = find_sources_missing_embeddings(conn, limit=1)
             if not missing or self._is_closing():
-                return
+                return "empty"
             nb_id, src_id, src_ver = missing[0]
-            backfill_source_embeddings_sync(
+            inserted = backfill_source_embeddings_sync(
                 self._manager,
                 initial_root=root,
                 notebook_id=nb_id,
                 source_id=src_id,
                 source_version=src_ver,
             )
+            if inserted > 0:
+                return "done"
+            return "unavailable" if is_local_embedding_unavailable() else "empty"
+        except (WorkspaceError, sqlite3.Error):
+            return "empty"
 
     async def _execute_job(
         self,

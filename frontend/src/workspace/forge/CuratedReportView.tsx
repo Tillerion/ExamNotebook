@@ -1,3 +1,12 @@
+import {documentPinch} from "../documentPinch"
+import { CustomOptions } from "./CustomOptions"
+import { LayoutTemplate } from "lucide-react"
+import { HotPreview } from "../HotPreview"
+import {ReaderDelete, ReaderSlot} from "../ReaderBar"
+import { ReaderSelectionToolbar } from "./ReaderSelectionToolbar"
+import { Choice } from "./../Choice"
+import { download } from "../../cloud/Media"
+import { remote } from "../../cloud/client"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Download, FileBarChart2, Plus, RefreshCw, Send, Sparkles, Trash2 } from "lucide-react"
@@ -48,6 +57,7 @@ export interface CuratedReportViewProps {
   onOpenCreate?: () => void
   onOpenItemInTab?: (assetId: string, title?: string) => void
   onForgeDataChanged?: () => void
+  onAskTutor?:(prompt:string)=>void
   onOpenSource?: (sourceId: string) => void
   onStartForgeJob?: (
     kind: ForgeJobKind,
@@ -71,13 +81,19 @@ export function CuratedReportView({
   onOpenCreate,
   onOpenItemInTab,
   onForgeDataChanged,
-  onOpenSource,
+  onAskTutor,onOpenSource,
   onStartForgeJob,
   launchIntent = null,
   onClearLaunchIntent,
   onBackToPath,
 }: CuratedReportViewProps) {
   const cachedInit = reportsMemoryCache.get(notebookId)
+  const reportRef=useRef<HTMLElement>(null)
+  const attachReport=useCallback((stage:HTMLElement|null)=>{
+    reportRef.current=stage
+    const release=documentPinch(stage)
+    return ()=>{release?.();reportRef.current=null}
+  },[])
   const { contentZoomStyle } = useForgeContentZoom()
   const [reports, setReports] = useState<ForgeAsset[]>(() => cachedInit ?? [])
   const [activeId, setActiveId] = useState<string | null>(() => {
@@ -266,7 +282,7 @@ export function CuratedReportView({
 
   return (
     <div className="sn-forge-view" data-testid="forge-report-view">
-      <header className="sn-forge-header">
+      <ReaderSlot group="manage"><header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-report">
             <FileBarChart2 size={16} />
@@ -296,7 +312,7 @@ export function CuratedReportView({
               ))}
             </div>
           )}
-          <Button data-new-only={!active || undefined}
+          <ReaderSlot group="new"><Button data-new-only={!active || undefined}
             type="button"
             size="sm"
             variant={creatingMode ? "secondary" : "default"}
@@ -304,9 +320,9 @@ export function CuratedReportView({
           >
             <Plus size={13} />
             <span>{creatingMode && active ? "返回报告" : "新建报告"}</span>
-          </Button>
+          </Button></ReaderSlot>
         </div>
-      </header>
+      </header></ReaderSlot>
 
       {error && (
         <div className="sn-forge-alert is-error" role="alert">
@@ -320,9 +336,9 @@ export function CuratedReportView({
       )}
 
       {loading ? (
-        <div className="sn-forge-body">
+        <HotPreview course={notebookId} resource="forge/reports"><div className="sn-forge-body">
           <DraftCardSkeleton rows={2} label="正在加载研习报告…" />
-        </div>
+        </div></HotPreview>
       ) : focusAssetId && !active ? (
         <div className="sn-forge-empty" role="status">此成果已移除或暂不可用。</div>
       ) : creatingMode || !active ? (
@@ -331,6 +347,7 @@ export function CuratedReportView({
             <CreationPlan kind="report" title={title || notebookTitle} summary={REPORT_PRESETS.find(p => p.value === preset)?.label ?? "报告大纲"}>
               <ol>{({core_keypoints:["重点概览","知识点详解","复习建议"], formula_cheatsheet:["符号说明","公式与前提","推导要点"], pitfalls_guide:["易错情境","原因辨析","纠错方法"], topic_comparison:["对比维度","异同与联系","典型应用"], custom:["研究问题",extraPrompt || "自定义内容","小结"]})[preset].map((text,i) => <li key={i}>{text}</li>)}</ol>
             </CreationPlan>
+            <ForgeModelPicker disabled={busy} onChange={handleModelChange} />
             <ForgeSourcePicker compact
               notebookId={notebookId}
                 label="报告依据来源"
@@ -349,10 +366,11 @@ export function CuratedReportView({
                 onClearLaunchIntent?.()
               }}
             />
-            <div className="sn-forge-form-grid">
+            <section className="sn-core-option">
+            <h3><LayoutTemplate size={17} aria-hidden="true"/>报告设置</h3>
               <label className="sn-forge-field">
                 <span>报告模板</span>
-                <select
+                <Choice
                   className="sn-forge-select"
                   value={preset}
                   onChange={(e) => setPreset(e.target.value as ReportPreset)}
@@ -362,20 +380,21 @@ export function CuratedReportView({
                       {p.label}
                     </option>
                   ))}
-                </select>
+                </Choice>
               </label>
 
               <div className="sn-forge-field">
-                <span>深度与难度档位</span>
+                <span>深度与难度</span>
                 <NotchSlider
                   showHint
-                  ariaLabel="深度与难度档位"
+                  ariaLabel="深度与难度"
                   value={difficulty}
                   options={FORGE_DIFFICULTY_OPTIONS}
                   onChange={(next) => setDifficulty(next)}
                 />
               </div>
-
+            </section>
+            <CustomOptions error={error} tags={[!!title && "标题",allowFreeGen && "自由撰写",!!extraPrompt && "补充要求"]}>
               <label className="sn-forge-field" style={{ gridColumn: "1 / -1" }}>
                 <span>报告标题（可选）</span>
                 <input
@@ -386,9 +405,6 @@ export function CuratedReportView({
                   onChange={(e) => setTitle(e.target.value)}
                 />
               </label>
-            </div>
-
-
             <label className="sn-forge-free-toggle" data-testid="report-free-gen-toggle">
               <input
                 type="checkbox"
@@ -401,7 +417,7 @@ export function CuratedReportView({
               />
               <span>
                 <strong>自由撰写（不限课程资料）</strong>
-                <small>无需导入资料即可围绕标题与补充提示词生成研习报告</small>
+                <small>无资料时按标题和提示词生成</small>
               </span>
             </label>
 
@@ -416,10 +432,7 @@ export function CuratedReportView({
               />
             </label>
 
-            <details className="sn-plan-model">
-              <summary>高级设置与模型 <small>{modelAvailable ? "已选择模型" : "检查可用模型"}</small></summary>
-              <ForgeModelPicker disabled={busy} onChange={handleModelChange} />
-            </details>
+            </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{REPORT_PRESETS.find(p => p.value === preset)?.label ?? "报告大纲"}</PlanSummary>
               <Button
@@ -437,7 +450,7 @@ export function CuratedReportView({
         </div>
       ) : (
         <div className="sn-forge-body">
-          <div className="sn-forge-paper-meta">
+          <ReaderSlot group="manage"><div className="sn-forge-paper-meta">
             <div className="sn-forge-paper-badges">
               <Badge variant="accent">{active.title}</Badge>
               <Badge variant="outline" className="sn-mono">
@@ -454,11 +467,13 @@ export function CuratedReportView({
                 variant="outline"
                 size="sm"
                 label="下载 PDF"
-                doneLabel="已导出"
+                exportFormat="pdf"
+                doneLabel="已发起保存"
                 icon={<Download size={13} />}
                 menuAriaLabel="选择报告导出格式"
                 onPrimaryClick={() => {
                   const a = document.createElement("a")
+                  if (remote) return void download(reportExportUrl(notebookId, active.id, active.revision, "pdf"))
                   a.href = reportExportUrl(notebookId, active.id, active.revision, "pdf")
                   a.download = ""
                   document.body.appendChild(a)
@@ -468,10 +483,12 @@ export function CuratedReportView({
                 menuItems={[
                   {
                     id: "export-pdf",
+                    exportFormat: "pdf",
                     label: "下载出版级 PDF",
                     icon: <Download size={13} />,
                     onSelect: () => {
                       const a = document.createElement("a")
+                      if (remote) return void download(reportExportUrl(notebookId, active.id, active.revision, "pdf"))
                       a.href = reportExportUrl(notebookId, active.id, active.revision, "pdf")
                       a.download = ""
                       document.body.appendChild(a)
@@ -481,10 +498,12 @@ export function CuratedReportView({
                   },
                   {
                     id: "export-md",
+                    exportFormat: "md",
                     label: "下载 Markdown 源码",
                     icon: <Download size={13} />,
                     onSelect: () => {
                       const a = document.createElement("a")
+                      if (remote) return void download(reportExportUrl(notebookId, active.id, active.revision, "md"))
                       a.href = reportExportUrl(notebookId, active.id, active.revision, "md")
                       a.download = ""
                       document.body.appendChild(a)
@@ -494,20 +513,24 @@ export function CuratedReportView({
                   },
                 ]}
               />
-              <button type="button" aria-label="删除报告" className="sn-forge-icon-btn is-danger"
-                onClick={() => void handleDelete(active.id)}>
+              <ReaderDelete key={active.id} title={active.title} remove={() => void handleDelete(active.id)}>{request=>(
+<button type="button" aria-label="删除报告" className="sn-forge-icon-btn is-danger"
+                onClick={request}>
                 <Trash2 size={14} />
               </button>
+)}</ReaderDelete>
             </div>
-          </div>
+          </div></ReaderSlot>
           <article
             className="sn-forge-paper-sheet"
+            ref={attachReport}
             data-testid="report-content-sheet"
             style={contentZoomStyle}
           >
             <RichMarkdownDocument content={active.content_markdown} onOpenSourceLink={onOpenSource} />
           </article>
-          <div className="sn-forge-refine-bar">
+          {onAskTutor && <ReaderSelectionToolbar containerRef={reportRef} notebookId={notebookId} sourceTitle={active.title} onAskTutor={onAskTutor}/>}
+          <ReaderSlot group="edit"><div className="sn-forge-refine-bar">
             <ForgeModelPicker compact disabled={refining} onChange={handleModelChange} />
             <div className="sn-forge-refine-input-row">
               <input
@@ -534,7 +557,7 @@ export function CuratedReportView({
                 <span>{refining ? "修订中…" : "微调报告"}</span>
               </Button>
             </div>
-          </div>
+          </div></ReaderSlot>
         </div>
       )}
     </div>

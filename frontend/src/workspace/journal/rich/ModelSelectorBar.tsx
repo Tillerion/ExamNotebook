@@ -1,24 +1,12 @@
+import {ProviderBrandIcon} from "../../settings/ProviderBrandIcon"
+import { Choice } from "./../../Choice"
 import { IconRefresh } from "../../icons"
 import { NotchSlider } from "../../motion"
 import type { ProviderName } from "../types"
 import type { ModelCatalogItem, ModelCatalogResponse } from "./types"
 
-const EFFORT_LABELS: Record<string, string> = {
-  auto: "智能",
-  off: "极速直答",
-  on: "深度思考",
-  none: "无推理",
-  minimal: "极简",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
-  ultra: "最高",
-}
-
-export function formatReasoningEffortLabel(effort: string): string {
-  return EFFORT_LABELS[effort.toLowerCase()] ?? effort
-}
+import {formatReasoningEffortLabel} from "../../efforts"
+export {formatReasoningEffortLabel} from "../../efforts"
 
 export interface ModelSelectorBarProps {
   provider: ProviderName
@@ -68,11 +56,9 @@ export function ModelSelectorBar({
 
   const rawEfforts = activeEntry?.reasoning_efforts ?? []
   const availableEfforts =
-    rawEfforts.length > 0 ? ["auto", ...rawEfforts.filter((e) => e !== "auto")] : []
-  const activeEffort =
-    selectedEffort ??
-    conversationDefaultEffort ??
-    (availableEfforts.includes("auto") ? "auto" : activeEntry?.default_reasoning_effort ?? availableEfforts[0] ?? "")
+    rawEfforts.length > 0 ? ["auto", ...rawEfforts.filter((e) => e !== "auto" && e !== "default")] : []
+  const requested = selectedEffort ?? conversationDefaultEffort
+  const activeEffort = !requested || requested==="default" ? "auto" : requested
   const missingSelectedEffort =
     Boolean(activeEffort) &&
     availableEfforts.length > 0 &&
@@ -95,8 +81,13 @@ export function ModelSelectorBar({
         <div className="sn-model-field-row">
           <label className="sn-model-field">
             <span className="sn-model-field-label">模型</span>
-            <select
+            <Choice
               className="sn-model-select"
+              decorate={id=>{
+                const entry=models.find(m=>m.slug===id)
+                return entry?<><ProviderBrandIcon presetId="codex_siwc" size={16}/>
+                  {entry.supports_vision&&<small>视觉</small>}{entry.reasoning_efforts.length>0&&<small>推理</small>}</>:null
+              }}
               aria-label="选择订阅模型"
               disabled={!canInteractModelSelect}
               value={activeEntry ? activeEntry.slug : ""}
@@ -139,7 +130,7 @@ export function ModelSelectorBar({
                   ))}
                 </>
               )}
-            </select>
+            </Choice>
           </label>
 
           <button

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import hmac
 import inspect
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -26,6 +28,7 @@ from ..common import WorkspaceError, require_notebook, utc_now
 from ..conversations import (
     HistoryMessageResponse,
     MessageContent,
+    load_message_versions_map,
     parse_message_content,
     row_to_message,
     validate_answer_content_v2_invariants,
@@ -49,6 +52,7 @@ from .context import (
 from .chat_attachments import (
     ChatAttachmentMeta,
     bind_chat_attachments_to_message,
+    list_message_attachments_map,
     load_chat_attachments_for_turn,
     resolve_vision_helper_runtime,
     transcribe_images_with_vision_relay,
@@ -91,6 +95,8 @@ from .contracts import (
     ProviderName,
     ProviderVisualAttachment,
     RankedChunk,
+    RegenerateStyle,
+    RegenerateTurnInput,
     ResponseFormat,
     RetrievalMode,
     RetrievalStrategy,
@@ -152,6 +158,7 @@ DEFAULT_TERMINAL_TTL_SECONDS = 300.0
 DEFAULT_MAX_TERMINAL_ENTRIES = 128
 DEFAULT_MIN_SCORE = 0.12
 DISCONNECT_POLL_INTERVAL_SECONDS = 0.05
+SSE_HEARTBEAT_SECONDS = 10
 MAX_FOLLOWUP_RETRIEVAL_QUESTIONS = 2
 MAX_FOLLOWUP_PRIOR_QUESTION_CHARS = 300
 
@@ -327,6 +334,10 @@ class _ActiveRun:
     active_skills_meta: list[dict[str, Any]] = field(default_factory=list)
     resolved_metadata: dict[str, Any] = field(default_factory=dict)
     timing_marks: dict[str, float] = field(default_factory=dict)
+    regenerate_style: RegenerateStyle | None = None
+    target_assistant_message_id: str | None = None
+    target_user_message_id: str | None = None
+    context_before_position: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +372,8 @@ def compute_request_hash(
     attachment_ids: Sequence[str] = (),
     generation_params: Mapping[str, Any] | None = None,
     web_target: str | None = None,
+    visual_style: str | None = None,
+    active_skill_ids: Sequence[str] = (),
 ) -> str:
     """Keep the source-scope digest first and bind turn options for exact replay.
 
@@ -402,6 +415,8 @@ def compute_request_hash(
         or bool(attachment_ids)
         or bool(generation_params)
         or web_target is not None
+        or visual_style is not None
+        or bool(active_skill_ids)
     )
     if not has_extra_intent:
         return scope_digest
@@ -418,11 +433,17 @@ def compute_request_hash(
         and not attachment_ids
         and not generation_params
         and web_target is None
+        and visual_style is None
+        and not active_skill_ids
     ):
         aid_payload = normalized_aids.model_dump_json().encode("utf-8")
         aid_digest = hashlib.sha256(aid_payload).hexdigest()
         return f"{scope_digest}:{aid_digest}"
     intent_obj: dict[str, Any] = {}
+    if visual_style is not None:
+        intent_obj["visual_style"] = visual_style
+    if active_skill_ids:
+        intent_obj["active_skill_ids"] = list(active_skill_ids)
     if web_target:
         intent_obj["web_search_target"] = web_target
     if normalized_aids is not None:
@@ -531,6 +552,7 @@ def _load_scoped_context_from_conn(
     scoped_positions: set[int] | None = None,
     recipient: str | None = None,
     accepted_scopes: tuple[str, ...] = (),
+    before_position: int | None = None,
 ) -> list[ConversationContextTurn]:
     """Load bounded recent committed turns proven to match the exact current turn scope.
 
@@ -545,38 +567,71 @@ def _load_scoped_context_from_conn(
     max_total_chars = budget.max_total_chars if budget is not None else MAX_CONTEXT_TOTAL_CHARS
     sql_limit = -1 if scoped_positions is not None else max(16, max_turns + 4)
 
-    max_pos_row = connection.execute(
-        "SELECT MAX(position) AS max_pos FROM messages WHERE conversation_id = ?",
-        (conversation_id,),
-    ).fetchone()
+    if before_position is not None:
+        max_pos_row = connection.execute(
+            "SELECT MAX(position) AS max_pos FROM messages WHERE conversation_id = ? AND position < ?",
+            (conversation_id, before_position),
+        ).fetchone()
+    else:
+        max_pos_row = connection.execute(
+            "SELECT MAX(position) AS max_pos FROM messages WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
     if max_pos_row is None or max_pos_row["max_pos"] is None:
         return []
     expected_end_pos = int(max_pos_row["max_pos"])
 
     compaction = load_latest_compaction(connection, conversation_id)
-    compaction_cutoff = compaction.up_to_position if compaction is not None else 0
+    compaction_cutoff = (
+        compaction.up_to_position
+        if compaction is not None and (before_position is None or compaction.up_to_position < before_position)
+        else 0
+    )
 
-    rows = connection.execute(
-        "SELECT "
-        "  t.request_hash, "
-        "  um.position AS user_position, "
-        "  um.content_json AS user_content_json, "
-        "  am.position AS assistant_position, "
-        "  am.content_json AS assistant_content_json "
-        "FROM answer_turns AS t "
-        "JOIN conversations AS c ON c.id = t.conversation_id "
-        "JOIN messages AS um "
-        "  ON um.id = t.user_message_id AND um.conversation_id = t.conversation_id "
-        "JOIN messages AS am "
-        "  ON am.id = t.assistant_message_id AND am.conversation_id = t.conversation_id "
-        "WHERE c.notebook_id = ? AND t.conversation_id = ? "
-        "  AND um.role = 'user' AND um.status = 'complete' "
-        "  AND am.role = 'assistant' AND am.status = 'complete' "
-        "  AND am.position > ? "
-        "ORDER BY am.position DESC "
-        "LIMIT ?",
-        (notebook_id, conversation_id, compaction_cutoff, sql_limit),
-    ).fetchall()
+    if before_position is not None:
+        rows = connection.execute(
+            "SELECT "
+            "  t.request_hash, "
+            "  um.position AS user_position, "
+            "  um.content_json AS user_content_json, "
+            "  am.position AS assistant_position, "
+            "  am.content_json AS assistant_content_json "
+            "FROM answer_turns AS t "
+            "JOIN conversations AS c ON c.id = t.conversation_id "
+            "JOIN messages AS um "
+            "  ON um.id = t.user_message_id AND um.conversation_id = t.conversation_id "
+            "JOIN messages AS am "
+            "  ON am.id = t.assistant_message_id AND am.conversation_id = t.conversation_id "
+            "WHERE c.notebook_id = ? AND t.conversation_id = ? "
+            "  AND um.role = 'user' AND um.status = 'complete' "
+            "  AND am.role = 'assistant' AND am.status = 'complete' "
+            "  AND am.position > ? AND am.position < ? "
+            "ORDER BY am.position DESC "
+            "LIMIT ?",
+            (notebook_id, conversation_id, compaction_cutoff, before_position, sql_limit),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT "
+            "  t.request_hash, "
+            "  um.position AS user_position, "
+            "  um.content_json AS user_content_json, "
+            "  am.position AS assistant_position, "
+            "  am.content_json AS assistant_content_json "
+            "FROM answer_turns AS t "
+            "JOIN conversations AS c ON c.id = t.conversation_id "
+            "JOIN messages AS um "
+            "  ON um.id = t.user_message_id AND um.conversation_id = t.conversation_id "
+            "JOIN messages AS am "
+            "  ON am.id = t.assistant_message_id AND am.conversation_id = t.conversation_id "
+            "WHERE c.notebook_id = ? AND t.conversation_id = ? "
+            "  AND um.role = 'user' AND um.status = 'complete' "
+            "  AND am.role = 'assistant' AND am.status = 'complete' "
+            "  AND am.position > ? "
+            "ORDER BY am.position DESC "
+            "LIMIT ?",
+            (notebook_id, conversation_id, compaction_cutoff, sql_limit),
+        ).fetchall()
 
     signature = compute_scope_signature(
         mode=mode, provider=provider, sorted_source_ids=sorted_source_ids,
@@ -787,13 +842,18 @@ def _lookup_committed_turn(
     user_id = str(turn_row["user_message_id"])
     assistant_id = str(turn_row["assistant_message_id"])
     msg_rows = connection.execute(
-        "SELECT id, conversation_id, position, role, content_json, created_at, status "
+        "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+        "active_version_index, created_at, status "
         "FROM messages WHERE conversation_id = ? AND id IN (?, ?) ORDER BY position ASC",
         (conversation_id, user_id, assistant_id),
     ).fetchall()
     if len(msg_rows) != 2:
         raise WorkspaceError(500, "corrupt_message", "已提交问答关联的消息记录缺失。")
-    messages = [row_to_message(row) for row in msg_rows]
+    versions_map = load_message_versions_map(connection, conversation_id, [assistant_id])
+    messages = [
+        row_to_message(row, versions=versions_map.get(str(row["id"])))
+        for row in msg_rows
+    ]
     if messages[0].id != user_id or messages[1].id != assistant_id:
         by_id = {msg.id: msg for msg in messages}
         ordered = [by_id.get(user_id), by_id.get(assistant_id)]
@@ -808,6 +868,91 @@ def _lookup_committed_turn(
         data={
             "run_id": run_id,
             "messages": [msg.model_dump(mode="json") for msg in messages],
+        },
+    )
+
+
+def _lookup_committed_regenerate(
+    connection: sqlite3.Connection,
+    notebook_id: str,
+    conversation_id: str,
+    run_id: str,
+    *,
+    expected_assistant_id: str | None = None,
+    expected_user_id: str | None = None,
+) -> PreparedReplay | None:
+    try:
+        ver_row = connection.execute(
+            "SELECT message_id FROM message_versions WHERE conversation_id = ? AND run_id = ?",
+            (conversation_id, run_id),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return None
+        raise
+    if ver_row is None:
+        return None
+    assistant_id = str(ver_row["message_id"])
+    if expected_assistant_id is not None and assistant_id != expected_assistant_id:
+        raise WorkspaceError(
+            409,
+            "run_conflict",
+            "相同的运行 ID 不能用于不同的重新生成目标。",
+        )
+    user_id = expected_user_id
+    if user_id is None:
+        turn_row = connection.execute(
+            "SELECT user_message_id FROM answer_turns "
+            "WHERE conversation_id = ? AND assistant_message_id = ? LIMIT 1",
+            (conversation_id, assistant_id),
+        ).fetchone()
+        if turn_row is not None:
+            user_id = str(turn_row["user_message_id"])
+        else:
+            am_row = connection.execute(
+                "SELECT position FROM messages WHERE id = ? AND conversation_id = ?",
+                (assistant_id, conversation_id),
+            ).fetchone()
+            if am_row is not None:
+                um_row = connection.execute(
+                    "SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' "
+                    "AND position < ? ORDER BY position DESC LIMIT 1",
+                    (conversation_id, int(am_row["position"])),
+                ).fetchone()
+                if um_row is not None:
+                    user_id = str(um_row["id"])
+    if not user_id:
+        raise WorkspaceError(500, "corrupt_message", "重新生成关联的原提问消息缺失。")
+    msg_rows = connection.execute(
+        "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+        "active_version_index, created_at, status "
+        "FROM messages WHERE conversation_id = ? AND id IN (?, ?) ORDER BY position ASC",
+        (conversation_id, user_id, assistant_id),
+    ).fetchall()
+    if len(msg_rows) != 2:
+        raise WorkspaceError(500, "corrupt_message", "重新生成关联的消息记录缺失。")
+    att_map = list_message_attachments_map(connection, notebook_id, [user_id])
+    versions_map = load_message_versions_map(connection, conversation_id, [assistant_id])
+    by_id = {
+        str(row["id"]): row_to_message(
+            row,
+            attachments=att_map.get(str(row["id"])),
+            versions=versions_map.get(str(row["id"])),
+        )
+        for row in msg_rows
+    }
+    ordered_user = by_id.get(user_id)
+    ordered_assistant = by_id.get(assistant_id)
+    if ordered_user is None or ordered_assistant is None:
+        raise WorkspaceError(500, "corrupt_message", "重新生成关联的消息记录缺失。")
+    return PreparedReplay(
+        event="completed",
+        data={
+            "run_id": run_id,
+            "messages": [
+                ordered_user.model_dump(mode="json"),
+                ordered_assistant.model_dump(mode="json"),
+            ],
         },
     )
 
@@ -831,6 +976,52 @@ def _error_from_exception(
     if isinstance(exc, (OSError, ConnectionError)):
         return "provider_unavailable", "模型服务暂不可用，请重试。", True
     return default_code, default_message, default_code in RETRYABLE_ERROR_CODES
+
+
+def _model_search_mode(runtime: Any, model: str | None) -> str:
+    if not runtime:
+        return "none"
+    entry = runtime.find_model(model or (runtime.models[0].id if runtime.models else ""))
+    return entry.web_search_mode if entry else "none"
+
+
+def _chat_vision_helper(conn: sqlite3.Connection) -> tuple[Any, str] | None:
+    # An automatic image relay never has independent permission to search.
+    helper = resolve_vision_helper_runtime(conn)
+    return helper if helper and _model_search_mode(*helper) != "native" else None
+
+
+def _resolve_search_target(conn: sqlite3.Connection, target: str | None, runtime: Any, model: str | None):
+    """Validate the chosen destination without consulting an unselected service."""
+    from ..providers.registry import is_text_chat_capable
+    from ..providers.web_search import changed, load_search
+
+    recipient = runtime.recipient_revision if runtime else "responses"
+    suffix = f":{recipient}:{model or ''}"
+    entry = runtime.find_model(model or "") if runtime else None
+    if runtime and (not entry or not is_text_chat_capable(entry)):
+        raise changed()
+    from ...cloud import policy
+    policy.search()
+    if policy.CLOUD and runtime and policy.model_mode(runtime, model or "") == "native":
+        if target != "native" + suffix:
+            raise changed()
+        return None
+    if target == "optional" + suffix:
+        # Keep the remote consent contract when a separate service is configured.
+        if policy.CLOUD and load_search(conn):
+            raise changed()
+        if not entry or entry.web_search_mode != "optional" or runtime.protocol not in (
+            "openai_compat", "anthropic", "gemini",
+        ):
+            raise WorkspaceError(422, "invalid_input", "当前模型不支持可选联网，请重新选择联网方式。")
+        return None
+    config = load_search(conn)
+    if not config or target != config.revision + suffix:
+        raise changed()
+    if entry and entry.web_search_mode == "native":
+        raise WorkspaceError(422, "invalid_input", "原生联网模型无法关闭联网，请勿同时使用外部搜索。")
+    return config
 
 
 class TurnService:
@@ -941,14 +1132,14 @@ class TurnService:
                         hub_available = has_enabled_chat_provider(conn)
                         hub_vision_available = resolve_slot_runtime(conn, "vision") is not None
                         try:
-                            helper = resolve_vision_helper_runtime(conn)
+                            helper = _chat_vision_helper(conn)
                             if helper is not None:
                                 runtime, model = helper
                                 attachment_vision_helper = AttachmentModelRecipient(
                                     provider_name=runtime.name, model=model,
                                 )
                             backup = resolve_slot_runtime(conn, "chat_backup")
-                            if backup is not None:
+                            if backup is not None and _model_search_mode(backup[0], backup[1]) != "native":
                                 runtime, model, _ = backup
                                 attachment_chat_backup = AttachmentModelRecipient(
                                     provider_name=runtime.name, model=model,
@@ -1023,6 +1214,13 @@ class TurnService:
             if isinstance(payload.provider_id, str) and payload.provider_id.strip()
             else None
         )
+        from ...cloud import policy
+        if policy.CLOUD and provider == "responses":
+            policy.require_inference()
+        if policy.CLOUD and payload.exam_selection and not policy.PERSONAL:
+            policy.forbidden()
+        if payload.web_search:
+            policy.search()
         visual_review = bool(payload.visual_review)
         selected_model = payload.model
         reasoning_effort = payload.reasoning_effort
@@ -1091,6 +1289,8 @@ class TurnService:
             attachment_ids=attachment_ids,
             generation_params=explicit_gen_params,
             web_target=payload.web_search_target if payload.web_search else None,
+            visual_style=payload.visual_style,
+            active_skill_ids=payload.active_skill_ids,
         )
         key: RunKey = (notebook_id, conversation_id, run_id)
 
@@ -1149,6 +1349,7 @@ class TurnService:
         chat_attachment_metas: list[ChatAttachmentMeta] = []
         if provider == "responses" and not self._responses_available_fn():
             raise ProviderUnavailableError(
+                "订阅未登录或已过期，请在电脑端的桌面应用中重新登录 Codex。" if policy.local_codex() else
                 "真实订阅回答通道当前未启用或未授权，请先启用并完成本机授权。"
             )
         if provider == "hub":
@@ -1171,6 +1372,8 @@ class TurnService:
                             provider_id = hub_runtime.id
                             if not selected_model and slot_model:
                                 selected_model = slot_model
+                        elif policy.PERSONAL and policy.CLOUD:
+                            raise WorkspaceError(422, "model_selection_invalid", "请指定 API 模型或配置远程对话槽位。")
                         else:
                             enabled = [p for p in list_providers(conn) if p.enabled]
                             if enabled:
@@ -1178,48 +1381,33 @@ class TurnService:
                                     conn, enabled[0].id, require_enabled=True
                                 )
                                 provider_id = hub_runtime.id
-                    backup_resolved = resolve_slot_runtime(conn, "chat_backup")
+                    # Never send a personal workspace question to a second recipient implicitly.
+                    backup_resolved = None if policy.PERSONAL and policy.CLOUD else resolve_slot_runtime(conn, "chat_backup")
                     if backup_resolved is not None:
                         backup_runtime, backup_model, _ = backup_resolved
                     if attachment_ids:
-                        vision_helper = resolve_vision_helper_runtime(conn)
+                        vision_helper = _chat_vision_helper(conn)
             if hub_runtime is None:
                 raise ProviderUnavailableError(
                     "尚未配置可用的模型厂商，请先在「设置 → 模型与厂商」中添加并启用。"
                 )
-        from ..providers.web_search import changed, load_search
 
-        def model_mode(runtime: Any, model: str | None) -> str:
-            if not runtime:
-                return "none"
-            entry = runtime.find_model(model or (runtime.models[0].id if runtime.models else ""))
-            return entry.web_search_mode if entry else "none"
-
-        capability = model_mode(hub_runtime, selected_model)
+        capability = _model_search_mode(hub_runtime, selected_model)
+        if policy.CLOUD and hub_runtime:
+            chosen = selected_model or (hub_runtime.models[0].id if hub_runtime.models else "")
+            capability = policy.model_mode(hub_runtime, chosen)
+        if policy.CLOUD and capability == "native" and not payload.web_search:
+            policy.forbidden()
         if capability == "native" and mode == "sources_only":
             raise WorkspaceError(422, "invalid_input", "原生联网模型无法关闭联网，请切换模型后使用仅限资料。")
-        if payload.web_search or capability == "native" or model_mode(backup_runtime, backup_model) == "native":
+        if payload.web_search or capability == "native" or _model_search_mode(backup_runtime, backup_model) == "native":
             backup_runtime = None
             backup_model = None
         optional_search = False
         if payload.web_search:
-            if hub_runtime:
-                from ..providers.registry import is_text_chat_capable
-
-                entry = hub_runtime.find_model(selected_model or "")
-                if not entry or not is_text_chat_capable(entry):
-                    raise changed()
             with manager.lease() as store, store.transaction(write=False) as conn:
-                config = load_search(conn)
-            optional_search = config is None
-            revision = config.revision if config else "optional"
-            recipient = hub_runtime.recipient_revision if hub_runtime else "responses"
-            if payload.web_search_target != f"{revision}:{recipient}:{selected_model or ''}":
-                raise changed()
-            if optional_search and (
-                capability != "optional" or hub_runtime.protocol not in ("openai_compat", "anthropic", "gemini")
-            ):
-                raise WorkspaceError(422, "invalid_input", "请在设置 → 模型与厂商 → 默认模型中配置联网搜索。")
+                _resolve_search_target(conn, payload.web_search_target, hub_runtime, selected_model)
+            optional_search = bool(payload.web_search_target and payload.web_search_target.startswith("optional:"))
         if attachment_ids:
             with manager.lease() as store:
                 with store.transaction(write=False) as conn:
@@ -1227,7 +1415,7 @@ class TurnService:
                         conn, notebook_id, attachment_ids
                     )
                     if vision_helper is None and chat_images and is_live_provider(provider):
-                        vision_helper = resolve_vision_helper_runtime(conn)
+                        vision_helper = _chat_vision_helper(conn)
             if chat_docs:
                 chat_doc_context = "\n\n".join(
                     f"【本轮临时附带文档：{fname}】\n{txt}" for fname, txt in chat_docs
@@ -1271,7 +1459,7 @@ class TurnService:
 
                 refresh_mounted_obsidian_files_fast(manager, notebook_id)
             except Exception as obs_exc:
-                logger.warning("Obsidian fast mtime refresh skipped: %s", obs_exc)
+                logging.getLogger(__name__).warning("Obsidian fast mtime refresh skipped: %s", obs_exc)
             with manager.lease() as store:
                 initial_root = store.root
                 with store.transaction(write=False) as conn:
@@ -1402,6 +1590,557 @@ class TurnService:
                             )
                 if committed is not None:
                     return committed
+
+    async def prepare_regenerate_turn(
+        self,
+        manager: WorkspaceManager,
+        notebook_id: str,
+        conversation_id: str,
+        assistant_message_id: str,
+        payload: RegenerateTurnInput,
+    ) -> PreparedReplay | PreparedRun:
+        """Prepare an in-place regeneration of an existing assistant message with a style preset."""
+        t_prepare_start = time.perf_counter()
+        run_id = str(payload.run_id)
+        style: RegenerateStyle = payload.style
+        fields = payload.model_fields_set
+
+        with self._lock:
+            if self._closed:
+                raise WorkspaceError(
+                    503, "service_unavailable", "问答服务正在关闭，无法发起新请求。"
+                )
+            self._evict_expired_terminal_locked()
+            seq0 = self._commit_seq
+
+        # 1. Inspect target assistant message, paired user message, attachments & saved turn metadata.
+        with manager.lease() as store:
+            initial_root = store.root
+            with store.transaction(write=False) as conn:
+                require_notebook(conn, notebook_id)
+                _require_conversation(conn, notebook_id, conversation_id)
+
+                am_row = conn.execute(
+                    "SELECT id, position, role, content_json, status "
+                    "FROM messages WHERE id = ? AND conversation_id = ?",
+                    (assistant_message_id, conversation_id),
+                ).fetchone()
+                if am_row is None or am_row["role"] != "assistant" or am_row["status"] != "complete":
+                    raise WorkspaceError(404, "not_found", "未找到可重新生成的助手回答。")
+
+                turn_row = conn.execute(
+                    "SELECT user_message_id, request_meta_json FROM answer_turns "
+                    "WHERE conversation_id = ? AND assistant_message_id = ? LIMIT 1",
+                    (conversation_id, assistant_message_id),
+                ).fetchone()
+
+                user_message_id: str | None = (
+                    str(turn_row["user_message_id"]) if turn_row is not None else None
+                )
+                saved_meta: dict[str, Any] = {}
+                if turn_row is not None and turn_row["request_meta_json"]:
+                    with suppress(TypeError, ValueError):
+                        loaded_meta = json.loads(turn_row["request_meta_json"])
+                        if isinstance(loaded_meta, dict):
+                            saved_meta = loaded_meta
+
+                if user_message_id is None:
+                    um_fallback = conn.execute(
+                        "SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' "
+                        "AND status = 'complete' AND position < ? ORDER BY position DESC LIMIT 1",
+                        (conversation_id, int(am_row["position"])),
+                    ).fetchone()
+                    if um_fallback is not None:
+                        user_message_id = str(um_fallback["id"])
+
+                if user_message_id is None:
+                    raise WorkspaceError(
+                        422, "invalid_input", "无法找到该回答对应的原提问，无法重新生成。"
+                    )
+
+                committed = _lookup_committed_regenerate(
+                    conn,
+                    notebook_id,
+                    conversation_id,
+                    run_id,
+                    expected_assistant_id=assistant_message_id,
+                    expected_user_id=user_message_id,
+                )
+                if committed is not None:
+                    return committed
+
+                um_row = conn.execute(
+                    "SELECT id, position, role, content_json, status "
+                    "FROM messages WHERE id = ? AND conversation_id = ?",
+                    (user_message_id, conversation_id),
+                ).fetchone()
+                if um_row is None or um_row["role"] != "user":
+                    raise WorkspaceError(
+                        422, "invalid_input", "无法找到该回答对应的原提问，无法重新生成。"
+                    )
+
+                user_content = parse_message_content(um_row["content_json"], role="user")
+                if not isinstance(user_content, MessageContent) or not user_content.text.strip():
+                    raise WorkspaceError(422, "invalid_input", "原提问内容为空，无法重新生成。")
+                question = user_content.text.strip()
+                exam_context = user_content.exam_context or ""
+                user_position = int(um_row["position"])
+
+                assistant_content = parse_message_content(am_row["content_json"], role="assistant")
+                orig_mode: TurnMode = (
+                    assistant_content.mode
+                    if isinstance(assistant_content, (AnswerContentV2, AnswerContentV3, AnswerContentV4))
+                    else "mixed"
+                )
+                orig_provider: ProviderName = (
+                    assistant_content.provider
+                    if isinstance(assistant_content, (AnswerContentV2, AnswerContentV3, AnswerContentV4))
+                    else self._provider_name
+                )
+                orig_model: str | None = (
+                    assistant_content.model
+                    if isinstance(assistant_content, (AnswerContentV2, AnswerContentV3, AnswerContentV4))
+                    else None
+                )
+                orig_effort: str | None = (
+                    assistant_content.reasoning_effort
+                    if isinstance(assistant_content, (AnswerContentV2, AnswerContentV3, AnswerContentV4))
+                    else None
+                )
+                orig_format: ResponseFormat | None = (
+                    "v4"
+                    if isinstance(assistant_content, AnswerContentV4)
+                    else ("v3" if isinstance(assistant_content, AnswerContentV3) else None)
+                )
+                orig_citations = (
+                    list(assistant_content.citations)
+                    if isinstance(assistant_content, (AnswerContentV2, AnswerContentV3, AnswerContentV4))
+                    else []
+                )
+
+                # Load bound question images (if exam question screenshots were sent)
+                exam_images: list[ProviderVisualAttachment] = []
+                q_img_rows = conn.execute(
+                    "SELECT position, mime, content FROM conversation_question_images "
+                    "WHERE message_id = ? ORDER BY position ASC",
+                    (user_message_id,),
+                ).fetchall()
+                if q_img_rows:
+                    import base64
+
+                    for q_img in q_img_rows:
+                        mime = str(q_img["mime"])
+                        raw_bytes = bytes(q_img["content"])
+                        if mime not in ("image/png", "image/jpeg", "image/webp") or not raw_bytes:
+                            continue
+                        b64 = base64.b64encode(raw_bytes).decode("ascii")
+                        exam_images.append(
+                            ProviderVisualAttachment(
+                                citation_id=f"Q{int(q_img['position'])}",
+                                asset_id=f"qimg_{user_message_id[:10]}_{int(q_img['position'])}",
+                                mime=mime,  # type: ignore[arg-type]
+                                data_url=f"data:{mime};base64,{b64}",
+                                byte_size=len(raw_bytes),
+                                width=1,
+                                height=1,
+                                sha256=hashlib.sha256(raw_bytes).hexdigest(),
+                                label=f"原题截图 {int(q_img['position'])}",
+                                purpose="exam_question",
+                            )
+                        )
+
+                # Load bound chat attachments from the original user message
+                bound_att_rows = conn.execute(
+                    "SELECT id FROM chat_attachments "
+                    "WHERE notebook_id = ? AND message_id = ? ORDER BY created_at ASC",
+                    (notebook_id, user_message_id),
+                ).fetchall()
+                attachment_ids = tuple(str(r["id"]) for r in bound_att_rows)
+                chat_images: list[ProviderVisualAttachment] = []
+                chat_doc_context = ""
+                chat_attachment_metas: list[ChatAttachmentMeta] = []
+                if attachment_ids:
+                    chat_images, chat_docs, chat_attachment_metas = load_chat_attachments_for_turn(
+                        conn, notebook_id, attachment_ids
+                    )
+                    if chat_docs:
+                        chat_doc_context = "\n\n".join(
+                            f"【本轮临时附带文档：{fname}】\n{txt}" for fname, txt in chat_docs
+                        )
+
+                # Resolve effective mode, provider, sources & options
+                mode: TurnMode = (
+                    payload.mode
+                    if "mode" in fields and payload.mode is not None
+                    else (
+                        saved_meta.get("mode")
+                        if saved_meta.get("mode") in ("sources_only", "mixed", "free")
+                        else orig_mode
+                    )
+                )
+                provider: ProviderName = (
+                    payload.provider
+                    if "provider" in fields and payload.provider is not None
+                    else (
+                        saved_meta.get("provider")
+                        if saved_meta.get("provider") in ("offline", "responses", "hub")
+                        else orig_provider
+                    )
+                )
+                provider_id: str | None = (
+                    payload.provider_id.strip()
+                    if "provider_id" in fields and isinstance(payload.provider_id, str) and payload.provider_id.strip()
+                    else (
+                        str(saved_meta["provider_id"]).strip()
+                        if isinstance(saved_meta.get("provider_id"), str) and str(saved_meta["provider_id"]).strip()
+                        else None
+                    )
+                )
+                selected_model: str | None = (
+                    payload.model
+                    if "model" in fields and payload.model is not None
+                    else (
+                        str(saved_meta["model"])
+                        if isinstance(saved_meta.get("model"), str) and saved_meta.get("model")
+                        else orig_model
+                    )
+                )
+                reasoning_effort: str | None = (
+                    payload.reasoning_effort
+                    if "reasoning_effort" in fields and payload.reasoning_effort is not None
+                    else (
+                        str(saved_meta["reasoning_effort"])
+                        if isinstance(saved_meta.get("reasoning_effort"), str) and saved_meta.get("reasoning_effort")
+                        else orig_effort
+                    )
+                )
+                response_format: ResponseFormat | None = (
+                    (
+                        payload.response_format
+                        if "response_format" in fields and payload.response_format is not None
+                        else (
+                            saved_meta.get("response_format")
+                            if saved_meta.get("response_format") in ("v2", "v3", "v4")
+                            else (orig_format or "v4")
+                        )
+                    )
+                    if is_live_provider(provider)
+                    else None
+                )
+                visual_review = bool(
+                    payload.visual_review
+                    if "visual_review" in fields and payload.visual_review is not None
+                    else saved_meta.get("visual_review", False)
+                )
+                retrieval_strategy: RetrievalStrategy | None = (
+                    payload.retrieval_strategy
+                    if "retrieval_strategy" in fields and payload.retrieval_strategy is not None
+                    else saved_meta.get("retrieval_strategy")
+                )
+                turn_intent: TurnIntent | None = (
+                    (
+                        payload.turn_intent
+                        if "turn_intent" in fields and payload.turn_intent is not None
+                        else saved_meta.get("turn_intent")
+                    )
+                    if is_live_provider(provider)
+                    else None
+                )
+                visual_style = (
+                    (
+                        payload.visual_style
+                        if "visual_style" in fields and payload.visual_style is not None
+                        else saved_meta.get("visual_style")
+                    )
+                    if is_live_provider(provider)
+                    else None
+                )
+                active_skill_ids = list(
+                    payload.active_skill_ids
+                    if "active_skill_ids" in fields and payload.active_skill_ids is not None
+                    else (saved_meta.get("active_skill_ids") or [])
+                )
+                normalized_aids = normalize_learning_aid_request(payload.learning_aids)
+                allowed_learning_kinds: frozenset[LearningAidKind] = (
+                    normalized_aids.allowed_kinds()
+                    if normalized_aids is not None
+                    else frozenset()
+                )
+                explicit_gen_params = (
+                    payload.generation_params.resolve_effective()
+                    if payload.generation_params is not None
+                    else None
+                )
+
+                # Resolve source IDs: prefer original turn's selected_source_ids, then cited sources, then payload fallback
+                candidate_source_ids: list[str] = []
+                if mode != "free":
+                    meta_sids = saved_meta.get("selected_source_ids")
+                    if isinstance(meta_sids, list) and meta_sids:
+                        candidate_source_ids = [str(sid) for sid in meta_sids if isinstance(sid, str)]
+                    elif orig_citations:
+                        candidate_source_ids = sorted({c.source_id for c in orig_citations})
+                    elif payload.selected_source_ids:
+                        candidate_source_ids = [str(uid) for uid in payload.selected_source_ids]
+
+                    # Filter to sources that still exist and are ready in this notebook
+                    if candidate_source_ids:
+                        from ..sources import OBSIDIAN_SOURCE_VISIBLE_SQL
+
+                        ph = ",".join("?" for _ in candidate_source_ids)
+                        ready_rows = conn.execute(
+                            f"SELECT id, filename, kind, mime, index_status FROM sources AS s "
+                            f"WHERE s.notebook_id = ? AND s.id IN ({ph}) AND {OBSIDIAN_SOURCE_VISIBLE_SQL}",
+                            (notebook_id, *candidate_source_ids),
+                        ).fetchall()
+                        ready_ids = {
+                            str(r["id"])
+                            for r in ready_rows
+                            if r["index_status"] == "ready"
+                            and is_indexable_source(
+                                str(r["kind"]), filename=str(r["filename"]), mime=str(r["mime"])
+                            )
+                        }
+                        candidate_source_ids = sorted(sid for sid in set(candidate_source_ids) if sid in ready_ids)
+                sorted_source_ids = sorted(set(candidate_source_ids))
+                pin_source_ids = sorted(
+                    sid
+                    for sid in (saved_meta.get("pin_source_ids") or [])
+                    if isinstance(sid, str) and sid in sorted_source_ids
+                )
+
+        # Enforce cloud policy & mode invariants identically to prepare_turn
+        from ...cloud import policy
+        if policy.CLOUD and provider == "responses":
+            policy.require_inference()
+        if payload.web_search:
+            policy.search()
+        if payload.web_search and (mode == "sources_only" or not is_live_provider(provider)):
+            raise WorkspaceError(422, "invalid_input", "仅限资料和离线模式不能开启联网搜索。")
+        if payload.web_search and (
+            not payload.web_search_target or not selected_model or (provider == "hub" and not provider_id)
+        ):
+            raise WorkspaceError(422, "invalid_input", "请重新选择联网接收方和模型后发送。")
+        if mode == "sources_only" and not sorted_source_ids and not attachment_ids:
+            raise WorkspaceError(
+                422, "sources_required", "仅限资料模式至少需要选择一份可检索资料。"
+            )
+
+        base_hash = compute_request_hash(
+            question,
+            mode,
+            sorted_source_ids,
+            provider=provider,
+            provider_id=provider_id,
+            learning_aids=normalized_aids,
+            visual_review=visual_review,
+            model=selected_model,
+            reasoning_effort=reasoning_effort,
+            response_format=response_format,
+            turn_intent=turn_intent,
+            retrieval_strategy=retrieval_strategy,
+            pin_source_ids=pin_source_ids,
+            attachment_ids=attachment_ids,
+            generation_params=explicit_gen_params,
+            web_target=payload.web_search_target if payload.web_search else None,
+            visual_style=visual_style,
+            active_skill_ids=active_skill_ids,
+        )
+        regen_suffix = hashlib.sha256(
+            f"regen:{assistant_message_id}:{style}".encode("utf-8")
+        ).hexdigest()[:16]
+        request_hash = f"{base_hash}:regen:{regen_suffix}"
+        key: RunKey = (notebook_id, conversation_id, run_id)
+
+        with self._lock:
+            if self._closed:
+                raise WorkspaceError(
+                    503, "service_unavailable", "问答服务正在关闭，无法发起新请求。"
+                )
+            self._evict_expired_terminal_locked()
+            replay_or_none = self._check_existing_run_locked(key, request_hash)
+            if replay_or_none is not None:
+                return replay_or_none
+            need_recheck = self._commit_seq != seq0
+
+        if need_recheck:
+            with manager.lease() as store:
+                initial_root = store.root
+                with store.transaction(write=False) as conn:
+                    committed = _lookup_committed_regenerate(
+                        conn,
+                        notebook_id,
+                        conversation_id,
+                        run_id,
+                        expected_assistant_id=assistant_message_id,
+                        expected_user_id=user_message_id,
+                    )
+            if committed is not None:
+                return committed
+
+        hub_runtime = None
+        backup_runtime = None
+        backup_model: str | None = None
+        vision_helper: tuple[Any, str] | None = None
+        if provider == "responses" and not self._responses_available_fn():
+            raise ProviderUnavailableError(
+                "订阅未登录或已过期，请在电脑端的桌面应用中重新登录 Codex。" if policy.local_codex() else
+                "真实订阅回答通道当前未启用或未授权，请先启用并完成本机授权。"
+            )
+        if provider == "hub":
+            from ..providers.registry import (
+                get_provider_runtime,
+                list_providers,
+                resolve_slot_runtime,
+            )
+
+            with manager.lease() as store:
+                with store.transaction(write=False) as conn:
+                    if provider_id is not None:
+                        hub_runtime = get_provider_runtime(
+                            conn, provider_id, require_enabled=True
+                        )
+                    else:
+                        slot_resolved = resolve_slot_runtime(conn, "chat")
+                        if slot_resolved is not None:
+                            hub_runtime, slot_model, _ = slot_resolved
+                            provider_id = hub_runtime.id
+                            if not selected_model and slot_model:
+                                selected_model = slot_model
+                        elif policy.PERSONAL and policy.CLOUD:
+                            raise WorkspaceError(422, "model_selection_invalid", "请指定 API 模型或配置远程对话槽位。")
+                        else:
+                            enabled = [p for p in list_providers(conn) if p.enabled]
+                            if enabled:
+                                hub_runtime = get_provider_runtime(
+                                    conn, enabled[0].id, require_enabled=True
+                                )
+                                provider_id = hub_runtime.id
+                    backup_resolved = None if policy.PERSONAL and policy.CLOUD else resolve_slot_runtime(conn, "chat_backup")
+                    if backup_resolved is not None:
+                        backup_runtime, backup_model, _ = backup_resolved
+                    if attachment_ids:
+                        vision_helper = _chat_vision_helper(conn)
+            if hub_runtime is None:
+                raise ProviderUnavailableError(
+                    "尚未配置可用的模型厂商，请先在「设置 → 模型与厂商」中添加并启用。"
+                )
+
+        capability = _model_search_mode(hub_runtime, selected_model)
+        if policy.CLOUD and hub_runtime:
+            chosen = selected_model or (hub_runtime.models[0].id if hub_runtime.models else "")
+            capability = policy.model_mode(hub_runtime, chosen)
+        if policy.CLOUD and capability == "native" and not payload.web_search:
+            policy.forbidden()
+        if capability == "native" and mode == "sources_only":
+            raise WorkspaceError(422, "invalid_input", "原生联网模型无法关闭联网，请切换模型后使用仅限资料。")
+        if payload.web_search or capability == "native" or _model_search_mode(backup_runtime, backup_model) == "native":
+            backup_runtime = None
+            backup_model = None
+        optional_search = False
+        if payload.web_search:
+            with manager.lease() as store, store.transaction(write=False) as conn:
+                _resolve_search_target(conn, payload.web_search_target, hub_runtime, selected_model)
+            optional_search = bool(payload.web_search_target and payload.web_search_target.startswith("optional:"))
+
+        if visual_review and (not is_live_provider(provider) or mode == "free" or not sorted_source_ids):
+            visual_review = False
+
+        if sorted_source_ids:
+            with manager.lease() as store:
+                initial_root = store.root
+                with store.transaction(write=False) as conn:
+                    (
+                        expected_source_versions,
+                        prefetched_chunks,
+                        prefetched_budget_error,
+                    ) = self._preflight_source_readiness(
+                        conn, notebook_id, sorted_source_ids
+                    )
+        else:
+            expected_source_versions = {}
+            prefetched_chunks = []
+            prefetched_budget_error = None
+
+        with self._lock:
+            if self._closed:
+                raise WorkspaceError(
+                    503, "service_unavailable", "问答服务正在关闭，无法发起新请求。"
+                )
+            self._evict_expired_terminal_locked()
+            replay_or_none = self._check_existing_run_locked(key, request_hash)
+            if replay_or_none is not None:
+                return replay_or_none
+            for active_key in self._active_runs:
+                if active_key[0] == notebook_id and active_key[1] == conversation_id:
+                    raise WorkspaceError(
+                        409,
+                        "turn_busy",
+                        "当前会话已有正在进行的问答，请等待完成或先停止。",
+                    )
+            if len(self._active_runs) >= self._max_concurrent_runs:
+                raise WorkspaceError(
+                    409,
+                    "turn_busy",
+                    "当前服务并发问答数已达上限，请稍后重试。",
+                )
+            run = _ActiveRun(
+                key=key,
+                notebook_id=notebook_id,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                question=question,
+                mode=mode,
+                provider=provider,
+                sorted_source_ids=sorted_source_ids,
+                request_hash=request_hash,
+                initial_root=initial_root,
+                expected_source_versions=expected_source_versions,
+                queue=asyncio.Queue(),
+                done_event=asyncio.Event(),
+                exam_context=exam_context,
+                exam_images=exam_images,
+                attachment_ids=attachment_ids,
+                chat_images=chat_images,
+                chat_doc_context=chat_doc_context,
+                chat_attachment_metas=chat_attachment_metas,
+                generation_params=explicit_gen_params,
+                web_target=payload.web_search_target if payload.web_search else None,
+                optional_search=optional_search,
+                native_search=capability == "native",
+                backup_runtime=backup_runtime,
+                backup_model=backup_model,
+                vision_helper=vision_helper,
+                prefetched_chunks=prefetched_chunks,
+                prefetched_budget_error=prefetched_budget_error,
+                learning_aids=normalized_aids,
+                allowed_learning_kinds=allowed_learning_kinds,
+                visual_review=visual_review,
+                provider_id=provider_id,
+                hub_runtime=hub_runtime,
+                retrieval_strategy=retrieval_strategy,
+                selected_model=selected_model,
+                reasoning_effort=reasoning_effort,
+                response_format=response_format,
+                turn_intent=turn_intent,
+                visual_style=visual_style,
+                active_skill_ids=active_skill_ids,
+                pin_source_ids=pin_source_ids,
+                regenerate_style=style,
+                target_assistant_message_id=assistant_message_id,
+                target_user_message_id=user_message_id,
+                context_before_position=user_position,
+                timing_marks={
+                    "t_prepare_start": t_prepare_start,
+                    "t_prepare_done": time.perf_counter(),
+                },
+            )
+            self._active_runs[key] = run
+            run.exec_task = asyncio.create_task(
+                self._execute_run(run, manager),
+                name=f"regen-{run_id}",
+            )
+            return PreparedRun(run=run)
 
     def _preflight_source_readiness(
         self,
@@ -1566,6 +2305,8 @@ class TurnService:
         with manager.lease() as store:
             with store.transaction(write=False) as conn:
                 committed = _lookup_committed_turn(conn, conversation_id, run_id)
+                if committed is None:
+                    committed = _lookup_committed_regenerate(conn, notebook_id, conversation_id, run_id)
         if committed is not None:
             return CancelTurnResponse(run_id=run_id, state="completed")
 
@@ -1579,12 +2320,18 @@ class TurnService:
         if commit_changed:
             with manager.lease() as store:
                 with store.transaction(write=False) as conn:
-                    if _lookup_committed_turn(conn, conversation_id, run_id) is not None:
+                    if (
+                        _lookup_committed_turn(conn, conversation_id, run_id) is not None
+                        or _lookup_committed_regenerate(conn, notebook_id, conversation_id, run_id) is not None
+                    ):
                         return CancelTurnResponse(run_id=run_id, state="completed")
 
         raise WorkspaceError(
             404, "turn_not_found", "未找到可取消的问答运行记录。"
         )
+
+    def has_active_turn(self, notebook_id: str, conversation_id: str) -> bool:
+        return any(key[:2] == (notebook_id, conversation_id) for key in self._active_runs)
 
     async def stream_run(
         self,
@@ -1600,6 +2347,7 @@ class TurnService:
                     item = run.queue.get_nowait()
                 else:
                     get_task = asyncio.create_task(run.queue.get())
+                    heartbeat = time.monotonic() + SSE_HEARTBEAT_SECONDS
                     try:
                         while not get_task.done():
                             await asyncio.wait(
@@ -1610,17 +2358,17 @@ class TurnService:
                                 and is_disconnected is not None
                                 and await is_disconnected()
                             ):
-                                self.request_disconnect_cancel(
-                                    run.notebook_id, run.conversation_id, run.run_id
-                                )
                                 return
+                            if not get_task.done() and time.monotonic() >= heartbeat:
+                                # Transport only: retain the single pending queue read.
+                                yield ": keep-alive\n\n"
+                                heartbeat = time.monotonic() + SSE_HEARTBEAT_SECONDS
                         item = get_task.result()
-                    except BaseException:
+                    finally:
                         if not get_task.done():
                             get_task.cancel()
                             with suppress(asyncio.CancelledError):
                                 await get_task
-                        raise
 
                 if item is None:
                     stream_finished = True
@@ -1682,7 +2430,7 @@ class TurnService:
             evidence: list[ProviderEvidence] = []
             citations_by_id: dict[str, CitationSnapshot] = {}
             visual_attachments: list[ProviderVisualAttachment] = []
-            exam_images: list[ProviderVisualAttachment] = []
+            exam_images: list[ProviderVisualAttachment] = list(run.exam_images)
             if run.exam_selection is not None:
                 if run.exam_selection.screenshots and not self._supports_direct_image_attach(run):
                     raise WorkspaceError(422, "forge_exam_vision_required", "当前模型不支持图片输入。请换用视觉模型，或取消题目截图。")
@@ -1814,7 +2562,7 @@ class TurnService:
                     raise WorkspaceError(
                         422,
                         "vision_model_required",
-                        "当前对话模型不支持直接看图，且尚未配置「看图辅助模型」。请在输入框切换带视觉能力的模型，或在「设置 → 模型与厂商 → 默认配置」中指定看图辅助模型。",
+                        "当前模型不支持图片，请切换支持看图的模型。",
                     )
 
             if run.mode != "free" and run.sorted_source_ids:
@@ -2332,9 +3080,10 @@ class TurnService:
                 "budget": budget,
                 "recipient": _context_recipient(run),
                 "accepted_scopes": accepted_scopes,
+                "before_position": run.context_before_position,
             }
 
-            if profile.auto_compact_enabled and not run.visual_review:
+            if profile.auto_compact_enabled and not run.visual_review and run.context_before_position is None:
                 with suppress(WorkspaceError, sqlite3.Error):
                     with store.transaction(write=True) as wconn:
                         def get_scoped_positions() -> set[int]:
@@ -2578,7 +3327,7 @@ class TurnService:
                         max_neighbors=2,
                     )
                 except Exception as exc:
-                    logger.warning("Obsidian wikilink neighbor expansion skipped: %s", exc)
+                    logging.getLogger(__name__).warning("Obsidian wikilink neighbor expansion skipped: %s", exc)
             run.v2_retrieval_result = v2_result
             run.retrieval_mode = v2_result.retrieval_mode
             trace = dict(v2_result.retrieval_trace) if v2_result.retrieval_trace is not None else None
@@ -3288,19 +4037,13 @@ class TurnService:
     @staticmethod
     def _check_web_target(run: _ActiveRun, manager: WorkspaceManager):
         from ..providers.registry import get_provider_runtime
-        from ..providers.web_search import changed, load_search
+        from ..providers.web_search import changed
 
         with manager.lease() as store, store.transaction(write=False) as conn:
             if store.root != run.initial_root:
                 raise changed()
-            config = load_search(conn)
-            revision = config.revision if config else "optional"
-            recipient = "responses"
-            if run.hub_runtime:
-                recipient = get_provider_runtime(conn, run.hub_runtime.id).recipient_revision
-            if run.web_target != f"{revision}:{recipient}:{run.selected_model or ''}":
-                raise changed()
-            return config
+            runtime = get_provider_runtime(conn, run.hub_runtime.id) if run.hub_runtime else None
+            return _resolve_search_target(conn, run.web_target, runtime, run.selected_model)
 
     def _invoke_generate_answer(
         self,
@@ -3377,6 +4120,8 @@ class TurnService:
             kwargs["learning_profile"] = run.learning_profile
         if run.generation_params and (has_varkw or "generation_params" in params):
             kwargs["generation_params"] = dict(run.generation_params)
+        if run.regenerate_style is not None and (has_varkw or "regenerate_style" in params):
+            kwargs["regenerate_style"] = run.regenerate_style
         if (
             run.course_memories_text
             and not run.visual_review
@@ -3420,6 +4165,13 @@ class TurnService:
                     provider_task = None
                 else:
                     reason = None
+                    # Only the provider task may use the confirmed native model.
+                    # Do not propagate this permission to retrieval/vision side jobs.
+                    from ...cloud import policy
+                    context = None
+                    if policy.CLOUD and run.native_search and run.web_target:
+                        context = contextvars.copy_context()
+                        context.run(policy.NATIVE.set, (run.hub_runtime.id, run.selected_model))
                     provider_task = asyncio.create_task(
                         self._invoke_generate_answer(
                             run,
@@ -3427,7 +4179,8 @@ class TurnService:
                             remaining_sec,
                             visual_attachments=active_visuals,
                             image_citation_ids=image_citation_ids,
-                        )
+                        ),
+                        context=context,
                     )
                     run.provider_task = provider_task
             if reason is not None or provider_task is None:
@@ -3701,6 +4454,121 @@ class TurnService:
                             "所选资料索引或版本在生成期间已变更，未保存本次回答，请重试。",
                         )
 
+                if run.target_assistant_message_id is not None:
+                    existing_regen = _lookup_committed_regenerate(
+                        conn,
+                        run.notebook_id,
+                        run.conversation_id,
+                        run.run_id,
+                        expected_assistant_id=run.target_assistant_message_id,
+                        expected_user_id=run.target_user_message_id,
+                    )
+                    if existing_regen is not None:
+                        return [
+                            HistoryMessageResponse.model_validate(item)
+                            for item in existing_regen.data["messages"]
+                        ]
+                    target_am_id = run.target_assistant_message_id
+                    target_um_id = run.target_user_message_id
+                    assert target_um_id is not None
+                    cur_am = conn.execute(
+                        "SELECT id, content_json, ui_state_json, created_at FROM messages "
+                        "WHERE id = ? AND conversation_id = ? AND role = 'assistant'",
+                        (target_am_id, run.conversation_id),
+                    ).fetchone()
+                    if cur_am is None:
+                        raise WorkspaceError(404, "not_found", "目标回答消息不存在。")
+
+                    ver_stat = conn.execute(
+                        "SELECT COUNT(*) AS cnt, COALESCE(MAX(version_index), -1) AS max_idx "
+                        "FROM message_versions WHERE message_id = ? AND conversation_id = ?",
+                        (target_am_id, run.conversation_id),
+                    ).fetchone()
+                    now = utc_now()
+                    if int(ver_stat["cnt"]) == 0:
+                        conn.execute(
+                            "INSERT INTO message_versions "
+                            "(id, message_id, conversation_id, version_index, style, run_id, content_json, ui_state_json, created_at) "
+                            "VALUES (?, ?, ?, 0, 'original', NULL, ?, ?, ?)",
+                            (
+                                str(uuid.uuid4()),
+                                target_am_id,
+                                run.conversation_id,
+                                cur_am["content_json"],
+                                cur_am["ui_state_json"],
+                                cur_am["created_at"],
+                            ),
+                        )
+                        next_version_index = 1
+                    else:
+                        next_version_index = int(ver_stat["max_idx"]) + 1
+
+                    conn.execute(
+                        "INSERT INTO message_versions "
+                        "(id, message_id, conversation_id, version_index, style, run_id, content_json, ui_state_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+                        (
+                            str(uuid.uuid4()),
+                            target_am_id,
+                            run.conversation_id,
+                            next_version_index,
+                            run.regenerate_style or "retry",
+                            run.run_id,
+                            assistant_content_json,
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE messages "
+                        "SET content_json = ?, ui_state_json = NULL, active_version_index = ? "
+                        "WHERE id = ? AND conversation_id = ?",
+                        (assistant_content_json, next_version_index, target_am_id, run.conversation_id),
+                    )
+                    # Keep answer_turns.request_hash scope prefix aligned when provider/mode changes
+                    updated_scope_hash = compute_request_hash(
+                        run.question,
+                        run.mode,
+                        run.sorted_source_ids,
+                        provider=run.provider,
+                        visual_review=run.visual_review,
+                    )
+                    existing_at = conn.execute(
+                        "SELECT request_hash FROM answer_turns "
+                        "WHERE conversation_id = ? AND assistant_message_id = ? LIMIT 1",
+                        (run.conversation_id, target_am_id),
+                    ).fetchone()
+                    if existing_at is not None:
+                        old_prefix, sep, old_rest = str(existing_at["request_hash"]).partition(":")
+                        if old_prefix != updated_scope_hash:
+                            new_req_hash = (
+                                f"{updated_scope_hash}{sep}{old_rest}" if sep else updated_scope_hash
+                            )
+                            conn.execute(
+                                "UPDATE answer_turns SET request_hash = ? "
+                                "WHERE conversation_id = ? AND assistant_message_id = ?",
+                                (new_req_hash, run.conversation_id, target_am_id),
+                            )
+                    conn.execute(
+                        "UPDATE conversations SET updated_at = ? WHERE id = ? AND notebook_id = ?",
+                        (now, run.conversation_id, run.notebook_id),
+                    )
+                    rows = conn.execute(
+                        "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+                        "active_version_index, created_at, status "
+                        "FROM messages WHERE conversation_id = ? AND id IN (?, ?) ORDER BY position ASC",
+                        (run.conversation_id, target_um_id, target_am_id),
+                    ).fetchall()
+                    att_map = list_message_attachments_map(conn, run.notebook_id, [target_um_id])
+                    versions_map = load_message_versions_map(conn, run.conversation_id, [target_am_id])
+                    return [
+                        row_to_message(
+                            row,
+                            attachments=att_map.get(str(row["id"])),
+                            versions=versions_map.get(str(row["id"])),
+                        )
+                        for row in rows
+                    ]
+
                 existing_turn = conn.execute(
                     "SELECT 1 FROM answer_turns WHERE conversation_id = ? AND run_id = ?",
                     (run.conversation_id, run.run_id),
@@ -3769,21 +4637,41 @@ class TurnService:
                     "UPDATE conversations SET updated_at = ? WHERE id = ? AND notebook_id = ?",
                     (now, run.conversation_id, run.notebook_id),
                 )
+                request_meta_json = json.dumps(
+                    {
+                        "mode": run.mode,
+                        "selected_source_ids": list(run.sorted_source_ids),
+                        "pin_source_ids": list(run.pin_source_ids),
+                        "provider": run.provider,
+                        "provider_id": run.provider_id,
+                        "model": run.selected_model,
+                        "reasoning_effort": run.reasoning_effort,
+                        "response_format": run.response_format,
+                        "retrieval_strategy": run.retrieval_strategy,
+                        "turn_intent": run.turn_intent,
+                        "visual_review": run.visual_review,
+                        "visual_style": run.visual_style,
+                        "active_skill_ids": list(run.active_skill_ids),
+                    },
+                    ensure_ascii=False,
+                )
                 conn.execute(
                     "INSERT INTO answer_turns "
-                    "(conversation_id, run_id, request_hash, user_message_id, assistant_message_id) "
-                    "VALUES (?, ?, ?, ?, ?)",
+                    "(conversation_id, run_id, request_hash, user_message_id, assistant_message_id, request_meta_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
                     (
                         run.conversation_id,
                         run.run_id,
                         run.request_hash,
                         user_msg_id,
                         assistant_msg_id,
+                        request_meta_json,
                     ),
                 )
 
                 rows = conn.execute(
-                    "SELECT id, conversation_id, position, role, content_json, created_at, status "
+                    "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+                    "active_version_index, created_at, status "
                     "FROM messages WHERE conversation_id = ? AND id IN (?, ?) ORDER BY position ASC",
                     (run.conversation_id, user_msg_id, assistant_msg_id),
                 ).fetchall()

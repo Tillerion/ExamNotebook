@@ -69,9 +69,13 @@ class Instance:
         self.data = workspace or path / "data"
         self.env = dict(os.environ, LOCALAPPDATA=str(path/"local"), EXAMNOTEBOOK_CONFIG_DIR=str(path/"config"),
                         EXAMNOTEBOOK_DATA_DIR=str(self.data), EXAMNOTEBOOK_SECRET_KEY="isolated-smoke",
-                        EXAMNOTEBOOK_WORKSPACE_RESPONSES="0", EXAMNOTEBOOK_WORKSPACE_VISUAL_REVIEW="0",
+                        EXAMNOTEBOOK_WORKSPACE_VISUAL_REVIEW="0",
                         EXAMNOTEBOOK_DISABLE_EMBEDDINGS="1", HF_HUB_OFFLINE="1",
-                        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-first-run")
+                        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=0 --no-first-run --disable-background-networking --proxy-server=127.0.0.1:1 --proxy-bypass-list=127.0.0.1;localhost")
+        if preview or "--window" in args:
+            self.env.pop("EXAMNOTEBOOK_WORKSPACE_RESPONSES", None)
+        else:
+            self.env["EXAMNOTEBOOK_WORKSPACE_RESPONSES"] = "0"
         self.title = "ExamNotebook · C3.1 开发体验版" if preview else "ExamNotebook"
         self.config = path / "config"
         if preview:
@@ -149,27 +153,35 @@ class Instance:
         for line in proc.stdout:
             label = line.strip()
             print("browser", label, flush=True)
-            if label == "native-save":
+            if label.startswith("dialog-") or label == "native-save":
+                kind = label.split("-")[-1]
+                name = "exam-smoke.md" if label == "native-save" else "复习导图." + kind
                 popup = until(lambda: next((h for h in windows(self.app.pid)
                     if win32gui.GetWindowText(h) == "导出文件"), None), "save dialog", 10)
+                if kind == "cancel":
+                    win32gui.PostMessage(popup, win32con.WM_CLOSE, 0, 0)
+                    continue
                 def find_name():
                     edits = []
                     def visit(hwnd, unused):
                         if win32gui.GetClassName(hwnd) == "Edit":
                             value = ctypes.create_unicode_buffer(1024)
                             ctypes.windll.user32.SendMessageW(hwnd, win32con.WM_GETTEXT, len(value), value)
-                            if value.value in ("exam-smoke.md", "exam-smoke"):
+                            if value.value in (name, Path(name).stem):
                                 edits.append(hwnd)
                         return True
                     win32gui.EnumChildWindows(popup, visit, None)
                     return edits[0] if len(edits) == 1 else None
                 edit = until(find_name, "filename", 5)
-                dest = str(self.path/"exam-smoke.md")
+                dest = str(self.path/name if label == "native-save" else self.path/"exports"/name)
                 win32gui.SendMessage(edit, win32con.WM_SETTEXT, 0, dest)
                 value = ctypes.create_unicode_buffer(1024)
                 ctypes.windll.user32.SendMessageW(edit, win32con.WM_GETTEXT, len(value), value)
                 assert value.value == dest and not Path(dest).exists()
                 win32gui.PostMessage(win32gui.GetDlgItem(popup, win32con.IDOK), win32con.BM_CLICK, 0, 0)
+            if action == "map-native" and label.endswith(tuple("0123456789")) and " Completed " in label:
+                capture(self.hwnd, self.path/(kind+"-shell.png"))
+                self.saved = [(p.name, p.stat().st_mtime_ns, p.read_bytes()) for p in sorted((self.path/"exports").iterdir())]
             if label.startswith("cancel-"):
                 win32gui.PostMessage(self.hwnd, win32con.WM_CLOSE, 0, 0)
                 popup = until(lambda: next((h for h in windows(self.app.pid)
@@ -265,6 +277,9 @@ def preview_smoke(out, exe):
         entry = re.search(r'src="/(assets/index-[^"]+\.js)"', (dist / "index.html").read_text("utf-8"))[1]
         assert f'src="/{entry}"' in page.text
         assert item.http.get(item.url + entry).content == (dist / entry).read_bytes()
+        # HTTP readiness can precede React installing its draft guard. Wait for
+        # the visible workspace before exercising restore and clean shutdown.
+        item.scenario("preview-ready")
         item.activate()
     finally:
         if hasattr(item, "wait_handle"):
@@ -423,7 +438,60 @@ def preview_workspaces(out, exe):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] in ("--preview", "--preview-preferences", "--preview-workspaces"):
+    if sys.argv[1] == "--maps":
+        import uuid
+        import xml.etree.ElementTree as ET
+        for mode in ("injected", "native"):
+            out = Path(sys.argv[2]).resolve() / mode
+            dest = out / "exports"
+            item = Instance(out, Path(sys.argv[3]).resolve(), "--exports", ROOT, sys.executable,
+                            "native" if mode == "native" else dest)
+            try:
+                dest.mkdir()
+                item.ready()
+                response = item.http.post(item.url + "api/v1/notebooks", json={"title": "导出验证"},
+                    headers={"Origin": item.url.rstrip("/"), "X-ExamNotebook-Action": "workspace"})
+                response.raise_for_status()
+                with sqlite3.connect(item.data/"workspace.sqlite3") as db:
+                    db.execute("""INSERT INTO forge_assets
+                        (id,notebook_id,kind,title,content_markdown,config_json,created_at,updated_at)
+                        VALUES (?,?,'mindmap','复习导图',?,'{}',datetime('now'),datetime('now'))""",
+                        (str(uuid.uuid4()), response.json()["id"], "# 关系模式\n## 约束\n- 候选码\n- 主键\n## 范式\n- 第一范式"))
+                item.scenario("map-" + mode)
+                files = sorted(dest.iterdir())
+                assert [f.suffix for f in files] == [".png", ".svg"]
+                if mode == "native":
+                    assert item.saved == [(p.name, p.stat().st_mtime_ns, p.read_bytes()) for p in files]
+                    capture(item.hwnd, out/"cancel-shell.png")
+                assert files[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+                with Image.open(files[0]) as png:
+                    png.load()
+                    assert png.width > 50 and png.height > 50 and png.getcolors(2) is None
+                    print("PNG decoded", png.size, files[0].stat().st_size)
+                svg = ET.parse(files[1]).getroot()
+                assert svg.tag == "{http://www.w3.org/2000/svg}svg" and "候选码" in "".join(svg.itertext())
+                print("SVG parsed with node text", files[1].stat().st_size)
+            finally:
+                if hasattr(item, "wait_handle"):
+                    item.close()
+                elif item.app.poll() is None:
+                    item.app.kill()
+                    item.app.wait(timeout=12)
+    elif sys.argv[1] == "--siwc":
+        import tempfile
+        out = Path(tempfile.mkdtemp(prefix="examnotebook-siwc-")) / "handoff"
+        print(out, flush=True)
+        item = Instance(out, CHECKS, "--window", ROOT, out)
+        try:
+            item.ready()
+            item.scenario("siwc")
+        finally:
+            if hasattr(item, "wait_handle"):
+                item.close()
+            elif item.app.poll() is None:
+                item.app.kill()
+                item.app.wait(timeout=12)
+    elif sys.argv[1] in ("--preview", "--preview-preferences", "--preview-workspaces"):
         import tempfile
         out = Path(tempfile.mkdtemp(prefix="examnotebook-preview-"))
         print(out, flush=True)

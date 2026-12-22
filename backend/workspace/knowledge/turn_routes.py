@@ -74,6 +74,7 @@ from .contracts import (
     MAX_CHAT_ATTACHMENTS_PER_TURN,
     KnowledgeProviderCapability,
     ModelCatalogResponse,
+    RegenerateTurnInput,
     TurnInput,
 )
 from .provider import (
@@ -166,6 +167,8 @@ async def get_knowledge_models(
     refresh: bool = Query(default=False),
 ) -> ModelCatalogResponse:
     """Return authorized account model catalog and reasoning capabilities (no generation)."""
+    from ...cloud.policy import catalog_read
+    catalog_read(refresh)
     return await get_model_catalog_response(force_refresh=refresh)
 
 
@@ -226,6 +229,9 @@ async def create_turn(
     manager = _resolve_manager(request, service)
     nb_id = str(notebook_id)
     conv_id = str(conversation_id)
+    keys = request.headers.getlist("Idempotency-Key")
+    if keys and keys != [str(payload.run_id)]:
+        raise WorkspaceError(409, "turn_id_mismatch", "请求编号与本次提问不一致。")
     raw_header_intent = request.headers.get("X-ExamNotebook-Turn-Intent")
     if payload.turn_intent is None and raw_header_intent:
         with suppress(ValueError):
@@ -233,6 +239,53 @@ async def create_turn(
             if normalized_header is not None:
                 payload = payload.model_copy(update={"turn_intent": normalized_header})  # type: ignore[arg-type]
     prepared = await service.prepare_turn(manager, nb_id, conv_id, payload)
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+    }
+
+    if isinstance(prepared, PreparedReplay):
+        frame = format_sse_frame(prepared.event, prepared.data)
+        return StreamingResponse(
+            _single_frame_stream(frame),
+            media_type="text/event-stream",
+            headers=headers,
+        )
+
+    run = prepared.run
+
+    async def on_cleanup() -> None:
+        await service.wait_for_run_settlement(nb_id, conv_id, run.run_id)
+
+    return _TurnStreamingResponse(
+        service.stream_run(run, is_disconnected=request.is_disconnected),
+        media_type="text/event-stream",
+        headers=headers,
+        on_cleanup=on_cleanup,
+    )
+
+
+@router.post(
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/messages/{message_id}/regenerate",
+    dependencies=[Depends(verify_workspace_action)],
+)
+async def regenerate_message_turn(
+    notebook_id: UUID,
+    conversation_id: UUID,
+    message_id: UUID,
+    payload: RegenerateTurnInput,
+    request: Request,
+    service: TurnService = Depends(get_turn_service),
+) -> StreamingResponse:
+    """Regenerate an existing assistant answer in-place as a new version snapshot via SSE."""
+    manager = _resolve_manager(request, service)
+    nb_id = str(notebook_id)
+    conv_id = str(conversation_id)
+    msg_id = str(message_id)
+    keys = request.headers.getlist("Idempotency-Key")
+    if keys and keys != [str(payload.run_id)]:
+        raise WorkspaceError(409, "turn_id_mismatch", "请求编号与本次重新生成不一致。")
+    prepared = await service.prepare_regenerate_turn(manager, nb_id, conv_id, msg_id, payload)
     headers = {
         "Cache-Control": "no-store",
         "X-Accel-Buffering": "no",
@@ -307,7 +360,10 @@ async def upload_chat_attachments(
     conv_id = conversation_id.strip() if isinstance(conversation_id, str) and conversation_id.strip() else None
     prepared = []
     for index, item in enumerate(files):
+        from ...cloud.policy import check_file
+        check_file(item.size or 0)
         raw = await item.read()
+        check_file(len(raw))
         meta = await asyncio.to_thread(
             prepare_chat_attachment,
             nb_id,

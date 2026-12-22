@@ -1,3 +1,4 @@
+import { storage as scopedStorage } from "../../cloud/client"
 export type BookReadingLayout = "single" | "spread" | "scroll"
 export type EffectiveBookLayout = "single" | "spread" | "scroll"
 export type BookTurnEffect = "cover" | "flip3d" | "slide" | "fade" | "none"
@@ -99,7 +100,7 @@ function isValidSpeed(v: unknown): v is BookTurnSpeed {
 export function loadBookReaderPrefs(): BookReaderPreferences {
   if (typeof window === "undefined") return { ...DEFAULT_BOOK_READER_PREFS }
   try {
-    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY)
+    const raw = scopedStorage("localStorage").getItem(PREFS_STORAGE_KEY)
     if (!raw) return { ...DEFAULT_BOOK_READER_PREFS }
     const parsed = JSON.parse(raw) as Partial<BookReaderPreferences> | null
     if (!parsed || typeof parsed !== "object") return { ...DEFAULT_BOOK_READER_PREFS }
@@ -116,7 +117,7 @@ export function loadBookReaderPrefs(): BookReaderPreferences {
 export function saveBookReaderPrefs(prefs: BookReaderPreferences): void {
   if (typeof window === "undefined") return
   try {
-    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs))
+    scopedStorage("localStorage").setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs))
   } catch {
     // ignore storage quota errors
   }
@@ -128,7 +129,7 @@ export function loadBookChapterPageProgress(
 ): BookChapterPageProgress | null {
   if (typeof window === "undefined" || !bookId || !chapterId) return null
   try {
-    const raw = window.localStorage.getItem(PROGRESS_STORAGE_KEY)
+    const raw = scopedStorage("localStorage").getItem(PROGRESS_STORAGE_KEY)
     if (!raw) return null
     const map = JSON.parse(raw) as Record<string, BookChapterPageProgress> | null
     if (!map || typeof map !== "object") return null
@@ -154,7 +155,7 @@ export function saveBookChapterPageProgress(
 ): void {
   if (typeof window === "undefined" || !bookId || !chapterId) return
   try {
-    const raw = window.localStorage.getItem(PROGRESS_STORAGE_KEY)
+    const raw = scopedStorage("localStorage").getItem(PROGRESS_STORAGE_KEY)
     const parsed = raw ? (JSON.parse(raw) as Record<string, BookChapterPageProgress>) : {}
     const map: Record<string, BookChapterPageProgress> =
       parsed && typeof parsed === "object" ? { ...parsed } : {}
@@ -174,7 +175,7 @@ export function saveBookChapterPageProgress(
           delete map[k]
         })
     }
-    window.localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(map))
+    scopedStorage("localStorage").setItem(PROGRESS_STORAGE_KEY, JSON.stringify(map))
   } catch {
     // ignore storage quota errors
   }

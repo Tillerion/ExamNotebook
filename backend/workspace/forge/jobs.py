@@ -474,6 +474,12 @@ class ForgeJobManager:
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._max_history = max_history_per_notebook
 
+    async def aclose(self) -> None:
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     def list_jobs(self, notebook_id: str) -> list[ForgeJobResponse]:
         records = [j for j in self._jobs.values() if j.notebook_id == notebook_id]
         records.sort(key=lambda r: r.created_at, reverse=True)

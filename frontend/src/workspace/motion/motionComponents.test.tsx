@@ -219,8 +219,13 @@ describe("UI Moments motion components", () => {
           <ScrollToBottomPill visible={true} hasNewActivity={true} onClick={() => {}} />
           <SplitActionButton
             label="下载 PDF"
+            exportFormat="pdf"
             onPrimaryClick={onPrimary}
-            menuItems={[{ id: "md", label: "导出 Markdown", onSelect: onAlt }]}
+            menuItems={[
+              { id: "pdf", label: "学生卷", onSelect: onPrimary },
+              { id: "md", label: "导出 Markdown", exportFormat: "md", onSelect: onAlt },
+              { id: "print", label: "打印", onSelect: onAlt },
+            ]}
           />
           <StepTrack total={5} current={2} completedCount={2} />
           <TideRingLoader />
@@ -233,6 +238,17 @@ describe("UI Moments motion components", () => {
 
     const checkbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement
     expect(checkbox.indeterminate).toBe(true)
+
+    const primary = container.querySelector<HTMLButtonElement>(".sn-split-btn-primary")!
+    const caret = container.querySelector<HTMLButtonElement>(".sn-split-btn-caret")!
+    expect(primary.dataset.examExport).toBe("pdf")
+    expect(caret.dataset.examExport).toBeUndefined()
+    act(() => caret.click())
+    const items = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+    expect(items.map(item => item.dataset.examExport)).toEqual(["pdf", "md", undefined])
+    act(() => items[1].click())
+    expect(onAlt).toHaveBeenCalledTimes(1)
+    expect(onPrimary).not.toHaveBeenCalled()
 
     const reasoning = container.querySelector(".sn-chat-reasoning") as HTMLDivElement
     expect(reasoning.getAttribute("data-open")).toBe("true")

@@ -312,6 +312,8 @@ def test_mindmap_persists_preselected_layout_and_style(isolated_client):
 
     assert len(calls) == 1
     assert "鱼骨图" in calls[0]["system_instructions"]
+    assert "3–4 个分支" in calls[0]["system_instructions"]
+    assert "遗漏知识点" in calls[0]["system_instructions"]
     assert asset.config["layout"] == "fishbone"
     assert asset.config["style_mode"] == "card"
 
@@ -497,3 +499,23 @@ B. 2
     assert "ORIGINAL" in review["stem"] and review["answer"] == "原始数据。"
     quiz = client.post(f"{path}/quizzes", json={"mode": "mistake_retry"}, headers=WRITE).json()
     assert [q["type"] for q in quiz["questions"]] == ["single_choice"]
+
+
+def test_mindmap_focused_read_respects_course_and_kind(isolated_client):
+    client, ws, _ = isolated_client
+    first, other = [client.post("/api/v1/notebooks", json={"title": title}, headers=WRITE).json()["id"]
+                    for title in ("第一课", "第二课")]
+    now = utc_now()
+    ids = [str(uuid.uuid4()) for _ in range(4)]
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        for asset, course, kind in zip(ids, [first, first, other, first], ["mindmap"] * 3 + ["report"]):
+            conn.execute(
+                """INSERT INTO forge_assets (id, notebook_id, kind, title, content_markdown, created_at, updated_at)
+                   VALUES (?, ?, ?, '测试', '# 内容', ?, ?)""",
+                (asset, course, kind, now, now),
+            )
+    url = f"/api/v1/notebooks/{first}/forge/mindmaps"
+    assert {item["id"] for item in client.get(url).json()} == set(ids[:2])
+    for asset in ids:
+        items = client.get(url, params={"asset_id": asset}).json()
+        assert [item["id"] for item in items] == ([asset] if asset in ids[:2] else [])

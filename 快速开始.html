@@ -14,26 +14,26 @@ section{border-top:1px solid var(--border);padding:24px 0;scroll-margin-top:10px
 aside{background:color-mix(in srgb,var(--accent) 8%,transparent);padding:14px 18px;border-radius:10px;color:var(--muted)}
 code{overflow-wrap:anywhere}footer{font-size:.88rem;color:var(--muted)}kbd{border:1px solid var(--border);padding:2px 5px;border-radius:5px}
 </style>
-<header id="start"><strong>ExamNotebook　·　快速开始</strong>
+<header id="start"><strong>ExamNotebook v1.0.0　·　快速开始</strong>
 <h1>从一份讲义开始学习</h1>
 <p>解压便携版后双击 <code>ExamNotebook.exe</code>（或通过源码目录的 <code>启动 ExamNotebook.cmd</code>）即可启动。新建课程、点「导入资料」，打开文件就能离线阅读和写笔记；暂时没有配置 AI 也能立即开始。按 <kbd>F1</kbd> 打开应用内帮助，点「重新打开欢迎向导」继续设置。</p>
 <p>课程资料与学习记录默认保存在独立目录 <code>%LOCALAPPDATA%\ExamNotebook\workspace</code>，升级换新版程序目录不会丢失个人资料，也可在「设置 → 存储与数据」随时迁移到其他磁盘。</p>
-<nav><a href="#read">导入与阅读</a><a href="#ai">连接 AI</a><a href="#find">解析与检索</a><a href="#forge">Forge 工坊</a><a href="#study">复习与学情</a><a href="#backup">备份与迁移</a><a href="#fix">常见排错</a></nav></header>
+<nav><a href="#read">导入与阅读</a><a href="#ai">连接 AI</a><a href="#find">解析与检索</a><a href="#forge">Forge 工坊</a><a href="#study">复习与学情</a><a href="#backup">备份与迁移</a><a href="#fix">常见排错</a><a href="#phone">手机连接与个人联网</a></nav></header>
 <main>
 <section id="read"><h2>01　导入与阅读</h2>
 <p>先在「设置 → 存储与数据」确认工作区目录和可用空间。通过左上角课程菜单建课，再把 PDF、Markdown、Word、PPT 或图片直接拖到来源栏。点击文件名阅读，课堂笔记可随时记录重点。</p>
 <p>按 <kbd>Ctrl K</kbd> 全局搜索，<kbd>Alt 1</kbd> 切换来源栏，<kbd>Alt 2</kbd> 切到对话。来源显示「仅元数据」时，仍可打开支持的原件，但缺失正文不会参与资料检索。</p></section>
 <section id="ai"><h2>02　连接 AI</h2>
-<p>打开「设置 → 模型与厂商」，可添加 OpenAI、Anthropic、DeepSeek、Gemini 等云端 API，或接入本机 Ollama / LM Studio 服务。检查连接、同步模型目录并启用模型后，再到「默认模型」指定主力对话与审题模型。保存成功表示配置已写入，实际可用性取决于网络与服务商额度。</p>
+<p>打开「设置 → 模型与厂商」，可添加 OpenAI、Anthropic、DeepSeek、Gemini 等云端 API，或接入本机 Ollama / LM Studio 服务。本机 Ollama 通常可免密。选择「保存并测试连接」，添加时若主力对话尚未绑定，会自动选择首个启用的可用文本模型。可到「默认模型」调整；「联网搜索」可选配 Tavily 或 Brave。保存成功表示配置已写入，实际可用性取决于网络与服务商额度。</p>
 <aside>云端问答会发送提问、对话上下文、命中片段及所选附件；连接测试也可能计费。独立联网搜索需另配服务与密钥，并按轮手动开启。仅查课程讲义时无需开启联网搜索。</aside></section>
 <section id="find"><h2>03　解析和检索分开设置</h2>
 <p>普通 PDF、Word 和 PPT 可直接使用内置解析。扫描件、双栏论文、复杂公式或表格可启用 MinerU：本机 CLI 支持 PDF，云端模式需填写 Token，大文件会自动分段处理与续传。Docling 与 MarkItDown 需另备对应服务或依赖。</p>
 <p>新工作区默认使用系统本机 OCR 处理图片；如需云端识图请明确选择视觉解析（会发送图片并可能产生费用）。开启「内置回退」可在外部解析失败时自动尝试内置流程。</p>
 <p>检索策略推荐保持「自动」：混合检索结合关键词与语义，长文档可启用 PageIndex 按目录树精读。本机 BGE ONNX 语义权重按需下载，完全离线且缺少权重时语义匹配会回退为关键词检索。</p>
 <aside>使用云端向量检索须先绑定向量槽并启用。切换解析器或向量模型后，可在来源行点击「重索引」刷新索引。</aside></section>
-<section id="forge"><h2>04　用 Forge 准备教材与练习</h2>
-<p>从右栏常用入口或「全部生成工具」选择精讲教材、模拟试卷、随堂测验、思维导图、交互网页、精选报告、PPT 或音频播客，核对来源、难度与结构预览后点击生成。模拟试卷支持数学公式与代码沙箱验算及多轮微调，失败任务可按提示调整后重试。</p>
-<p>音频播客可选多套音色，在线配音会发送讲稿文本。</p></section>
+<section id="forge"><h2>04　用 Forge 准备 9 类教材与练习</h2>
+<p>从右栏常用入口或「全部生成工具」选择 9 类学习工具：精讲教材、模拟试卷、随堂测验、记忆卡、精选报告、思维导图、教学 PPT、音频概览或交互网页，核对来源、难度与结构预览后点击生成。模拟试卷支持数学公式与代码沙箱验算及多轮微调，失败任务可按提示调整后重试。</p>
+<p>音频概览可选多套音色，在线配音会发送讲稿文本。</p></section>
 <section id="study"><h2>05　复习、学情与 Obsidian 同步</h2>
 <p>在课程首页「今日复习」刷 FSRS 记忆闪卡、重练错题，并随时从错题本与收藏夹回跳原文页码。打开「学习数据分析」查看近期正确率曲线与薄弱知识点排行。如需与 Obsidian 联动，先在「设置 → Obsidian」绑定本机笔记库根目录，即可零插件双向同步。</p></section>
 <section id="backup"><h2>06　备份与迁移</h2>
@@ -49,5 +49,14 @@ code{overflow-wrap:anywhere}footer{font-size:.88rem;color:var(--muted)}kbd{borde
 <p><b>打不开工作区</b>　记录启动阶段提示与诊断编号，检查目录路径、磁盘连接与写入权限，避免误用空库覆盖已有数据。</p>
 <p><b>检索不到资料内容</b>　确认课程归属、来源勾选与索引状态；扫描版 PDF 需核实是否完成 OCR 文本提取，并在来源行尝试重索引。</p>
 <p><b>无法问答或生成内容</b>　确认厂商连接已启用、所选模型支持对应能力且默认槽位配置正确；反馈问题前请先移除密钥与个人敏感信息。</p></section>
+<section id="phone"><h2>08　手机连接、安卓客户端与个人联网</h2>
+<ol><li>电脑和手机或平板安装 Tailscale，加入同一私人网络。</li>
+<li>在 Tailscale 管理台的 DNS 页面开启 MagicDNS 和 HTTPS 证书。签发证书会公开节点域名。</li>
+<li>先保存草稿，打开 Windows 桌面版「设置 → 工作区与账号」，热切换到个人联网，设置远程访问密码。可选关闭窗口最小化到托盘，让电脑保持唤醒。</li>
+<li>手机扫码用浏览器打开，或安装无 GMS 依赖的安卓客户端（APK），点击「扫码填入电脑地址」离线识别二维码并核对 HTTPS 网址后再连接。连接后界面自动隐藏原生顶栏，需切换地址时前往「设置 → 工作区与账号」。连接失败时检查两端在线状态，代理排除 *.ts.net 与 100.64.0.0/10。</li></ol>
+<p><b>忘记远程访问密码？</b>在电脑同一设置页免旧密码重置。本机资料不会丢，其他设备须重新登录。重置、退出或切换前先同步暂存包，以免丢失未同步内容。</p>
+<p><b>整课离线只读缓存（流式下载 + 锁屏托管）</b>可按单文件流式进度下载本课 PDF、讲义、笔记与成果供断网翻看，单文件超过 80 MiB 自动安全跳过不卡顿，且移动端支持 PDF、Markdown、Office 讲义与表格的全格式双指平滑缩放。已开启系统锁屏的安卓手机可通过系统锁屏与 Android Keystore 托管离线课程密钥，免手编 12 位口令；浏览器或未设锁屏设备沿用各课共享口令，忘记后联网选择「清空本机全部离线缓存并重设」再重新同步。只清单课不能重设。</p>
+<p><b>离线刷卡/记笔记暂存包</b>在记忆卡或已保存笔记内添加，断网可刷待练卡或改笔记，联网后手动「同步回电脑」。忘记独立口令可「清除本机暂存包并重设」，未同步的修改会永久丢失。</p>
+<aside>两种离线清理互不影响，都不会删除电脑上的原资料。浏览器和 APK 各存一份，请用下载时的应用和网址重开。</aside></section>
 </main><footer><a href="#start">返回顶部</a>　ExamNotebook · 本地优先学习工作台 · 本页可离线阅读</footer>
 </html>

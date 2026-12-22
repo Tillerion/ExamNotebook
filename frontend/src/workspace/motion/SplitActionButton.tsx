@@ -1,3 +1,4 @@
+import {ActionPanel} from "../TouchOptions"
 import { type ReactNode, useEffect, useRef, useState } from "react"
 import { ChevronDown } from "lucide-react"
 import { Button } from "../../components/ui/button"
@@ -11,6 +12,7 @@ export interface SplitActionMenuItem {
   label: string
   icon?: ReactNode
   disabled?: boolean
+  exportFormat?: string
   onSelect: () => void | Promise<void>
 }
 
@@ -25,6 +27,7 @@ export interface SplitActionButtonProps {
   size?: "sm" | "default" | "lg"
   menuAriaLabel?: string
   primaryTestId?: string
+  exportFormat?: string
   onPrimaryClick: () => void | Promise<void>
   menuItems: readonly SplitActionMenuItem[]
 }
@@ -32,7 +35,7 @@ export interface SplitActionButtonProps {
 export function SplitActionButton({
   label,
   busyLabel = "导出中…",
-  doneLabel = "已导出",
+  doneLabel = "已发起保存",
   icon,
   busy = false,
   disabled = false,
@@ -40,6 +43,7 @@ export function SplitActionButton({
   size = "sm",
   menuAriaLabel = "更多导出选项",
   primaryTestId,
+  exportFormat,
   onPrimaryClick,
   menuItems,
 }: SplitActionButtonProps) {
@@ -130,6 +134,7 @@ export function SplitActionButton({
         className="sn-split-btn-primary"
         disabled={disabled || busy}
         data-testid={primaryTestId}
+        data-exam-export={exportFormat}
         onClick={() => void onPrimaryClick()}
       >
         {renderLeading()}
@@ -154,7 +159,7 @@ export function SplitActionButton({
         />
       </Button>
 
-      {menuOpen && (
+      {menuOpen && (<ActionPanel label={menuAriaLabel} dismiss={()=>setMenuOpen(false)}>
         <div className="sn-split-btn-menu" role="menu" aria-label={menuAriaLabel}>
           {menuItems.map((item) => (
             <button
@@ -163,6 +168,7 @@ export function SplitActionButton({
               role="menuitem"
               className="sn-split-btn-item"
               disabled={item.disabled}
+              data-exam-export={item.id === "print" ? undefined : item.exportFormat ?? exportFormat}
               onClick={() => {
                 setMenuOpen(false)
                 void item.onSelect()
@@ -172,7 +178,7 @@ export function SplitActionButton({
               <span>{item.label}</span>
             </button>
           ))}
-        </div>
+        </div></ActionPanel>
       )}
     </div>
   )

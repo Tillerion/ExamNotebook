@@ -1,3 +1,4 @@
+import { remote, apiFetch as fetch } from "../../cloud/client"
 import { parseWebCitations } from "./WebSearch"
 import type { Spec } from "@json-render/core"
 import { parseLearningBlocks } from "./learning/parseLearningBlocks"
@@ -21,6 +22,7 @@ import type {
   CitationSnapshot,
   HistoryMessage,
   ProviderName,
+  RegenerateTurnInput,
   TurnInput,
   TurnIntent,
   TurnMode,
@@ -910,7 +912,7 @@ export async function consumeTurnSseStream(
 export async function runTurnWithReconnect(params: {
   notebookId: string
   conversationId: string
-  input: TurnInput
+  input: TurnInput | RegenerateTurnInput
   turnIntent?: TurnIntent
   signal: AbortSignal
   parseHttpError: (response: Response) => Promise<Error & { status: number; code: string }>
@@ -922,6 +924,7 @@ export async function runTurnWithReconnect(params: {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
+      "Idempotency-Key": params.input.run_id,
       "X-ExamNotebook-Action": "workspace",
     }
     if (params.turnIntent && params.turnIntent !== "auto") {
@@ -971,6 +974,9 @@ export async function runTurnWithReconnect(params: {
     throw new DOMException("Aborted", "AbortError")
   }
 
+  if (remote) {
+    throw new TurnTransportError("transport_incomplete","连接中断，请核对历史。重试将使用原提问编号。",true)
+  }
   // Transport outcome is ambiguous (premature EOF or network drop): reconnect ONCE with exact same run_id and payload.
   params.onReconnecting?.()
 

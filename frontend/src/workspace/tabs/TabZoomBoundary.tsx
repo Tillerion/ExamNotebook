@@ -46,6 +46,7 @@ function executeNativeZoomAction(
 
 export function TabZoomBoundary({
   tabId,
+  messagesOnly = false,
   enabled,
   command,
   children,
@@ -328,11 +329,21 @@ export function TabZoomBoundary({
       setGenericScale(clampGenericZoom(nextRaw))
     }
 
+    // A chat is a fixed-height scroller. Scaling the tab also scales its
+    // composer, leaving unused space below it. Plots retain their own pinch.
+    const insideTouchChat = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest('[data-fusion]:not([data-fusion=desktop]) .sn-journal-thread-only,[data-fusion]:not([data-fusion=desktop]) [data-document-pinch],[data-fusion=phone] :is(.sn-source-reader,.sn-ppt-view,.sn-typst-pdf-preview,.sn-book-paper-stage,.sn-forge-paper-sheet)')
+
     const handleTouchStart = (event: TouchEvent) => {
       if (!enabledRef.current) return
       touchEventSeenInCycleRef.current = true
       pointerGestureRef.current = null
 
+      if(insideTouchChat(event.target) || event.target instanceof Element && event.target.closest(".sn-reader-canvas-stage,.wide-viewer,.fusion-chart,.sn-v4-mermaid-lightbox")){
+        touchGestureRef.current=null
+        if(event.touches.length===2 && event.cancelable)event.preventDefault()
+        return
+      }
       const pair = getSameHostTwoTouchPair(event.touches, host)
       if (pair) {
         const [tA, tB] = pair
@@ -395,6 +406,7 @@ export function TabZoomBoundary({
     const handlePointerDown = (event: PointerEvent) => {
       if (!enabledRef.current || event.pointerType !== "touch") return
       if (!(event.target instanceof Node) || !host.contains(event.target)) return
+      if(insideTouchChat(event.target) || event.target instanceof Element && event.target.closest(".sn-forge-mindmap-host,.sn-reader-canvas-stage,.wide-viewer,.fusion-chart,.sn-v4-mermaid-lightbox")) return
       pointerPointsRef.current.set(event.pointerId, {
         clientX: event.clientX,
         clientY: event.clientY,
@@ -486,7 +498,26 @@ export function TabZoomBoundary({
 
   const isNativeMode = nativeController !== null || nativeClaimCount > 0
   const appliedGenericZoom = isNativeMode ? GENERIC_ZOOM_DEFAULT : genericScale
-  const isGenericScaled = !isNativeMode && appliedGenericZoom !== 1
+  const isGenericScaled = !messagesOnly && !isNativeMode && appliedGenericZoom !== 1
+
+  // Read the old layout before changing the inherited scale. Keep the line
+  // under the reading edge stationary, or follow the tail if already there.
+  useIsomorphicLayoutEffect(() => {
+    const host = hostRef.current
+    if (!messagesOnly || !host) return
+    const box = host.querySelector<HTMLElement>(".sn-journal-messages-wrap")
+    const bottom = box && box.scrollHeight - box.clientHeight - box.scrollTop <= 64
+    const rect = box?.getBoundingClientRect()
+    const rail = rect && document.elementFromPoint(rect.left + rect.width / 2, rect.top + 24)?.closest(".sn-wide-tools")
+    const edge = rail ? rail.getBoundingClientRect().bottom + 4 : (rect?.top ?? 0) + 24
+    const anchor = rect && !bottom && document.elementsFromPoint(rect.left + rect.width / 2, edge)
+      .find(el => box?.contains(el) && el.matches("tr,p,.sn-code-line,li,h1,h2,h3,pre"))
+    const top = anchor && anchor.getBoundingClientRect().top
+    host.style.setProperty("--sn-message-scale", String(appliedGenericZoom))
+    if (!box) return
+    if (bottom) box.scrollTop = box.scrollHeight
+    else if (anchor && typeof top === "number") box.scrollTop += anchor.getBoundingClientRect().top - top
+  }, [messagesOnly, appliedGenericZoom])
   const reportedZoom = isNativeMode
     ? nativeController
       ? nativeReportedZoom
@@ -523,6 +554,7 @@ export function TabZoomBoundary({
           {children}
         </TabZoomContext.Provider>
       </div>
+      {!messagesOnly && <div className="sn-wide-dock"/>}
     </div>
   )
 }

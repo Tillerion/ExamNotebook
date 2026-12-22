@@ -1,17 +1,18 @@
+import { lazy } from "react"
 import { StudioKindIcon } from "../icons"
-import { AudioOverviewView } from "../forge/AudioOverviewView"
-import { BookmarksView } from "../forge/BookmarksView"
-import { CuratedReportView } from "../forge/CuratedReportView"
-import { ExamPaperView } from "../forge/ExamPaperView"
-import { FlashcardDeckView } from "../forge/FlashcardDeckView"
-import { ForgeLibraryView } from "../forge/ForgeLibraryView"
-import { InteractiveHtmlView } from "../forge/InteractiveHtmlView"
-import { InteractiveQuizView } from "../forge/InteractiveQuizView"
-import { LearningAnalyticsView } from "../forge/LearningAnalyticsView"
-import { MindMapView } from "../forge/MindMapView"
-import { MistakeBookView } from "../forge/MistakeBookView"
-import { PresentationView } from "../forge/PresentationView"
-import { StudyBookView } from "../forge/StudyBookView"
+const AudioOverviewView=lazy(()=>import("../forge/AudioOverviewView").then(m=>({default:m.AudioOverviewView})))
+const BookmarksView=lazy(()=>import("../forge/BookmarksView").then(m=>({default:m.BookmarksView})))
+const CuratedReportView=lazy(()=>import("../forge/CuratedReportView").then(m=>({default:m.CuratedReportView})))
+const ExamPaperView=lazy(()=>import("../forge/ExamPaperView").then(m=>({default:m.ExamPaperView})))
+const FlashcardDeckView=lazy(()=>import("../forge/FlashcardDeckView").then(m=>({default:m.FlashcardDeckView})))
+const ForgeLibraryView=lazy(()=>import("../forge/ForgeLibraryView").then(m=>({default:m.ForgeLibraryView})))
+const InteractiveHtmlView=lazy(()=>import("../forge/InteractiveHtmlView").then(m=>({default:m.InteractiveHtmlView})))
+const InteractiveQuizView=lazy(()=>import("../forge/InteractiveQuizView").then(m=>({default:m.InteractiveQuizView})))
+const LearningAnalyticsView=lazy(()=>import("../forge/LearningAnalyticsView").then(m=>({default:m.LearningAnalyticsView})))
+const MindMapView=lazy(()=>import("../forge/MindMapView").then(m=>({default:m.MindMapView})))
+const MistakeBookView=lazy(()=>import("../forge/MistakeBookView").then(m=>({default:m.MistakeBookView})))
+const PresentationView=lazy(()=>import("../forge/PresentationView").then(m=>({default:m.PresentationView})))
+const StudyBookView=lazy(()=>import("../forge/StudyBookView").then(m=>({default:m.StudyBookView})))
 import type { ForgeTutorAttachment, ForgeFeedItem, ForgeJob, ForgeJobKind, ForgeLibraryMode } from "../forge/forgeApi"
 import type { ForgeLaunchIntent } from "../forge/forgeLaunchIntent"
 import type { ForgeDifficulty, ForgeQuizDefaults } from "../settings/learningPersonalizationApi"
@@ -376,7 +377,7 @@ export function StudioItemView({
 
   if (item.kind === "report") {
     return (
-      <CuratedReportView
+      <CuratedReportView onAskTutor={onAskTutor}
         onOpenSource={onOpenSource}
         key={notebook.id}
         notebookId={notebook.id}

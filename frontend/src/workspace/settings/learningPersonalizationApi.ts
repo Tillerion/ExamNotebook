@@ -1,3 +1,5 @@
+import { GLOBAL_COMPOSER_PREF_KEY } from "../modelPreferences"
+import { apiFetch as fetch, storage as scopedStorage } from "../../cloud/client"
 import type { QuizQuestionType } from "../forge/forgeApi"
 
 export type ContextTier = "balanced" | "aggressive" | "extreme"
@@ -55,7 +57,12 @@ export const DEFAULT_GENERATION_PARAMS: GenerationParams = {
   max_tokens: null,
 }
 
+export type Explanation = "default"|"intuitive"|"exam_sprint"|"rigorous"|"guided"
 export interface GlobalLearningSettings {
+  explanation_style?: Explanation
+  derivation?: "less"|"default"|"more"
+  examples?: "less"|"default"|"more"
+  traps?: "less"|"default"|"more"
   teaching_style: TeachingStyle
   answer_structure: AnswerStructure
   calc_depth: CalcDepth
@@ -92,6 +99,8 @@ export interface GlobalLearningSettings {
 }
 
 export interface NotebookLearningOverride {
+  explanation_style?: Explanation|null
+  exam_standard?: string
   share_across_providers?: boolean
   enabled: boolean
   teaching_style: TeachingStyle | null
@@ -352,8 +361,8 @@ export interface LastSessionSnapshot {
 
 export function loadLastSessionSnapshot(): LastSessionSnapshot | null {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return null
-    const raw = window.localStorage.getItem(LAST_SESSION_KEY)
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return null
+    const raw = scopedStorage("localStorage").getItem(LAST_SESSION_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Record<string, unknown>
     if (typeof parsed.notebookId !== "string" || !parsed.notebookId) return null
@@ -379,8 +388,8 @@ export function saveLastSessionSnapshot(
   snapshot: Omit<LastSessionSnapshot, "updatedAt">,
 ): void {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return
-    window.localStorage.setItem(
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return
+    scopedStorage("localStorage").setItem(
       LAST_SESSION_KEY,
       JSON.stringify({ ...snapshot, updatedAt: Date.now() }),
     )
@@ -398,7 +407,6 @@ export interface PersistedConversationComposer {
   reasoningEffort?: string | null
 }
 
-const GLOBAL_COMPOSER_PREF_KEY = "examnotebook.globalComposerPref.v1"
 const NOTEBOOK_SOURCES_PREF_KEY = "examnotebook.notebookSourcesPref.v1"
 
 export interface GlobalComposerLocalPref {
@@ -410,8 +418,8 @@ export interface GlobalComposerLocalPref {
 
 export function loadGlobalComposerLocalPref(): GlobalComposerLocalPref | null {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return null
-    const raw = window.localStorage.getItem(GLOBAL_COMPOSER_PREF_KEY)
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return null
+    const raw = scopedStorage("localStorage").getItem(GLOBAL_COMPOSER_PREF_KEY)
     if (!raw) return null
     const rec = JSON.parse(raw) as Record<string, unknown>
     const provider =
@@ -437,8 +445,9 @@ export function loadGlobalComposerLocalPref(): GlobalComposerLocalPref | null {
 
 export function saveGlobalComposerLocalPref(pref: GlobalComposerLocalPref): void {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return
-    window.localStorage.setItem(GLOBAL_COMPOSER_PREF_KEY, JSON.stringify(pref))
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return
+    scopedStorage("localStorage").setItem(GLOBAL_COMPOSER_PREF_KEY, JSON.stringify(pref))
+    window.dispatchEvent(new CustomEvent("exam:model-choice", {detail:"composerModel"}))
   } catch {
     // ignore
   }
@@ -449,8 +458,8 @@ export function loadNotebookSourcesLocalPref(notebookId: string): {
   mode?: "sources_only" | "mixed" | "free"
 } | null {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return null
-    const raw = window.localStorage.getItem(NOTEBOOK_SOURCES_PREF_KEY)
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return null
+    const raw = scopedStorage("localStorage").getItem(NOTEBOOK_SOURCES_PREF_KEY)
     if (!raw) return null
     const map = JSON.parse(raw) as Record<string, unknown>
     const item = map?.[notebookId]
@@ -474,15 +483,15 @@ export function saveNotebookSourcesLocalPref(
   pref: { sourceIds: string[]; mode: "sources_only" | "mixed" | "free" },
 ): void {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return
-    const raw = window.localStorage.getItem(NOTEBOOK_SOURCES_PREF_KEY)
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return
+    const raw = scopedStorage("localStorage").getItem(NOTEBOOK_SOURCES_PREF_KEY)
     let map: Record<string, { sourceIds: string[]; mode: string }> = {}
     if (raw) {
       const parsed = JSON.parse(raw) as Record<string, { sourceIds: string[]; mode: string }>
       if (parsed && typeof parsed === "object") map = parsed
     }
     map[notebookId] = pref
-    window.localStorage.setItem(NOTEBOOK_SOURCES_PREF_KEY, JSON.stringify(map))
+    scopedStorage("localStorage").setItem(NOTEBOOK_SOURCES_PREF_KEY, JSON.stringify(map))
   } catch {
     // ignore
   }
@@ -523,8 +532,8 @@ export function loadConversationComposerState(
   conversationId: string,
 ): PersistedConversationComposer | null {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return null
-    const raw = window.localStorage.getItem(CONV_COMPOSER_STATE_KEY)
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return null
+    const raw = scopedStorage("localStorage").getItem(CONV_COMPOSER_STATE_KEY)
     if (!raw) return null
     const map = JSON.parse(raw) as Record<string, unknown>
     const item = map?.[conversationId]
@@ -565,8 +574,8 @@ export function saveConversationComposerState(
   state: PersistedConversationComposer,
 ): void {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return
-    const raw = window.localStorage.getItem(CONV_COMPOSER_STATE_KEY)
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return
+    const raw = scopedStorage("localStorage").getItem(CONV_COMPOSER_STATE_KEY)
     let map: Record<string, PersistedConversationComposer> = {}
     if (raw) {
       const parsed = JSON.parse(raw) as Record<string, PersistedConversationComposer>
@@ -582,7 +591,7 @@ export function saveConversationComposerState(
         delete map[oldKey]
       }
     }
-    window.localStorage.setItem(CONV_COMPOSER_STATE_KEY, JSON.stringify(map))
+    scopedStorage("localStorage").setItem(CONV_COMPOSER_STATE_KEY, JSON.stringify(map))
   } catch {
     // ignore
   }

@@ -6,11 +6,11 @@ import json
 import logging
 import sqlite3
 import uuid
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Query, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError, field_validator
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError, field_validator, model_serializer
 
 from .common import (
     WorkspaceError,
@@ -21,7 +21,13 @@ from .common import (
 )
 from .db import WorkspaceStore
 from .knowledge.chat_attachments import ChatAttachmentMeta, list_message_attachments_map
-from .knowledge.contracts import AnswerContent, AnswerContentV2, AnswerContentV3, AnswerContentV4
+from .knowledge.contracts import (
+    AnswerContent,
+    AnswerContentV2,
+    AnswerContentV3,
+    AnswerContentV4,
+    MessageVersionStyle,
+)
 from .knowledge.learning import LEARNING_AID_KINDS, validate_learning_blocks
 from .knowledge.rich_reply import validate_blocks_v3_invariants
 
@@ -171,6 +177,26 @@ class MessageUiStatePatch(BaseModel):
     ui_state: dict[str, Any]
 
 
+class MessageActiveVersionPatch(BaseModel):
+    """Payload for switching the active version snapshot of an assistant message."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version_index: int = Field(ge=0)
+
+
+class MessageVersionResponse(BaseModel):
+    """Serialized snapshot of a single generated version of an assistant message."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version_index: int
+    style: MessageVersionStyle = "original"
+    content_json: MessageContent | AnswerContent
+    ui_state_json: dict[str, Any] | None = None
+    created_at: str
+
+
 class HistoryMessageResponse(BaseModel):
     """Serialized ordered conversation message."""
 
@@ -185,8 +211,18 @@ class HistoryMessageResponse(BaseModel):
     attachments: list[ChatAttachmentMeta] = Field(
         default_factory=list, exclude_if=lambda value: not value
     )
+    active_version_index: int = 0
+    versions: list[MessageVersionResponse] = Field(default_factory=list)
     created_at: str
     status: Literal["complete"]
+
+    @model_serializer(mode="wrap")
+    def _serialize_compact(self, handler):
+        data = handler(self)
+        if not self.versions or len(self.versions) < 2:
+            data.pop("versions", None)
+            data.pop("active_version_index", None)
+        return data
 
 
 def _extract_last_preview(raw_json: str | None) -> str | None:
@@ -490,10 +526,50 @@ def _parse_ui_state_json(raw: str | None) -> dict[str, Any] | None:
         return None
 
 
+def load_message_versions_map(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    message_ids: list[str],
+) -> dict[str, list[MessageVersionResponse]]:
+    """Load persisted multi-version snapshots for assistant messages (omits single-version messages)."""
+    if not message_ids:
+        return {}
+    placeholders = ",".join("?" for _ in message_ids)
+    try:
+        rows = conn.execute(
+            f"SELECT message_id, version_index, style, content_json, ui_state_json, created_at "
+            f"FROM message_versions "
+            f"WHERE conversation_id = ? AND message_id IN ({placeholders}) "
+            f"ORDER BY message_id ASC, version_index ASC",
+            (conversation_id, *message_ids),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {}
+        raise
+
+    grouped: dict[str, list[MessageVersionResponse]] = {}
+    for row in rows:
+        mid = str(row["message_id"])
+        content = parse_message_content(row["content_json"], role="assistant")
+        ui_state = _parse_ui_state_json(row["ui_state_json"])
+        grouped.setdefault(mid, []).append(
+            MessageVersionResponse(
+                version_index=int(row["version_index"]),
+                style=row["style"],
+                content_json=content,
+                ui_state_json=ui_state,
+                created_at=str(row["created_at"]),
+            )
+        )
+    return {mid: items for mid, items in grouped.items() if len(items) >= 2}
+
+
 def row_to_message(
     row: sqlite3.Row,
     *,
     attachments: list[ChatAttachmentMeta] | None = None,
+    versions: list[MessageVersionResponse] | None = None,
 ) -> HistoryMessageResponse:
     """Validate and serialize a ``messages`` SQLite row into ``HistoryMessageResponse``."""
     role = row["role"]
@@ -502,6 +578,13 @@ def row_to_message(
     content = parse_message_content(row["content_json"], role=role)
     keys = row.keys()
     ui_state = _parse_ui_state_json(row["ui_state_json"]) if "ui_state_json" in keys else None
+    raw_active_idx = int(row["active_version_index"] or 0) if "active_version_index" in keys else 0
+    valid_versions = list(versions) if versions and len(versions) >= 2 else []
+    if valid_versions:
+        if not (0 <= raw_active_idx < len(valid_versions)):
+            raw_active_idx = len(valid_versions) - 1
+    else:
+        raw_active_idx = 0
     return HistoryMessageResponse(
         id=row["id"],
         conversation_id=row["conversation_id"],
@@ -510,6 +593,8 @@ def row_to_message(
         content_json=content,
         ui_state_json=ui_state,
         attachments=list(attachments or []),
+        active_version_index=raw_active_idx,
+        versions=valid_versions,
         created_at=row["created_at"],
         status="complete",
     )
@@ -916,7 +1001,7 @@ def patch_message_ui_state_route(
     with store.transaction(write=True) as conn:
         require_notebook(conn, nb_id)
         existing = conn.execute(
-            """SELECT m.id, m.ui_state_json
+            """SELECT m.id, m.ui_state_json, m.active_version_index
                FROM messages m
                JOIN conversations c ON c.id = m.conversation_id
                WHERE m.id = ? AND m.conversation_id = ? AND c.notebook_id = ?""",
@@ -935,12 +1020,81 @@ def patch_message_ui_state_route(
             "UPDATE messages SET ui_state_json = ? WHERE id = ? AND conversation_id = ?",
             (merged_serialized, msg_id, conv_id),
         )
+        active_ver_idx = int(existing["active_version_index"] or 0)
+        conn.execute(
+            "UPDATE message_versions SET ui_state_json = ? "
+            "WHERE message_id = ? AND conversation_id = ? AND version_index = ?",
+            (merged_serialized, msg_id, conv_id, active_ver_idx),
+        )
         updated = conn.execute(
-            "SELECT id, conversation_id, position, role, content_json, ui_state_json, created_at, status "
+            "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+            "active_version_index, created_at, status "
             "FROM messages WHERE id = ? AND conversation_id = ?",
             (msg_id, conv_id),
         ).fetchone()
-    return _row_to_message(updated)
+        versions_map = load_message_versions_map(conn, conv_id, [msg_id])
+    return row_to_message(updated, versions=versions_map.get(msg_id))
+
+
+@router.patch(
+    "/notebooks/{notebook_id}/conversations/{conversation_id}/messages/{message_id}/active-version",
+    response_model=HistoryMessageResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+def patch_message_active_version_route(
+    notebook_id: UUID,
+    conversation_id: UUID,
+    message_id: UUID,
+    payload: MessageActiveVersionPatch,
+    store: WorkspaceStore = Depends(get_workspace),
+) -> HistoryMessageResponse:
+    """Switch active version snapshot for a regenerated assistant message and sync display/context content."""
+    nb_id = str(notebook_id)
+    conv_id = str(conversation_id)
+    msg_id = str(message_id)
+    with store.transaction(write=True) as conn:
+        require_notebook(conn, nb_id)
+        existing = conn.execute(
+            """SELECT m.id, m.role
+               FROM messages m
+               JOIN conversations c ON c.id = m.conversation_id
+               WHERE m.id = ? AND m.conversation_id = ? AND c.notebook_id = ?""",
+            (msg_id, conv_id, nb_id),
+        ).fetchone()
+        if existing is None:
+            raise WorkspaceError(404, "not_found", "消息不存在于当前课程会话。")
+        if existing["role"] != "assistant":
+            raise WorkspaceError(422, "invalid_input", "仅助手回答支持切换版本快照。")
+
+        target_ver = conn.execute(
+            "SELECT version_index, content_json, ui_state_json "
+            "FROM message_versions "
+            "WHERE message_id = ? AND conversation_id = ? AND version_index = ?",
+            (msg_id, conv_id, payload.version_index),
+        ).fetchone()
+        if target_ver is None:
+            raise WorkspaceError(404, "version_not_found", "目标回答版本不存在。")
+
+        conn.execute(
+            "UPDATE messages "
+            "SET content_json = ?, ui_state_json = ?, active_version_index = ? "
+            "WHERE id = ? AND conversation_id = ?",
+            (
+                target_ver["content_json"],
+                target_ver["ui_state_json"],
+                int(target_ver["version_index"]),
+                msg_id,
+                conv_id,
+            ),
+        )
+        updated = conn.execute(
+            "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+            "active_version_index, created_at, status "
+            "FROM messages WHERE id = ? AND conversation_id = ?",
+            (msg_id, conv_id),
+        ).fetchone()
+        versions_map = load_message_versions_map(conn, conv_id, [msg_id])
+    return row_to_message(updated, versions=versions_map.get(msg_id))
 
 
 class CleanupEmptyConversationsPayload(BaseModel):
@@ -949,12 +1103,15 @@ class CleanupEmptyConversationsPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     exclude_ids: list[StrictStr] = []
+    notebook_id: UUID | None = None
+    candidates: dict[UUID, StrictStr] = Field(default_factory=dict, max_length=100)
 
 
 class CleanupEmptyConversationsResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     deleted_count: int
+    deleted_ids: list[str] = Field(default_factory=list)
 
 
 @router.post(
@@ -962,11 +1119,34 @@ class CleanupEmptyConversationsResponse(BaseModel):
     response_model=CleanupEmptyConversationsResponse,
     dependencies=[Depends(verify_workspace_action)],
 )
-def cleanup_empty_conversations_route(
+async def cleanup_empty_conversations_route(
+    request: Request,
+    store: Annotated[WorkspaceStore, Depends(get_workspace)],
     payload: CleanupEmptyConversationsPayload | None = Body(default=None),
 ) -> CleanupEmptyConversationsResponse:
-    """Accept older tabs' unload beacons without deleting potentially active drafts."""
-    return CleanupEmptyConversationsResponse(deleted_count=0)
+    # An old unload beacon contains no proof that a particular row was empty.
+    deleted: list[str] = []
+    if payload and payload.notebook_id and payload.candidates:
+        nb = str(payload.notebook_id)
+        service = getattr(request.app.state, "turn_service", None)
+        with store.transaction(write=True) as conn:
+            require_notebook(conn, nb)
+            for candidate, stamp in payload.candidates.items():
+                cid = str(candidate)
+                if cid in payload.exclude_ids or (service and service.has_active_turn(nb, cid)):
+                    continue
+                result = conn.execute(
+                    """DELETE FROM conversations
+                       WHERE notebook_id=? AND id=? AND updated_at=? AND pinned=0 AND is_primary=0
+                       AND parent_conversation_id IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM conversations WHERE parent_conversation_id=?)
+                       AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id=?)
+                       AND NOT EXISTS (SELECT 1 FROM chat_attachments WHERE conversation_id=?)""",
+                    (nb, cid, stamp, cid, cid, cid),
+                )
+                if result.rowcount:
+                    deleted.append(cid)
+    return CleanupEmptyConversationsResponse(deleted_count=len(deleted), deleted_ids=deleted)
 
 
 @router.get("/notebooks/{notebook_id}/conversations/{conversation_id}/messages/{message_id}/question-images/{position}")
@@ -1012,30 +1192,43 @@ def list_conversation_messages(
             raise WorkspaceError(404, "not_found", "会话不存在。")
         if limit is None and before_position is None:
             rows = conn.execute(
-                "SELECT id, conversation_id, position, role, content_json, ui_state_json, created_at, status "
+                "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+                "active_version_index, created_at, status "
                 "FROM messages WHERE conversation_id = ? ORDER BY position ASC",
                 (conv_id,),
             ).fetchall()
         elif limit is None:
             rows = conn.execute(
-                "SELECT id, conversation_id, position, role, content_json, ui_state_json, created_at, status "
+                "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+                "active_version_index, created_at, status "
                 "FROM messages WHERE conversation_id = ? AND position < ? ORDER BY position ASC",
                 (conv_id, before_position),
             ).fetchall()
         else:
             if before_position is not None:
                 desc_rows = conn.execute(
-                    "SELECT id, conversation_id, position, role, content_json, ui_state_json, created_at, status "
+                    "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+                    "active_version_index, created_at, status "
                     "FROM messages WHERE conversation_id = ? AND position < ? "
                     "ORDER BY position DESC LIMIT ?",
                     (conv_id, before_position, limit),
                 ).fetchall()
             else:
                 desc_rows = conn.execute(
-                    "SELECT id, conversation_id, position, role, content_json, ui_state_json, created_at, status "
+                    "SELECT id, conversation_id, position, role, content_json, ui_state_json, "
+                    "active_version_index, created_at, status "
                     "FROM messages WHERE conversation_id = ? ORDER BY position DESC LIMIT ?",
                     (conv_id, limit),
                 ).fetchall()
             rows = list(reversed(desc_rows))
-        att_map = list_message_attachments_map(conn, nb_id, [str(r["id"]) for r in rows])
-    return [row_to_message(row, attachments=att_map.get(str(row["id"]))) for row in rows]
+        msg_ids = [str(r["id"]) for r in rows]
+        att_map = list_message_attachments_map(conn, nb_id, msg_ids)
+        versions_map = load_message_versions_map(conn, conv_id, msg_ids)
+    return [
+        row_to_message(
+            row,
+            attachments=att_map.get(str(row["id"])),
+            versions=versions_map.get(str(row["id"])),
+        )
+        for row in rows
+    ]

@@ -88,7 +88,8 @@ test("重排固定标签后拖放分屏，两侧保持独立阅读", async ({ pa
   await expect(reviewTab).toBeVisible()
 
   const tabStrip = page.getByRole("tablist", { name: "工作区标签页" })
-  const orderedTabs = tabStrip.getByRole("tab")
+  // The course home now coexists with pinned readers. Check the order of both document tabs.
+  const orderedTabs = tabStrip.getByRole("tab").filter({hasNotText:"课程首页"})
   await expect(orderedTabs).toHaveText([/split-handout\.pdf/, /split-review\.md/])
   const reviewRow = reviewTab.locator("..")
   const to = (await reviewRow.boundingBox())!
@@ -182,6 +183,12 @@ test("重排固定标签后拖放分屏，两侧保持独立阅读", async ({ pa
     await touch.detach()
   }
   await page.setViewportSize({ width: 844, height: 390 })
+  // Fusion keeps the two readers in the model while portrait shows one pane.
+  await expect(page.locator(".sn-split-host")).toHaveAttribute("data-split-mode", "horizontal")
+  await expect(leftPane.getByLabel("split-handout.pdf 第 2 页")).toBeVisible()
+  await expect(reviewHeading).toBeVisible()
+  await page.getByRole("button", { name: "标签菜单 split-review.md", exact: true }).click()
+  await page.getByRole("menuitem", { name: "退出分屏", exact: true }).click()
   await expect(page.locator(".sn-split-host")).toHaveAttribute("data-split-mode", "single")
   await page.getByRole("button", { name: "标签菜单 split-review.md", exact: true }).click()
   await expect(page.getByRole("menuitem", { name: "左右分屏", exact: true })).toBeVisible()

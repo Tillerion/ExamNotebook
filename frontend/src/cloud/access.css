@@ -1,0 +1,29 @@
+.sn-cloud-login {position:fixed;inset:0;overflow:auto;display:grid;place-items:center;background:radial-gradient(ellipse at 12% 5%,#d5eae2,transparent 60%),#f5f8f5;color:#1a302c;font:15px system-ui}
+.sn-cloud-form,.sn-cloud-form form,.sn-cloud-form [role=alertdialog] {display:grid;gap:16px;max-width:440px;overflow-wrap:anywhere}
+.sn-cloud-login .sn-cloud-form {box-sizing:border-box;width:min(420px,94vw);margin:24px auto;background:white;padding:36px;border:1px solid #d9e4df;border-radius:20px;box-shadow:0 12px 45px #1a302c12}
+.sn-cloud-form form {width:100%;max-width:none}
+.sn-cloud-form header {display:flex;align-items:center;gap:10px;font-weight:650;color:var(--sn-accent, Highlight);font-size:18px}
+.sn-cloud-form h1,.sn-cloud-form h2 {font-size:24px;margin:6px 0}
+.sn-cloud-form label {display:grid;gap:6px;font-size:14px}
+.sn-cloud-form input,.sn-cloud-form button {box-sizing:border-box;padding:11px 14px;min-width:0;border-radius:9px;border:1px solid var(--sn-border, GrayText);font:inherit}
+.sn-cloud-form input {background:var(--sn-surface, Canvas);color:var(--sn-text, CanvasText);width:100%}
+.sn-cloud-form input:focus {outline:2px solid var(--sn-accent, Highlight)}
+.sn-cloud-form button {background:var(--sn-accent, Highlight);color:white;cursor:pointer;font-weight:600}
+.sn-cloud-form button.secondary {background:var(--sn-surface, Canvas);color:var(--sn-accent, Highlight)}
+.sn-conflict {display:flex;flex-wrap:wrap;align-items:center;gap:8px;background:#fff5d6;color:#683914;padding:8px;font-size:13px}
+.sn-conflict button {border:1px solid #deb973;background:white;color:#683914;border-radius:5px;cursor:pointer;padding:4px}
+.sn-cloud-form button:disabled {opacity:.6}
+.sn-cloud-form [role=alert] {color:#af4028}
+.sn-cloud-notice {position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:10000;background:#fff5d6;color:#683914;padding:8px 15px;border:1px solid #deb973;border-radius:8px}
+
+.sn-host-card {display:grid;gap:12px;padding:16px;border:1px solid var(--sn-border);border-radius:14px;background:var(--sn-accent-soft)}
+.sn-host-card label {display:flex;align-items:center;gap:9px;cursor:pointer}
+.sn-host-card input {width:17px;height:17px;flex:none;accent-color:var(--sn-accent, Highlight)}
+.sn-host-card small {line-height:1.6;opacity:.82}
+
+.sn-host-card svg[role=img] {max-width:100%;height:auto;justify-self:center;forced-color-adjust:none}
+.sn-phone-help {font-size:14px;line-height:1.65}
+.sn-phone-help summary {cursor:pointer;font-weight:600}
+.sn-phone-help ol {padding-inline-start:1.5em;list-style:decimal}
+.sn-phone-help :is(ol,p) {margin:8px 0}
+.sn-phone-help a {color:inherit;text-decoration:underline}

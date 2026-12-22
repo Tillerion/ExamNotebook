@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
-from pathlib import Path
 import re
 import sqlite3
 import time
+from pathlib import Path
 from typing import Any, Literal
 
+import aiohttp
 import edge_tts
 import httpx
 from pydantic import BaseModel, Field
 
 from ..common import WorkspaceError
-from .public_network import PublicAsyncTransport, PublicSyncTransport, public_egress_enabled
+from .public_network import (
+    PublicAsyncTransport,
+    PublicSyncTransport,
+    _public_ip,
+    personal_service,
+    proxy_enabled,
+    public_egress_enabled,
+    service_options,
+    system_proxy,
+)
 from .registry import (
     ProviderModelEntry,
     ProviderRuntimeConfig,
@@ -109,7 +120,7 @@ class TtsOptionsResponse(BaseModel):
 
 
 def ensure_tts_engine_allowed(engine: TtsEngineKind) -> None:
-    if engine == "edge_tts" and public_egress_enabled():
+    if engine == "edge_tts" and public_egress_enabled() and not personal_service():
         raise WorkspaceError(403, "tts_edge_disabled", _EDGE_EGRESS_NOTICE)
 
 
@@ -118,7 +129,7 @@ def _tts_client_options(
 ) -> dict[str, Any]:
     options: dict[str, Any] = {"follow_redirects": False}
     if public_egress_enabled():
-        options.update(transport=transport_type(), trust_env=False)
+        options.update(service_options(transport_type))
     return options
 
 
@@ -319,7 +330,7 @@ def resolve_selected_tts_provider(
 
 def list_selectable_tts_options(conn: sqlite3.Connection, *, fetch_remote: bool = False) -> TtsOptionsResponse:
     """List configured cloud models and Edge when the server policy permits it."""
-    restricted = public_egress_enabled()
+    restricted = public_egress_enabled() and not personal_service()
     options: list[TtsModelOption] = []
     seen_keys: set[str] = set()
 
@@ -431,16 +442,59 @@ def list_selectable_tts_options(conn: sqlite3.Connection, *, fetch_remote: bool 
     return TtsOptionsResponse(default_key=default_key, models=options)
 
 
+class _EdgeConnector(aiohttp.TCPConnector):
+    """Check each WS connection, including redirects, before opening a socket."""
+
+    host = "speech.platform.bing.com"
+
+    def __init__(self, proxy):
+        super().__init__(force_close=True, use_dns_cache=False)
+        self.expected_proxy = proxy
+
+    async def connect(self, req, *args, **kwargs):
+        if (req.url.scheme != "wss" or req.url.host != self.host or req.url.port != 443
+                or req.url.path != "/consumer/speech/synthesize/readaloud/edge/v1"
+                or req.url.user is not None
+                or (str(req.proxy) if req.proxy else None) != self.expected_proxy):
+            raise WorkspaceError(403, "tts_destination", "语音服务地址或代理未获允许。")
+        if self.expected_proxy:
+            await self.checked_address()
+        return await super().connect(req, *args, **kwargs)
+
+    async def checked_address(self):
+        return await asyncio.wait_for(asyncio.to_thread(
+            _public_ip, httpx.URL("https://" + self.host), configured=True), timeout=10)
+
+    async def _resolve_host(self, host, port, *args, **kwargs):
+        if host == self.host:
+            host = await self.checked_address()
+        return await super()._resolve_host(host, port, *args, **kwargs)
+
+
 async def _synth_edge_tts(text: str, voice: str, speed: float) -> bytes:
     clean_voice = voice.strip() or "zh-CN-XiaoxiaoNeural"
     clamped = max(0.7, min(1.4, float(speed or 1.0)))
     pct = round((clamped - 1.0) * 100)
     rate_str = f"+{pct}%" if pct >= 0 else f"{pct}%"
-    comm = edge_tts.Communicate(text=text, voice=clean_voice, rate=rate_str)
+    ensure_tts_engine_allowed("edge_tts")
+    proxy = system_proxy() if proxy_enabled() else None
+    connector = _EdgeConnector(proxy) if personal_service() else None
     chunks: list[bytes] = []
-    async for chunk in comm.stream():
-        if chunk.get("type") == "audio" and chunk.get("data"):
-            chunks.append(bytes(chunk["data"]))
+    try:
+        kwargs = {"proxy": proxy, "connector": connector} if connector is not None else {}
+        comm = edge_tts.Communicate(text=text, voice=clean_voice, rate=rate_str, **kwargs)
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio" and chunk.get("data"):
+                chunks.append(bytes(chunk["data"]))
+    except WorkspaceError:
+        raise
+    except Exception:
+        if connector is not None:
+            raise WorkspaceError(502, "tts_unavailable", "Edge 语音暂时不可用。") from None
+        raise
+    finally:
+        if connector is not None:
+            await connector.close()
     raw = b"".join(chunks)
     if not raw:
         raise WorkspaceError(502, "tts_empty_audio", "Edge 语音合成未返回有效音频数据，请稍后重试。")
@@ -509,7 +563,7 @@ async def _synth_minimax_native(
     base_resp = payload.get("base_resp") or {}
     status_code = int(base_resp.get("status_code") or 0)
     if status_code != 0:
-        msg = str(base_resp.get("status_msg") or "未知错误")[:160]
+        msg = "请检查语音配置" if public_egress_enabled() else str(base_resp.get("status_msg") or "未知错误")[:160]
         raise WorkspaceError(502, "tts_upstream_error", f"MiniMax 语音合成报错（{status_code}）：{msg}")
 
     hex_audio = (payload.get("data") or {}).get("audio")
@@ -569,9 +623,9 @@ async def _synth_openai_or_openrouter(
         err_hint = ""
         try:
             err_json = resp.json()
-            err_hint = str((err_json.get("error") or {}).get("message") or err_json.get("detail") or "")[:180]
+            err_hint = "" if public_egress_enabled() else str((err_json.get("error") or {}).get("message") or err_json.get("detail") or "")[:180]
         except ValueError:
-            err_hint = (resp.text or "")[:140]
+            err_hint = "" if public_egress_enabled() else (resp.text or "")[:140]
         raise WorkspaceError(
             502 if resp.status_code >= 500 else resp.status_code,
             "tts_upstream_error",

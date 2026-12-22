@@ -1,3 +1,4 @@
+import { Choice } from "./../Choice"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   getNotebookSkills,
@@ -186,7 +187,7 @@ export function CourseSkillBadge({
             <div className="sn-course-skill-selects">
               <label className="sn-skill-field">
                 <span>主学科</span>
-                <select
+                <Choice
                   data-testid="course-skill-primary-select"
                   value={binding.primary_skill_id ?? ""}
                   disabled={saving}
@@ -203,12 +204,12 @@ export function CourseSkillBadge({
                       {s.icon} {s.name}
                     </option>
                   ))}
-                </select>
+                </Choice>
               </label>
 
               <label className="sn-skill-field">
                 <span>辅学科（交叉课程可选）</span>
-                <select
+                <Choice
                   data-testid="course-skill-secondary-select"
                   value={binding.secondary_skill_id ?? ""}
                   disabled={saving}
@@ -226,7 +227,7 @@ export function CourseSkillBadge({
                         {s.icon} {s.name}
                       </option>
                     ))}
-                </select>
+                </Choice>
               </label>
             </div>
           )}

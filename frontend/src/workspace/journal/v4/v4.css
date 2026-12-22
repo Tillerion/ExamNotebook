@@ -1434,3 +1434,23 @@
   font-size: calc(11px * var(--sn-scale, 1));
   color: var(--sn-ink-muted, #4a5954);
 }
+
+dialog.fusion-chart[open] {
+  box-sizing:border-box;position:fixed;inset:0;margin:0;padding:16px;
+  width:100dvw;height:100dvh;max-height:100dvh;max-width:100dvw;overflow:auto;
+  background:var(--sn-surface,Canvas);color:var(--sn-ink,CanvasText);border:none;
+}
+.fusion-chart .fusion-grip{display:none}
+.fusion-chart>button,.fusion-chart summary{min-width:44px;min-height:44px;padding:10px}
+.fusion-chart .sn-chart-scroll{max-width:100%;overflow:auto}
+
+.sn-chart-scroll { max-width:100%; overflow-x:auto; overscroll-behavior-x:contain }
+.sn-chart-legend { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 16px }
+.sn-chart-legend button { max-width:100%; overflow-wrap:anywhere; flex-wrap:wrap; display:inline-flex; align-items:center; gap:6px; min-height:44px; border:none; background:none; font:inherit; color:inherit; cursor:pointer }
+.sn-chart-legend i { flex:none; width:.85em; height:.6em; border-radius:2px }
+.sn-chart-legend button[aria-pressed=false] { text-decoration:line-through; opacity:.6 }
+.sn-chart-point { display:block; text-align:center; font-weight:600 }
+
+.plot-zoom {display:flex;justify-content:center;gap:8px}
+.plot-zoom button {background:transparent;border:0;min-width:44px;height:44px;color:inherit}
+.fusion-chart .sn-chart-scroll,.sn-v4-mermaid-lightbox-stage {overflow:auto;touch-action:pan-x pan-y}

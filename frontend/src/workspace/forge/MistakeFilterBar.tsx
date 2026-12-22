@@ -1,3 +1,4 @@
+import { Choice } from "./../Choice"
 import { useMemo, useState } from "react"
 import { SlidersHorizontal } from "lucide-react"
 import { Button } from "../../components/ui/button"
@@ -130,7 +131,7 @@ export function MistakeFilterBar({
         <Button type="button" size="sm" variant="outline" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           <SlidersHorizontal size={14} /> 分类浏览
         </Button>
-        <select
+        <Choice
           aria-label="题目排序"
           className="sn-forge-select sn-forge-select-sm"
           value={value.sort ?? "recent"}
@@ -138,7 +139,7 @@ export function MistakeFilterBar({
         >
           <option value="recent">最近收录或更新</option>
           <option value="wrong">最多错次</option>
-        </select>
+        </Choice>
         {total !== undefined && <span className="sn-collection-count" role="status">共 {total} 题</span>}
         {hasMistakeFilters(value) && (
           <Button type="button" size="sm" variant="ghost" onClick={() => onChange({ sort: value.sort })}>
@@ -177,7 +178,7 @@ export function MistakeFilterBar({
               </button>
             ))}
           </nav>
-          <select
+          <Choice
             className="sn-forge-select sn-mistake-filter-category-select"
             aria-label="筛选分类"
             value={category}
@@ -188,7 +189,7 @@ export function MistakeFilterBar({
                 {title}
               </option>
             ))}
-          </select>
+          </Choice>
           <div className="sn-mistake-filter-values">
             {activeGroup ? (
               <fieldset>
@@ -209,7 +210,7 @@ export function MistakeFilterBar({
               </fieldset>
             ) : (
               <div className="sn-collection-controls">
-                <select
+                <Choice
                   className="sn-forge-select sn-forge-select-sm"
                   aria-label="可重做状态"
                   value={String(value.retryable ?? "")}
@@ -223,8 +224,8 @@ export function MistakeFilterBar({
                   <option value="">所有练习方式</option>
                   <option value="true">可重做</option>
                   <option value="false">仅复习</option>
-                </select>
-                <select
+                </Choice>
+                <Choice
                   className="sn-forge-select sn-forge-select-sm"
                   aria-label="重做状态"
                   value={String(value.practised ?? "")}
@@ -238,7 +239,7 @@ export function MistakeFilterBar({
                   <option value="">所有重做状态</option>
                   <option value="true">已重刷答对</option>
                   <option value="false">尚未重刷答对</option>
-                </select>
+                </Choice>
               </div>
             )}
           </div>

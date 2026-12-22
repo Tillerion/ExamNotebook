@@ -1,3 +1,4 @@
+import { storage as scopedStorage } from "../../cloud/client"
 export const READING_POSITION_KEY_PREFIX = "examnotebook.readingPosition.v1:"
 
 const POSITIVE_INT_PATTERN = /^[1-9]\d*$/
@@ -14,7 +15,7 @@ function isValidPositiveInt(value: unknown): value is number {
 }
 
 /**
- * Stable per-(notebookId, sourceId, version) localStorage key using a JSON tuple,
+ * Stable per-(notebookId, sourceId, version) scopedStorage("localStorage") key using a JSON tuple,
  * independent of storage directory paths or request URLs.
  */
 export function buildReadingPositionKey(
@@ -61,11 +62,11 @@ function getStorage<T>(storage?: T | null): T | null {
     return storage
   }
   try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      return window.localStorage as unknown as T
+    if (typeof window !== "undefined" && scopedStorage("localStorage")) {
+      return scopedStorage("localStorage") as unknown as T
     }
   } catch {
-    // Accessing window.localStorage may throw under restricted browser policies.
+    // Accessing localStorage may throw under restricted browser policies.
   }
   return null
 }

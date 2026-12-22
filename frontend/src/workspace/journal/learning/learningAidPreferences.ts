@@ -1,3 +1,4 @@
+import { storageKey, storage as scopedStorage } from "../../../cloud/client"
 import type {
   LearningAidKind,
   LearningAidMode,
@@ -84,7 +85,7 @@ export function loadLearningAidPreferences(
       storage !== undefined
         ? storage
         : typeof window !== "undefined"
-          ? window.localStorage
+          ? scopedStorage("localStorage")
           : null
     if (!store) return { ...DEFAULT_LEARNING_AID_PREFERENCES }
     const raw = store.getItem(LEARNING_AID_PREFS_STORAGE_KEY)
@@ -105,7 +106,7 @@ export function saveLearningAidPreferences(
       storage !== undefined
         ? storage
         : typeof window !== "undefined"
-          ? window.localStorage
+          ? scopedStorage("localStorage")
           : null
     if (store) {
       store.setItem(LEARNING_AID_PREFS_STORAGE_KEY, JSON.stringify(sanitized))
@@ -126,7 +127,7 @@ export function subscribeLearningAidPreferences(
 ): () => void {
   listeners.add(listener)
   const onStorage = (event: StorageEvent) => {
-    if (event.key === LEARNING_AID_PREFS_STORAGE_KEY) {
+    if (event.key === storageKey(LEARNING_AID_PREFS_STORAGE_KEY)) {
       listener()
     }
   }

@@ -1,0 +1,590 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ExamNotebook · 离线阅读</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;background:#eff4f2;color:#18342f;font:16px/1.65 system-ui,-apple-system,sans-serif}
+main{background:white;border-radius:18px;box-sizing:border-box;width:min(100%,54em);margin:3vh auto;padding:clamp(16px,4vw,36px);white-space:pre-wrap;overflow-wrap:anywhere}
+h1{font-size:24px;color:#145c52;margin:.4em 0}
+h2{font:600 20px/1.45 "Times New Roman","Source Han Serif SC",serif;color:#145c52;margin:1em 0 .4em}
+h3{margin:.35em 0}
+section.card{border:1px solid #8baca355;border-radius:14px;padding:14px;margin:14px 0;background:#f7fbf9}
+button,input,textarea{font:inherit;color:inherit;background:transparent;border:1px solid #8baca3;border-radius:10px;min-height:46px;padding:8px 12px;margin:4px;box-sizing:border-box;max-width:100%}
+button.primary{background:#145c52;color:white;border-color:#145c52}
+button:disabled{opacity:.6}
+textarea{width:100%}
+article,details{border-block-start:1px solid #8baca355;padding:1em 0}
+summary{cursor:pointer;font-weight:600}
+canvas{max-width:100%;height:auto}
+a{color:#12675c}
+.hint{font-size:14px;opacity:.85}
+.branch{border:0;padding:.25em 0 .25em .8em;border-left:2px solid #71aa9b;margin:.4em 0 .4em .5em}
+.branch>summary,.leaf{background:#71aa9b22;border-radius:8px;padding:.5em .7em}
+.leaf{margin:.45em 0 .45em 1em;border-left:2px solid #71aa9b}
+@media(prefers-color-scheme:dark){
+  body{background:#11201e;color:#e4f0ec}
+  main{background:#1c2d2a}
+  section.card{background:#162522;border-color:#3a5851}
+  h1,h2,a{color:#90d7c7}
+  button.primary{background:#238273;border-color:#238273}
+}
+@media(max-width:600px){main{margin:0;border-radius:0;min-height:100dvh}}
+</style>
+<body>
+<main>
+  <strong style="color:#145c52">ExamNotebook</strong>
+  <h1>离线阅读</h1>
+  <p class="hint">可解锁本机已下载的整课只读缓存，或独立解锁离线刷卡/记笔记暂存包。</p>
+  <a href="/">重新连接工作区</a>
+  <div id="course-slot"></div>
+  <div id="pack-slot"></div>
+</main>
+<script>
+(() => {
+  const EXPECTED_PATH = "/?offline=android-reader"
+  const PINNED_PDF = "fff83b012a29a6f1f64cc91518c8da907f663585d054edb72538eac5ecc4ce4a"
+  const ownerKey = "exam.offline.binding.v1"
+  const packKey = "exam.offline.pack.v1"
+  const readerBinding = "exam.reader.v1"
+  const readerLock = "exam-reader-v1"
+  const readerPrefix = "exam-reader-v1-"
+  const readerText = new TextEncoder()
+
+  const mainEl = document.querySelector("main")
+  const courseSlot = document.getElementById("course-slot")
+  const packSlot = document.getElementById("pack-slot")
+  const lock = () => location.reload()
+
+  let port = null
+  let hostState = { available: false, bound: false, owner: null, reason: "unbound" }
+  let reqSeq = 0
+  const pending = new Map()
+
+  function isTrustedEntry() {
+    return window === top && location.pathname + location.search === EXPECTED_PATH
+  }
+
+  function decodeBase64(value) {
+    const bin = atob(value)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    return bytes
+  }
+
+  function currentBinding() {
+    try { return localStorage.getItem(readerBinding) || "" } catch { return "" }
+  }
+  function assertBinding(owner) {
+    if (!owner || owner !== currentBinding()) throw new DOMException("缓存已锁定", "AbortError")
+  }
+  async function readerHash(data) {
+    const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", data))
+    return Array.from(bytes, x => x.toString(16).padStart(2, "0")).join("")
+  }
+  async function indexAction(action) {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open(readerLock, 1)
+      request.onupgradeneeded = () => request.result.createObjectStore("index")
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction("index", "readwrite")
+        const req = action(tx.objectStore("index"))
+        tx.oncomplete = () => resolve(req.result)
+        tx.onabort = () => reject(tx.error)
+      })
+    } finally { db.close() }
+  }
+  async function readerRows(owner) {
+    assertBinding(owner)
+    return indexAction(s => s.getAll()).then(rows => {
+      assertBinding(owner)
+      return rows.filter(row => row.owner === owner && row.version)
+    })
+  }
+  async function eraseCourseCacheOnly() {
+    // Strictly wipes only read-only course cache. NEVER touches vault.js scratchpad pack.
+    try { localStorage.removeItem(readerBinding) } catch {}
+    if (globalThis.indexedDB) await indexAction(s => s.clear()).catch(() => {})
+    if (globalThis.caches) {
+      const names = await caches.keys().catch(() => [])
+      await Promise.all(names.filter(n => n.startsWith(readerPrefix)).map(n => caches.delete(n).catch(() => {})))
+    }
+  }
+  async function readerSecret(password, owner) {
+    assertBinding(owner)
+    if (password.trim().length < 12) throw Error("独立口令至少 12 个字符")
+    const raw = await crypto.subtle.importKey("raw", readerText.encode(password), "PBKDF2", false, ["deriveKey"])
+    return crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: readerText.encode(location.origin + "/" + owner), iterations: 600000, hash: "SHA-256" },
+      raw, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]
+    )
+  }
+  function unseal(key, label, bytes) {
+    return crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: bytes.slice(0, 12), additionalData: readerText.encode(label) },
+      key, bytes.slice(12)
+    )
+  }
+  async function readCatalog(row, key) {
+    assertBinding(row.owner)
+    const data = await unseal(key, row.owner + "/" + row.course + "/" + row.version, row.catalog)
+    assertBinding(row.owner)
+    return JSON.parse(new TextDecoder().decode(data))
+  }
+  async function readBody(row, resource, key) {
+    assertBinding(row.owner)
+    const hit = await caches.match(resource.key, { cacheName: readerPrefix + row.owner })
+    if (!hit) throw Error("缓存已被系统清理，请联网更新")
+    const buffer = await hit.arrayBuffer()
+    if (await readerHash(buffer) !== resource.digest) throw Error("缓存校验失败，请联网更新")
+    const data = await unseal(key, row.owner + "/" + row.course + "/" + resource.url + "/" + resource.tag, buffer)
+    assertBinding(row.owner)
+    return data
+  }
+  function add(parent, tag, label) {
+    const node = document.createElement(tag)
+    node.textContent = label
+    parent.append(node)
+    return node
+  }
+
+  function requestHostUnlock() {
+    if (!isTrustedEntry() || !port) return Promise.reject(Object.assign(new Error("NOT_BOUND"), { code: "NOT_BOUND" }))
+    const id = ++reqSeq
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(Object.assign(new Error("TIMEOUT"), { code: "TIMEOUT" }))
+      }, 120000)
+      pending.set(id, { resolve, reject, timer })
+      port.postMessage("!ks-offline-unlock:" + JSON.stringify({ id }))
+    })
+  }
+
+  function bindHostPort(expectedToken) {
+    if (!isTrustedEntry()) return false
+    const onMessage = event => {
+      if (!isTrustedEntry() || (event.source && event.source !== window) ||
+          event.data !== expectedToken || event.ports.length !== 1) return
+      removeEventListener("message", onMessage)
+      port = event.ports[0]
+      port.onmessage = e => {
+        const text = typeof e.data === "string" ? e.data : ""
+        if (text.startsWith("!ks-offline-state:")) {
+          try {
+            const parsed = JSON.parse(text.slice(18))
+            hostState = {
+              available: !!parsed.available,
+              bound: !!parsed.bound,
+              owner: typeof parsed.owner === "string" ? parsed.owner : null,
+              reason: typeof parsed.reason === "string" ? parsed.reason : "unknown",
+            }
+            void renderCourseSection()
+          } catch {}
+          return
+        }
+        if (text.startsWith("!ks-key:")) {
+          try {
+            const parsed = JSON.parse(text.slice(8))
+            const entry = pending.get(parsed.id)
+            if (!entry) return
+            pending.delete(parsed.id)
+            clearTimeout(entry.timer)
+            const raw = decodeBase64(String(parsed.dek || ""))
+            crypto.subtle.importKey("raw", raw, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])
+              .then(key => entry.resolve({ key, owner: String(parsed.owner || "") }))
+              .catch(() => entry.reject(Object.assign(new Error("CRYPTO_ERROR"), { code: "CRYPTO_ERROR" })))
+              .finally(() => raw.fill(0))
+          } catch {}
+          return
+        }
+        if (text.startsWith("!ks-err:")) {
+          try {
+            const parsed = JSON.parse(text.slice(8))
+            const entry = pending.get(parsed.id)
+            if (!entry) return
+            pending.delete(parsed.id)
+            clearTimeout(entry.timer)
+            const code = typeof parsed.code === "string" ? parsed.code : "KEYSTORE_ERROR"
+            entry.reject(Object.assign(new Error(code), { code }))
+          } catch {}
+        }
+      }
+      port.postMessage("!offline-ready")
+    }
+    addEventListener("message", onMessage)
+    addEventListener("pagehide", () => {
+      removeEventListener("message", onMessage)
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer)
+        entry.reject(Object.assign(new Error("PAGE_CLOSED"), { code: "PAGE_CLOSED" }))
+      }
+      pending.clear()
+      port?.close()
+      port = null
+    }, { once: true })
+    return true
+  }
+  Object.defineProperty(window, "__examBindOfflineHost", { configurable: true, value: bindHostPort })
+
+  function drawReaderMap(parent, rootBranch) {
+    const ns = "http://www.w3.org/2000/svg"
+    const svg = document.createElementNS(ns, "svg")
+    function append(tag, attrs) {
+      const el = document.createElementNS(ns, tag)
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v))
+      svg.append(el)
+      return el
+    }
+    const levels = []
+    let count = 0, left = 0
+    function layout(branch, depth) {
+      if (++count > 800 || depth > 48 || branch.label.length > 180) throw Error()
+      const lines = branch.label.match(/.{1,6}/gu) || [""]
+      levels[depth] = Math.max(levels[depth] || 0, lines.length * 19 + 20)
+      const children = branch.children.map(n => layout(n, depth + 1))
+      const x = children.length ? (children[0].x + children[children.length - 1].x) / 2 : (left += 108) - 54
+      return { x, y: 0, depth, lines, children }
+    }
+    let tree
+    try { tree = layout(rootBranch, 0) } catch { return false }
+    const height = levels.reduce((a, b) => a + b + 44, 0)
+    svg.setAttribute("width", String(left))
+    svg.setAttribute("height", String(height))
+    svg.style.cssText = "display:block;margin:auto;max-width:none;flex:none"
+    function render(node, y) {
+      const { x, depth, lines } = node
+      const h = levels[depth], next = y + h + 44
+      for (const child of node.children) {
+        const middle = next - 22
+        append("path", { d: "M" + x + " " + (y + h) + " C" + x + " " + middle + " " + child.x + " " + middle + " " + child.x + " " + next, fill: "none", stroke: "#599e91", "stroke-width": 2.25 })
+        render(child, next)
+      }
+      append("rect", { x: x - 49, y, width: 98, height: h, rx: 11, fill: depth === 0 ? "#11675b" : depth === 1 ? "#c0e6dc" : "#eef7f4", stroke: depth ? "#599e91" : "#11675b" })
+      lines.forEach((line, i) => {
+        const t = append("text", { x, y: y + h / 2 + (i - (lines.length - 1) / 2) * 19 + 5, "text-anchor": "middle", fill: depth ? "#153e38" : "white", "font-size": 14, "font-family": "system-ui", "font-weight": depth < 2 ? 650 : 500 })
+        t.textContent = line
+      })
+    }
+    render(tree, 8)
+    parent.style.overflow = "auto"
+    parent.style.maxWidth = "100%"
+    parent.append(svg)
+    return true
+  }
+
+  function renderStudyPage(container, page) {
+    const article = add(container, "article", "")
+    function child(tag, label, parent = article) {
+      const el = document.createElement(tag)
+      el.textContent = label
+      parent.append(el)
+      return el
+    }
+    if (!page.map) child("h3", page.heading)
+    if (page.map) {
+      function branch(node, parent) {
+        if (!node.children.length) { child("div", node.label, parent).className = "leaf"; return }
+        const group = child("details", "", parent)
+        group.className = "branch"
+        group.open = true
+        child("summary", node.label, group)
+        for (const sub of node.children) branch(sub, group)
+      }
+      if (!drawReaderMap(article, page.map)) branch(page.map, article)
+    } else child("div", page.text)
+    if (page.answer) {
+      const details = child("details", "")
+      child("summary", "查看答案", details)
+      child("div", page.answer, details)
+    }
+  }
+
+  let view = 0
+  let dispose = () => {}
+
+  async function renderCourseSection() {
+    if (mainEl.dataset.activeReader === "true" || mainEl.dataset.activePack === "true") return
+    courseSlot.replaceChildren()
+    const owner = currentBinding()
+    if (!owner || !navigator.locks || !globalThis.caches) {
+      const sec = add(courseSlot, "section", "")
+      sec.className = "card"
+      add(sec, "h2", "整课离线只读缓存")
+      add(sec, "p", "当前设备没有已下载的离线只读课程。联网后进入课程首页 → 离线下载即可一键保存。")
+      return
+    }
+    const rows = await readerRows(owner).catch(() => [])
+    if (!rows.length) {
+      const sec = add(courseSlot, "section", "")
+      sec.className = "card"
+      add(sec, "h2", "整课离线只读缓存")
+      add(sec, "p", "当前设备没有已下载的离线只读课程。")
+      return
+    }
+    const sec = add(courseSlot, "section", "")
+    sec.className = "card"
+    add(sec, "h2", "整课离线只读缓存 · " + rows.length + " 门")
+    const keystoreRows = rows.some(r => r.auth === "keystore")
+    const canKeystore = hostState.available && hostState.bound && hostState.owner === owner
+    const status = add(sec, "p", "")
+
+    async function showCourses(key) {
+      const catalogs = await Promise.all(rows.map(row => readCatalog(row, key)))
+      const valid = id => id === view && currentBinding() === owner && mainEl.dataset.activePack !== "true"
+      function reset() {
+        view++
+        dispose()
+        dispose = () => {}
+        mainEl.replaceChildren()
+        window.scrollTo(0, 0)
+        return view
+      }
+      function home() {
+        if (currentBinding() !== owner) return
+        mainEl.dataset.activeReader = "true"
+        reset()
+        add(mainEl, "button", "锁定").onclick = lock
+        add(mainEl, "h1", "只读课程")
+        rows.forEach((row, i) => {
+          add(mainEl, "h2", catalogs[i].title)
+          add(mainEl, "p", new Date(row.saved).toLocaleString() + " · " + Math.ceil(row.bytes / 1024) + " KiB · 只读快照")
+          for (const item of catalogs[i].items) {
+            add(mainEl, "button", item.title).onclick = async () => {
+              const token = reset()
+              add(mainEl, "button", "‹ 课程目录").onclick = home
+              add(mainEl, "button", "锁定").onclick = lock
+              add(mainEl, "h2", item.title)
+              const st = add(mainEl, "p", "正在打开…")
+              try {
+                const data = await navigator.locks.request(readerLock, async () => {
+                  const active = (await readerRows(owner)).find(r => r.version === row.version)
+                  if (!active) throw Error()
+                  const bytes = await readBody(row, row.resources.find(r => r.url === item.url), key)
+                  assertBinding(owner)
+                  await indexAction(s => s.put({ ...active, accessed: Date.now() }, row.course)).catch(() => {})
+                  return bytes
+                })
+                if (!valid(token)) return
+                if (item.url.startsWith("sources/")) await drawPdf(row, data, token)
+                else {
+                  const stage = add(mainEl, "div", "")
+                  stage.style.cssText = "overflow:auto;max-height:70dvh"
+                  for (const page of JSON.parse(new TextDecoder().decode(data))) renderStudyPage(stage, page)
+                }
+                st.remove()
+              } catch { st.textContent = "无法打开，缓存可能已更新或被系统清理。请重新打开或联网更新。" }
+            }
+          }
+        })
+      }
+      async function drawPdf(row, data, token) {
+        const bundle = await caches.match(row.engine, { cacheName: readerPrefix + owner })
+        const bytes = await bundle.arrayBuffer()
+        const digest = await readerHash(bytes)
+        if (row.engine !== location.origin + "/__study__/reader-" + digest || digest !== PINNED_PDF || !valid(token)) throw Error()
+        const files = JSON.parse(new TextDecoder().decode(bytes))
+        const decode = name => decodeBase64(files[name])
+        const moduleUrl = name => URL.createObjectURL(new Blob([decode(name)], { type: "text/javascript" }))
+        const url = moduleUrl("pdf.min.mjs"), worker = moduleUrl("pdf.worker.min.mjs")
+        let task
+        dispose = () => { task?.destroy(); URL.revokeObjectURL(worker); URL.revokeObjectURL(url) }
+        const pdfjs = await import(url)
+        if (!valid(token)) return
+        pdfjs.GlobalWorkerOptions.workerSrc = worker
+        task = pdfjs.getDocument({ data, useWorkerFetch: false, isEvalSupported: false,
+          BinaryDataFactory: class { async fetch({ filename }) { return decode(filename) } } })
+        const pdf = await task.promise
+        if (!valid(token)) return
+        const prev = add(mainEl, "button", "上一页"), next = add(mainEl, "button", "下一页"), label = add(mainEl, "span", "")
+        const stage = add(mainEl, "div", "")
+        stage.style.cssText = "overflow:auto;max-height:70dvh"
+        const canvas = document.createElement("canvas")
+        stage.append(canvas)
+        let number = 1
+        async function paint() {
+          prev.disabled = next.disabled = true
+          const page = await pdf.getPage(number)
+          if (!valid(token)) return
+          const size = page.getViewport({ scale: 1 })
+          const viewport = page.getViewport({ scale: Math.min(1800 / size.width, 2400 / size.height) })
+          canvas.width = viewport.width
+          canvas.height = viewport.height
+          await page.render({ canvas, viewport }).promise
+          label.textContent = " " + number + " / " + pdf.numPages
+          prev.disabled = number === 1
+          next.disabled = number === pdf.numPages
+        }
+        prev.onclick = () => { number--; paint().catch(() => label.textContent = "读取失败") }
+        next.onclick = () => { number++; paint().catch(() => label.textContent = "读取失败") }
+        await paint()
+      }
+      home()
+    }
+
+    if (canKeystore) {
+      add(sec, "p", "已启用手机锁屏保护，点击下方按钮通过指纹、面容或锁屏密码解锁已下载课程。")
+      const btn = add(sec, "button", "使用手机锁屏解锁只读课程")
+      btn.className = "primary"
+      btn.onclick = async () => {
+        btn.disabled = true
+        status.textContent = ""
+        try {
+          const result = await requestHostUnlock()
+          if (result.owner !== owner) throw Object.assign(new Error("OWNER_MISMATCH"), { code: "OWNER_MISMATCH" })
+          await showCourses(result.key)
+        } catch (err) {
+          const code = err && err.code ? err.code : ""
+          if (code === "KEY_INVALIDATED") {
+            await eraseCourseCacheOnly()
+            status.textContent = "手机锁屏凭据已变更，原离线课程缓存已失效并自动清理。请联网后重新一键下载（未同步的离线刷卡/笔记暂存包不受影响）。"
+          } else if (code === "DEVICE_NOT_SECURE") {
+            status.textContent = "手机未设置系统锁屏保护，无法解锁托管缓存。开启系统锁屏或联网后切换为 12 位手动口令。"
+          } else if (code === "USER_CANCELED") {
+            status.textContent = "已取消锁屏验证。"
+          } else {
+            status.textContent = "无法解锁只读课程，请联网后重新下载。"
+          }
+        } finally { btn.disabled = false }
+      }
+    } else if (keystoreRows) {
+      if (hostState.reason === "no-lockscreen") {
+        add(sec, "p", "手机当前未设置系统锁屏保护，无法解锁此前的锁屏托管缓存。开启锁屏或联网后改用 12 位手动口令重新下载（未同步的暂存包不受影响）。")
+      } else {
+        add(sec, "p", "当前本机锁屏托管密钥已失效或已切换账号。请联网重新登录后再次一键下载（未同步的暂存包不受影响）。")
+      }
+    } else {
+      const input = add(sec, "input", "")
+      input.type = "password"
+      input.placeholder = "课程缓存口令"
+      input.autocomplete = "off"
+      const unlock = add(sec, "button", "解锁只读课程")
+      unlock.onclick = async () => {
+        unlock.disabled = true
+        status.textContent = ""
+        try {
+          const pw = input.value
+          input.value = ""
+          const key = await readerSecret(pw, owner)
+          await showCourses(key)
+        } catch { status.textContent = "无法解锁，请检查课程缓存口令。" }
+        finally { unlock.disabled = false }
+      }
+    }
+  }
+
+  // Independent vault.js scratchpad pack rescue (NEVER coupled to course Keystore key).
+  async function unlockPack(password, binding) {
+    if (binding && binding.startsWith("locked:") && binding.includes("/v2-")) throw Error("暂存包已锁定，请回原工作区")
+    const previous = localStorage.getItem(packKey)
+    if (!binding || binding !== localStorage.getItem(ownerKey) || !previous) throw Error("本设备无可用暂存包")
+    if (password.trim().length < 12) throw Error("独立离线口令至少 12 个字符")
+    const material = await crypto.subtle.importKey("raw", readerText.encode(password), "PBKDF2", false, ["deriveKey"])
+    const key = await crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: readerText.encode(location.origin + "/" + binding.replace(/^locked:/, "")), iterations: 600000, hash: "SHA-256" },
+      material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]
+    )
+    const parsed = JSON.parse(previous)
+    const data = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: new Uint8Array(parsed.iv) }, key, decodeBase64(parsed.body)
+    )))
+    let latest = previous
+    const check = () => {
+      if (binding !== localStorage.getItem(ownerKey) || localStorage.getItem(packKey) !== latest)
+        throw Error("暂存包已变化")
+    }
+    async function save() {
+      const iv = crypto.getRandomValues(new Uint8Array(12))
+      const bytes = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, readerText.encode(JSON.stringify(data))))
+      let binary = ""
+      for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+      const next = JSON.stringify({ iv: [...iv], body: btoa(binary) })
+      check()
+      localStorage.setItem(packKey, next)
+      latest = next
+    }
+    return { data, save, check }
+  }
+
+  function renderPackSection() {
+    const packOwner = localStorage.getItem(ownerKey)
+    if (!packOwner || (packOwner.startsWith("locked:") && packOwner.includes("/v2-")) || !localStorage.getItem(packKey)) return
+    const sec = add(packSlot, "section", "")
+    sec.className = "card"
+    add(sec, "h2", "离线刷卡/记笔记暂存包")
+    add(sec, "p", "暂存包使用独立 12 位离线口令保护，与整课锁屏缓存互不影响。")
+    const input = add(sec, "input", "")
+    input.type = "password"
+    input.autocomplete = "off"
+    input.placeholder = "独立离线口令"
+    const unlock = add(sec, "button", "解锁暂存包")
+    const err = add(sec, "p", "")
+    unlock.onclick = async () => {
+      try {
+        const vault = await unlockPack(input.value, localStorage.getItem(ownerKey))
+        input.value = ""
+        const { data, save, check } = vault
+        function showPack() {
+          if (mainEl.dataset.activeReader === "true") return
+          check()
+          mainEl.dataset.activePack = "true"
+          mainEl.replaceChildren()
+          add(mainEl, "h1", "离线复习 · 暂存包")
+          add(mainEl, "p", "待同步 " + (data.cards.filter(c => c.rating).length + Number(!!data.note?.dirty)) + " 项")
+          add(mainEl, "button", "锁定").onclick = lock
+          const card = data.cards.find(c => !c.rating)
+          if (card) {
+            add(mainEl, "h2", card.front)
+            const flip = add(mainEl, "button", "翻面查看答案")
+            flip.onclick = () => {
+              flip.replaceWith(document.createTextNode(card.back))
+              ;["× 没印象", "○ 不熟悉", "✓ 完全掌握"].forEach((label, i) => {
+                const b = add(mainEl, "button", label)
+                b.onclick = async () => {
+                  if (card.rating) return
+                  await navigator.locks.request(packKey, async () => { check(); card.rating = i + 1; await save() })
+                  showPack()
+                }
+              })
+            }
+          }
+          if (data.note) {
+            add(mainEl, "h2", data.note.title)
+            const editor = add(mainEl, "textarea", "")
+            editor.value = data.note.markdown
+            editor.rows = 8
+            const store = add(mainEl, "button", "保存离线笔记")
+            store.onclick = async () => {
+              await navigator.locks.request(packKey, async () => { check(); data.note.markdown = editor.value; data.note.dirty = true; await save() })
+              showPack()
+            }
+          }
+        }
+        showPack()
+      } catch { err.textContent = "无法解锁，请检查口令和设备归属。" }
+    }
+  }
+
+  window.addEventListener("storage", e => {
+    if (!e.key || e.key === readerBinding || e.key === "exam.reader.clear") {
+      if (mainEl.dataset.activePack !== "true") {
+        view++
+        dispose()
+        dispose = () => {}
+        mainEl.dataset.activeReader = ""
+        void renderCourseSection()
+      }
+    }
+  })
+  window.addEventListener("pageshow", e => { if (e.persisted) lock() })
+  renderPackSection()
+  void renderCourseSection()
+})()
+</script>
+</body>
+</html>

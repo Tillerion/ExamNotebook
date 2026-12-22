@@ -62,7 +62,7 @@ internal record Layout(string Root, string Python, string Config, string Scope)
         return new(root, python, config, ScopeFor(data));
     }
 
-    static string ActivePath(string config)
+    internal static string ActivePath(string config)
     {
         var location = Path.Combine(config, "workspace-location.json");
         var data = Environment.GetEnvironmentVariable("EXAMNOTEBOOK_DATA_DIR")?.Trim();
@@ -170,10 +170,10 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         try
         {
-            var layout = Layout.Resolve(args);
+            var layout = Layout.Resolve(args.Where(x => x != "--minimized").ToArray());
             using var instance = new SingleInstance(layout.Scope);
             if (!instance.Primary) { instance.Notify(); return 0; }
-            using var form = new MainWindow(layout);
+            using var form = new MainWindow(layout, minimized: args.Contains("--minimized"));
             form.Shown += (_, _) => _ = instance.Listen(form.Restore);
             Application.Run(form);
             return 0;

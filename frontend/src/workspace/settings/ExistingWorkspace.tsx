@@ -1,3 +1,4 @@
+import { storage as scopedStorage } from "../../cloud/client"
 import { useEffect, useRef, useState } from "react"
 import {
   existingWorkspace, fetchStorageSettings, pickStorageDirectory, StorageApiError,
@@ -13,10 +14,15 @@ type Props = {
   hasEdits: () => boolean
 }
 
-function hasUnsentDraft() {
+export function hasUnsentDraft() {
   try {
-    return Object.keys(sessionStorage).some(key =>
-      (key.startsWith("sn.draft:") || key.startsWith("sn.pending:")) && sessionStorage.getItem(key)?.trim())
+    const drafts = scopedStorage("sessionStorage")
+    for (let i = 0; i < drafts.length; i++) {
+      const key = drafts.key(i)
+      if (key && (key.startsWith("sn.draft:") || key.startsWith("sn.pending:")) &&
+          drafts.getItem(key)?.trim()) return true
+    }
+    return false
   } catch {
     return true
   }

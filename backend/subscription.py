@@ -11,7 +11,9 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -45,7 +47,9 @@ TERMINAL_REFRESH_ERRORS = {
     "refresh_token_invalidated",
     "refresh_token_reused",
 }
-SIGN_IN_MESSAGE = "请在本机通过授权脚本重新登录 ExamNotebook。"
+SIGN_IN_MESSAGE = "请在电脑端重新登录 Codex 订阅。"
+STALE_MESSAGE = "订阅登录已更改，本次请求已取消。"
+PROXY_MESSAGE = "订阅代理连接失败，请在电脑端检查代理设置。"
 
 
 class Unavailable(Exception):
@@ -59,8 +63,8 @@ class ProtocolViolation(Unavailable):
 
 
 class AuthorizationRequired(Unavailable):
-    def __init__(self):
-        super().__init__(401, SIGN_IN_MESSAGE)
+    def __init__(self, reason=SIGN_IN_MESSAGE):
+        super().__init__(401, reason)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +90,7 @@ class CatalogModel:
 
 _CATALOG_CACHE_TTL_SECONDS = 300.0
 _CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_GENERATION = 0
 _CATALOG_CACHE: dict[str, tuple[float, list[CatalogModel], str]] = {}
 
 _KNOWN_CATALOG_VISION_RE = re.compile(
@@ -101,9 +106,16 @@ _KNOWN_CATALOG_VISION_RE = re.compile(
 )
 
 
+def model_catalog_generation() -> int:
+    with _CATALOG_CACHE_LOCK:
+        return _CATALOG_GENERATION
+
+
 def clear_model_catalog_cache() -> None:
     """Clear the in-memory per-account model catalog cache."""
+    global _CATALOG_GENERATION
     with _CATALOG_CACHE_LOCK:
+        _CATALOG_GENERATION += 1
         _CATALOG_CACHE.clear()
 
 
@@ -147,23 +159,159 @@ def _has_refresh_grant(account: Any) -> bool:
     )
 
 
+class _WaitingForDesktop(dict):
+    """Identity only. Never a bearer or a grant to renew in the worker."""
+
+
 def has_usable_grant(account: Any) -> bool:
     """Check whether the saved authorization can be used or renewed locally."""
-    return has_valid_grant(account) or _has_refresh_grant(account)
+    return isinstance(account, _WaitingForDesktop) or has_valid_grant(account) or _has_refresh_grant(account)
 
 
-def grant():
-    if os.name != "nt" or not (DIRECTORY / "registration.dpapi").exists():
-        return None
+def _profile():
+    cloud = os.environ.get("EXAMNOTEBOOK_CLOUD") == "1"
+    if cloud:
+        from .cloud.policy import local_codex
+        if not local_codex():
+            return None
+        if os.name != "nt" or not (DIRECTORY / "registration.dpapi").exists():
+            return None
+    else:
+        from .siwc import disabled_reason
+        if disabled_reason() or not (DIRECTORY / "registration.dpapi").exists():
+            return None
     import pywintypes
 
-    from scripts.authorize import registration
+    from .siwc import registration
 
     try:
         profile = registration()
-        return profile if has_usable_grant(profile) else None
+        if not (
+            isinstance(profile, dict)
+            and profile.get("sub")
+            and profile.get("client_id")
+            and PLAN_SCOPES <= set(profile.get("scope", "").split())
+        ):
+            return None
+        return profile
     except (OSError, ValueError, KeyError, TypeError, AttributeError, pywintypes.error):
         return None
+
+
+def grant():
+    profile = _profile()
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
+        if (_desktop_reader.get() and profile and profile.get("login_generation")
+                and not has_valid_grant(profile) and _has_refresh_grant(profile)):
+            return _WaitingForDesktop({key: profile[key] for key in ("sub", "client_id", "login_generation")})
+        return _readonly_account(profile)
+    return profile if has_usable_grant(profile) else None
+
+
+def sign_in_reason():
+    profile = _profile()
+    if profile and profile.get("access_token") and not has_valid_grant(profile):
+        return "订阅授权已过期，请在电脑端的桌面应用中重新登录 Codex。"
+    return SIGN_IN_MESSAGE
+
+
+def login_key(account):
+    if not account:
+        return None
+    # Pre-generation registrations keep the same opaque identity through
+    # their first renewal. Every new consent creates a fresh random generation.
+    generation = account.get("login_generation")
+    if not generation:
+        legacy = account.get("id_token") or account.get("access_token") or account.get("refresh_token")
+        generation = hashlib.sha256(str(legacy).encode()).hexdigest()
+    return account.get("sub"), account.get("client_id"), generation
+
+
+_UNBOUND = object()
+_request_login = ContextVar("subscription_request_login", default=_UNBOUND)
+_desktop_reader = ContextVar("subscription_desktop_reader", default=False)
+
+
+@contextmanager
+def bind_request_login(*, desktop_reader=False):
+    # Capture before route dispatch, thread pool queueing and background job
+    # creation. A signed-out request must not acquire a subsequent login.
+    reader = _desktop_reader.set(desktop_reader)
+    try:
+        token = _request_login.set(login_key(grant()))
+        try:
+            yield
+        finally:
+            _request_login.reset(token)
+    finally:
+        _desktop_reader.reset(reader)
+
+
+def _require_login(account, expected):
+    bound = _request_login.get()
+    if not account or login_key(account) != expected or (bound is not _UNBOUND and bound != expected):
+        raise AuthorizationRequired(STALE_MESSAGE)
+
+
+def _check_current(account):
+    # The registration is atomically replaced. Never open a writable lock
+    # file in a read-only consumer, or hold it over a network operation.
+    current = grant()
+    _require_login(current, login_key(account))
+    if current.get("access_token") != account.get("access_token") or not has_valid_grant(current):
+        raise AuthorizationRequired(STALE_MESSAGE)
+
+
+def _guard_dispatch(options, account):
+    # Public egress may queue DNS on the default executor. Recheck after
+    # that wait and immediately before HTTP Core sends the request headers.
+    if "transport" in options:
+        options["transport"].before_send = lambda: _check_current(account)
+
+    async def trace(event, _info):
+        if event.endswith(".send_request_headers.started"):
+            _check_current(account)
+
+    async def attach(request):
+        request.extensions["trace"] = trace
+
+    options["event_hooks"] = {"request": [attach]}
+
+
+async def _wait_for_desktop(expected):
+    """Observe only. No request, message or writable lock reaches the owner."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+        current = grant()
+        _require_login(current, expected)
+        if has_valid_grant(current):
+            return current
+    raise AuthorizationRequired(sign_in_reason())
+
+
+async def _resolve_grant(account):
+    if account is not None:
+        if not has_valid_grant(account):
+            raise AuthorizationRequired()
+        return account
+    initial = grant()
+    if not initial:
+        raise AuthorizationRequired(sign_in_reason())
+    _require_login(initial, login_key(initial))
+    if isinstance(initial, _WaitingForDesktop):
+        initial = await _wait_for_desktop(login_key(initial))
+    elif not has_valid_grant(initial):
+        initial = await asyncio.to_thread(renew_local_grant, initial)
+    _check_current(initial)
+    return initial
+
+
+def _readonly_account(profile):
+    # No token exchange, renewal or credential writes in a remote worker.
+    if not has_valid_grant(profile):
+        return None
+    return {key: value for key, value in profile.items() if key != "refresh_token"}
 
 
 def _without_bearer_tokens(account: Mapping[str, Any]) -> dict[str, Any]:
@@ -175,31 +323,70 @@ def _without_bearer_tokens(account: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reject_local_grant(rejected):
+    """Ignore a late 401 for a replaced or already removed registration."""
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
+        return
+    from .siwc import registration, registration_lock, protected_write, disabled_reason
+
+    if disabled_reason():
+        return
+    try:
+        with registration_lock():
+            if registration() == rejected:
+                protected_write(_without_bearer_tokens(rejected))
+                clear_model_catalog_cache()
+    except Exception:
+        # Preserve the original sanitized error if the local file is unavailable.
+        pass
+
+
 def _subscription_egress_options(*, synchronous: bool = False) -> dict[str, Any]:
     # Load lazily because the Provider Hub also imports subscription support.
     from .workspace.providers.public_network import (
         PublicAsyncTransport,
         PublicSyncTransport,
+        proxy_enabled,
         public_egress_enabled,
+        service_options,
     )
 
     if not public_egress_enabled():
         return {}
+    # Only the fixed cloud catalog and Responses endpoints, never token renewal.
+    if not synchronous and proxy_enabled():
+        from .cloud.policy import local_codex
+
+        if local_codex():
+            return service_options(PublicAsyncTransport)
     transport = PublicSyncTransport() if synchronous else PublicAsyncTransport()
     return {"transport": transport, "trust_env": False}
 
 
-def renew_local_grant() -> Mapping[str, Any]:
-    """Exchange a rotating refresh token under the local registration lock."""
-    if os.name != "nt":
+def renew_local_grant(expected=None) -> Mapping[str, Any]:
+    """Single-flight across processes, with a short compare-and-write lock."""
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
+        raise AuthorizationRequired()
+    from .siwc import disabled_reason
+    if disabled_reason():
         raise AuthorizationRequired()
     import pywintypes
 
-    from scripts.authorize import ISSUER, RESOURCE, protected_write, registration_lock
+    from .siwc import ISSUER, RESOURCE, protected_write, registration_lock, renewal_lock
+
+    key = login_key(expected if expected is not None else grant())
+
+    def save_if_current(record):
+        with registration_lock():
+            if grant() != account:
+                raise AuthorizationRequired(STALE_MESSAGE)
+            protected_write(record)
 
     try:
-        with registration_lock():
-            account = grant()
+        with renewal_lock():
+            with registration_lock():
+                account = grant()
+                _require_login(account, key)
             if has_valid_grant(account):
                 return account
             if not _has_refresh_grant(account):
@@ -216,11 +403,21 @@ def renew_local_grant() -> Mapping[str, Any]:
                 "resource": RESOURCE,
             }
             client_options = _subscription_egress_options(synchronous=True)
+
+            def check_rotation():
+                with registration_lock():
+                    if grant() != account:
+                        raise AuthorizationRequired(STALE_MESSAGE)
+
             if client_options:
+                client_options["transport"].before_send = check_rotation
                 with httpx.Client(timeout=15, follow_redirects=False, **client_options) as client:
+                    check_rotation()
                     response = client.post(endpoint, data=refresh_data)
             else:
+                check_rotation()
                 response = httpx.post(endpoint, data=refresh_data, timeout=15, follow_redirects=False)
+            _require_login(grant(), key)
             if response.status_code == 429 or response.status_code >= 500:
                 raise Unavailable(503, "订阅授权服务暂不可用，请稍后重试。")
             payload = response.json()
@@ -229,7 +426,7 @@ def renew_local_grant() -> Mapping[str, Any]:
             if not response.is_success:
                 error = payload.get("error")
                 if isinstance(error, str) and error in TERMINAL_REFRESH_ERRORS:
-                    protected_write(_without_bearer_tokens(account))
+                    save_if_current(_without_bearer_tokens(account))
                     raise AuthorizationRequired()
                 if error == "invalid_client":
                     raise Unavailable(403, "订阅授权的客户端配置已失效，请检查应用授权。")
@@ -249,10 +446,11 @@ def renew_local_grant() -> Mapping[str, Any]:
             ):
                 raise Unavailable(502, "订阅授权续期返回格式异常，请稍后重试。")
             if not PLAN_SCOPES <= set(scopes.split()):
-                protected_write(_without_bearer_tokens(account))
+                save_if_current(_without_bearer_tokens(account))
                 raise AuthorizationRequired()
             updated = {
                 **_without_bearer_tokens(account),
+                "login_generation": key[2],
                 "access_token": access,
                 "refresh_token": refresh,
                 "expires_in": lifetime,
@@ -265,10 +463,12 @@ def renew_local_grant() -> Mapping[str, Any]:
             identity = payload.get("id_token")
             if isinstance(identity, str) and identity:
                 updated["id_token"] = identity
-            protected_write(updated)
+            save_if_current(updated)
             return updated
     except WorkspaceError as error:
         raise Unavailable(error.status, error.message) from None
+    except httpx.ProxyError:
+        raise Unavailable(502, PROXY_MESSAGE) from None
     except httpx.TimeoutException as error:
         raise Unavailable(504, "订阅授权续期超时，请稍后重试。") from error
     except (httpx.RequestError, ValueError) as error:
@@ -301,7 +501,7 @@ def check_http(response):
     if response.is_success:
         return
     messages = {
-        401: "订阅服务未接受当前授权，请检查账号授权后再试。",
+        401: "订阅服务未接受当前授权，请在电脑端重新登录。",
         403: "此账号或工作区未允许订阅请求。",
         429: "已达到用量限制，请在 ChatGPT 用量设置中查看。",
         503: "订阅服务暂不可用。",
@@ -435,7 +635,7 @@ def _account_cache_key(account: Mapping[str, Any], api_base: str) -> str:
     token = str(account.get("access_token") or "")
     identity = str(account.get("id_token") or "")
     fingerprint = hashlib.sha256(
-        f"{api_base}|{client_id}|{identity or token}".encode("utf-8")
+        f"{api_base}|{client_id}|{identity or token}|{login_key(account)}".encode("utf-8")
     ).hexdigest()
     return fingerprint
 
@@ -447,17 +647,22 @@ async def fetch_model_catalog(
     api_base: str = API,
     timeout: float = 15.0,
     force_refresh: bool = False,
+    _managed: bool = False,
 ) -> tuple[list[CatalogModel], str]:
     """Fetch authorized visible models and capabilities from /v1/models (no generation)."""
-    resolved_account = grant() if account is None else account
-    if (
-        account is None
-        and _has_refresh_grant(resolved_account)
-        and not has_valid_grant(resolved_account)
-    ):
-        resolved_account = await asyncio.to_thread(renew_local_grant)
-    if not has_valid_grant(resolved_account):
-        raise AuthorizationRequired()
+    global _CATALOG_GENERATION
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
+        from .cloud import policy
+
+        policy.require_inference()
+        if api_base != API:
+            policy.forbidden()
+    with _CATALOG_CACHE_LOCK:
+        generation = _CATALOG_GENERATION
+    resolved_account = await _resolve_grant(account)
+    managed = account is None or _managed
+    if managed:
+        _check_current(resolved_account)
 
     cache_key = _account_cache_key(resolved_account, api_base)
     now_mono = time.monotonic()
@@ -481,26 +686,46 @@ async def fetch_model_catalog(
         client_kwargs["transport"] = transport
     else:
         client_kwargs.update(_subscription_egress_options())
+        if managed:
+            _guard_dispatch(client_kwargs, resolved_account)
 
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
+            if managed:
+                _check_current(resolved_account)
             catalog = await client.get(api_base + "/models")
+            if managed:
+                _check_current(resolved_account)
             check_http(catalog)
             if len(catalog.content) > MAX_CATALOG_BYTES:
                 raise Unavailable(502, "模型目录响应超出大小上限。")
             parsed = parse_catalog_models(catalog.json())
-    except Unavailable:
+    except Unavailable as exc:
+        if exc.status == 401 and account is None and not isinstance(exc, AuthorizationRequired):
+            await asyncio.to_thread(_reject_local_grant, resolved_account)
         raise
     except WorkspaceError as error:
         raise Unavailable(error.status, error.message) from None
+    except httpx.ProxyError:
+        raise Unavailable(502, PROXY_MESSAGE) from None
     except (TimeoutError, httpx.TimeoutException) as error:
         raise Unavailable(504, "获取模型目录超时，请稍后重试。") from error
     except (httpx.RequestError, ValueError, KeyError, TypeError) as error:
         raise Unavailable(502, "订阅服务连接或返回格式异常。") from error
 
     fetched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if managed:
+        _check_current(resolved_account)
     if transport is None:
         with _CATALOG_CACHE_LOCK:
+            if generation != _CATALOG_GENERATION:
+                raise AuthorizationRequired()
+            if managed:
+                _check_current(resolved_account)
+            if force_refresh:
+                # Ordinary requests started while the forced read was in flight
+                # may never replace the just-verified result.
+                _CATALOG_GENERATION += 1
             _CATALOG_CACHE.clear()
             _CATALOG_CACHE[cache_key] = (time.monotonic(), list(parsed), fetched_at)
     return parsed, fetched_at
@@ -574,7 +799,7 @@ def _select_catalog_entry(
         )
 
     resolved_effort: str | None = None
-    if reasoning_effort is not None and reasoning_effort.strip():
+    if (reasoning_effort or "").strip().lower() not in ("", "auto", "default"):
         effort = reasoning_effort.strip().lower()
         if not entry.reasoning_efforts:
             raise Unavailable(
@@ -897,11 +1122,21 @@ async def run_structured_response(
     timing_out: dict[str, float] | None = None,
 ) -> ResponsesResult:
     """Call /v1/models and /v1/responses with optional strict JSON schema and zero tools."""
-    resolved_account = grant() if account is None else account
-    if account is None and _has_refresh_grant(resolved_account) and not has_valid_grant(resolved_account):
-        resolved_account = await asyncio.to_thread(renew_local_grant)
-    if not has_valid_grant(resolved_account):
-        raise AuthorizationRequired()
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
+        from .cloud import policy
+
+        policy.require_inference()
+        if api_base != API:
+            policy.forbidden()
+    resolved_account = await _resolve_grant(account)
+
+    def check_current():
+        if account is None:
+            _check_current(resolved_account)
+
+    def guarded_delta(delta):
+        check_current()
+        on_text_delta(delta)
 
     token = str(resolved_account["access_token"]).strip()
     start = time.monotonic()
@@ -917,6 +1152,8 @@ async def run_structured_response(
         client_kwargs["transport"] = transport
     else:
         client_kwargs.update(_subscription_egress_options())
+        if account is None:
+            _guard_dispatch(client_kwargs, resolved_account)
 
     try:
         async with (
@@ -926,6 +1163,7 @@ async def run_structured_response(
             if transport is None:
                 models, _ = await fetch_model_catalog(
                     account=resolved_account,
+                    _managed=account is None,
                     transport=None,
                     api_base=api_base,
                     timeout=effective_request,
@@ -939,7 +1177,9 @@ async def run_structured_response(
                     require_structured_outputs=json_schema is not None,
                 )
             else:
+                check_current()
                 catalog = await client.get(api_base + "/models")
+                check_current()
                 check_http(catalog)
                 if len(catalog.content) > MAX_CATALOG_BYTES:
                     raise Unavailable(502, "模型目录响应超出大小上限。")
@@ -977,9 +1217,11 @@ async def run_structured_response(
                 payload["reasoning"] = {"effort": resolved_effort}
             if timing_out is not None:
                 timing_out["t_upstream_request_sent"] = time.perf_counter()
+            check_current()
             async with client.stream(
                 "POST", api_base + "/responses", json=payload
             ) as stream:
+                check_current()
                 check_http(stream)
                 if timing_out is not None:
                     timing_out["t_upstream_connect"] = time.perf_counter()
@@ -990,9 +1232,10 @@ async def run_structured_response(
                     max_sse_bytes=max_sse_bytes,
                     max_output_bytes=max_output_bytes,
                     disallowed_item_message=disallowed_item_message,
-                    on_text_delta=on_text_delta,
+                    on_text_delta=guarded_delta if on_text_delta else None,
                     timing_out=timing_out,
                 )
+                check_current()
                 return ResponsesResult(
                     model=result.model,
                     output_text=result.output_text,
@@ -1001,10 +1244,14 @@ async def run_structured_response(
                     output_tokens=result.output_tokens,
                     reasoning_effort=resolved_effort,
                 )
-    except Unavailable:
+    except Unavailable as exc:
+        if exc.status == 401 and account is None and not isinstance(exc, AuthorizationRequired):
+            await asyncio.to_thread(_reject_local_grant, resolved_account)
         raise
     except WorkspaceError as error:
         raise Unavailable(error.status, error.message) from None
+    except httpx.ProxyError:
+        raise Unavailable(502, PROXY_MESSAGE) from None
     except (TimeoutError, httpx.TimeoutException) as error:
         raise Unavailable(504, "订阅请求超时，可手动重试。") from error
     except (httpx.RequestError, ValueError, KeyError, TypeError) as error:

@@ -296,7 +296,7 @@ def test_capability_endpoint_and_default_off_gate_never_hit_upstream(
     }
     assert recorded == []
 
-    # 2) Valid grant present, but gate is still unset or non-"1" -> still false!
+    # 2) Valid grant present, but explicit gate is non-"1" -> still false!
     monkeypatch.setattr(subscription, "grant", _valid_grant)
     for bad_env in ("", "0", "false", "true", "yes"):
         monkeypatch.setenv(WORKSPACE_RESPONSES_ENV, bad_env)
@@ -353,7 +353,7 @@ def test_capability_endpoint_and_default_off_gate_never_hit_upstream(
     ).json()["id"]
     turns_url = f"/api/v1/notebooks/{nb_id}/conversations/{conv_id}/turns"
 
-    monkeypatch.delenv(WORKSPACE_RESPONSES_ENV, raising=False)
+    monkeypatch.setenv(WORKSPACE_RESPONSES_ENV, "0")
     refused = configured_client.post(
         turns_url,
         headers=WRITE_HEADERS,

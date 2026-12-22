@@ -186,14 +186,18 @@ class _NoDtdTreeBuilder(ET.TreeBuilder):
 class _BoundedOoxmlPackage:
     """Read-only bounded ZIP/XML reader enforcing security limits and zero external fetches."""
 
-    def __init__(self, path: Path, *, max_bytes: int = MAX_OOXML_BYTES) -> None:
-        try:
-            st = path.stat()
-        except OSError as exc:
-            raise WorkspaceError(422, "index_parse_failed", "无法读取 Office 原件文件。") from exc
-        if not path.is_file():
-            raise WorkspaceError(422, "index_parse_failed", "Office 原件路径不是有效文件。")
-        if st.st_size > max_bytes:
+    def __init__(self, path: Path | io.BytesIO, *, max_bytes: int = MAX_OOXML_BYTES) -> None:
+        if isinstance(path, io.BytesIO):
+            size = path.getbuffer().nbytes
+        else:
+            try:
+                st = path.stat()
+            except OSError as exc:
+                raise WorkspaceError(422, "index_parse_failed", "无法读取 Office 原件文件。") from exc
+            if not path.is_file():
+                raise WorkspaceError(422, "index_parse_failed", "Office 原件路径不是有效文件。")
+            size = st.st_size
+        if size > max_bytes:
             raise WorkspaceError(
                 413,
                 "index_budget_exceeded",
@@ -891,6 +895,62 @@ def _choose_slide_caption_context(
     return captions[:2]
 
 
+def _slide_targets(pkg: _BoundedOoxmlPackage) -> list[str]:
+    if not pkg.has_part("ppt/presentation.xml"):
+        raise WorkspaceError(
+            422, "index_parse_failed", "PPTX 缺少主演示文稿部件 ppt/presentation.xml。"
+        )
+    pres_root = pkg.read_xml("ppt/presentation.xml")
+    pres_rels = pkg.read_rels("ppt/presentation.xml")
+
+    slide_targets: list[str] = []
+    sld_id_lst = next(
+        (n for n in pres_root.iter() if _local_name(n.tag) == "sldIdLst"),
+        None,
+    )
+    if sld_id_lst is not None:
+        for sld_id in sld_id_lst:
+            if _local_name(sld_id.tag) != "sldId":
+                continue
+            rid = sld_id.attrib.get(f"{{{_NS_R}}}id")
+            if rid and rid in pres_rels:
+                _rel_type, target = pres_rels[rid]
+                if target not in slide_targets:
+                    slide_targets.append(target)
+
+    if len(slide_targets) > MAX_PPTX_SLIDES:
+        raise WorkspaceError(
+            413,
+            "index_budget_exceeded",
+            f"PPTX 幻灯片页数（{len(slide_targets)} 页）超出索引上限（最多 {MAX_PPTX_SLIDES} 页）。",
+        )
+    return slide_targets
+
+
+def extract_ooxml_attachment(raw: bytes, ext: str, limit: int) -> tuple[str, bool]:
+    """Only read paragraph text. Never run converters, OCR or resolve external links."""
+    parts: list[str] = []
+    size = 0
+    with _BoundedOoxmlPackage(io.BytesIO(raw)) as pkg:
+        paths = ["word/document.xml"] if ext == ".docx" else _slide_targets(pkg)
+        for path in paths:
+            if not pkg.has_part(path):
+                raise WorkspaceError(422, "invalid_input", "Office 附件缺少正文部件。")
+            root = pkg.read_xml(path)
+            for paragraph in root.iter():
+                if _local_name(paragraph.tag) != "p":
+                    continue
+                text = "".join(n.text or "" for n in paragraph.iter() if _local_name(n.tag) == "t").strip()
+                if text:
+                    size += len(text) + int(bool(parts))
+                    parts.append(text)
+                    if size > limit:
+                        return "\n".join(parts)[:limit], True
+    if not parts:
+        raise WorkspaceError(422, "invalid_input", "Office 附件未提取到正文，请改用截图或上传至课程资料。")
+    return "\n".join(parts), False
+
+
 def _extract_pptx_bundle(
     path: Path,
     *,
@@ -918,35 +978,7 @@ def _extract_pptx_bundle(
     with tempfile.TemporaryDirectory(prefix="sn-pptx-ocr-") as temp_dir:
         temp_root = Path(temp_dir)
         with _BoundedOoxmlPackage(path, max_bytes=max_bytes) as pkg:
-            if not pkg.has_part("ppt/presentation.xml"):
-                raise WorkspaceError(
-                    422, "index_parse_failed", "PPTX 缺少主演示文稿部件 ppt/presentation.xml。"
-                )
-            pres_root = pkg.read_xml("ppt/presentation.xml")
-            pres_rels = pkg.read_rels("ppt/presentation.xml")
-
-            slide_targets: list[str] = []
-            sld_id_lst = next(
-                (n for n in pres_root.iter() if _local_name(n.tag) == "sldIdLst"),
-                None,
-            )
-            if sld_id_lst is not None:
-                for sld_id in sld_id_lst:
-                    if _local_name(sld_id.tag) != "sldId":
-                        continue
-                    rid = sld_id.attrib.get(f"{{{_NS_R}}}id")
-                    if rid and rid in pres_rels:
-                        _rel_type, target = pres_rels[rid]
-                        if target not in slide_targets:
-                            slide_targets.append(target)
-
-            if len(slide_targets) > MAX_PPTX_SLIDES:
-                raise WorkspaceError(
-                    413,
-                    "index_budget_exceeded",
-                    f"PPTX 幻灯片页数（{len(slide_targets)} 页）超出索引上限（最多 {MAX_PPTX_SLIDES} 页）。",
-                )
-
+            slide_targets = _slide_targets(pkg)
             for slide_no, slide_part in enumerate(slide_targets, start=1):
                 slide_root = pkg.read_xml(slide_part)
                 slide_rels = pkg.read_rels(slide_part)

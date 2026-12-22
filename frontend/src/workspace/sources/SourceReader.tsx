@@ -1,3 +1,7 @@
+import { attachDocumentPinch, documentPinch } from "../documentPinch"
+import { flushSync } from "react-dom"
+import { onResume, recovered, useRecovery } from "../../cloud/drafts"
+import { WorkspaceImage, WorkspaceLink } from "../../cloud/Media"
 import {
   lazy,
   Suspense,
@@ -57,6 +61,8 @@ import {
 import { dispatchNotesUpdated } from "../journal/noteEvents"
 import {
   describeError,
+  WorkspaceRequestError,
+  uploadSource,
   fetchSourceText,
   listSources,
   openSourceLocally,
@@ -164,7 +170,10 @@ function TextContentViewer({
   onCitationUnavailable?: (detail: CitationUnavailableDetail) => void
 }) {
   // Keep the exact revision being edited while the notes panel or chat updates the mirror.
-  const [editBase, setEditBase] = useState<{ version: number; size: number } | null>(null)
+  const draftKey = "source:"+notebookId+":"+sourceId
+  const restore = useRef(recovered<{version:number; size:number; text:string}>(draftKey))
+  const [editBase, setEditBase] = useState<{ version: number; size: number } | null>(restore.current)
+  const [conflict, setConflict] = useState<SourceItem | null>(null)
   const sourceVersion = editBase?.version ?? currentVersion
   const size = editBase?.size ?? currentSize
   const maxPreviewBytes =
@@ -213,7 +222,12 @@ function TextContentViewer({
       .then((text) => {
         if (controller.signal.aborted) return
         setContent(text)
-        setDraftContent(text)
+        setDraftContent(restore.current?.text ?? text)
+        if (restore.current) {
+          setViewMode("edit")
+          if (restore.current.text === text) setEditBase(null)
+          restore.current = null
+        }
         setLoading(false)
       })
       .catch((err: unknown) => {
@@ -343,6 +357,16 @@ function TextContentViewer({
 
   const isDirty = content !== null && draftContent !== content
 
+  useRecovery(draftKey, isDirty, {version:sourceVersion,size,text:draftContent}, content !== null)
+  useEffect(() => {
+    const controller = new AbortController()
+    const stop = onResume(() => {
+      if (!savingEdit) void listSources(notebookId, controller.signal).then(items => {
+        if (!controller.signal.aborted) setCachedSources(notebookId,items)
+      }).catch(()=>{})
+    })
+    return () => { stop(); controller.abort() }
+  }, [notebookId,savingEdit])
   const dirtyCallback = useRef(onDirtyChange)
   dirtyCallback.current = onDirtyChange
   useEffect(() => {
@@ -356,13 +380,14 @@ function TextContentViewer({
     }
   }, [isDirty])
 
-  const handleSaveEdit = useCallback(async () => {
+  const handleSaveEdit = useCallback(async (version = sourceVersion) => {
     if (savingEdit || !isDirty) return
     setSavingEdit(true)
     setSaveError(null)
     setSaveNotice(null)
     try {
-      const updated = await updateSourceContent(notebookId, sourceId, draftContent, sourceVersion)
+      const updated = await updateSourceContent(notebookId, sourceId, draftContent, version)
+      setConflict(null)
       if (updated.note_id) dispatchNotesUpdated(notebookId)
       setEditBase(null)
       setContent(draftContent)
@@ -377,6 +402,13 @@ function TextContentViewer({
       setViewMode("rendered")
     } catch (err) {
       setSaveError(describeError(err, "保存文档失败。"))
+      if (err instanceof WorkspaceRequestError && err.status === 409) {
+        try {
+          const items = await listSources(notebookId)
+          setConflict(items.find(item=>item.id===sourceId) ?? null)
+          setCachedSources(notebookId,items)
+        } catch { setSaveError("新版本读取失败，请重新保存以检查版本。") }
+      }
     } finally {
       setSavingEdit(false)
     }
@@ -483,7 +515,7 @@ function TextContentViewer({
             </>
           )}
           {obsidianLink && (
-            <a
+            <WorkspaceLink
               className="sn-obs-open-btn"
               href={obsidianLink.obsidian_uri}
               title={`在 Obsidian 中打开原稿：${obsidianLink.vault_name}/${obsidianLink.rel_path}`}
@@ -491,16 +523,16 @@ function TextContentViewer({
             >
               <ExternalLink size={12.5} />
               <span>在 Obsidian 中打开</span>
-            </a>
+            </WorkspaceLink>
           )}
-          <a
+          <WorkspaceLink
             className="sn-reader-btn sn-reader-link-btn"
             href={downloadUrl}
             download={filename}
           >
             <IconDownload size={14} />
             <span>下载原件</span>
-          </a>
+          </WorkspaceLink>
         </div>
       </div>
 
@@ -539,13 +571,13 @@ function TextContentViewer({
             {maxPreviewLabel}），请下载原件查看。
           </p>
           <div className="sn-reader-actions">
-            <a
+            <WorkspaceLink
               className="sn-reader-btn sn-reader-link-btn"
               href={downloadUrl}
               download={filename}
             >
               下载原件
-            </a>
+            </WorkspaceLink>
           </div>
         </div>
       ) : loading ? (
@@ -563,17 +595,33 @@ function TextContentViewer({
             >
               重试
             </button>
-            <a
+            <WorkspaceLink
               className="sn-reader-btn sn-reader-link-btn"
               href={downloadUrl}
               download={filename}
             >
               下载原件
-            </a>
+            </WorkspaceLink>
           </div>
         </div>
       ) : viewMode === "edit" && content !== null ? (
         <div className="sn-reader-edit-pane">
+          {conflict && isDirty && <div className="sn-conflict">
+            <span>其他设备已修改资料（v{conflict.version}）。</span>
+            <button disabled={savingEdit} onClick={()=>{setEditBase(null);setConflict(null);setSaveError(null);setAttempt(n=>n+1)}}>刷新取最新</button>
+            <button disabled={savingEdit} onClick={async ()=>{
+              setSavingEdit(true)
+              try {
+                await uploadSource(notebookId,new File([draftContent], "副本-"+filename))
+                const items = await listSources(notebookId)
+                setCachedSources(notebookId,items)
+                setEditBase(null);setConflict(null);setSaveError(null);setAttempt(n=>n+1)
+                setSaveNotice("已另存为新资料。")
+              } catch(err) { setSaveError(describeError(err,"另存失败，草稿仍保留。")) }
+              finally { setSavingEdit(false) }
+            }}>另存副本</button>
+            <button disabled={savingEdit} onClick={()=>{if(window.confirm("用当前草稿覆盖所示版本？")) void handleSaveEdit(conflict.version)}}>覆盖最新版本</button>
+          </div>}
           <div className="sn-reader-edit-hint">
             直接编辑当前课程内的副本（支持 Ctrl+S 快捷保存并重建检索索引，不会改动电脑本地原文件）。
           </div>
@@ -595,7 +643,7 @@ function TextContentViewer({
           <p>文件内容为空。</p>
         </div>
       ) : viewMode === "lines" ? (
-        <div className="sn-reader-doc-scroll sn-reader-lines-scroll">
+        <div ref={documentPinch} className="sn-reader-doc-scroll sn-reader-lines-scroll">
           <ol className="sn-reader-lines" aria-label="原文行视图">
             {physicalLines.map((lineText, idx) => {
               const lineNumber = idx + 1
@@ -633,7 +681,7 @@ function TextContentViewer({
           </ol>
         </div>
       ) : kind === "markdown" ? (
-        <div className="sn-reader-doc-scroll is-markdown">
+        <div ref={documentPinch} className="sn-reader-doc-scroll is-markdown">
           <MarkdownViewer
             content={content}
             citation={highlightRange ?? undefined}
@@ -642,7 +690,7 @@ function TextContentViewer({
           />
         </div>
       ) : (
-        <div className="sn-reader-doc-scroll">
+        <div ref={documentPinch} className="sn-reader-doc-scroll">
           <pre className="sn-reader-plain-text">{content}</pre>
         </div>
       )}
@@ -768,6 +816,24 @@ function ImageContentViewer({
     return resolveFitScale()
   }, [resolveFitScale])
 
+  const imageStage=useCallback((stage:HTMLDivElement|null)=>{
+    if(!stage)return
+    let u=0,v=0
+    return attachDocumentPinch(stage,{
+      begin(x,y){
+        const r=imgRef.current!.getBoundingClientRect()
+        u=(x-r.left)/r.width
+        v=(y-r.top)/r.height
+        const scale=getCurrentScale()
+        return {scale,min:Math.min(scale,IMAGE_ZOOM_MIN),max:IMAGE_ZOOM_MAX}
+      },
+      commit(next,x,y){
+        flushSync(()=>setZoomMode(next))
+        const r=imgRef.current!.getBoundingClientRect()
+        stage.scrollBy(r.left+u*r.width-x,r.top+v*r.height-y)
+      }
+    })
+  },[getCurrentScale])
   const zoomIn = useCallback(() => {
     setZoomMode((currentMode) => {
       const base =
@@ -944,14 +1010,14 @@ function ImageContentViewer({
               >
                 100%
               </button>
-              <a
+              <WorkspaceLink
                 className="sn-reader-btn sn-reader-link-btn"
                 href={downloadUrl}
                 download={filename}
               >
                 <IconDownload size={14} />
                 <span>下载原件</span>
-              </a>
+              </WorkspaceLink>
             </>
           )}
 
@@ -1017,7 +1083,7 @@ function ImageContentViewer({
                   >
                     <span>原始大小 100%</span>
                   </button>
-                  <a
+                  <WorkspaceLink
                     role="menuitem"
                     className="sn-reader-menu-item"
                     href={downloadUrl}
@@ -1026,7 +1092,7 @@ function ImageContentViewer({
                   >
                     <IconDownload size={14} />
                     <span>下载原件</span>
-                  </a>
+                  </WorkspaceLink>
                 </div>
               )}
             </div>
@@ -1084,13 +1150,13 @@ function ImageContentViewer({
                 >
                   重试加载原图
                 </button>
-                <a
+                <WorkspaceLink
                   className="sn-reader-btn sn-reader-link-btn"
                   href={downloadUrl}
                   download={filename}
                 >
                   下载原件
-                </a>
+                </WorkspaceLink>
               </div>
             </div>
           </div>
@@ -1105,18 +1171,22 @@ function ImageContentViewer({
               >
                 重试
               </button>
-              <a
+              <WorkspaceLink
                 className="sn-reader-btn sn-reader-link-btn"
                 href={downloadUrl}
                 download={filename}
               >
                 下载原件
-              </a>
+              </WorkspaceLink>
             </div>
           </div>
         )
       ) : (
         <div
+          ref={loaded?imageStage:undefined}
+          onDoubleClick={e=>{
+            if(!e.currentTarget.closest("[data-fusion=desktop]"))setZoomMode("fit")
+          }}
           className="sn-reader-image-stage"
           tabIndex={0}
           role="region"
@@ -1127,7 +1197,7 @@ function ImageContentViewer({
               正在加载图片…
             </div>
           )}
-          <img
+          <WorkspaceImage
             ref={imgRef}
             key={`${src}-${attempt}`}
             src={src}
@@ -1817,14 +1887,14 @@ export function SourceReader({
                     >
                       查看文档预览
                     </button>
-                    <a
+                    <WorkspaceLink
                       className="sn-reader-btn sn-reader-link-btn"
                       href={downloadUrl}
                       download={source.filename}
                     >
                       <IconDownload size={14} />
                       <span>下载原件</span>
-                    </a>
+                    </WorkspaceLink>
                   </div>
                 </div>
                 <CitationUnavailableBanner
@@ -1913,17 +1983,12 @@ export function SourceReader({
                           className={`sn-reader-btn${pdfAnnotations.toolbarOpen ? " is-active" : ""}`}
                           aria-pressed={pdfAnnotations.toolbarOpen}
                           title="开启非破坏性画笔/荧光笔/便签批注层（不修改原件）"
-                          onClick={() =>
-                            pdfAnnotations.setToolbarOpen((open) => {
-                              const next = !open
-                              if (next && pdfAnnotations.tool === "browse") {
-                                pdfAnnotations.setTool("highlighter")
-                              } else if (!next) {
-                                pdfAnnotations.setTool("browse")
-                              }
-                              return next
-                            })
-                          }
+                          onClick={()=>{
+                            window.getSelection()?.removeAllRanges()
+                            const next=!pdfAnnotations.toolbarOpen
+                            pdfAnnotations.setTool(next?"highlighter":"browse")
+                            pdfAnnotations.setToolbarOpen(next)
+                          }}
                         >
                           批注画笔
                           {pdfAnnotations.totalCount > 0

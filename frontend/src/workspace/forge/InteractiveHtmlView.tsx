@@ -1,7 +1,17 @@
+import { documentPinch } from "../documentPinch"
+import { CustomOptions } from "./CustomOptions"
+import { LayoutTemplate, Settings2 } from "lucide-react"
+import {ReaderDelete, ReaderSlot, useTouchWorkspace} from "../ReaderBar"
+import { usePaneActive } from "./paneActive"
+import { Choice } from "./../Choice"
+import { WorkspaceLink } from "../../cloud/Media"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import CodeMirror from "@uiw/react-codemirror"
 import { EditorView } from "@codemirror/view"
+import { html } from "@codemirror/lang-html"
+import { syntaxHighlighting } from "@codemirror/language"
+import { classHighlighter } from "@lezer/highlight"
 import {
   AlertTriangle,
   Check,
@@ -132,6 +142,7 @@ export function InteractiveHtmlView({
   onBackToPath,
 }: InteractiveHtmlViewProps) {
   const [artifacts, setArtifacts] = useState<InteractiveHtmlArtifact[]>([])
+  const paneActive = usePaneActive()
   const [activeArtifact, setActiveArtifact] = useState<InteractiveHtmlArtifact | null>(null)
   const [viewingRevision, setViewingRevision] = useState<number | null>(focusRevision)
   const [creatingMode, setCreatingMode] = useState(
@@ -165,6 +176,7 @@ export function InteractiveHtmlView({
   // Reader state
   const [readerTab, setReaderTab] = useState<ReaderTab>("preview")
   const [reloadKey, setReloadKey] = useState(1)
+  const touchReader=useTouchWorkspace()
   const [fullscreen, setFullscreen] = useState(false)
   const [showVerifDetails, setShowVerifDetails] = useState(false)
   const [copiedSource, setCopiedSource] = useState(false)
@@ -254,7 +266,7 @@ export function InteractiveHtmlView({
 
   // Keyboard shortcut: F toggles fullscreen inside preview reader (when not focused in input/textarea)
   useEffect(() => {
-    if (creatingMode || !activeArtifact) return
+    if (!paneActive || creatingMode || !activeArtifact) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && fullscreen) {
         setFullscreen(false)
@@ -280,7 +292,7 @@ export function InteractiveHtmlView({
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [creatingMode, activeArtifact, fullscreen])
+  }, [paneActive, creatingMode, activeArtifact, fullscreen])
 
   const toggleFeature = (feat: InteractiveHtmlFeature) => {
     setFeatures((prev) =>
@@ -463,7 +475,9 @@ export function InteractiveHtmlView({
 
   const verif = activeArtifact?.verification ?? {}
   const verifStatus = String(verif.status || "not_run")
-  const codeExtensions = useMemo(() => [EditorView.lineWrapping], [])
+  const codeExtensions = useMemo(() => [
+    EditorView.lineWrapping, html(), syntaxHighlighting(classHighlighter),
+  ], [])
 
   if (loading && !activeArtifact && !creatingMode) {
     return (
@@ -522,6 +536,7 @@ export function InteractiveHtmlView({
               <small>{VISUAL_STYLE_OPTIONS.find(o => o.value === visualStyle)?.label} · {DEPTH_OPTIONS.find(o => o.value === depth)?.label}</small>
               <ol>{FEATURE_OPTIONS.filter(o => features.includes(o.value)).map(o => <li key={o.value}>{o.label}</li>)}</ol>
             </CreationPlan>
+            <ForgeModelPicker preferFastEffort disabled={Boolean(busyMsg)} onChange={handleModelChange} />
             <ForgeSourcePicker compact
               notebookId={notebookId}
               label="绑定课程资料（可选，开启自由命题时可不选资料）"
@@ -529,38 +544,8 @@ export function InteractiveHtmlView({
               selectedSourceIds={selectedSourceIds}
               onChange={setSelectedSourceIds}
             />
-            <div className="sn-html-field">
-              <label className="sn-html-label" htmlFor="forge-html-title">
-                网页标题（可选，留空由 AI 自动提炼）
-              </label>
-              <input
-                id="forge-html-title"
-                type="text"
-                className="sn-forge-input"
-                placeholder="例如：微观经济学供求均衡与从量税模拟器 / 2×2 矩阵几何变换"
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                data-testid="html-create-title"
-              />
-            </div>
-
-            <div className="sn-html-field">
-              <label className="sn-html-label" htmlFor="forge-html-prompt">
-                生成要求与核心知识点
-              </label>
-              <textarea
-                id="forge-html-prompt"
-                className="sn-forge-textarea"
-                rows={4}
-                placeholder="描述你想让网页演示或讲透什么内容，例如：用滑块调节需求/供给截距与从量税 t，实时计算均衡价格、产量、税收归宿与无谓损失，并附 2 道随堂判断。"
-                value={promptDraft}
-                onChange={(e) => setPromptDraft(e.target.value)}
-                data-testid="html-create-prompt"
-              />
-            </div>
-
-            <div className="sn-html-field">
-              <span className="sn-html-label">网页类型</span>
+            <section className="sn-core-option">
+            <h3><LayoutTemplate size={17} aria-hidden="true"/>网页类型</h3>
               <div className="sn-html-type-grid" role="radiogroup" aria-label="网页类型">
                 {PAGE_TYPE_OPTIONS.map((opt) => (
                   <button
@@ -577,11 +562,9 @@ export function InteractiveHtmlView({
                   </button>
                 ))}
               </div>
-            </div>
-
-            <div className="sn-html-row-split">
-              <div className="sn-html-field">
-                <span className="sn-html-label">内容深度</span>
+            </section>
+            <section className="sn-core-option secondary">
+            <h3><Settings2 size={17} aria-hidden="true"/>内容深度</h3>
                 <div className="sn-html-seg">
                   {DEPTH_OPTIONS.map((opt) => (
                     <button
@@ -594,7 +577,37 @@ export function InteractiveHtmlView({
                     </button>
                   ))}
                 </div>
-              </div>
+            </section>
+            <CustomOptions error={error} tags={[!!titleDraft && "标题",!!promptDraft && "要求",visualStyle!=="lab" && "风格",features.join()!=="interactive_charts,sliders,quiz" && "交互",!autoVerify && "免检查",allowFreeGen && "自由命题"]}>
+            <div className="sn-html-field">
+              <label className="sn-html-label" htmlFor="forge-html-title">
+                网页标题（留空自动生成）
+              </label>
+              <input
+                id="forge-html-title"
+                type="text"
+                className="sn-forge-input"
+                placeholder="例如：微观经济学供求均衡与从量税模拟器 / 2×2 矩阵几何变换"
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                data-testid="html-create-title"
+              />
+            </div>
+
+            <div className="sn-html-field">
+              <label className="sn-html-label" htmlFor="forge-html-prompt">
+                要求与知识点
+              </label>
+              <textarea
+                id="forge-html-prompt"
+                className="sn-forge-textarea"
+                rows={4}
+                placeholder="描述你想让网页演示或讲透什么内容，例如：用滑块调节需求/供给截距与从量税 t，实时计算均衡价格、产量、税收归宿与无谓损失，并附 2 道随堂判断。"
+                value={promptDraft}
+                onChange={(e) => setPromptDraft(e.target.value)}
+                data-testid="html-create-prompt"
+              />
+            </div>
 
               <div className="sn-html-field">
                 <span className="sn-html-label">视觉风格</span>
@@ -613,8 +626,6 @@ export function InteractiveHtmlView({
                   ))}
                 </div>
               </div>
-            </div>
-
             <div className="sn-html-field">
               <span className="sn-html-label">交互与可视化特性</span>
               <div className="sn-html-feature-chips">
@@ -656,15 +667,12 @@ export function InteractiveHtmlView({
                   onChange={(e) => setAutoVerify(e.target.checked)}
                   data-testid="html-auto-verify-toggle"
                 />
-                <span>生成后自动离线体检与极速局部补丁修复（仅阻断报错时修补）</span>
+                <span>生成后离线检查，仅修复阻断性错误</span>
               </label>
             </div>
 
 
-            <details className="sn-plan-model">
-              <summary>高级设置与模型 <small>{modelMeta.available ? "已选择模型" : "检查可用模型"}</small></summary>
-              <ForgeModelPicker preferFastEffort disabled={Boolean(busyMsg)} onChange={handleModelChange} />
-            </details>
+            </CustomOptions>
             <div className="sn-plan-submit sn-html-submit-bar">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelMeta.available}>{PAGE_TYPE_OPTIONS.find(p => p.value === pageType)?.label ?? "交互网页"}</PlanSummary>
               <Button
@@ -700,14 +708,14 @@ export function InteractiveHtmlView({
       data-testid="interactive-html-view"
     >
       <header className="sn-html-reader-topbar">
-        <div className="sn-html-reader-title-group">
+        <ReaderSlot group="read"><div className="sn-html-reader-title-group">
           <Globe size={16} className="sn-html-accent-icon" aria-hidden="true" />
           <h2 className="sn-html-reader-title" title={activeArtifact.title}>
             {activeArtifact.title}
           </h2>
 
           {activeArtifact.versions.length > 0 && (
-            <select
+            <Choice
               className="sn-html-rev-select"
               aria-label="切换网页版本"
               value={activeArtifact.current_revision}
@@ -726,7 +734,7 @@ export function InteractiveHtmlView({
                   {v.revision === latestRevision ? "（最新）" : ""}
                 </option>
               ))}
-            </select>
+            </Choice>
           )}
 
           {isInspectingOldRev && (
@@ -764,10 +772,10 @@ export function InteractiveHtmlView({
                   : "未执行体检"}
             </span>
           </button>
-        </div>
+        </div></ReaderSlot>
 
         <div className="sn-html-reader-actions">
-          <div className="sn-html-seg" role="tablist" aria-label="网页视图模式">
+          <ReaderSlot group="read"><div className="sn-html-seg" role="tablist" aria-label="网页视图模式">
             <button
               type="button"
               role="tab"
@@ -801,30 +809,30 @@ export function InteractiveHtmlView({
               <History size={13} />
               <span>版本 ({activeArtifact.versions.length})</span>
             </button>
-          </div>
+          </div></ReaderSlot>
 
-          <Button
+          <ReaderSlot group="manage"><Button
             variant="ghost"
             size="sm"
-            onClick={() => setReloadKey((k) => k + 1)}
+            onClick={event => {if(!event.currentTarget.closest("[data-fusion]:not([data-fusion=desktop])") || window.confirm("重新加载将重置本页的交互进度，继续吗？"))setReloadKey(k=>k+1)}}
             title="重新运行沙箱页面"
           >
             <RotateCcw size={13} />
             <span>重跑</span>
-          </Button>
+          </Button></ReaderSlot>
 
           <Button
             variant="ghost"
             size="sm"
             onClick={() => setFullscreen((v) => !v)}
-            title="切换全屏预览（快捷键 F）"
+            aria-label={fullscreen?"退出全屏":"全屏"} title={fullscreen?"退出全屏":"进入全屏交互（快捷键 F）"}
             data-testid="html-fullscreen-btn"
           >
             {fullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             <span>{fullscreen ? "退出全屏" : "全屏"}</span>
           </Button>
 
-          <PublishForgeSourceButton
+          <ReaderSlot group="manage"><PublishForgeSourceButton
             notebookId={notebookId}
             selection={{
               kind: "interactive_html",
@@ -833,9 +841,9 @@ export function InteractiveHtmlView({
             }}
             onOpenSource={onOpenSource}
             onPublished={(msg) => setNotice(msg)}
-          />
+          /></ReaderSlot>
 
-          <a
+          <ReaderSlot group="manage"><WorkspaceLink
             className="sn-btn sn-btn-secondary sn-btn-sm"
             href={getInteractiveHtmlExportUrl(
               notebookId,
@@ -847,9 +855,9 @@ export function InteractiveHtmlView({
           >
             <Download size={13} />
             <span>导出 HTML</span>
-          </a>
+          </WorkspaceLink></ReaderSlot>
 
-          <Button
+          <ReaderSlot group="new"><Button
             variant="ghost"
             size="sm"
             onClick={() => {
@@ -862,17 +870,19 @@ export function InteractiveHtmlView({
             title="新建交互式网页"
           >
             <Plus size={13} />
-          </Button>
+          </Button></ReaderSlot>
 
-          <Button
+          <ReaderSlot group="manage"><ReaderDelete key={activeArtifact.id} title={activeArtifact.title} remove={() => void handleDelete()}>{request=>(
+<Button
             variant="ghost"
             size="sm"
             disabled={Boolean(busyMsg)}
-            onClick={() => void handleDelete()}
+            onClick={request}
             title="删除此交互式网页"
           >
             <Trash2 size={13} />
           </Button>
+)}</ReaderDelete></ReaderSlot>
         </div>
       </header>
 
@@ -935,7 +945,7 @@ export function InteractiveHtmlView({
       )}
 
       <div className="sn-html-reader-body">
-        {readerTab === "preview" && (
+        {paneActive && readerTab === "preview" && (
           <HtmlSandboxFrame
             srcUrl={getInteractiveHtmlPreviewUrl(notebookId, activeArtifact.id, {
               revision: activeArtifact.current_revision,
@@ -957,13 +967,14 @@ export function InteractiveHtmlView({
                 <span>{copiedSource ? "已复制源码" : "复制源码"}</span>
               </Button>
             </div>
-            <div className="sn-html-codemirror-wrap">
+            <div ref={documentPinch} className="sn-html-codemirror-wrap">
               <CodeMirror
                 value={activeArtifact.current_html}
                 editable={false}
                 readOnly
+                theme="none"
                 extensions={codeExtensions}
-                basicSetup={{ lineNumbers: true, foldGutter: true }}
+                basicSetup={{ lineNumbers: true, foldGutter: true, drawSelection: false }}
                 height="100%"
               />
             </div>
@@ -1054,8 +1065,8 @@ export function InteractiveHtmlView({
       </div>
 
       {/* Bottom AI Iterative Refinement Bar */}
-      {!fullscreen && (
-        <footer className="sn-html-refine-bar">
+      {(!fullscreen || touchReader) && (
+        <ReaderSlot group="edit"><footer className="sn-html-refine-bar">
           <ForgeModelPicker preferFastEffort compact disabled={Boolean(busyMsg)} onChange={handleModelChange} />
           <div className="sn-forge-refine-input-row">
             <input
@@ -1083,7 +1094,7 @@ export function InteractiveHtmlView({
               <span>迭代修改</span>
             </Button>
           </div>
-        </footer>
+        </footer></ReaderSlot>
       )}
     </div>
   )

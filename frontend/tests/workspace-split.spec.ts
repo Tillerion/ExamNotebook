@@ -108,6 +108,7 @@ test.describe("Phase 1 工作台：标签排序、双窗格分屏、只读笔记
     await page.getByLabel("标题", { exact: true }).fill("重排草稿")
     await page.getByLabel("正文", { exact: true }).fill("移动标签顺序后仍保留")
 
+    await page.getByRole("tab",{name:/^来源/}).first().click()
     // Open ephemeral PDF, advance to page 2 and zoom in
     await upload.setInputFiles({
       name: "beta.pdf",
@@ -180,6 +181,11 @@ test.describe("Phase 1 工作台：标签排序、双窗格分屏、只读笔记
     await expect(page.locator(".sn-split-host")).toHaveAttribute("data-split-mode", "single")
 
     // Switch to Course 乙 -> Course 甲 tabs do not leak
+    await expect(page.getByLabel("标题", {exact:true})).toHaveValue("重排草稿")
+    page.once("dialog",async dialog=>{
+      expect(dialog.message()).toContain("笔记有未保存的改动")
+      await dialog.accept()
+    })
     await selectCourse(page, "分屏排序课程乙")
     await expect(page.locator(".sn-browser-tab")).toHaveCount(0)
   })
@@ -306,6 +312,7 @@ test.describe("Phase 1 工作台：标签排序、双窗格分屏、只读笔记
     await expect(page.getByRole("menuitem", { name: "放大 (125%)" })).toBeVisible()
     await expect(page.getByRole("menuitem", { name: "重置缩放 100%" })).toBeEnabled()
     await page.keyboard.press("Escape")
+    await page.getByRole("tab",{name:"笔记列表",exact:true}).click()
     await page
       .getByRole("complementary", { name: "笔记列表" })
       .getByRole("button", { name: "新建笔记", exact: true })
@@ -383,6 +390,7 @@ test.describe("Phase 1 工作台：标签排序、双窗格分屏、只读笔记
 
     // 7. Ephemeral same-category protection in split + convergence after exit
     // Focus pane 0 (diagram.png, pinned) -> open ephemeral lecture.pdf in pane 0
+    await page.getByRole("tab",{name:/^来源/}).first().click()
     await page.getByRole("list", { name: "来源文件列表" }).getByRole("button", { name: /lecture\.pdf/ }).click()
     // Focus pane 1 (笔记) -> open ephemeral reading-extra.md in pane 1 -> BOTH ephemeral sources coexist!
     await page.getByRole("tab", { name: "笔记", exact: true }).click()
@@ -526,6 +534,7 @@ test.describe("Phase 1 工作台：标签排序、双窗格分屏、只读笔记
     await expect(page.getByRole("dialog", { name: /左右分屏/ })).toBeVisible()
     await page.keyboard.press("Escape")
 
+    await page.getByRole("button", { name: "切换课程", exact: true }).click()
     await page.getByRole("button", { name: "归档", exact: true }).click()
     await page.getByRole("button", { name: "确认归档", exact: true }).click()
     await expect(page.getByRole("button", { name: "切换课程", exact: true })).toBeVisible()

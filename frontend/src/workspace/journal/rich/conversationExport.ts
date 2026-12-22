@@ -1,3 +1,4 @@
+import { storage as scopedStorage } from "../../../cloud/client"
 import { serializeV3ToMarkdown } from "./RichReplyV3View"
 import type { ChatAttachmentMeta, CitationSnapshot, HistoryMessage } from "../types"
 import { parseHistoryMessageContent } from "../turnStream"
@@ -56,10 +57,10 @@ export function loadSavedExportPrefs(): {
     return { attachmentFolder: "附件", flavor: "obsidian", includeWidgetHtml: true }
   }
   try {
-    const folder = (window.localStorage.getItem(STORAGE_FOLDER_KEY) || "附件").trim() || "附件"
-    const rawFlavor = window.localStorage.getItem(STORAGE_FLAVOR_KEY)
+    const folder = (scopedStorage("localStorage").getItem(STORAGE_FOLDER_KEY) || "附件").trim() || "附件"
+    const rawFlavor = scopedStorage("localStorage").getItem(STORAGE_FLAVOR_KEY)
     const flavor: ExportFlavor = rawFlavor === "standard" ? "standard" : "obsidian"
-    const rawWidget = window.localStorage.getItem(STORAGE_WIDGET_HTML_KEY)
+    const rawWidget = scopedStorage("localStorage").getItem(STORAGE_WIDGET_HTML_KEY)
     const includeWidgetHtml = rawWidget === null ? true : rawWidget !== "0"
     return { attachmentFolder: folder, flavor, includeWidgetHtml }
   } catch {
@@ -75,13 +76,13 @@ export function saveExportPrefs(prefs: {
   if (typeof window === "undefined") return
   try {
     if (prefs.attachmentFolder !== undefined) {
-      window.localStorage.setItem(STORAGE_FOLDER_KEY, prefs.attachmentFolder.trim() || "附件")
+      scopedStorage("localStorage").setItem(STORAGE_FOLDER_KEY, prefs.attachmentFolder.trim() || "附件")
     }
     if (prefs.flavor !== undefined) {
-      window.localStorage.setItem(STORAGE_FLAVOR_KEY, prefs.flavor)
+      scopedStorage("localStorage").setItem(STORAGE_FLAVOR_KEY, prefs.flavor)
     }
     if (prefs.includeWidgetHtml !== undefined) {
-      window.localStorage.setItem(STORAGE_WIDGET_HTML_KEY, prefs.includeWidgetHtml ? "1" : "0")
+      scopedStorage("localStorage").setItem(STORAGE_WIDGET_HTML_KEY, prefs.includeWidgetHtml ? "1" : "0")
     }
   } catch {
     // Ignore storage quota / privacy mode errors.

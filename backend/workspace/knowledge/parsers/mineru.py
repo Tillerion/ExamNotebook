@@ -20,7 +20,11 @@ import httpx
 
 from ...common import WorkspaceError
 from ...providers.crypto import decrypt_secret
-from ...providers.public_network import PublicSyncTransport, public_egress_enabled
+from ...providers.public_network import (
+    PublicSyncTransport,
+    public_egress_enabled,
+    service_options,
+)
 from ...providers.registry import validate_base_url
 from ..contracts import (
     ExtractedSegment,
@@ -319,7 +323,7 @@ class MinerUDocumentParser:
             client_kwargs["transport"] = DEFAULT_MINERU_TRANSPORT
 
         elif public_egress_enabled():
-            client_kwargs.update(transport=PublicSyncTransport(), trust_env=False)
+            client_kwargs.update(service_options(PublicSyncTransport))
 
         size = file_path.stat().st_size
         if size > MAX_MINERU_UPLOAD_BYTES:
@@ -327,8 +331,8 @@ class MinerUDocumentParser:
         storage_kwargs = {
             **client_kwargs,
             "timeout": httpx.Timeout(30.0, read=120.0, write=300.0),
-            "transport": DEFAULT_MINERU_TRANSPORT if DEFAULT_MINERU_TRANSPORT is not None else PublicSyncTransport(),
-            "trust_env": False,
+            **(service_options(PublicSyncTransport) if public_egress_enabled() and DEFAULT_MINERU_TRANSPORT is None
+               else {"transport": DEFAULT_MINERU_TRANSPORT or PublicSyncTransport(), "trust_env": False}),
         }
         try:
             with httpx.Client(**client_kwargs) as client, httpx.Client(**storage_kwargs) as storage:

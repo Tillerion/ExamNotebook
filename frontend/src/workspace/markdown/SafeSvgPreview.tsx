@@ -1,3 +1,4 @@
+import {GraphicPreview} from "../WideViewer"
 import { useMemo, useState } from "react"
 import { CopyMorphButton } from "../motion"
 import { sanitizeStaticSvg } from "./safeSvg"
@@ -65,12 +66,14 @@ export function SafeSvgPreview({ code }: SafeSvgPreviewProps) {
         </div>
       </div>
 
-      <div
-        className="sn-svg-preview-stage"
-        role="img"
-        aria-label="已安全校验的 SVG 静态图形"
-        dangerouslySetInnerHTML={{ __html: result.svg }}
-      />
+      <GraphicPreview>
+        <div
+          className="sn-svg-preview-stage"
+          role="img"
+          aria-label="已安全校验的 SVG 静态图形"
+          dangerouslySetInnerHTML={{ __html: result.svg }}
+        />
+      </GraphicPreview>
 
       {showSource && (
         <pre className="sn-svg-source-pre">

@@ -1,3 +1,6 @@
+import {actions,validKey,type Keys} from "./Shortcuts"
+import { storage as scopedStorage } from "../cloud/client"
+import { cleanModels } from "./modelPreferences"
 import { normalizeHexColor } from "./accentColor"
 
 export type ThemeMode = "light" | "dark" | "system"
@@ -68,6 +71,8 @@ export const MIN_UI_SCALE_PERCENT = 50
 export const MAX_UI_SCALE_PERCENT = 200
 
 export interface WorkspacePreferences {
+  composerModel?: import("./settings/learningPersonalizationApi").GlobalComposerLocalPref
+  forgeModel?: { key: string; reasoning_effort?: string; fast_reasoning_effort?: string }
   readingPaper: ReadingPaper
   readingSize: number
   readingSpacing: number
@@ -80,6 +85,7 @@ export interface WorkspacePreferences {
   accentColor: AccentColor
   customAccentHex: string
   uiScale: UiScale
+  shortcuts: Keys
   readingWidth: ReadingWidth
   courseArt: boolean
   forgeTools: string[]
@@ -107,6 +113,7 @@ export const DEFAULT_PREFERENCES: WorkspacePreferences = {
   rightCollapsed: false,
   themeMode: "light",
   accentColor: "green",
+  shortcuts: {},
   ...STUDY_DEFAULTS,
   customAccentHex: DEFAULT_CUSTOM_ACCENT_HEX,
   uiScale: DEFAULT_UI_SCALE,
@@ -203,15 +210,19 @@ export function sanitizePreferences(raw: unknown): WorkspacePreferences {
       ? obj.themeMode
       : DEFAULT_PREFERENCES.themeMode,
     accentColor: safeAccent,
+    ...cleanModels(obj),
     readingPaper: typeof obj.readingPaper === "string" && Object.hasOwn(READING_PAPERS, obj.readingPaper)
       ? obj.readingPaper as ReadingPaper : STUDY_DEFAULTS.readingPaper,
     readingSize: typeof obj.readingSize === "number" && obj.readingSize >= 15 && obj.readingSize <= 23
-      ? obj.readingSize : STUDY_DEFAULTS.readingSize,
+      ? Number(obj.readingSize.toFixed(1)) : STUDY_DEFAULTS.readingSize,
     readingSpacing: typeof obj.readingSpacing === "number" && obj.readingSpacing >= 1.5 && obj.readingSpacing <= 2.2
-      ? obj.readingSpacing : STUDY_DEFAULTS.readingSpacing,
+      ? Number(obj.readingSpacing.toFixed(2)) : STUDY_DEFAULTS.readingSpacing,
     instantGrade: typeof obj.instantGrade === "boolean" ? obj.instantGrade : STUDY_DEFAULTS.instantGrade,
     customAccentHex: normalizedHex ?? DEFAULT_CUSTOM_ACCENT_HEX,
     uiScale: normalizeUiScale(obj.uiScale),
+    shortcuts: obj.shortcuts && typeof obj.shortcuts==="object" && Object.keys(obj.shortcuts).length
+      ? Object.fromEntries(actions.flatMap(a=>{const k=(obj.shortcuts as Keys)[a];return k&&validKey(k)?[[a,k]]:[]}))
+      : DEFAULT_PREFERENCES.shortcuts,
     readingWidth: isReadingWidth(obj.readingWidth)
       ? obj.readingWidth
       : DEFAULT_READING_WIDTH,
@@ -235,7 +246,7 @@ export function loadPreferences(
       storage !== undefined
         ? storage
         : typeof window !== "undefined"
-          ? window.localStorage
+          ? scopedStorage("localStorage")
           : null
     if (!store) return { ...DEFAULT_PREFERENCES }
     const raw = store.getItem(PREFERENCES_STORAGE_KEY)
@@ -249,14 +260,17 @@ export function loadPreferences(
 export function savePreferences(
   prefs: WorkspacePreferences,
   storage?: Pick<Storage, "setItem"> | null,
-  desktopSync?: { scope: string; revision: number; pending: boolean },
+  desktopSync?: {
+    scope: string; revision: number; pending: boolean
+    basedOnReceipt?: boolean; submitted?: Partial<WorkspacePreferences>
+  },
 ): boolean {
   try {
     const store =
       storage !== undefined
         ? storage
         : typeof window !== "undefined"
-          ? window.localStorage
+          ? scopedStorage("localStorage")
           : null
     if (!store) return false
     store.setItem(

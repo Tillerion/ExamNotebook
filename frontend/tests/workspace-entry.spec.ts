@@ -37,7 +37,7 @@ test("课程笔记保存后可读，另一个课程无法读取", async ({ page,
   await body.click()
   await page.keyboard.insertText(markdown)
   await page.getByRole("button", { name: "创建笔记", exact: true }).click()
-  await expect(page.getByText(/已保存/)).toBeVisible()
+  await expect(page.getByRole("status").filter({hasText:"已保存并同步至来源「笔记」文件夹"})).toBeVisible()
 
   await page.reload()
   await page.getByRole("button", { name: "笔记", exact: true }).click()

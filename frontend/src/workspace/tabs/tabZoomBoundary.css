@@ -1,3 +1,8 @@
+.sn-journal-thread-only .sn-journal-messages {
+  zoom: var(--sn-message-scale, 1);
+  flex: none;
+  min-width: 0;
+}
 .sn-tab-zoom-boundary {
   flex: 1 1 auto;
   min-width: 0;
@@ -33,7 +38,7 @@
 
 /* When a split pane is zoomed high in generic mode, stack Notes/Conversations rail so the editor stays usable */
 @container (max-width: 520px) {
-  .sn-tab-zoom-surface[data-tab-zoom-generic="true"][data-tab-zoom-scaled="true"] .sn-journal {
+  .sn-tab-zoom-surface[data-tab-zoom-generic="true"][data-tab-zoom-scaled="true"] .sn-journal:not([data-notes-view]) {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, auto) minmax(0, 1fr);
     height: auto;
@@ -41,7 +46,7 @@
     overflow: visible;
   }
 
-  .sn-tab-zoom-surface[data-tab-zoom-generic="true"][data-tab-zoom-scaled="true"] .sn-journal-rail {
+  .sn-tab-zoom-surface[data-tab-zoom-generic="true"][data-tab-zoom-scaled="true"] .sn-journal:not([data-notes-view]) > .sn-journal-rail {
     border-right: 0;
     border-bottom: 1px solid var(--journal-border, #d7ddd9);
     max-height: 160px;

@@ -453,6 +453,9 @@ async def _run_l2_sandbox_verification(
 
     outcome._checked.clear()
     outcome.l2_status = "incomplete"
+    from ...cloud.policy import CLOUD
+    if CLOUD:
+        return []
     mod_list = ", ".join(sorted(modalities))
     sys_prompt = (
         "你是严谨的自动化命题验算工程师。请阅读下面试题与参考答案，**仅针对涉及数学计算推导、Python/NumPy/Pandas 代码运行输出或边界行为、或 SQL 查询的题目**，"

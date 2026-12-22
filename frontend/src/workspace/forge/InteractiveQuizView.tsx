@@ -1,3 +1,9 @@
+import { CustomOptions } from "./CustomOptions"
+import { LayoutTemplate, Settings2 } from "lucide-react"
+import { HotPreview } from "../HotPreview"
+import {ReaderSlot} from "../ReaderBar"
+import { useTabWork } from "../tabs/tabProtection"
+import { Choice } from "./../Choice"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreviewDraft } from "./usePreviewDraft"
@@ -163,6 +169,7 @@ export function InteractiveQuizView({
   const modelsReady = mode === "mistake_retry" || (modelAvailable && isCriticReady(qualityMode, criticCatalog, criticOverride))
   const [blueprintDraft, setBlueprintDraft, beginPreview] = usePreviewDraft<PropositionBlueprint>()
   const [loadingBlueprint, setLoadingBlueprint] = useState(false)
+  useTabWork(loadingBlueprint || !!blueprintDraft)
 
   useEffect(() => {
     setDifficulty(defaultDifficulty)
@@ -453,7 +460,7 @@ export function InteractiveQuizView({
 
   return (
     <div className={`sn-forge-view${!creatingMode && activeSession ? " sn-study-view" : ""}`} data-testid="forge-quiz-view">
-      <header className="sn-forge-header">
+      <ReaderSlot group="manage"><header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-quiz">
             <ListChecks size={17} />
@@ -490,7 +497,7 @@ export function InteractiveQuizView({
               错题本
             </Button>
           )}
-          <Button data-new-only={!activeSession || undefined}
+          <ReaderSlot group="new"><Button data-new-only={!activeSession || undefined}
             type="button"
             size="sm"
             variant={creatingMode ? "secondary" : "default"}
@@ -499,9 +506,9 @@ export function InteractiveQuizView({
           >
             <Plus size={13} />
             <span>{creatingMode && activeSession ? "返回当前测验" : "新建测验"}</span>
-          </Button>
+          </Button></ReaderSlot>
         </div>
-      </header>
+      </header></ReaderSlot>
 
       {!creatingMode && verificationSummary?.l3_status === "incomplete" && (
         <div className="sn-forge-alert is-info" role="status">
@@ -516,7 +523,7 @@ export function InteractiveQuizView({
       {notice && <div className="sn-forge-alert">{notice}</div>}
 
       {loading ? (
-        <div className="sn-forge-empty">正在加载测验记录…</div>
+        <HotPreview course={notebookId} resource="forge/quizzes"><div className="sn-forge-empty">正在加载测验记录…</div></HotPreview>
       ) : focusSessionId && !activeSession ? (
         <div className="sn-forge-empty" role="status">此成果已移除或暂不可用。</div>
       ) : creatingMode || !activeSession ? (
@@ -527,6 +534,7 @@ export function InteractiveQuizView({
                 <ol>{(Object.keys(counts) as QuizQuestionType[]).filter(q => counts[q]).map(q => <li key={q}>{QTYPE_LABELS[q]} · {counts[q]} 题</li>)}</ol>}
               <small>{mode === "instant" ? "逐题作答，及时反馈" : "完成后对照解析"}</small>
             </CreationPlan>
+            <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
             {mode !== "mistake_retry" && <>
                   <ForgeSourcePicker compact
                     notebookId={notebookId}
@@ -536,21 +544,7 @@ export function InteractiveQuizView({
                     onChange={setSelectedSourceIds}
                   />
 
-                  <label className="sn-forge-free-toggle" data-testid="quiz-free-gen-toggle">
-                    <input
-                      type="checkbox"
-                      checked={allowFreeGen}
-                      onChange={(e) => {
-                      const next = e.target.checked
-                      setAllowFreeGen(next)
-                      if (next) setSelectedSourceIds([])
-                    }}
-                    />
-                    <span>
-                      <strong>自由出题（不限课程资料）</strong>
-                      <small>无需课程资料即可按补充提示词自由出题练习</small>
-                    </span>
-                  </label>
+
             </>}
             <ForgeHandoffBanner
               intent={launchIntent}
@@ -569,15 +563,8 @@ export function InteractiveQuizView({
                 onClearLaunchIntent?.()
               }}
             />
-            <div className="sn-forge-form-group">
-              <div className="sn-forge-group-head">
-                <h3 className="sn-forge-group-title">测验模式</h3>
-                <p className="sn-forge-group-desc">选择即时判题、模拟小测或直接重刷本课错题</p>
-              </div>
-              {mode === "mock" && <label className="sn-forge-check">
-                <input type="checkbox" checked={allowMockHints} onChange={(event) => setAllowMockHints(event.target.checked)} />
-                允许查看提示
-              </label>}
+            <section className="sn-core-option">
+            <h3><LayoutTemplate size={17} aria-hidden="true"/>测验模式</h3>
               <div className="sn-forge-form-grid sn-quiz-mode-grid">
                 <div className="sn-forge-field">
                   <span>刷题模式</span>
@@ -595,51 +582,32 @@ export function InteractiveQuizView({
                       </button>
                     ))}
                   </div>
-                  <select aria-label="刷题模式" className="sn-forge-select sn-quiz-mode-select"
+                  <Choice aria-label="刷题模式" className="sn-forge-select sn-quiz-mode-select"
                     value={mode} onChange={(event) => setMode(event.target.value as QuizMode)}>
                     {Object.entries(MODE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                  </select>
+                  </Choice>
                 </div>
 
                 <div className="sn-forge-field">
-                  <span>题目难度档位</span>
+                  <span>题目难度</span>
                   <NotchSlider
                     showHint
-                    ariaLabel="题目难度档位"
+                    ariaLabel="题目难度"
                     value={difficulty}
                     options={FORGE_DIFFICULTY_OPTIONS}
                     onChange={(next) => setDifficulty(next)}
                   />
                 </div>
 
-                {mode !== "mistake_retry" && (
-                  <div className="sn-forge-field" style={{ gridColumn: "1 / -1" }}>
-                    <span>思维发散度（出题开放程度）</span>
-                    <NotchSlider
-                      showHint
-                      ariaLabel="思维发散度"
-                      testId="quiz-creativity-select"
-                      value={creativityLevel}
-                      options={FORGE_CREATIVITY_OPTIONS.map((opt) => ({
-                        value: opt.level,
-                        label: opt.label,
-                        shortLabel: opt.shortLabel,
-                        hint: opt.hint,
-                      }))}
-                      onChange={(next) => setCreativityLevel(next)}
-                    />
-                  </div>
-                )}
-              </div>
             </div>
-
-            {mode !== "mistake_retry" && (
-              <>
-                <div className="sn-forge-form-group">
+            </section>
+            {mode !== "mistake_retry" && <>
+            <section className="sn-core-option secondary">
+            <h3><Settings2 size={17} aria-hidden="true"/>题型与题数</h3>
                   <div className="sn-forge-group-head">
                     <div className="sn-forge-group-head-row">
                       <div>
-                        <h3 className="sn-forge-group-title">题型与题数配置</h3>
+
                         <p className="sn-forge-group-desc">
                           当前合计 {requestedTotal} 题{mode === "instant" && "，每种最多 100 题，分批生成"}
                         </p>
@@ -693,8 +661,43 @@ export function InteractiveQuizView({
                       </div>
                     ))}
                   </div>
-                </div>
-
+            </section>
+            <CustomOptions error={error} preview={blueprintDraft} tags={[allowFreeGen && "自由出题",allowMockHints && "提示",qualityMode!=="fast" && "命题质量",confirmBlueprintFirst && "先看蓝图",!!extraPrompt && "补充要求",creativityLevel!==3 && "发散度",focusWeakPoints && "薄弱点"]}>
+                  <label className="sn-forge-free-toggle" data-testid="quiz-free-gen-toggle">
+                    <input
+                      type="checkbox"
+                      checked={allowFreeGen}
+                      onChange={(e) => {
+                      const next = e.target.checked
+                      setAllowFreeGen(next)
+                      if (next) setSelectedSourceIds([])
+                    }}
+                    />
+                    <span>
+                      <strong>自由出题（不限课程资料）</strong>
+                      <small>无需课程资料即可按补充提示词自由出题练习</small>
+                    </span>
+                  </label>
+              {mode === "mock" && <label className="sn-forge-check">
+                <input type="checkbox" checked={allowMockHints} onChange={(event) => setAllowMockHints(event.target.checked)} />
+                允许查看提示
+              </label>}
+                  <div className="sn-forge-field" style={{ gridColumn: "1 / -1" }}>
+                    <span>思维发散度</span>
+                    <NotchSlider
+                      showHint
+                      ariaLabel="思维发散度"
+                      testId="quiz-creativity-select"
+                      value={creativityLevel}
+                      options={FORGE_CREATIVITY_OPTIONS.map((opt) => ({
+                        value: opt.level,
+                        label: opt.label,
+                        shortLabel: opt.shortLabel,
+                        hint: opt.hint,
+                      }))}
+                      onChange={(next) => setCreativityLevel(next)}
+                    />
+                  </div>
                 <div className="sn-forge-form-group">
                   <div className="sn-forge-group-head">
                     <h3 className="sn-forge-group-title">命题与补充要求</h3>
@@ -732,12 +735,6 @@ export function InteractiveQuizView({
                     />
                   </label>
                 </div>
-              </>
-            )}
-
-            {mode !== "mistake_retry" && (
-            <details className="sn-plan-model">
-              <summary>高级设置与模型 <small>{modelsReady ? "已选择模型" : "检查可用模型"}</small></summary>
               <label className="sn-forge-free-toggle" data-testid="quiz-focus-weak-toggle">
                     <input
                       type="checkbox"
@@ -749,9 +746,8 @@ export function InteractiveQuizView({
                       <small>按学情档案提高置顶盲区与高频失分点的测验权重，练对后自动降权</small>
                     </span>
                   </label>
-              <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
-            </details>
-            )}
+            </CustomOptions>
+            </>}
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={mode === "mistake_retry" ? undefined : selectedSourceIds.length} free={allowFreeGen} available={modelsReady}>{MODE_LABELS[mode] + (mode === "mistake_retry" ? "" : " · " + requestedTotal + " 题")}</PlanSummary>
               <Button

@@ -1,3 +1,4 @@
+import { remote, apiFetch as fetch, storageKey, storage as scopedStorage } from "../../cloud/client"
 export type ProviderProtocol = "openai_compat" | "anthropic" | "gemini" | "codex_siwc" | "local_cli"
 
 export type CapabilitySlot =
@@ -297,8 +298,8 @@ export function notifyProviderHubChanged(): void {
   window.dispatchEvent(new CustomEvent(PROVIDER_HUB_CHANGED_EVENT))
   // Other same-origin windows need only an invalidation signal, never the configuration.
   try {
-    window.localStorage.setItem(PROVIDER_HUB_CHANGED_EVENT, "changed")
-    window.localStorage.removeItem(PROVIDER_HUB_CHANGED_EVENT)
+    scopedStorage("localStorage").setItem(PROVIDER_HUB_CHANGED_EVENT, "changed")
+    scopedStorage("localStorage").removeItem(PROVIDER_HUB_CHANGED_EVENT)
   } catch {
     // Storage may be unavailable. The current window still received the change.
   }
@@ -306,7 +307,7 @@ export function notifyProviderHubChanged(): void {
 
 export function listenForProviderChanges(): () => void {
   const onStorage = (event: StorageEvent) => {
-    if (event.key === PROVIDER_HUB_CHANGED_EVENT && event.newValue === "changed") {
+    if (event.key === storageKey(PROVIDER_HUB_CHANGED_EVENT) && event.newValue === "changed") {
       window.dispatchEvent(new CustomEvent(PROVIDER_HUB_CHANGED_EVENT))
     }
   }
@@ -422,7 +423,7 @@ export async function refreshProviderModels(
   providerId: string,
 ): Promise<ProviderModelEntry[]> {
   const resp = await fetch(
-    `${API_BASE}/providers/${encodeURIComponent(providerId)}/models?refresh=1`,
+    `${API_BASE}/providers/${encodeURIComponent(providerId)}/models${remote ? "" : "?refresh=1"}`,
     { cache: "no-store", credentials: "same-origin" },
   )
   if (!resp.ok) throw new Error(await readErrorMessage(resp, "拉取模型列表失败。"))

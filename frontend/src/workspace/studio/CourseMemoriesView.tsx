@@ -1,3 +1,6 @@
+import { HeaderFold } from "../HeaderFold"
+import { Choice } from "./../Choice"
+import { storage as scopedStorage } from "../../cloud/client"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   BookOpen,
@@ -108,7 +111,7 @@ const DEFAULT_DENSITY_BY_LAYOUT: Record<StudyPathViewLayout, PathCardDensity> = 
 
 function loadSavedDensityMap(): Record<StudyPathViewLayout, PathCardDensity> {
   try {
-    const raw = window.localStorage.getItem(PATH_DENSITY_STORAGE_KEY)
+    const raw = scopedStorage("localStorage").getItem(PATH_DENSITY_STORAGE_KEY)
     if (!raw) return { ...DEFAULT_DENSITY_BY_LAYOUT }
     const parsed = JSON.parse(raw) as Partial<Record<StudyPathViewLayout, PathCardDensity>>
     return {
@@ -254,7 +257,7 @@ export function CourseMemoriesView({
     setDensityByLayout((prev) => {
       const next = { ...prev, [currentLayout]: density }
       try {
-        window.localStorage.setItem(PATH_DENSITY_STORAGE_KEY, JSON.stringify(next))
+        scopedStorage("localStorage").setItem(PATH_DENSITY_STORAGE_KEY, JSON.stringify(next))
       } catch {
         // ignore storage errors
       }
@@ -884,7 +887,7 @@ export function CourseMemoriesView({
               value={aiEnrichHint}
               onChange={(e) => setAiEnrichHint(e.target.value)}
             />
-            <select
+            <Choice
               className="sn-lp-select"
               value={aiPriorityPreset}
               onChange={(e) => setAiPriorityPreset(e.target.value as PriorityTier)}
@@ -896,7 +899,7 @@ export function CourseMemoriesView({
               <option value="blue">🔵 标蓝（紧急不重要）</option>
               <option value="green">🟢 标绿（不紧急/已稳）</option>
               <option value="gray">⚪ 标灰（未标注/其他）</option>
-            </select>
+            </Choice>
             <button
               type="button"
               className="sn-btn sn-btn-primary sn-btn-sm"
@@ -930,7 +933,7 @@ export function CourseMemoriesView({
               value={newNodeChapter}
               onChange={(e) => setNewNodeChapter(e.target.value)}
             />
-            <select
+            <Choice
               className="sn-lp-select"
               disabled={Boolean(busyMessage)}
               value={newNodeType}
@@ -940,8 +943,8 @@ export function CourseMemoriesView({
               <option value="procedure">解题型</option>
               <option value="memory">记忆型</option>
               <option value="design">综合型</option>
-            </select>
-            <select
+            </Choice>
+            <Choice
               className="sn-lp-select"
               disabled={Boolean(busyMessage)}
               value={newNodePriority}
@@ -952,12 +955,12 @@ export function CourseMemoriesView({
                   色标：{c.label}
                 </option>
               ))}
-            </select>
+            </Choice>
           </div>
           {graph && (graph.nodes.length > 0 || newNodePrereqId) && (
             <div className="sn-lp-form-row">
               <span className="sn-lp-subtitle">挂入图谱前置（可选）：</span>
-              <select
+              <Choice
                 className="sn-lp-select"
                 disabled={Boolean(busyMessage)}
                 value={newNodePrereqId}
@@ -972,7 +975,7 @@ export function CourseMemoriesView({
                     先学「{n.title}」再学此项
                   </option>
                 ))}
-              </select>
+              </Choice>
             </div>
           )}
           <input
@@ -1384,6 +1387,7 @@ export function CourseMemoriesView({
             </p>
           </div>
           <div className="sn-lp-header-actions">
+            <HeaderFold surface="profile" />
             <button
               type="button"
               className={`sn-btn sn-btn-sm ${guidanceEnabled ? "sn-btn-primary" : "sn-btn-secondary"}`}
@@ -1793,7 +1797,7 @@ export function CourseMemoriesView({
                       value={newFactTopic}
                       onChange={(e) => setNewFactTopic(e.target.value)}
                     />
-                    <select
+                    <Choice
                       className="sn-lp-select"
                       disabled={Boolean(busyMessage)}
                       value={newFactKind}
@@ -1803,7 +1807,7 @@ export function CourseMemoriesView({
                       <option value="misconception">概念易混</option>
                       <option value="boundary_gap">条件遗漏</option>
                       <option value="strength">表现较稳</option>
-                    </select>
+                    </Choice>
                   </div>
                   <textarea
                     className="sn-lp-textarea"
@@ -2165,7 +2169,7 @@ export function CourseMemoriesView({
                 <div className="sn-lp-form-row" style={{ justifyContent: "space-between" }}>
                   <div className="sn-lp-form-row">
                     <span className="sn-lp-subtitle">概念数量上限：</span>
-                    <select
+                    <Choice
                       className="sn-lp-select"
                       value={maxNodes}
                       onChange={(e) => setMaxNodes(Number(e.target.value))}
@@ -2174,7 +2178,7 @@ export function CourseMemoriesView({
                       <option value={16}>标准（约 16 个核心）</option>
                       <option value={24}>详尽（约 24 个核心）</option>
                       <option value={32}>全景（约 32 个核心）</option>
-                    </select>
+                    </Choice>
                   </div>
                   <div className="sn-lp-fact-actions">
                     {graph.nodes.length > 0 && (
@@ -2242,7 +2246,7 @@ export function CourseMemoriesView({
                         {/* Top Identity & Study Action Header */}
                         <div className="sn-kg-detail-topbar">
                           <div className="sn-kg-detail-identity">
-                            <select
+                            <Choice
                               className="sn-kg-priority-select"
                               aria-label="修改当前概念优先级象限"
                               value={selectedNode.priority_tier}
@@ -2267,7 +2271,7 @@ export function CourseMemoriesView({
                               <option value="blue">🔵 紧急不重要</option>
                               <option value="green">🟢 不紧急/已稳</option>
                               <option value="gray">⚪ 未标注/其他</option>
-                            </select>
+                            </Choice>
                             <h3 className="sn-kg-detail-title">{selectedNode.title}</h3>
                             {selectedNode.chapter_label && (
                               <span className="sn-lp-pill">{selectedNode.chapter_label}</span>
@@ -2619,7 +2623,7 @@ export function CourseMemoriesView({
                                     </div>
                                   )}
 
-                                  <select
+                                  <Choice
                                     className="sn-lp-select"
                                     value={newEdgeRelation}
                                     onChange={(e) =>
@@ -2629,8 +2633,8 @@ export function CourseMemoriesView({
                                     <option value="depends_on">学它之前要先懂谁（先修依赖）</option>
                                     <option value="contrasts_with">容易和谁搞混（易混对比）</option>
                                     <option value="extends">进阶延伸自哪个概念</option>
-                                  </select>
-                                  <select
+                                  </Choice>
+                                  <Choice
                                     className="sn-lp-select"
                                     value={newEdgeTargetId}
                                     onChange={(e) => setNewEdgeTargetId(e.target.value)}
@@ -2643,7 +2647,7 @@ export function CourseMemoriesView({
                                           {n.title}
                                         </option>
                                       ))}
-                                  </select>
+                                  </Choice>
                                   <input
                                     type="text"
                                     className="sn-lp-input"
@@ -2752,7 +2756,7 @@ export function CourseMemoriesView({
                   </button>
                 </div>
 
-                <select
+                <Choice
                   className="sn-lp-select"
                   value={studyPath.pace}
                   aria-label="学习节奏"
@@ -2762,7 +2766,7 @@ export function CourseMemoriesView({
                 >
                   <option value="probe_first">先测再教</option>
                   <option value="teach_first">先教再测</option>
-                </select>
+                </Choice>
 
                 <span className="sn-lp-pill">
                   已清 {studyPath.mastered_nodes} / {studyPath.total_nodes}

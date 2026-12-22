@@ -34,6 +34,7 @@ export interface WorkspaceTabZoomCommand {
 }
 
 export interface WorkspaceTabZoomBoundaryProps {
+  messagesOnly?: boolean
   tabId: string
   enabled: boolean
   command?: WorkspaceTabZoomCommand

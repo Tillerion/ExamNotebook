@@ -264,6 +264,9 @@ def _iter_discovered_candidates() -> Iterator[Path]:
 
 def discover_soffice(explicit: str | Path | None = None) -> Path:
     """Locate a local LibreOffice executable via explicit path, env, or standard install paths."""
+    from ..cloud import policy
+    if policy.CLOUD and not policy.PERSONAL and (explicit is not None or os.environ.get("EXAMNOTEBOOK_SOFFICE") != "/opt/office-offline"):
+        policy.forbidden()
     if explicit is not None:
         resolved = _resolve_soffice_candidate(explicit)
         if resolved is None:
@@ -820,6 +823,8 @@ def _publish_pdf_atomically(
             "转换完成但未生成 PDF 文件，原件仍可下载。",
         )
     out_size = generated_pdf.stat().st_size
+    from ..cloud import policy
+    policy.check_file(out_size)
     if out_size > max_output_bytes:
         raise WorkspaceError(
             413,
@@ -836,7 +841,7 @@ def _publish_pdf_atomically(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
+        with policy.reserve(out_size + 4096), tempfile.NamedTemporaryFile(
             dir=cache_path.parent,
             prefix=f".{cache_path.stem}-",
             suffix=".tmp",
@@ -977,6 +982,9 @@ def _candidate_preview_engines(
     soffice_path: str | Path | None = None,
     engine_pref: OfficePreviewEnginePref = "auto",
 ) -> list[str]:
+    from ..cloud import policy
+    if policy.CLOUD and not policy.PERSONAL:
+        return ["libreoffice"]
     # Explicit soffice override or EXAMNOTEBOOK_LIBREOFFICE_PATH keeps LibreOffice tests deterministic.
     if soffice_path is not None:
         return ["libreoffice"]
@@ -1372,6 +1380,9 @@ def ensure_office_preview(
         )
     )
 
+    from ..cloud import policy
+    if policy.CLOUD:
+        out_limit = min(out_limit, policy.enabled()["file_bytes"])
     ext = validate_office_source(source, original_path, max_input_bytes=in_limit)
     kind = str(_row_value(source, "kind") or "document")
     cache_path = preview_cache_path(store, source)
@@ -1417,7 +1428,9 @@ def ensure_office_preview(
             else _short_profile_base()
         )
 
-        with _conversion_slot(max_jobs, queue_wait, background=background):
+        with _conversion_slot(max_jobs, queue_wait, background=background), policy.reserve(
+            original_path.stat().st_size + out_limit if policy.CLOUD else 0
+        ):
             with tempfile.TemporaryDirectory(
                 dir=staging_base,
                 prefix="op-",
@@ -1616,6 +1629,9 @@ def _serve_pdf_response(
     if canvas_preview:
         media_type = PDF_CANVAS_PREVIEW_MIME
         base_headers["Cache-Control"] = "no-store"
+        from .sources import canvas_unchanged
+        if canvas_unchanged(request, pdf_path, base_headers):
+            return Response(status_code=304, headers=base_headers)
     else:
         media_type = "application/pdf"
         base_headers["Content-Disposition"] = _build_content_disposition(filename)

@@ -14,6 +14,7 @@ from ..preferences import (
     EffectiveLearningProfile,
     GuidanceMode,
     UiPreference,
+    build_tutor_and_personalization_instructions,
 )
 from .contracts import (
     AnswerContentV4,
@@ -26,7 +27,7 @@ from .contracts import (
     TurnIntent,
     TurnMode,
 )
-from .followup import normalize_followup
+from .followup import V4_FOLLOWUP_INSTRUCTION, normalize_followup
 from .learning import LearningAidRequest, normalize_learning_aid_request
 
 INSUFFICIENT_EVIDENCE_MESSAGE = "当前所选资料中没有找到足够依据。"
@@ -59,16 +60,6 @@ _CLARIFY_CUE_RE = re.compile(
     r"(不知道从哪|从哪里开始|从哪开始|一头雾水|完全没头绪|帮我规划.{0,6}复习|怎么复习.{0,8}(?:期末|考试|这门课)|期末.{0,6}怎么复习|复习路线)",
     re.IGNORECASE,
 )
-_DEEP_REASONING_CUE_RE = re.compile(
-    r"(证明|严格推导|详细推导|逐步推导|推导过程|求极限|微积分|定积分|不定积分|偏导|全微分|泰勒|拉格朗日|洛必达|"
-    r"概率论|期望|方差|极大似然|假设检验|矩阵变换|特征值|特征向量|线性代数|优化|梯度下降|复杂度分析|动态规划|"
-    r"电路分析|受力分析|热力学|反应机理|平衡常数|供需均衡|边际效用|博弈论|财务报表|现值计算|法理辨析|"
-    r"交互.{0,6}(?:演示|实验|模拟|微件)|模拟器|做个.{0,6}交互|拖动|滑块|可调参数|"
-    r"哪里错|哪一步错|错在哪|帮我查错|批改|纠错|诊断|我的做法|我算出来|看下对不对|"
-    r"无损连接|无损分解|保持函数依赖|求候选码|最小函数依赖集|正则覆盖|可串行化|冲突等价|"
-    r"死锁检测|两段锁|三范式分解|BCNF分解|为什么.{0,12}(?:成立|等价|收敛|无损|冲突|错|报错|为空))",
-    re.IGNORECASE,
-)
 
 
 def resolve_adaptive_reasoning_effort(
@@ -83,66 +74,10 @@ def resolve_adaptive_reasoning_effort(
     has_visual_evidence: bool = False,
     learning_aids: LearningAidRequest | None = None,
 ) -> str | None:
-    """Resolve ``None`` / ``"auto"`` reasoning effort to fast vs deep mode per turn complexity.
+    """Keep the legacy signature without guessing effort from the prompt."""
+    value = (requested_effort or "").strip().lower()
+    return None if value in ("", "default", "auto") else value
 
-    Explicit concrete overrides (``"off"``, ``"on"``, ``"low"``, ``"medium"``, ``"high"``,
-    ``"xhigh"``, ``"minimal"``) are always honored verbatim.
-    """
-    cleaned = (requested_effort or "").strip().lower()
-    if cleaned and cleaned != "auto":
-        return cleaned
-
-    pid = (provider_preset_id or "").strip().lower()
-    model_l = (model or "").strip().lower()
-    eff_list = [str(e).strip().lower() for e in available_efforts if str(e).strip()]
-
-    # Always-on fixed reasoners on direct non-aggregator endpoints have no toggle
-    if pid not in ("openrouter", "siliconflow", "qwen", "qwen_coding") and any(
-        tok in model_l for tok in ("deepseek-reasoner", "deepseek-r1", "qwq-", "qvq-")
-    ):
-        return None
-
-    is_toggle_provider = (
-        pid in ("deepseek", "zhipu", "zhipu_coding", "volcengine", "volcengine_coding")
-        or ("off" in eff_list and "on" in eff_list and "medium" not in eff_list)
-    )
-    if not is_toggle_provider and not eff_list:
-        return None
-
-    normalized_aids = normalize_learning_aid_request(learning_aids)
-    wants_interactive = bool(
-        normalized_aids
-        and any(k in (normalized_aids.requested or ()) for k in ("interactive", "scaffold_card"))
-    )
-    q_stripped = (question or "").strip()
-    needs_deep = bool(
-        turn_intent in ("diagnose", "scaffold")
-        or has_exam_images
-        or has_visual_evidence
-        or wants_interactive
-        or bool(_DEEP_REASONING_CUE_RE.search(q_stripped))
-        or len(q_stripped) >= 180
-    )
-
-    if is_toggle_provider:
-        return "on" if needs_deep else "off"
-
-    if "off" in eff_list:
-        if needs_deep:
-            return "medium" if "medium" in eff_list else ("high" if "high" in eff_list else eff_list[-1])
-        return "off"
-
-    if needs_deep:
-        if "medium" in eff_list:
-            return "medium"
-        if "high" in eff_list:
-            return "high"
-        return eff_list[-1]
-    if "minimal" in eff_list:
-        return "minimal"
-    if "low" in eff_list:
-        return "low"
-    return eff_list[0]
 
 _OPEN_V4_FENCE_RE = re.compile(
     r"^ {0,3}(`{3,}|~{3,})[ \t]*(spec|widget|mermaid|chart|echarts|vis-chart)(?:[ \t]+(.*))?[ \t]*$",
@@ -219,65 +154,6 @@ def build_pedagogy_kernel_instructions(
         "Converse directly and naturally in clear Chinese like a sharp, helpful human tutor — never sound like a rigid exam template or report generator.",
         "Avoid formulaic filler headers (such as forced '结论先行：', '一、二、三', '考点衔接') unless the user specifically asks for a structured study outline or exam sprint.",
     ]
-
-    if learning_profile is not None:
-        if learning_profile.teaching_style != "pragmatic":
-            style_map = {
-                "mentor": "Tone: warm, patient 1-on-1 mentor.",
-                "cram": "Tone: crisp high-yield exam sprint coach.",
-                "socratic": "Tone: Socratic mentor — open with 1-2 short guiding intuition prompts before completing the derivation.",
-                "feynman": "Tone: Feynman explainer — build intuition with vivid everyday analogies before textbook terminology.",
-                "academic": "Tone: rigorous academic lecturer with formal precision.",
-            }
-            if learning_profile.teaching_style in style_map:
-                lines.append(style_map[learning_profile.teaching_style])
-        if learning_profile.math_style == "formal":
-            lines.append("Math style: favor formal definitions, exact theorems, and rigorous notation.")
-        elif learning_profile.math_style == "intuitive":
-            lines.append("Math style: keep jargon minimal and explain intuition in plain Chinese.")
-        if learning_profile.closing_followup == "one_question":
-            lines.append("Optionally end with 1 short self-check question to verify mastery.")
-
-    guidance_rules: dict[str, str] = {
-        "step_by_step": (
-            "Pedagogy (Step-by-Step): Answer the user's actual request directly first, then unpack reasoning cleanly step by step with concise takeaways."
-        ),
-        "direct": (
-            "Pedagogy (Direct Conclusion): Lead with the core answer or decisive formula right away, followed by brief justification."
-        ),
-        "socratic": (
-            "Pedagogy (Socratic): Guide the learner through key thinking checkpoints rather than dumping the entire derivation passively."
-        ),
-    }
-    boundary_rules: dict[str, str] = {
-        "proactive": (
-            "Boundary Guard (Proactive): Check key premises, domain/applicability conditions, and failure traps before applying formulas; summarize major traps cleanly in a BoundaryCard when multiple pitfalls exist."
-        ),
-        "moderate": (
-            "Boundary Guard (Moderate): Mention key applicability conditions or common pitfalls naturally right where they matter."
-        ),
-        "off": (
-            "Boundary Guard (Minimal): State only boundary conditions whose violation directly invalidates the answer."
-        ),
-    }
-    ui_pref_rules: dict[str, str] = {
-        "auto": (
-            "Visual Policy (Auto): Match the medium naturally to the question — NEVER force visuals onto simple 1-sentence definitions or pure code/SQL answers, AND proactively show visuals whenever structure, data, or dynamic intuition clearly wins over prose:\n"
-            "  - Lifecycle / state transitions / query execution flow / hierarchy / ER relationships -> emit a concise ```` ```mermaid ```` diagram (or Chen-notation ```` ```svg ````).\n"
-            "  - Exam score weights / numeric distributions / multi-item metric comparisons -> emit a ```` ```chart ```` JSON block.\n"
-            "  - 'Why / how does Y shift when X changes' intuition (curves, equilibrium, sensitivity, geometry) -> emit a clean ```` ```svg ```` / `CoordinatePlot` or interactive ```` ```widget ````."
-        ),
-        "text_first": (
-            "Visual Policy (Text-First): Keep replies crisp Markdown + LaTeX; add a diagram/chart only when the user explicitly requests one or a visual is genuinely indispensable."
-        ),
-        "proactive": (
-            "Visual Policy (Proactive): Actively pair conceptual explanations with a clear `mermaid`/`svg` diagram, `chart`, `CoordinatePlot`, or interactive `widget` whenever visualization clarifies the idea."
-        ),
-    }
-
-    lines.append(guidance_rules.get(guidance_mode, guidance_rules["step_by_step"]))
-    lines.append(boundary_rules.get(boundary_remind, boundary_rules["moderate"]))
-    lines.append(ui_pref_rules.get(ui_preference, ui_pref_rules["auto"]))
 
     if effective_intent == "diagnose":
         lines.extend(
@@ -379,8 +255,6 @@ def build_v4_system_instructions(
         learning_aids=learning_aids,
     )
     effective_intent = pedagogy_meta["effective_intent"]
-    ui_preference = pedagogy_meta["ui_preference"]
-    boundary_remind = pedagogy_meta["boundary_remind"]
     normalized_aids = normalize_learning_aid_request(learning_aids)
     q_text = question or ""
     auto_quiz_cue = bool(_QUIZ_CUE_RE.search(q_text))
@@ -388,8 +262,8 @@ def build_v4_system_instructions(
     auto_clarify_cue = bool(_CLARIFY_CUE_RE.search(q_text))
     needs_structured_cards = bool(
         effective_intent != "auto"
-        or ui_preference == "proactive"
-        or boundary_remind == "proactive"
+        or (learning_profile is not None and learning_profile.examples == "more")
+
         or (normalized_aids and normalized_aids.requested)
     )
 
@@ -485,9 +359,7 @@ def build_v4_system_instructions(
         )
 
     if include_followup:
-        format_rules.append(
-            "OPTIONAL FOLLOW-UP LINE: If helpful, end the very last line with `[推荐追问] <1句不超过45字的下一步学习建议>`."
-        )
+        format_rules.append(V4_FOLLOWUP_INSTRUCTION)
 
     sections = [
         "You are ExamNotebook's course Q&A assistant. Reply clearly in Chinese unless the user writes in another language.",
@@ -495,13 +367,7 @@ def build_v4_system_instructions(
         *mode_rules,
         *format_rules,
     ]
-    if learning_profile is not None and learning_profile.global_background_notes.strip():
-        sections.append(
-            "Student global foundation & thinking preferences (user-authored, advisory only): "
-            f"{learning_profile.global_background_notes.strip()}"
-        )
-    if learning_profile is not None and learning_profile.skills_prompt.strip():
-        sections.append(learning_profile.skills_prompt.strip())
+    sections.extend(build_tutor_and_personalization_instructions(learning_profile))
     if mode == "sources_only" and has_evidence:
         # Apply the evidence boundary after optional teaching/subject preferences.
         sections.extend([

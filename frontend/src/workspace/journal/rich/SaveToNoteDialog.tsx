@@ -1,3 +1,5 @@
+import { Choice } from "./../../Choice"
+import { WorkspaceImage } from "../../../cloud/Media"
 import { useNoteCreation } from "../useNoteCreation"
 import { dispatchNotesUpdated } from "../noteEvents"
 import { useEffect, useMemo, useRef, useState } from "react"
@@ -407,7 +409,7 @@ export function SaveToNoteDialog({
         ) : (
           <label className="sn-journal-field">
             <span className="sn-journal-label">选择本课程笔记</span>
-            <select
+            <Choice
               className="sn-journal-input"
               disabled={saving || saved || loading || notes.length === 0}
               value={targetNoteId}
@@ -418,7 +420,7 @@ export function SaveToNoteDialog({
                   {n.title}
                 </option>
               ))}
-            </select>
+            </Choice>
           </label>
         )}
 
@@ -467,7 +469,7 @@ export function SaveToNoteDialog({
                   <div className="sn-save-note-thumbs">
                     {imageAttachments.slice(0, 6).map((img) =>
                       img.preview_url ? (
-                        <img
+                        <WorkspaceImage
                           key={img.id}
                           src={img.preview_url}
                           alt={img.filename}

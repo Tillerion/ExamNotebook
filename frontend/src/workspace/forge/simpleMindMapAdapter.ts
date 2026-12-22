@@ -1,3 +1,4 @@
+import { storage as scopedStorage } from "../../cloud/client"
 import katex from "katex"
 
 export type MindMapLayoutId =
@@ -41,7 +42,7 @@ export const XMIND_BRANCH_PALETTE = [
     solid: "#c3dcff",
     solidDark: "#1d3a5f",
     solidBorder: "#7fb1f8",
-    soft: "#b2ebe0",
+    soft: "#c9eee7",
     softDark: "#16443d",
     softBorder: "#56c7b4",
     leaf: "#e9f6ff",
@@ -51,7 +52,7 @@ export const XMIND_BRANCH_PALETTE = [
     line: "#5b9bf5",
   },
   {
-    solid: "#ffd6d6",
+    solid: "#ffe2e2",
     solidDark: "#5b232b",
     solidBorder: "#f49797",
     soft: "#ffe8dc",
@@ -124,7 +125,7 @@ const VALID_LAYOUTS = new Set<MindMapLayoutId>(MINDMAP_LAYOUT_OPTIONS.map((o) =>
 
 export function loadMindMapPrefs(): MindMapPreferences {
   try {
-    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY)
+    const raw = scopedStorage("localStorage").getItem(PREFS_STORAGE_KEY)
     if (!raw) return { layout: "mindMap", styleMode: "card" }
     const parsed = JSON.parse(raw) as Partial<MindMapPreferences>
     const layout =
@@ -139,7 +140,7 @@ export function loadMindMapPrefs(): MindMapPreferences {
 
 export function saveMindMapPrefs(prefs: MindMapPreferences): void {
   try {
-    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs))
+    scopedStorage("localStorage").setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs))
   } catch {
     // Ignore storage quota errors
   }
@@ -242,7 +243,7 @@ interface RawOutlineNode {
   children: RawOutlineNode[]
 }
 
-function parseMarkdownOutline(markdown: string, fallbackTitle: string): RawOutlineNode {
+export function parseMarkdownOutline(markdown: string, fallbackTitle: string): RawOutlineNode {
   const lines = markdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")
   const items: Array<{ depth: number; label: string }> = []
   let lastHeadingDepth = 0
@@ -448,7 +449,8 @@ export function buildSimpleMindMapThemeConfig(
     lineWidth: useLineStyle ? 2.4 : 2,
     lineColor: isDark ? "#64748b" : "#94a3b8",
     lineStyle: "curve",
-    rootLineKeepSameInCurve: false,
+    rootLineKeepSameInCurve: true,
+    rootLineStartPositionKeepSameInCurve: true,
     nodeUseLineStyle: useLineStyle,
     expandBtnStyle: {
       color: isDark ? "#e2e8f0" : "#1e3a5f",
@@ -478,7 +480,7 @@ export function buildSimpleMindMapThemeConfig(
     second: {
       shape: "rectangle",
       marginX: 78,
-      marginY: 24,
+      marginY: 32,
       fillColor: styleMode === "card" ? (isDark ? "#1d3a5f" : "#c3dcff") : "transparent",
       fontFamily,
       color: isDark ? "#f8fafc" : "#0f172a",
@@ -493,7 +495,7 @@ export function buildSimpleMindMapThemeConfig(
     node: {
       shape: "rectangle",
       marginX: 54,
-      marginY: 16,
+      marginY: 20,
       fillColor: styleMode === "card" ? (isDark ? "#182b40" : "#e9f6ff") : "transparent",
       fontFamily,
       color: isDark ? "#e2e8f0" : "#1e293b",

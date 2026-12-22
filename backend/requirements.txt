@@ -4,6 +4,8 @@ aiosignal==1.4.0
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
+argon2-cffi==25.1.0
+argon2-cffi-bindings==26.2.0
 attrs==26.1.0
 certifi==2026.11.20
 cffi==2.1.1
@@ -47,6 +49,7 @@ pillow==13.0.0
 pluggy==1.7.0
 propcache==0.5.4
 protobuf==7.36.2
+psutil==7.2.2
 py-rust-stemmers==0.1.8
 pycparser==3.12
 pydantic-core==2.50.5

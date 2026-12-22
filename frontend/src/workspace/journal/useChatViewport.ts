@@ -8,6 +8,8 @@ export function useChatViewport(root: RefObject<HTMLElement | null>, enabled: bo
     if (!enabled || !node) return
     const viewport = window.visualViewport
     let resting = window.innerHeight
+    let width = window.innerWidth
+    let orientation = screen.orientation?.angle
     let frame = 0
     const reset = () => {
       node.removeAttribute("data-keyboard-open")
@@ -15,9 +17,15 @@ export function useChatViewport(root: RefObject<HTMLElement | null>, enabled: bo
       node.style.removeProperty("--sn-chat-offset")
     }
     const measure = () => {
+      // Rotation and window resizing can reduce height by more than the keyboard threshold.
+      if (width !== window.innerWidth || orientation !== screen.orientation?.angle) {
+        orientation = screen.orientation?.angle
+        width = window.innerWidth
+        resting = window.innerHeight
+      }
       const editing = document.activeElement?.matches(".sn-journal-composer-input") && node.contains(document.activeElement)
       const height = viewport?.height ?? window.innerHeight
-      if (!editing || (viewport && viewport.scale !== 1) || Math.max(resting, window.innerHeight) - height < 100) {
+      if (!editing || (viewport && Math.abs(viewport.scale-1) > .01) || Math.max(resting, window.innerHeight) - height < 100) {
         if (!editing) resting = window.innerHeight
         reset()
         return

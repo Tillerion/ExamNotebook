@@ -239,8 +239,13 @@ def has_text_chat_capability(entry: ProviderModelEntry) -> bool:
     return True
 
 
-# Verified against the exact OpenRouter route. Do not assume all Gemini variants behave alike.
-OPENROUTER_REQUIRED_REASONING = frozenset({"google/gemini-3.5-flash-lite"})
+# Conservative product restrictions for routes that should not offer off.
+def requires_reasoning(model: str) -> bool:
+    slug = model.lower().rsplit("/", 1)[-1].split(":")[0]
+    return bool(re.match(
+        r"(?:o[34]|deepseek-(?:r1|reasoner)|gemini-(?:2\.5|3(?:\.[01])?)-pro|gemini-3\.5-flash-lite)(?:-|$)",
+        slug,
+    ))
 
 
 def infer_reasoning_efforts(
@@ -254,9 +259,18 @@ def infer_reasoning_efforts(
     if not entry.supports_reasoning:
         return [], None
 
-    if pid == "openrouter" and entry.id.lower() in OPENROUTER_REQUIRED_REASONING:
-        efforts = ["low", "medium", "high"]
-        return efforts, entry.default_reasoning_effort if entry.default_reasoning_effort in efforts else "low"
+    if pid == "openrouter":
+        slug = entry.id.lower().rsplit("/", 1)[-1].split(":")[0]
+        efforts = [] if requires_reasoning(entry.id) else ["off"]
+        if re.match(r"(?:gpt-5(?:-mini|-nano)?|gemini-3(?:\.0)?-flash)(?:-|$)", slug):
+            efforts.append("minimal")
+        efforts += ["low", "medium", "high"]
+        if re.match(r"gpt-5\.[2-5](?:-|$)", slug):
+            efforts.append("xhigh")
+        return efforts, entry.default_reasoning_effort if entry.default_reasoning_effort in efforts else ("low" if requires_reasoning(entry.id) else "medium")
+
+    if pid in ("zhipu", "zhipu_coding") and "flashx" in entry.id.lower():
+        return ["low", "high", "xhigh"], "high"
 
     # Always-on fixed reasoning models on direct non-aggregator endpoints do not support effort tiers
     # Enforce protocol truth BEFORE legacy saved entry.reasoning_efforts so stale catalogs self-heal
@@ -295,7 +309,7 @@ def infer_reasoning_efforts(
 
     # Direct OpenAI / xAI: expose explicit effort levels without a no-op "off"
     if pid in ("openai", "xai", "codex_siwc"):
-        supports_xhigh = any(tok in lower for tok in ("o3", "o4", "gpt-5", "gpt-6"))
+        supports_xhigh = bool(re.search(r"gpt-5\.[2-5]", lower))
         allowed = ["low", "medium", "high", "xhigh"] if supports_xhigh else ["low", "medium", "high"]
         if entry.reasoning_efforts:
             filtered = [str(e).strip() for e in entry.reasoning_efforts if str(e).strip() in allowed]
@@ -310,7 +324,7 @@ def infer_reasoning_efforts(
         return allowed, default_eff
 
     # SiliconFlow / Qwen / generic aggregators without explicit native effort tiers:
-    # use clean unified 3-tier (+ auto in UI => 智能 / 极速 / 标准 / 深思)
+    # Expose mapped budgets separately from native effort levels.
     if pid in ("siliconflow", "qwen", "qwen_coding"):
         effs = ["off", "medium", "high"]
         default_eff = entry.default_reasoning_effort if entry.default_reasoning_effort in effs else "medium"
@@ -325,18 +339,11 @@ def infer_reasoning_efforts(
         )
         return effs, default_eff
 
-    # OpenRouter unified reasoning API supports explicit off + effort tiers across vendors
-    if pid == "openrouter":
-        supports_xhigh = any(
-            tok in lower for tok in ("o3", "o4", "gpt-5", "gpt-6", "claude-opus-4", "claude-sonnet-4", "gemini-3")
-        )
-        return (["off", "low", "medium", "high", "xhigh"] if supports_xhigh else ["off", "low", "medium", "high"]), "medium"
-
     # Anthropic native effort tiers
     if pid in ("anthropic", "claude_coding"):
         return ["off", "low", "medium", "high"], "medium"
 
-    # Other OpenAI-compat / custom / local reasoning-capable providers: unified 智能 / 极速 / 标准 / 深思
+    # Other compatible endpoints.
     return ["off", "medium", "high"], "medium"
 
 
@@ -1464,7 +1471,8 @@ def _safe_masked_key(encrypted: str) -> tuple[bool, str]:
         return False, ""
     try:
         plain = decrypt_secret(encrypted)
-        return bool(plain), mask_secret(plain)
+        from ...cloud.policy import CLOUD
+        return bool(plain), "••••" if CLOUD else mask_secret(plain)
     except WorkspaceError:
         return True, "••••（需重新保存）"
 
@@ -1475,6 +1483,7 @@ def _recipient_revision(row: sqlite3.Row) -> str:
 
 
 def _row_to_response(row: sqlite3.Row) -> ProviderConfigResponse:
+    from ...cloud.policy import CLOUD
     has_key, masked = _safe_masked_key(str(row["api_key_encrypted"] or ""))
     preset_id = str(row["preset_id"])
     enabled = bool(row["enabled"])
@@ -1500,13 +1509,15 @@ def _row_to_response(row: sqlite3.Row) -> ProviderConfigResponse:
         api_key_masked=masked,
         enabled=enabled,
         models=models,
-        extra=_parse_extra_json(row["extra_json"]),
+        extra={} if CLOUD else _parse_extra_json(row["extra_json"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
 
 
 def _row_to_runtime(row: sqlite3.Row) -> ProviderRuntimeConfig:
+    from ...cloud import policy
+    policy.provider(row["protocol"], row["base_url"])
     encrypted = str(row["api_key_encrypted"] or "")
     plain_key = decrypt_secret(encrypted) if encrypted else ""
     preset_id = str(row["preset_id"])
@@ -1548,10 +1559,15 @@ def list_providers(conn: sqlite3.Connection) -> list[ProviderConfigResponse]:
         ).fetchall()
     except sqlite3.OperationalError:
         return []
-    return [_row_to_response(row) for row in rows]
+    from ...cloud.policy import CLOUD
+    return [_row_to_response(row) for row in rows
+            if not CLOUD or row["protocol"] in ("openai_compat", "anthropic", "gemini")]
 
 
 def has_enabled_chat_provider(conn: sqlite3.Connection) -> bool:
+    from ...cloud.policy import CLOUD
+    if CLOUD:
+        return any(p.enabled and p.has_api_key for p in list_providers(conn))
     from .local_cli import local_cli_launch_path
 
     try:
@@ -1590,6 +1606,9 @@ def create_provider(
         if payload.protocol is not None
         else (preset.protocol if preset is not None else "openai_compat")
     )
+    from ...cloud import policy
+    if policy.CLOUD and (protocol in ("codex_siwc", "local_cli") or payload.extra):
+        policy.forbidden()
     raw_base_url = (
         payload.base_url
         if payload.base_url is not None
@@ -1603,6 +1622,7 @@ def create_provider(
         if payload.models is not None
         else (list(preset.default_models) if preset is not None else [])
     )
+    policy.provider(protocol, base_url)
     if payload.preset_id in DIRECT_SEARCH_MODELS:
         models = [enrich_model_entry(m, provider_preset_id=payload.preset_id) for m in models]
     encrypted_key = encrypt_secret(payload.api_key) if payload.api_key.strip() else ""
@@ -1634,7 +1654,25 @@ def create_provider(
         (provider_id,),
     ).fetchone()
     assert row is not None
-    return _row_to_response(row)
+    created = _row_to_response(row)
+    # The provider INSERT and this decision share the same SQLite write lock.
+    # Inspect the actual slot (including hidden subscription bindings), never
+    # the filtered client overview. A saved but explicitly empty slot is free.
+    if (created.enabled and protocol not in ("local_cli", "codex_siwc")
+            and (created.has_api_key or not preset or not preset.requires_api_key)
+            and not conn.execute("SELECT 1 FROM provider_configs WHERE id <> ? LIMIT 1", (provider_id,)).fetchone()):
+        model = next((m for m in created.models if m.id.strip() and is_text_chat_capable(m)), None)
+        if model:
+            conn.execute(
+                "INSERT INTO capability_slots (slot, provider_id, model_id, config_json, updated_at) "
+                "VALUES ('chat', ?, ?, '{}', ?) "
+                "ON CONFLICT(slot) DO UPDATE SET provider_id=excluded.provider_id, "
+                "model_id=excluded.model_id, updated_at=excluded.updated_at "
+                "WHERE capability_slots.provider_id IS NULL AND capability_slots.model_id='' "
+                "AND capability_slots.config_json='{}'",
+                (provider_id, model.id, now),
+            )
+    return created
 
 
 def update_provider(
@@ -1651,6 +1689,9 @@ def update_provider(
 
     next_name = payload.name.strip() if payload.name is not None else str(existing["name"])
     next_protocol = payload.protocol if payload.protocol is not None else existing["protocol"]
+    from ...cloud import policy
+    if policy.CLOUD and (existing["protocol"] in ("local_cli", "codex_siwc") or next_protocol in ("codex_siwc", "local_cli") or payload.extra):
+        policy.forbidden()
     if next_protocol == "codex_siwc" and existing["protocol"] != "codex_siwc":
         raise WorkspaceError(422, "invalid_input", "无法将外部厂商协议修改为本机 Codex 订阅。")
     next_base_url = (
@@ -1660,11 +1701,16 @@ def update_provider(
         if payload.base_url is not None
         else str(existing["base_url"])
     )
-    next_encrypted = str(existing["api_key_encrypted"] or "")
+    policy.provider(next_protocol, next_base_url)
+    new_key = (payload.api_key or "").strip()
     if payload.clear_api_key:
         next_encrypted = ""
-    elif payload.api_key is not None and payload.api_key.strip():
-        next_encrypted = encrypt_secret(payload.api_key)
+    elif new_key:
+        next_encrypted = encrypt_secret(new_key)
+    elif policy.CLOUD and next_base_url != existing["base_url"]:
+        policy.forbidden()
+    else:
+        next_encrypted = str(existing["api_key_encrypted"] or "")
 
     next_enabled = (
         (1 if payload.enabled else 0)
@@ -1711,16 +1757,22 @@ def update_provider(
 
 
 def delete_provider(conn: sqlite3.Connection, provider_id: str) -> None:
+    from ...cloud import policy
+    if policy.CLOUD and conn.execute(
+        "SELECT 1 FROM provider_configs WHERE id=? AND protocol IN ('codex_siwc','local_cli')", (provider_id,)
+    ).fetchone():
+        policy.forbidden()
     cur = conn.execute("DELETE FROM provider_configs WHERE id = ?", (provider_id,))
     if cur.rowcount == 0:
         raise WorkspaceError(404, "provider_not_found", "未找到指定的模型厂商配置。")
 
 
 def list_capability_slots(conn: sqlite3.Connection) -> list[SlotBinding]:
+    from ...cloud.policy import CLOUD
     rows_by_slot: dict[str, sqlite3.Row] = {}
     try:
         rows = conn.execute(
-            "SELECT s.slot, s.provider_id, p.name AS provider_name, s.model_id, "
+            "SELECT s.slot, s.provider_id, p.protocol, p.name AS provider_name, s.model_id, "
             "       s.config_json, s.updated_at "
             "FROM capability_slots AS s "
             "LEFT JOIN provider_configs AS p ON p.id = s.provider_id"
@@ -1745,6 +1797,11 @@ def list_capability_slots(conn: sqlite3.Connection) -> list[SlotBinding]:
                 except WorkspaceError:
                     config = {"invalid": True}
             codex = not row["provider_id"] and config.get("provider_kind") == "codex_siwc"
+            if CLOUD and (codex or row["protocol"] in ("codex_siwc", "local_cli")):
+                out.append(SlotBinding(slot=slot))
+                continue
+            if CLOUD and slot != "web_search":
+                config = {}
             out.append(
                 SlotBinding(
                     slot=slot,
@@ -1764,6 +1821,9 @@ def save_capability_slots(
 ) -> list[SlotBinding]:
     now = utc_now()
     for item in items:
+        from ...cloud import policy
+        if policy.CLOUD and (item.provider_kind or item.slot == "web_search"):
+            policy.forbidden()
         if item.slot == "web_search":
             raise WorkspaceError(422, "invalid_input", "请通过独立的联网搜索设置管理此槽位。")
         pid = item.provider_id.strip() if isinstance(item.provider_id, str) and item.provider_id.strip() else None
@@ -1781,6 +1841,8 @@ def save_capability_slots(
                 raise WorkspaceError(
                     404, "provider_not_found", f"槽位 {item.slot} 绑定的模型厂商不存在。"
                 )
+            if policy.CLOUD and exists["protocol"] in ("codex_siwc", "local_cli"):
+                policy.forbidden()
             if exists["protocol"] == "local_cli" and item.slot not in ("chat", "chat_backup", "memory", "reasoning", "critic"):
                 raise WorkspaceError(422, "invalid_input", "本机 CLI 只支持文本对话与推理。")
         conn.execute(

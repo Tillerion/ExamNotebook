@@ -8,11 +8,11 @@
 <p>Organize course handouts, notes, grounded Q&A, interactive study books, verified mock exams,<br />mistake logs, and FSRS flashcards — with built-in Pandas learning analytics and plugin-free Obsidian sync.</p>
 
 <p>
-  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v0.9.0-pre">
-    <img src="https://img.shields.io/badge/Release-v0.9.0--pre-0f5f53?style=flat-square" alt="Pre-release v0.9.0-pre" />
+  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.0">
+    <img src="https://img.shields.io/badge/Release-v1.0.0-0f5f53?style=flat-square" alt="Release v1.0.0" />
   </a>
-  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v0.9.0-pre">
-    <img src="https://img.shields.io/badge/Platform-Windows%20x64%20Portable-1d7a6c?style=flat-square" alt="Windows x64 Portable" />
+  <a href="https://github.com/Tillerion/ExamNotebook/releases">
+    <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%2B%20Android%20APK-1d7a6c?style=flat-square" alt="Windows x64 + Android APK" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-2b6cb0?style=flat-square" alt="License MIT" />
@@ -28,11 +28,15 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v0.9.0-pre">⬇ Download Windows Portable (.exe)</a></strong>
+  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ Download v1.0.0 (Windows Portable + Android APK)</a></strong>
   &nbsp;·&nbsp;
   <a href="#feature-highlights">Feature Highlights</a>
   &nbsp;·&nbsp;
+  <a href="#connect-a-phone-or-tablet">Mobile Sync & Offline</a>
+  &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a>
+  &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp;
   <a href="快速开始.html">Offline Guide (ZH)</a>
 </p>
@@ -66,8 +70,8 @@ Move beyond endless chat transcripts. Compile slides, PDFs, and lecture notes in
   <img src="docs/screenshots/03-interactive-book.png" alt="Interactive Study Book Reader" width="96%" />
 </p>
 
-### 2. Forge Content Studio & Multi-Stage Exam Verification
-Transform course materials from the right-hand Forge rail into **standard mock exams**, **interactive quizzes**, **mind maps**, **sandboxed interactive study pages**, **curated PDF reports**, **16:9 lecture slides**, and **duo-host audio podcasts**. For STEM and programming exams, preview the question blueprint first, verify solutions automatically via local `SymPy` symbolic math and isolated Python/Pandas/SQL sandboxes, run an independent AI blind critic check, and refine papers conversationally.
+### 2. Forge 9-Tool Content Studio & Multi-Stage Exam Verification
+Transform course materials from the right-hand Forge rail into **9 study formats**: **interactive study books**, **standard mock exams**, **interactive quizzes**, **FSRS flashcards**, **curated PDF reports**, **mind maps**, **16:9 lecture slides**, **duo-host audio overviews**, and **sandboxed interactive study pages**. For STEM and programming exams, preview the question blueprint first, verify solutions automatically via local `SymPy` symbolic math and isolated Python/Pandas/SQL sandboxes, run an independent AI blind critic check, and refine papers conversationally.
 
 <p align="center">
   <img src="docs/screenshots/04-forge-exam-and-mindmap.png" alt="Forge Mock Exam Studio and AI Refinement" width="96%" />
@@ -105,14 +109,24 @@ Switch effortlessly between calibrated light and dark palettes, custom accent co
 
 ---
 
+## Connect a phone or tablet
+
+Open **Settings → Workspace & Account** in the Windows desktop app and switch to personal networking without restarting. You can minimize to the tray on close. Keep the PC awake and join both devices to the same private Tailscale network, then scan the QR code in a browser or connect via the **ExamNotebook Android v1.0.0 APK**. See the [setup and troubleshooting guide (Chinese)](docs/PERSONAL_SYNC_GUIDE.md).
+
+- **Lightweight GMS-Free Android Client**: Requires no Google Play Services. Supports **local offline QR scanning** to pre-fill and review your PC's HTTPS address before connecting, removes the persistent top bar once connected for full-screen reading, and keeps address switching inside **Settings → Workspace & Account**.
+- **Lockscreen Keystore Offline Key Custody**: On Android devices with a system lockscreen, offline course caches can be protected by Android Keystore (fingerprint, face, or device PIN/password) so you don't need to invent or re-enter a 12-character passphrase (browsers and devices without a lockscreen fall back to passphrase encryption).
+- **Streaming Offline Reading & All-Format Pinch Zoom**: Course offline downloads stream progress per file with an 80 MiB single-file safety guard so oversized files are cleanly skipped without hanging; mobile readers support smooth content-only pinch-to-zoom across PDF, Markdown, Office documents, and tables.
+- **Remote access password** protects remote sign-in only. Reset it on the PC in the same settings without the old password. The originals stay on the PC. Other devices must sign in again. Sync pending edits before resetting, switching or signing out.
+- **Offline flashcards and notes** let you review due cards and edit a note. Sync manually when back online. To reset this separate passphrase, clear the offline pack (unsynced changes will be lost). Clearing either offline store leaves the other intact.
+
 ## Quick Start
 
 ### Option 1: Windows Portable Desktop App (Recommended)
 
 > [!NOTE]
-> **Pre-release `v0.9.0-pre`**: Self-contained and ready to run with zero Python or Node.js installation required (uses the built-in Windows 10/11 WebView2 runtime). Stable `v1.0` coming soon.
+> The Windows portable app uses WebView2 on Windows 10/11 and needs no separate Python or Node.js installation.
 
-1. Download `ExamNotebook-v0.9.0-pre-win-x64-portable.zip` from **[GitHub Releases (v0.9.0-pre)](https://github.com/Tillerion/ExamNotebook/releases/tag/v0.9.0-pre)** (verify the checksum against `SHA256SUMS.txt` on the same page).
+1. Download the Windows x64 portable archive from **[GitHub Releases](https://github.com/Tillerion/ExamNotebook/releases)** (verify the checksum against `SHA256SUMS.txt` on the same page).
 2. Extract the archive to any writable folder (for example, `D:\Apps\ExamNotebook`).
 3. Double-click **`ExamNotebook.exe`** to launch the native window with no console popup.
 4. You can **create a course, drop in PDFs/Markdown/slides, read, and take notes completely offline** right away. Whenever you want AI Q&A or Forge generation, open **Settings → Providers** in the top-right corner to add an API key or connect local Ollama.

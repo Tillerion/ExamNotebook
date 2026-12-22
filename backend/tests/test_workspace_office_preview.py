@@ -953,6 +953,11 @@ def test_office_preview_extensionless_alias_and_canvas_negotiation(
     # Extensionless /preview with canvas header serves distinct MIME, omits Content-Disposition, preserves Range & HEAD
     canvas_headers = {"X-ExamNotebook-Preview": "canvas"}
     stream_url = f"/api/v1/notebooks/{nb_a}/sources/{sid}/preview"
+    scoped = {**canvas_headers, "X-Exam-Reader": "fixture"}
+    tagged = client.get(stream_url, headers=scoped)
+    scoped["If-None-Match"] = tagged.headers["etag"]
+    assert client.get(stream_url, headers=scoped).status_code == 304
+    assert client.get(stream_url, headers={**scoped, "X-Exam-Reader": "other"}).status_code == 200
     canvas_resp = client.get(stream_url, headers=canvas_headers)
     assert canvas_resp.status_code == 200
     assert canvas_resp.headers["content-type"] == "application/vnd.examnotebook.canvas-stream"

@@ -1,11 +1,11 @@
 """All HTTP transports are local substitutes, including model completions."""
 import asyncio
 import json
+import socket
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-import socket
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -495,6 +495,89 @@ def test_model_policy(setup, mode):
         assert "event: completed" in off.text
         assert ("vendor.test" in off.text) == (mode == "native")
         assert not SEARCH_FIELDS.intersection(json.loads(calls[-1].content))
+
+
+@pytest.mark.parametrize("capability", ["optional", "none", "native"])
+def test_dual_search_targets_are_exclusive_and_bound(setup, capability):
+    calls, _ = setup
+    with client() as c:
+        _, chat, turn, recipient = create(c, capability)
+        # Old clients omit both fields when off, or bind the external revision explicitly.
+        assert "event: completed" in ask(c, chat, turn).text
+        assert len(calls) == 1 and not SEARCH_FIELDS.intersection(json.loads(calls.pop().content))
+        revision = enable(c, turn, recipient)
+        built_in = f"optional:{recipient}:{MODEL}"
+        assert ask(c, chat, turn, mode="sources_only").status_code == 422
+        assert ask(c, chat, turn, mode="sources_only", web_search_target=built_in).status_code == 422
+        assert ask(c, chat, turn, web_search_target=f"optional:other:{MODEL}").status_code == 409
+        assert not calls
+        result = ask(c, chat, turn, web_search_target=built_in)
+        if capability == "optional":
+            assert "event: completed" in result.text
+            assert len(calls) == 1 and json.loads(calls.pop().content)["tools"] == SEARCH["deepseek"]["tools"]
+        else:
+            assert result.status_code == 422 and not calls
+        if capability == "native":
+            assert ask(c, chat, turn).status_code == 422 and not calls
+            assert ask(c, chat, turn, web_search=False, mode="sources_only").status_code == 422
+            return
+        assert "event: completed" in ask(c, chat, turn).text
+        assert [r.url.port for r in calls] == [19072, 19073]
+        assert not SEARCH_FIELDS.intersection(json.loads(calls[-1].content))
+        assert c.delete(CONFIG + "?revision=" + revision, headers=WRITE).is_success
+        assert ask(c, chat, turn).status_code == 409 and len(calls) == 2
+
+
+def test_search_revision_changes_during_lookup_never_reach_answer_model(setup, monkeypatch):
+    from backend.workspace.providers import web_search
+
+    calls, _ = setup
+    started = threading.Event()
+    release = threading.Event()
+
+    async def pending(config, question):
+        started.set()
+        assert await asyncio.to_thread(release.wait, 5)
+        return []
+
+    monkeypatch.setattr(web_search, "search", pending)
+    with client() as c, ThreadPoolExecutor(max_workers=1) as pool:
+        _, chat, turn, recipient = create(c)
+        revision = enable(c, turn, recipient)
+        first = pool.submit(ask, c, chat, turn)
+        try:
+            assert started.wait(3)
+            enable(c, {}, recipient, revision=revision, count=3)
+        finally:
+            release.set()
+        assert "web_search_changed" in first.result(timeout=5).text
+        assert not calls and not c.get(chat + "/messages").json()
+
+
+def test_native_vision_cannot_bypass_sources_only(setup):
+    from io import BytesIO
+
+    from PIL import Image
+
+    calls, _ = setup
+    with client() as c:
+        course, chat, turn, _ = create(c, "none")
+        helper = c.post(BASE, headers=WRITE, json={
+            "preset_id": "vllm", "name": "视觉替身", "api_key": "synthetic",
+            "base_url": "http://127.0.0.1:19074/v1",
+            "models": [{"id": "vision", "display_name": "Vision", "web_search_mode": "native",
+                        "supports_vision": True, "input_modalities": ["text", "image"]}],
+        }).json()
+        assert c.put(BASE + "/slots", headers=WRITE, json={"slots": [
+            {"slot": "vision", "provider_id": helper["id"], "model_id": "vision"},
+        ]}).is_success
+        buf = BytesIO()
+        Image.new("RGB", (10, 10)).save(buf, format="PNG")
+        upload = c.post(course + "/chat-attachments", headers=WRITE,
+                        data={"conversation_id": chat.split("/")[-1]},
+                        files={"files": ("private.png", buf.getvalue(), "image/png")})
+        result = ask(c, chat, turn, mode="sources_only", attachment_ids=[upload.json()[0]["id"]])
+        assert "vision_model_required" in result.text and not calls
 
 
 def test_cancel_during_search(setup):

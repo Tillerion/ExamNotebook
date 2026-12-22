@@ -2,6 +2,9 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
@@ -11,6 +14,7 @@
     <ApplicationIcon>obj\ExamNotebook.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="../frontend/src/version.json" LogicalName="version.json" />
     <Compile Remove="tests\**" />
     <InternalsVisibleTo Include="DesktopChecks" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />

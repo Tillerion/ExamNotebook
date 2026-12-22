@@ -11,7 +11,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 pytest.importorskip("win32crypt")
-from scripts import authorize
+from backend import siwc as authorize
 from backend import subscription
 
 

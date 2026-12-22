@@ -1211,6 +1211,12 @@ body:has(#root > .sn-workspace) {
 .sn-forge-inline-reader[hidden] { display: none; }
 .sn-forge-inline-reader > :not(button) { flex: 1; min-height: 0; }
 
+.sn-opening-course { animation: sn-course-show 120ms 140ms backwards; }
+@keyframes sn-course-show { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .sn-opening-course { animation-duration: 0s; }
+}
+
 .sn-workspace .sn-tabpanel {
   flex: 1 1 auto;
   min-height: 0;
@@ -1639,9 +1645,9 @@ body:has(#root > .sn-workspace) {
 /* ===== Settings Drawer: Two-Section Layout & Appearance Controls ===== */
 /* Settings center. The scrollable navigation and panel share a fixed heading. */
 .sn-workspace .sn-drawer.sn-settings-center {
-  position: relative; inset: auto; width: min(926px, 96vw); height: min(740px, 94dvh);
+  position: relative; inset: auto; width: min(1080px, 88vw); height: min(820px, 86vh);
   display: grid; grid-template-columns: 225px minmax(0, 1fr); grid-template-rows: auto minmax(0,1fr) auto;
-  border: 1px solid var(--sn-border); border-radius: 18px; overflow: hidden;
+  border: 1px solid var(--sn-border); border-radius: 18px; overflow: clip;
   box-shadow: var(--sn-shadow-sheet);
 }
 .sn-workspace .sn-backdrop:has(.sn-settings-center) { backdrop-filter: blur(4px); padding: 8px; }
@@ -1655,7 +1661,10 @@ body:has(#root > .sn-workspace) {
 .sn-settings-nav, .sn-preference-head h2 {
   background: var(--sn-surface-rail); border-right: 1px solid var(--sn-border);
 }
-.sn-settings-nav { grid-row: 2 / -1; overflow: auto; padding: 14px; }
+.sn-settings-nav { grid-row: 2 / -1; display: flex; flex-direction: column; min-height: 0; padding-top: 14px; }
+.sn-settings-nav label { flex: none; margin: 0 14px 6px; }
+.sn-settings-nav > p { margin-inline: 14px; }
+.sn-settings-tabs { min-height: 0; overflow-y: auto; padding: 5px 14px 14px; scroll-padding-block: 5px; }
 .sn-settings-nav label, .sn-settings-nav-btn {
   display: flex; gap: 9px; align-items: center; border-radius: 8px; padding: 9px 10px;
 }
@@ -1679,7 +1688,7 @@ body:has(#root > .sn-workspace) {
 .sn-workspace .sn-save-status { display:flex; align-items:center; justify-content:space-between; gap:10px; background:var(--sn-surface-elevated); min-height:56px; border-top: 1px solid var(--sn-border); padding: 10px 22px; color: var(--sn-text-secondary); font-size: var(--sn-type-label); overflow-wrap: anywhere; }
 .sn-channel-label { color: var(--sn-text-secondary); overflow-wrap: anywhere; }
 @media(max-width: 760px) {
-  .sn-workspace .sn-drawer.sn-settings-center { grid-template-columns: minmax(0,1fr); height: 96dvh; }
+  .sn-workspace .sn-drawer.sn-settings-center { width:96vw; grid-template-columns: minmax(0,1fr); height: 96dvh; }
   .sn-preference-head h2 { border: 0; background: none; }
   .sn-workspace .sn-settings-center[data-list=true] :is(.sn-settings-body,.sn-save-status,.sn-preference-head h3),
   .sn-settings-center[data-list=false] :is(.sn-settings-nav,.sn-preference-head h2) { display: none; }
@@ -2892,23 +2901,18 @@ body:has(#root > .sn-workspace) {
 }
 
 /* Adapt NotesPanel inside narrow split panes so editor remains comfortable */
-.sn-workspace .sn-tabpanel[data-pane-narrow="true"] .sn-journal:not(.sn-journal-thread-only):not(.sn-conversations-hub) {
+.sn-workspace .sn-tabpanel[data-pane-narrow="true"] .sn-journal:not(.sn-journal-thread-only):not(.sn-conversations-hub):not([data-notes-view]) {
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, auto) minmax(0, 1fr);
 }
 
-.sn-workspace .sn-tabpanel[data-pane-narrow="true"] .sn-journal:not(.sn-journal-thread-only):not(.sn-conversations-hub) .sn-journal-rail {
+.sn-workspace .sn-tabpanel[data-pane-narrow="true"] .sn-journal:not(.sn-journal-thread-only):not(.sn-conversations-hub):not([data-notes-view]) .sn-journal-rail {
   border-right: 0;
   border-bottom: 1px solid var(--journal-border);
   max-height: calc(148px * var(--sn-scale));
 }
 
-.sn-workspace .sn-split-host[data-split-active="true"] {
-  --sn-reading-max-width: 100%;
-  --sn-chat-max-width: 100%;
-  --sn-quiz-max-width: 100%;
-  --sn-md-max-width: 100%;
-}
+/* Each column inherits the preferred maximum and shrinks to its available width. */
 
 .sn-workspace .sn-split-host[data-split-active="true"] .sn-note-live-editor,
 .sn-workspace .sn-split-host[data-split-active="true"] .sn-journal-preview {
@@ -3166,7 +3170,8 @@ body:has(#root > .sn-workspace) {
 
 .sn-workspace .sn-rail-seg {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-auto-flow:column;
+  grid-auto-columns:minmax(0,1fr);
   flex: 1 1 auto;
   min-width: 0;
   padding: 2px;
@@ -3268,10 +3273,13 @@ body:has(#root > .sn-workspace) {
   gap: 8px;
 }
 
+.sn-conv-create-row { display:flex; flex-wrap:wrap; gap:6px }
+.sn-conv-create-row > button { flex:1 0 auto; min-height:40px }
+
 .sn-workspace .sn-conv-drawer-new-btn {
   min-height: 40px;
   box-shadow: var(--sn-shadow-rest);
-  width: 100%;
+  width: auto;
   justify-content: center;
   gap: 6px;
 }

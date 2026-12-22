@@ -1,3 +1,4 @@
+import {GraphicPreview} from "../../WideViewer"
 import { useMemo, useState } from "react"
 import { computeChartYDomain, formatChartValue } from "../learning/LearningChartBlock"
 import type { ExtendedChartRichBlock, ExtendedChartType } from "./types"
@@ -146,7 +147,7 @@ export function RichChartBlock({
         ))}
       </div>
 
-      <div className="sn-learning-svg-wrap">
+      <GraphicPreview className="sn-learning-svg-wrap">
         <svg
           className="sn-learning-svg"
           viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
@@ -352,7 +353,7 @@ export function RichChartBlock({
             />
           ))}
         </svg>
-      </div>
+      </GraphicPreview>
 
       <div className="sn-learning-chart-readout" aria-live="polite">
         <div className="sn-learning-chart-pills" role="group" aria-label="查看数据点">

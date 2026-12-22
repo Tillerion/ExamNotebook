@@ -1,3 +1,4 @@
+import { remote } from "../../cloud/client"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { AlertTriangle, X } from "lucide-react"
 
@@ -67,6 +68,7 @@ export function HtmlSandboxFrame({ srcUrl, previewHtml, title, reloadKey }: Html
     return () => observer.disconnect()
   }, [postTheme])
 
+  if (remote) return <p role="note">远程工作区不运行网页脚本。可查看源码或下载离线 HTML，请仅运行可信内容。</p>
   return (
     <div className="sn-html-sandbox-wrap" data-testid="html-sandbox-wrap">
       {runtimeErrors.length > 0 && (
@@ -92,7 +94,7 @@ export function HtmlSandboxFrame({ srcUrl, previewHtml, title, reloadKey }: Html
         className="sn-html-sandbox-iframe"
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
-        src={srcUrl || undefined}
+        src={remote ? undefined : srcUrl || undefined}
         srcDoc={srcUrl ? undefined : previewHtml}
         onLoad={postTheme}
         data-testid="html-sandbox-iframe"

@@ -74,8 +74,8 @@ export function ForgeFeedList({
               <span className="sn-forge-feed-body">
                 <span className="sn-forge-feed-title" title={entry.title}>{entry.title}</span>
                 <span className="sn-forge-feed-sub">
-                  <span>{entry.subtitle}</span>
-                  {entry.model && <span className="sn-forge-feed-model">{entry.model}</span>}
+                  <span className="sn-forge-feed-description" title={entry.subtitle}>{entry.subtitle}</span>
+                  {entry.model && <span className="sn-forge-feed-model" title={entry.model}>{entry.model}</span>}
                   {entry.updated_at && <span className="sn-forge-feed-time">{formatTime(entry.updated_at)}</span>}
                 </span>
               </span>

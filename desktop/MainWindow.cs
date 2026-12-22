@@ -4,14 +4,17 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace ExamNotebook;
 
-internal sealed class MainWindow : Form
+internal sealed partial class MainWindow : Form
 {
     readonly Layout layout;
-    readonly Backend backend = new();
+
     readonly CancellationTokenSource startup = new(TimeSpan.FromSeconds(60));
-    readonly WebView2 view = new() { Dock = DockStyle.Fill, Visible = false, AllowExternalDrop = false };
+    internal WebView2 Browser => view;
+    readonly WebView2 view = new() { Dock = DockStyle.Fill, Visible = false, AllowExternalDrop = true };
     readonly Label status = new() { AutoSize = true, Text = "正在打开本地工作区…", Margin = new(0, 12, 0, 12) };
     readonly FlowLine activity = new() { Width = 292, Height = 4, Margin = new(0, 16, 0, 0) };
+    readonly bool backgroundStart;
+    readonly Button skip = new() { AutoSize = true, Text = "直接以单机打开", Visible = false };
     readonly Button copy = new() { AutoSize = true, Text = "复制诊断信息", Visible = false };
     readonly FlowLayoutPanel splash = new() { AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.TopDown };
     readonly Action<Uri> open;
@@ -19,13 +22,22 @@ internal sealed class MainWindow : Form
     bool checking, closing, closed, opened, failed;
     int downloads;
 
-    public MainWindow(Layout layout, Action<Uri>? external = null, Func<string, string?>? selectFile = null)
+    public MainWindow(Layout layout, Action<Uri>? external = null, Func<string, string?>? selectFile = null, bool minimized = false, PersonalHost? personal = null)
     {
         this.layout = layout;
+        backgroundStart = minimized;
+        skip.Click += (_, _) =>
+        {
+            if (!skip.Visible || interrupt == null) return;
+            skipped = true;
+            skip.Visible = false;
+            interrupt.Cancel();
+        };
         open = external ?? (uri => Process.Start(new ProcessStartInfo(uri.OriginalString) { UseShellExecute = true }));
         save = selectFile ?? ChooseFile;
 #if C31_PREVIEW
-        Text = "ExamNotebook · C3.1 开发体验版";
+        using var version = typeof(MainWindow).Assembly.GetManifestResourceStream("version.json")!;
+        Text = "ExamNotebook v" + System.Text.Json.JsonSerializer.Deserialize<string>(version);
 #else
         Text = "ExamNotebook";
 #endif
@@ -49,6 +61,7 @@ internal sealed class MainWindow : Form
         splash.Controls.Add(activity);
         status.ForeColor = Color.FromArgb(57, 84, 77);
         splash.Controls.Add(status);
+        splash.Controls.Add(skip);
         splash.Controls.Add(copy);
         Controls.Add(view);
         Controls.Add(splash);
@@ -61,7 +74,24 @@ internal sealed class MainWindow : Form
             try { Clipboard.SetText(Text + Environment.NewLine + status.Text); }
             catch (Exception) { MessageBox.Show(this, "剪贴板不可用，请手动记录诊断编号。", Text); }
         };
-        Shown += async (_, _) => await Start();
+        host = personal ?? new PersonalHost(layout);
+        var launchSize = Size;
+        SetupTray(minimized);
+        Shown += async (_, _) =>
+        {
+            if (minimized)
+            {
+                // A hidden iconic HWND still has the taskbar icon's coordinates.
+                // Finish the taskbar handle change before creating WebView2.
+                Hide();
+                WindowState = FormWindowState.Normal;
+                ShowInTaskbar = true;
+                Size = launchSize;
+                CenterToScreen();
+            }
+            tray.Visible = true;
+            await Start();
+        };
         FormClosing += ConfirmClose;
     }
 
@@ -71,6 +101,7 @@ internal sealed class MainWindow : Form
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Show();
         Activate();
+        if (view.CanFocus) view.Focus();
     }
 
     async Task Start()
@@ -87,27 +118,20 @@ internal sealed class MainWindow : Form
             if (!File.Exists(Path.Combine(layout.Root, "frontend/dist/index.html"))) throw new FileNotFoundException();
             stage = "请安装或修复 Microsoft Edge WebView2 Evergreen 运行时。\nhttps://developer.microsoft.com/microsoft-edge/webview2/";
             _ = CoreWebView2Environment.GetAvailableBrowserVersionString();
-            stage = "本地服务启动失败，请检查工作区路径、写入权限及 Python 依赖。";
-            status.Text = "正在启动本地服务并检查数据目录…";
-            var origin = await backend.StartAsync(layout, startup.Token);
-            backend.Exited += () =>
-            {
-                if (IsHandleCreated) BeginInvoke(() =>
-                {
-                    if (!closing && !failed) Failure("本地服务已中断，请重新启动工作台。", "STOP");
-                });
-            };
             stage = "无法初始化 WebView2，请检查运行时和用户目录权限。";
             status.Text = "正在初始化阅读窗口…";
-            var env = await CoreWebView2Environment.CreateAsync(null, layout.CommittedProfile()).WaitAsync(startup.Token);
+            var env = await CoreWebView2Environment.CreateAsync(null, layout.CommittedProfile(), WebProxyOptions.Current()).WaitAsync(startup.Token);
             await view.EnsureCoreWebView2Async(env).WaitAsync(startup.Token);
             var core = view.CoreWebView2;
-            Configure(core, origin);
+            Configure(core);
             // javascript: anchors can execute without NavigationStarting. Keep
             // sandboxed preview frames separate from this top-document guard.
+            if (Environment.GetCommandLineArgs().Skip(1).FirstOrDefault() == "--dev")
+                await core.AddScriptToExecuteOnDocumentCreatedAsync("if(window===top && location.hostname==='127.0.0.1') window.__examDevPreview=true");
             await core.AddScriptToExecuteOnDocumentCreatedAsync("""
                 if (window === window.top) {
-                  Object.defineProperty(window, "__examNotebookDesktop", { value: true });
+                  if (location.protocol === "http:" && location.hostname === "127.0.0.1")
+                    Object.defineProperty(window, "__examNotebookDesktop", { value: true });
                   const guard = event => {
                     const a = event.composedPath().find(n => n instanceof HTMLAnchorElement);
                     if (a && !['http:', 'https:', 'obsidian:'].includes(a.protocol) &&
@@ -116,30 +140,22 @@ internal sealed class MainWindow : Form
                       event.stopImmediatePropagation();
                     }
                   };
+                  // Cover startup before React loads, without swallowing app drop handlers.
+                  const preventFileOpen = event => {
+                    if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+                  };
+                  addEventListener('dragover', preventFileOpen, true);
+                  addEventListener('drop', preventFileOpen, true);
                   addEventListener('click', guard, true);
                   addEventListener('auxclick', guard, true);
                 }
                 """).WaitAsync(startup.Token);
-            stage = "工作台页面加载失败，请检查前端构建。";
-            var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            void Loaded(object? sender, CoreWebView2NavigationCompletedEventArgs args) => ready.TrySetResult(args.IsSuccess);
-            core.NavigationCompleted += Loaded;
-            status.Text = "正在载入工作台…";
-            core.Navigate(origin.AbsoluteUri);
-            if (!await ready.Task.WaitAsync(startup.Token) || !Links.Workspace(origin, core.Source))
-                throw new InvalidDataException();
-            core.NavigationCompleted -= Loaded;
-            if (failed || closing) return;
-            opened = true;
-            view.Visible = true;
-            view.BringToFront();
-            splash.Visible = false;
-            view.Focus();
+            await Switch(managed ? HostMode.Load(settingsFile) : new(), true);
         }
         catch (Exception error) when (!closing)
         {
             Failure(stage, error.HResult.ToString("X8"));
-            await backend.StopAsync();
+            await StopServices();
         }
         catch (Exception) when (closing) { }
     }
@@ -158,64 +174,43 @@ internal sealed class MainWindow : Form
     void OpenExternal(Uri origin, string url)
     {
         if (Links.External(origin, url) is not Uri external) return;
+        if (gateway != null && external.Scheme is not ("https" or "http")) return;
         try { open(external); }
         catch (Exception) { MessageBox.Show(this, "无法打开链接，请检查默认浏览器或 Obsidian 是否已安装。", Text); }
     }
 
-    void Configure(CoreWebView2 core, Uri origin)
+    void Configure(CoreWebView2 core)
     {
         core.Settings.AreHostObjectsAllowed = false;
-        core.Settings.IsWebMessageEnabled = false;
+        core.Settings.IsPasswordAutosaveEnabled = false;
+        core.Settings.IsWebMessageEnabled = managed;
+        core.WebMessageReceived += Receive;
+        core.NavigationCompleted += DocumentReady;
         core.Settings.AreDevToolsEnabled = false;
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.IsBuiltInErrorPageEnabled = false;
         core.Settings.AreDefaultContextMenusEnabled = false;
         core.NavigationStarting += (_, e) =>
         {
-            if (!failed && Links.Workspace(origin, e.Uri)) return;
+            if (!failed && Alive && !e.IsRedirected && Links.Workspace(origin, e.Uri))
+            {
+                document = null;
+                consent?.Cancel();
+                navigation = e.NavigationId;
+                return;
+            }
             e.Cancel = true;
-            if (!failed && e.IsUserInitiated && !e.IsRedirected && Links.Workspace(origin, core.Source))
+            if (!failed && Alive && !switching && e.IsUserInitiated && !e.IsRedirected && Links.Workspace(origin, core.Source))
                 OpenExternal(origin, e.Uri);
         };
         core.NewWindowRequested += (_, e) =>
         {
             e.Handled = true;
-            if (!failed && e.IsUserInitiated && Links.Workspace(origin, e.OriginalSourceFrameInfo?.Source))
+            if (!failed && Alive && !switching && e.IsUserInitiated && Links.Workspace(origin, e.OriginalSourceFrameInfo?.Source))
                 OpenExternal(origin, e.Uri);
         };
         core.LaunchingExternalUriScheme += (_, e) => e.Cancel = true;
-        core.DownloadStarting += (_, e) =>
-        {
-            var deferral = e.GetDeferral();
-            e.Handled = true;
-            // Defer native modal UI until after the WebView callback has returned.
-            BeginInvoke(() =>
-            {
-                try
-                {
-                    var op = e.DownloadOperation;
-                    if (closing || !Links.Workspace(origin, core.Source) || !Links.Download(origin, op.Uri) ||
-                        save(Path.GetFileName(e.ResultFilePath)) is not string path)
-                    {
-                        e.Cancel = true;
-                        return;
-                    }
-                    e.ResultFilePath = path;
-                    downloads++;
-                    void Finished(object? sender, object args)
-                    {
-                        if (op.State == CoreWebView2DownloadState.InProgress) return;
-                        op.StateChanged -= Finished;
-                        downloads--;
-                        if (!closing && op.State != CoreWebView2DownloadState.Completed)
-                            MessageBox.Show(this, "下载未完成，请重新导出。", Text);
-                    }
-                    op.StateChanged += Finished;
-                }
-                catch (Exception) { e.Cancel = true; }
-                finally { deferral.Complete(); }
-            });
-        };
+        core.DownloadStarting += StartDownload;
     }
 
     string? ChooseFile(string name)
@@ -230,7 +225,7 @@ internal sealed class MainWindow : Form
         if (!opened) return null;
         try
         {
-            var flags = await view.CoreWebView2.ExecuteScriptAsync("window.__examNotebookDrafts")
+            var flags = await view.CoreWebView2.ExecuteScriptAsync("window.__examNotebookDrafts ?? (window.__examCanSwitch?.() === true ? 0 : null)")
                 .WaitAsync(TimeSpan.FromSeconds(2));
             return flags switch
             {
@@ -248,6 +243,8 @@ internal sealed class MainWindow : Form
     {
         if (closed) return;
         e.Cancel = true;
+        if (!quit && e.CloseReason == CloseReason.UserClosing && mode.Online && mode.MinimizeToTray && !failed) { Hide(); return; }
+        if (switching) { quit = true; interrupt?.Cancel(); return; }
         if (checking) return;
         checking = true;
         await Task.Yield();
@@ -256,7 +253,7 @@ internal sealed class MainWindow : Form
         if (warning != null && MessageBox.Show(this, warning + "\n仍要关闭并放弃未保存的内容吗？", Text,
             MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
         {
-            checking = false;
+            quit = checking = false;
             return;
         }
         closing = true;
@@ -264,13 +261,13 @@ internal sealed class MainWindow : Form
         view.Dispose();
         status.Text = "正在关闭本地服务…";
         splash.Visible = true;
-        try { await backend.StopAsync(); }
+        try { await StopServices(); }
         finally { closed = true; Close(); }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { backend.Dispose(); startup.Dispose(); }
+        if (disposing) { tray.Dispose(); backend?.Dispose(); gateway?.Dispose(); subscriptionOwner?.Dispose(); startup.Dispose(); }
         base.Dispose(disposing);
     }
 }

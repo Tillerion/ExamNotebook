@@ -1186,3 +1186,23 @@ def test_pdf_canvas_preview_negotiation_vary_head_and_explicit_download(tmp_path
     assert txt_resp.status_code == 200
     assert txt_resp.headers["content-type"].startswith("text/plain")
     assert "content-disposition" in txt_resp.headers
+
+
+def test_workspace_rename_keeps_bytes_version_and_course_boundary(tmp_path):
+    mgr = WorkspaceManager(config_root=tmp_path / "cfg", data_root=tmp_path / "data")
+    ids = _seed_notebooks(mgr)
+    client = TestClient(_build_test_app(mgr), base_url="http://127.0.0.1", headers=WORKSPACE_HEADERS)
+    root = f"/api/v1/notebooks/{ids['nb1']}/sources"
+    original = client.post(root, files={"file": ("tree.md", b"# Tree", "text/markdown")}).json()
+    url = root + "/" + original["id"]
+    payload = {"expected_name": "tree.md", "filename": "树.md"}
+    assert client.patch(url.replace(ids["nb1"], ids["nb2"]), json=payload).status_code == 404
+    for name, status in [("../tree.md", 422), ("bad.exe", 415), ("bad.pdf", 422)]:
+        assert client.patch(url, json={**payload, "filename": name}).status_code == status
+    updated = client.patch(url, json=payload)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["filename"] == "树.md"
+    for key in ["version", "sha256", "id"]:
+        assert updated.json()[key] == original[key]
+    assert client.get(url + "/file").content == b"# Tree"
+    assert client.patch(url, json=payload).status_code == 409

@@ -676,7 +676,7 @@
 }
 
 .sn-mhub-status-dot.is-on {
-  background: #22c55e;
+  background: var(--sn-accent);
 }
 
 .sn-mhub-side-add {
@@ -758,7 +758,7 @@
 }
 
 .sn-mhub-switch.is-on {
-  background: #22c55e;
+  background: var(--sn-accent);
 }
 
 .sn-mhub-switch-thumb {
@@ -976,7 +976,7 @@
 }
 
 .sn-mhub-pick-btn.is-picked {
-  border-color: #16a34a;
+  border-color: var(--sn-accent);
   background: rgba(22, 163, 74, 0.1);
   color: #15803d;
   font-weight: 600;

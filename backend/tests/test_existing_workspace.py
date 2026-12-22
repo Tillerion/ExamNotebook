@@ -188,7 +188,7 @@ def test_legacy_copy_upgrades_only_copy(pair, tmp_path, monkeypatch):
     assert client.post(BASE + "/existing/preview", json=request(legacy)).status_code == 409
     target = tmp_path / "upgraded"
     assert confirm(client, preview(client, request(legacy, target))).status_code == 200
-    for store, version in ((legacy, 35), (db.WorkspaceStore(target), 36)):
+    for store, version in ((legacy, 36), (db.WorkspaceStore(target), 37)):
         with store.transaction() as conn:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == version
 

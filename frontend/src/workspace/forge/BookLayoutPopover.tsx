@@ -1,3 +1,4 @@
+import {ActionPanel} from "../TouchOptions"
 import { useEffect, useRef } from "react"
 import { BookOpen, Columns2, ScrollText } from "lucide-react"
 import {
@@ -96,7 +97,7 @@ export function BookLayoutPopover({
       </button>
 
       {open && (
-        <div
+        <ActionPanel label="版式与翻页" dismiss={onClose}><div
           className="sn-book-layout-popover"
           role="dialog"
           aria-label="阅读版式与翻页设置"
@@ -196,7 +197,7 @@ export function BookLayoutPopover({
               </p>
             )}
           </div>
-        </div>
+        </div></ActionPanel>
       )}
     </div>
   )

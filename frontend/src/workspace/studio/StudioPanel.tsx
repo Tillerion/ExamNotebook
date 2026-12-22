@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react"
+import {TouchChoice} from "../TouchOptions"
+import { lazy, Suspense, useEffect, useState } from "react"
 import {
-  AlertCircle,
+  AlertCircle, History,
   BookMarked, SlidersHorizontal, ArrowUp, ArrowDown, GripVertical,
   CheckCircle2,
   ChevronRight,
@@ -14,8 +15,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui"
 import { PaperFoldLoader } from "../motion"
 import type { ForgeFeedItem, ForgeJob, ForgeLibraryMode } from "../forge/forgeApi"
 import { isActiveForgeJob } from "../forge/forgeApi"
-import { ForgeFeedList, forgeColorTone } from "../forge/ForgeFeedList"
-import { ForgeLibraryView } from "../forge/ForgeLibraryView"
+import { FeedKindIcon, ForgeFeedList, forgeColorTone } from "../forge/ForgeFeedList"
+const ForgeLibraryView=lazy(()=>import("../forge/ForgeLibraryView").then(m=>({default:m.ForgeLibraryView})))
 import { useForgeShowSources } from "../forge/SourceChip"
 import { StudioKindIcon } from "../icons"
 import {
@@ -26,7 +27,7 @@ import "../forge/forge.css"
 import { DEFAULT_PREFERENCES } from "../preferences"
 import { ChatSheet } from "../journal/ChatSheet"
 
-const CREATE_FIRST_FORGE_IDS = new Set([
+export const CREATE_FIRST_FORGE_IDS = new Set([
   "exam-paper",
   "quiz",
   "flashcards",
@@ -47,7 +48,7 @@ function formatElapsed(isoStart: string, nowMs: number): string {
   return `已耗时 ${mm}:${ss}`
 }
 
-const COMPACT_TILE_LABELS: Record<string, string> = {
+export const COMPACT_TILE_LABELS: Record<string, string> = {
   "exam-paper": "模拟试卷",
   quiz: "随堂测验",
   flashcards: "记忆卡",
@@ -62,7 +63,13 @@ const COMPACT_TILE_LABELS: Record<string, string> = {
   analytics: "学习分析",
 }
 
+export const mobileOrder = ["study-book","exam-paper","flashcards","quiz","mindmap","report","slides","audio","interactive-html"]
+
 export interface StudioPanelProps {
+  mobile?:boolean
+  historyOpen?:boolean
+  onNew?:()=>void
+  onHistory?:()=>void
   favoritesStatus?: "loading" | "idle" | "saving" | "error" | "offline"
   favorites?: string[]
   onFavoritesChange?: (next: string[]) => void
@@ -104,7 +111,6 @@ export function StudioPanel({
   openItemIds,
   activeItemId, activeResultId,
   forgeFeed = [],
-  forgeFeedTotal,
   forgeJobs = [],
   onOpenItem,
   onPinItem,
@@ -114,11 +120,21 @@ export function StudioPanel({
   onCancelForgeJob,
   onDismissForgeJob,
   onRetryForgeJob,
+  mobile, historyOpen, onNew, onHistory,
   onOpenForgeJob,
   onOpenLibrary,
   onOpenObsidianSync,
 }: StudioPanelProps) {
   const [showSources, setShowSources] = useForgeShowSources()
+  const [search,setSearch] = useState("")
+  const [kind,setKind] = useState("")
+  useEffect(()=>{
+    setSearch("")
+    setKind("")
+    if(mobile)setLibraryMode("all")
+  },[notebookId,mobile])
+  const results = mobile ? forgeFeed.filter(entry=>(!kind || entry.kind===kind) &&
+    entry.title.toLowerCase().includes(search.trim().toLowerCase())) : forgeFeed
   const [customizing, customize] = useState(false)
   const [libraryMode, setLibraryMode] = useState<ForgeLibraryMode>("all")
   const move = (from: number, to: number) => {
@@ -129,8 +145,10 @@ export function StudioPanel({
   }
   const coreItems = items.filter(item => CREATE_FIRST_FORGE_IDS.has(item.id))
     .sort((a, b) => (primary.indexOf(a.id) + 1 || Infinity) - (primary.indexOf(b.id) + 1 || Infinity))
-  const featuredPathItem = items.find((item) => item.id === "course-memories") ?? null
-  const analytics = items.find(item => item.id === "analytics")
+
+
+  const featured = mobile && primary.join()===DEFAULT_PREFERENCES.forgeTools.join()
+    ? ["study-book","flashcards","quiz"] : primary
   const shownRefineAssets = new Set<string>()
   const visibleJobs = forgeJobs.filter((job) => {
     if (!job.target_asset_id) return isActiveForgeJob(job) || job.state === "failed" || job.state === "cancelled"
@@ -138,6 +156,7 @@ export function StudioPanel({
     shownRefineAssets.add(job.target_asset_id)
     return true
   })
+  const [seenJobs,setSeenJobs]=useState<Set<string>>(new Set())
   const hasRunningJobs = visibleJobs.some(isActiveForgeJob)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
@@ -172,6 +191,7 @@ export function StudioPanel({
             preferCreate: CREATE_FIRST_FORGE_IDS.has(item.id),
           })
         }
+        onAuxClick={e=>{if(e.button===1)onPinItem?.(item)}}
         onDoubleClick={() => onPinItem?.(item)}
       >
         <span
@@ -183,7 +203,7 @@ export function StudioPanel({
         <span className="sn-forge-tool-tile-title">
           {COMPACT_TILE_LABELS[item.id] ?? item.title}
         </span>
-        {isOpen && (
+        {isOpen && !mobile && (
           <span className="sn-studio-open-dot" title="已在中间标签打开" />
         )}
       </button>
@@ -203,12 +223,27 @@ export function StudioPanel({
       ) : (
         <>
           {/* Zone 1: Compact Functional Launchers */}
+          {mobile && <>
+            <header className="fusion-title"><h2>Forge</h2>
+              <button aria-label="任务历史" aria-pressed={historyOpen} onClick={()=>{setSeenJobs(new Set(forgeJobs.filter(j=>j.state==="completed").map(j=>j.id)));onHistory?.()}}><History size={20}/>
+                <small>{hasRunningJobs?"生成中":forgeJobs.some(j=>j.state==="failed")?"失败":forgeJobs.some(j=>j.state==="completed"&&!seenJobs.has(j.id))?"新成果":""}</small></button>
+              <button className="fusion-add" onClick={onNew}>＋ 新建</button>
+            </header>
+            <input className="fusion-search" type="search" aria-label="搜索学习成果" placeholder="搜索学习成果"
+              value={search} onChange={e=>{setSearch(e.target.value);setLibraryMode("all")}}/>
+            {historyOpen && <section className="fusion-history">
+              <h3>任务历史</h3>
+              {!forgeJobs.length && <p>暂无生成记录</p>}
+              {forgeJobs.map(job=><button className="sn-btn" key={job.id} disabled={job.state!=="completed"}
+                onClick={()=>onOpenForgeJob?.(job)}>{job.title} · {job.state==="completed"?"已完成":job.state==="failed"?"失败":job.state==="cancelled"?"已取消":"进行中"}</button>)}
+            </section>}
+          </>}
           <Card className="sn-forge-index-card sn-forge-zone-tools">
             <CardHeader className="pb-1.5">
               <CardTitle className="flex items-center gap-1.5">
-                <span>新建学习内容</span>
+                <span>{mobile?"常用工具":"新建学习内容"}</span>
                 {onFavoritesChange && <button className="sn-icon-btn" title="自定义常用工具" disabled={favoritesStatus === "loading"} onClick={() => customize(true)}>
-                  <SlidersHorizontal size={15}/>
+                  <SlidersHorizontal size={15}/>{mobile && "自定义"}
                 </button>}
               </CardTitle>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -234,8 +269,14 @@ export function StudioPanel({
               <section className="sn-studio-section" aria-label="Forge 内容列表">
                 {favoritesStatus === "error" && <p role="alert">常用工具未保存到工作区。<button className="sn-btn" onClick={() => onFavoritesChange?.(primary)}>重试</button></p>}
                 <div className="sn-forge-tool-grid">
-                  {coreItems.filter(item => primary.includes(item.id)).map(renderTile)}
+                  {coreItems.filter(item => featured.includes(item.id)).map(renderTile)}
                 </div>
+                {mobile && <nav className="fusion-links">
+                  {["analytics","mistakes","bookmarks"].map((id,i)=>{
+                    const item=items.find(x=>x.id===id)
+                    return item && <button key={id} onClick={()=>onOpenItem(item)}><StudioKindIcon kind={item.iconKind}/>{["学情","错题本","收藏"][i]}</button>
+                  })}
+                </nav>}
                 {coreItems.some(item => !primary.includes(item.id)) && <details className="sn-home-tools">
                   <summary><Grid2X2 size={15}/>全部生成工具 <span>{coreItems.length}</span><ChevronRight size={15}/></summary>
                   <div className="sn-forge-tool-grid">
@@ -373,35 +414,36 @@ export function StudioPanel({
                 <CheckCircle2 className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
                 <span>学习成果</span>
               </CardTitle>
-              {onOpenLibrary && <select className="sn-library-choice" aria-label="浏览学习成果"
-                value="" onChange={e => {
-                  const mode = e.target.value as ForgeLibraryMode
-                  setLibraryMode(mode)
-                  onOpenLibrary(mode)
-                }}>
-                <option value="" disabled hidden>{libraryMode === "folders" ? "我的文件夹" : libraryMode === "types" ? "按类型" : "全部 · " + (forgeFeedTotal ?? forgeFeed.length)}</option>
-                <option value="all">全部</option><option value="types">按类型</option><option value="folders">我的文件夹</option>
-              </select>}
+              {mobile && <>
+                <TouchChoice label="浏览方式" value={libraryMode} options={[["all","全部"],["types","按类型"],["folders","我的文件夹"]]}
+                  onChange={value=>setLibraryMode(value as ForgeLibraryMode)}/>
+                {libraryMode==="all" && <TouchChoice label="筛选成果" value={kind} onChange={setKind}
+                  icon={key=>{
+                    const entry=forgeFeed.find(item=>item.kind===key)
+                    return entry?<FeedKindIcon kind={entry.kind} size={19}/>:<StudioKindIcon kind="forge-library" size={19}/>
+                  }}
+                  options={[["","全部类型"],...[...new Set(forgeFeed.map(entry=>entry.kind))].map(id=>[id,forgeFeed.find(entry=>entry.kind===id)?.badge || COMPACT_TILE_LABELS[id] || id])]}/>}
+              </>}
+              <div className="sn-library-tabs" aria-label="浏览学习成果">
+                {(["all","types","folders"] as const).map((mode,i)=><button key={mode} type="button"
+                  aria-pressed={libraryMode===mode} onClick={()=>setLibraryMode(mode)}>{["全部","按类型","我的文件夹"][i]}</button>)}
+              </div>
             </CardHeader>
             <CardContent className="pt-0">
-              {!onOpenLibrary ? <ForgeLibraryView key={notebookId} notebookId={notebookId} notebookTitle={notebookTitle ?? ""}
+              {libraryMode !== "all" || !onOpenLibrary ? <Suspense fallback={<p role="status">正在打开成果…</p>}><ForgeLibraryView initialMode={libraryMode} key={notebookId+libraryMode} notebookId={notebookId} notebookTitle={notebookTitle ?? ""}
                 embedded refreshNonce={libraryRefreshNonce} onOpen={onOpenFeedItem} onOpenSource={onOpenPublishedSource}
-                onChanged={onForgeDataChanged} /> : forgeFeed.length === 0 ? (
+                onChanged={onForgeDataChanged} /></Suspense> : results.length === 0 ? (
                 <p className="sn-forge-feed-empty">
-                  选一种学习工具开始，完成后会显示在这里。
+                  {forgeFeed.length?"没有匹配的成果":"选一种学习工具开始，完成后会显示在这里。"}
                 </p>
               ) : (
-                <ForgeFeedList notebookId={notebookId} entries={forgeFeed} activeResultId={activeResultId}
+                <ForgeFeedList notebookId={notebookId} entries={results} activeResultId={activeResultId}
                   onOpen={onOpenFeedItem} onOpenSource={onOpenPublishedSource} onChanged={onForgeDataChanged} />
               )}
             </CardContent>
           </Card>
           <footer className="sn-forge-foot">
             <nav>
-              {analytics && <button className="sn-btn sn-btn-ghost sn-btn-sm" data-studio-item-id={analytics.id}
-                draggable onDragStart={e => e.dataTransfer.setData("application/x-examnotebook-studio-item", serializeStudioDragPayload(analytics))}
-                onDoubleClick={() => onPinItem?.(analytics)} onClick={() => onOpenItem(analytics)}>
-                <StudioKindIcon kind={analytics.iconKind}/>{analytics.title}</button>}
               {onOpenObsidianSync && !notebookArchived && <button className="sn-btn sn-btn-ghost sn-btn-sm" title="同步至 Obsidian"
                 data-testid="studio-obsidian-sync-btn" onClick={onOpenObsidianSync}><BookMarked size={14}/>Obsidian 同步</button>}
             </nav>
@@ -409,40 +451,6 @@ export function StudioPanel({
               <span>教材进度</span><span>{progress.completed} / {progress.total} 章</span>
               <progress aria-label="教材已读章节" value={progress.completed} max={progress.total}/>
             </div>}
-                {featuredPathItem && (
-                  <button
-                    key={`${featuredPathItem.notebookId}:${featuredPathItem.id}`}
-                    type="button"
-                    draggable
-                    className={`sn-forge-featured-entry${activeItemId === featuredPathItem.id ? " is-active" : ""}${openItemIds.has(featuredPathItem.id) ? " is-open" : ""}`}
-                    aria-current={activeItemId === featuredPathItem.id ? "true" : undefined}
-                    data-studio-item-id={featuredPathItem.id}
-                    data-testid="studio-featured-learning-path"
-                    title={featuredPathItem.subtitle}
-                    onDragStart={(event) => {
-                      event.dataTransfer.effectAllowed = "copy"
-                      event.dataTransfer.setData(
-                        "application/x-examnotebook-studio-item",
-                        serializeStudioDragPayload(featuredPathItem),
-                      )
-                    }}
-                    onClick={() => onOpenItem(featuredPathItem)}
-                    onDoubleClick={() => onPinItem?.(featuredPathItem)}
-                  >
-                    <span className="sn-forge-featured-icon" aria-hidden="true">
-                      <StudioKindIcon kind={featuredPathItem.iconKind} size={15} />
-                    </span>
-                    <span className="sn-forge-featured-copy">
-                      <span className="sn-forge-featured-title">{featuredPathItem.title}</span>
-
-                    </span>
-                    {openItemIds.has(featuredPathItem.id) && (
-                      <span className="sn-studio-open-dot" title="已在中间标签打开" />
-                    )}
-                    <ChevronRight size={14} className="sn-forge-featured-chevron" aria-hidden="true" />
-                  </button>
-                )}
-
           </footer>
         </>
       )}

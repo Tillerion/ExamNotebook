@@ -188,6 +188,8 @@ export interface SourcesPanelProps {
   onDoubleClick?: (id: string) => void
   confirmSourceDeletion?: (ids: string[]) => boolean
   onSourceDeleted?: (id: string) => void
+  onNotes?: () => void
+  organizing?: boolean
   onOpenNote?: (noteId: string) => void
   onOpenObsidianMount?: () => void
 }

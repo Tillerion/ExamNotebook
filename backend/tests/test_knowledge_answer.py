@@ -415,6 +415,7 @@ def test_validate_answer_accepts_valid_responses_provider_mixed_and_free_drafts(
 
 @pytest.mark.parametrize("mode", ["sources_only", "mixed", "free"])
 def test_live_responses_channel_is_refused_and_makes_no_network_calls(monkeypatch, mode):
+    monkeypatch.setenv("EXAMNOTEBOOK_WORKSPACE_RESPONSES", "0")
     def fail_network(*args, **kwargs):
         raise AssertionError("Offline provider must never initiate HTTP requests")
 

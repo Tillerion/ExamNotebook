@@ -7,17 +7,7 @@ import { fileURLToPath } from "node:url"
 import { expect, test, type APIRequestContext, type Page, type TestInfo } from "@playwright/test"
 import { testWithMockChat } from "./mock-openai-sse"
 
-function seedRows(info: TestInfo, sql: string, parameters: unknown[]) {
-  const sandbox = info.config.metadata.storageSandbox as string
-  const configRoot = join(sandbox, "workspace-config")
-  const location = join(configRoot, "workspace-location.json")
-  const root = existsSync(location) ? JSON.parse(readFileSync(location, "utf-8")).path : join(configRoot, "workspace")
-  const database = join(root, "workspace.sqlite3")
-  execFileSync(fileURLToPath(new URL("../../.venv/Scripts/python.exe", import.meta.url)), [
-    "-c", "import json,sqlite3,sys; data=json.load(sys.stdin); db=sqlite3.connect(sys.argv[1]); db.execute(data[0],data[1]); db.commit()",
-    database,
-  ], { input: JSON.stringify([sql, parameters]), env: { ...process.env, PYTHONUTF8: "1" } })
-}
+import {seedRows} from "./seed-rows"
 
 function seedExam(info: TestInfo, notebookId: string) {
   const id = randomUUID()
@@ -171,6 +161,11 @@ test("C2.2 松青书页学习路径", async ({ page, request, baseURL }, info) =
   await expect(page.locator(".sn-workspace")).toHaveAttribute("data-accent", "green")
   await shot("quiz")
   await narrow()
+  const mobileNav = page.getByRole("navigation", { name: "主导航" })
+  await expect(mobileNav.getByRole("button", { name: "Forge", exact: true })).toHaveAttribute("aria-current", "page")
+  await expect(mobileNav.getByRole("button", { name: "对话", exact: true })).not.toHaveAttribute("aria-current", "page")
+  await expect(page.locator(".sn-pane-main .sn-tabbar")).toBeHidden()
+  await expect(first).toHaveCSS("background-color", "rgb(255, 255, 255)")
   await shot("quiz-390")
   await first.getByRole("button", { name: "B. 过剩 20 件", exact: true }).click()
   await expect(first.getByText("已入错题本", { exact: true })).toBeVisible()
@@ -182,9 +177,30 @@ test("C2.2 松青书页学习路径", async ({ page, request, baseURL }, info) =
     await expect(first.locator(selector).first()).toHaveCSS("font-family", /Times New Roman.*SimSun/)
   }
   await expect(first.locator(".katex .mathnormal").first()).toHaveCSS("font-family", /KaTeX/)
+  const verdictColors = async () => Promise.all([correct, wrong].map(option => option.evaluate(async node => {
+    await Promise.allSettled(node.getAnimations().map(animation=>animation.finished))
+    const style = getComputedStyle(node)
+    return [style.color,style.backgroundColor,style.borderTopColor,getComputedStyle(node.querySelector("svg")!).color]
+  })))
+  async function comparePhone(name:string) {
+    const desktop = await verdictColors()
+    await narrow()
+    await expect(page.locator(".sn-workspace")).toHaveAttribute("data-fusion","phone")
+    await expect.poll(verdictColors).toEqual(desktop)
+    const phone = await verdictColors()
+    await shot(name+"-390")
+    await page.setViewportSize({width:1180,height:820})
+    await expect.poll(verdictColors).toEqual(desktop)
+    writeFileSync(info.outputPath(name+".json"),JSON.stringify({desktop,phone,tablet:await verdictColors()}, null, 2))
+    await shot(name+"-1180")
+    await wide()
+    await expect(page.locator(".sn-workspace")).toHaveAttribute("data-fusion","desktop")
+  }
+  const phoneColors = await verdictColors()
   await shot("wrong-390")
   await wide()
   await shot("wrong")
+  expect(await verdictColors()).toEqual(phoneColors)
   const settings = page.getByRole("button", { name: "设置", exact: true })
   const close = page.getByRole("button", { name: "关闭设置" })
   await settings.click()
@@ -198,6 +214,16 @@ test("C2.2 松青书页学习路径", async ({ page, request, baseURL }, info) =
   await expect(wrong).toHaveCSS("color", "rgb(145, 46, 63)")
   await expect(first).toHaveCSS("background-color", "rgb(255, 251, 242)")
   await shot("wine")
+  await comparePhone("wine")
+  await settings.click()
+  await page.getByLabel("自定义颜色代码").fill("#2057b6")
+  await page.getByLabel("自定义颜色代码").press("Enter")
+  await close.click()
+  await expect(wrong).toHaveCSS("color","rgb(145, 46, 63)")
+  await comparePhone("custom-blue")
+  await settings.click()
+  await page.getByRole("button",{name:"酒红",exact:true}).click()
+  await close.click()
   await button("下一题").click()
   await button("正确").click()
   await expect(question(1).getByText("回答错误")).toHaveCount(0)
@@ -229,6 +255,7 @@ test("C2.2 松青书页学习路径", async ({ page, request, baseURL }, info) =
   await close.click()
   await expect(correct).toHaveCSS("color", "rgb(169, 221, 188)")
   await expect(wrong).toHaveCSS("color", "rgb(245, 188, 198)")
+  await comparePhone("dark-wine")
   await expect(current.getByTestId("quiz-new-toggle-btn").evaluate(el => {
     const css = getComputedStyle(el)
     return css.getPropertyValue("--primary").trim() === css.getPropertyValue("--sn-accent-fill").trim()
@@ -345,6 +372,19 @@ test("C2.2 记忆卡翻转、三档评分和待巩固复习", async ({ page, req
   await expect(leaf).toHaveAttribute("data-flipped", "true")
   await expect(card.getByTestId("flashcard-rate-3")).toBeInViewport({ ratio: 1 })
   await shot("back-390")
+  const ratingStyles = () => Promise.all([1,2,3].map(i=>card.getByTestId("flashcard-rate-"+i).evaluate(async el=>{
+    await Promise.allSettled(el.getAnimations().map(a=>a.finished))
+    const s=getComputedStyle(el)
+    return [s.color,s.backgroundColor,s.borderTopColor,getComputedStyle(el.querySelector("svg")!).color]
+  })))
+  const phoneRatings=await ratingStyles()
+  for (const width of [1180,1440]) {
+    await page.setViewportSize({width,height:900})
+    await expect.poll(ratingStyles).toEqual(phoneRatings)
+    writeFileSync(info.outputPath("ratings-"+width+".json"),JSON.stringify({phoneRatings,[width]:await ratingStyles()},null,2))
+    await shot("ratings-"+width)
+  }
+  await narrow()
   const review = async (rating: number) => {
     await expect(leaf).toHaveAttribute("data-flipped", "true")
     const [res] = await Promise.all([
@@ -610,11 +650,12 @@ test("刷新配音列表后原厂商失效，需要手动选择替代语音", as
   await trigger.click()
   await panel.getByRole("button", { name: "刷新可用语音模型列表" }).click()
   await expect(trigger).toContainText("重新选择")
-  await expect(panel.getByTestId("audio-preview-host-btn")).toBeDisabled()
+  await page.locator(".sn-custom-options > summary:visible").click()
+  await expect(page.getByTestId("audio-preview-host-btn")).toBeDisabled()
   if (await trigger.getAttribute("aria-expanded") !== "true") await trigger.click()
   await panel.getByRole("option", { name: /替代语音/ }).click()
   await expect(trigger).toContainText("替代语音")
-  await expect(panel.getByTestId("audio-preview-host-btn")).toBeEnabled()
+  await expect(page.getByTestId("audio-preview-host-btn")).toBeEnabled()
 })
 
 for (const kind of ["quiz", "exam"] as const) {
@@ -641,9 +682,10 @@ for (const kind of ["quiz", "exam"] as const) {
     await page.locator(`[data-studio-item-id="${kind === "quiz" ? "quiz" : "exam-paper"}"]`).click()
     const view = page.getByTestId(`forge-${kind}-view`)
     await expect(view.getByTestId("forge-model-trigger")).toContainText("命题厂商")
+    await view.locator(".sn-custom-options > summary").click()
     await view.getByTestId(`${kind}-free-gen-toggle`).getByRole("checkbox").check()
     await view.getByTestId(`${kind}-quality-deep`).click()
-    await expect(view.getByTestId(`${kind}-critic-model-select`).locator("option:checked"))
+    await expect(view.getByTestId(`${kind}-critic-model-select`))
       .toContainText(useSlot ? "审题厂商" : "复用当前命题模型")
     const [submission] = await Promise.all([
       page.waitForRequest(r => r.method() === "POST" && r.url().endsWith(`${path}/forge/jobs`)),
@@ -749,13 +791,10 @@ test("个性化分别保存两种测验的默认题量并在新建和恢复默�
   await expect(mockDefault).toHaveAttribute("max", "20")
   await instantDefault.fill("8")
   await mockDefault.fill("6")
-  await page.getByRole("button", { name: "保存默认题量", exact: true }).click()
-  await expect(page.getByText("已保存默认测验题量")).toBeVisible()
-  const countsPanel = page.locator(".sn-personalize-quiz-defaults")
-  await countsPanel.screenshot({ path: info.outputPath("quiz-defaults-settings.png"), animations: "disabled" })
-  const minus = await countsPanel.getByRole("button", { name: "减少即时刷题默认单选题", exact: true }).boundingBox()
-  const plus = await countsPanel.getByRole("button", { name: "增加即时刷题默认单选题", exact: true }).boundingBox()
-  expect(plus?.y).toBe(minus?.y)
+  await page.getByRole("button",{name:"保存学习偏好"}).click()
+  await expect(page.locator(".sn-learning [role=status]")).toHaveText("已保存")
+  await page.locator(".sn-learning").screenshot({path:info.outputPath("quiz-defaults-settings.png")})
+  expect((await instantDefault.boundingBox())?.y).toBeLessThan((await mockDefault.boundingBox())!.y)
   await page.getByRole("button", { name: "关闭设置" }).click()
   const openBuilder = () => page.locator('[data-studio-item-id="quiz"]').click()
   await openBuilder()
@@ -922,7 +961,7 @@ test("试卷主操作和测验模式在可用宽度内成组排版", async ({ pa
   await page.getByRole("button", { name: "设置", exact: true }).click()
   await page.getByRole("button", { name: "重置 100%", exact: true }).click()
   await page.getByRole("button", { name: "关闭设置" }).click()
-  await page.getByRole("button", { name: "交互测验", exact: true }).click()
+  await page.locator('[data-studio-item-id="quiz"]').click()
   const segments = page.locator(".sn-quiz-mode-segments button")
   await expect(segments).toHaveCount(3)
   await expect(segments.first()).toBeVisible()
@@ -932,8 +971,9 @@ test("试卷主操作和测验模式在可用宽度内成组排版", async ({ pa
   await page.setViewportSize({ width: 390, height: 820 })
   const mode = page.getByRole("combobox", { name: "刷题模式" })
   await expect(mode).toBeVisible()
-  await mode.selectOption("mock")
-  await expect(mode).toHaveValue("mock")
+  await mode.click()
+  await page.getByRole("option", { name: /模拟小测/ }).click()
+  await expect(mode).toContainText("模拟小测")
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
   await page.screenshot({ path: info.outputPath("quiz-390.png"), animations: "disabled" })
 })
@@ -1046,9 +1086,12 @@ withIncompleteExam("缺答案试卷不入库，重试后微调失败保留原卷
   await page.getByRole("button", { name: "试卷完整性验收", exact: true }).click()
   await page.locator('[data-studio-item-id="exam-paper"]').click()
   const view = page.getByTestId("forge-exam-view")
+  await view.locator(".sn-custom-options > summary").click()
   await view.getByTestId("exam-free-gen-toggle").getByRole("checkbox").check()
   await view.getByTestId("exam-quality-fast").click()
   await view.getByTestId("exam-generate-btn").click()
+  const tools = page.getByRole("button", { name: "工具与成果", exact: true })
+  if (await tools.isVisible()) await tools.click()
   const failed = page.locator(".sn-forge-job-card.is-failed")
   await expect(failed).toContainText("参考答案")
   const papers = async () => (await request.get(path + "/forge/exams")).json()
@@ -1077,12 +1120,15 @@ withSlowExam("批量试卷生成中首套已显示，取消后可从第二套继
   await page.getByRole("button", { name: "套卷取消验收", exact: true }).click()
   await page.locator('[data-studio-item-id="exam-paper"]').click()
   const view = page.getByTestId("forge-exam-view")
+  await view.locator(".sn-custom-options > summary").click()
   await view.getByTestId("exam-free-gen-toggle").getByRole("checkbox").check()
   await view.getByTestId("exam-quality-fast").click()
   const count = view.getByTestId("exam-paper-count-input")
   await count.fill("2")
   await count.press("Tab")
   await view.getByTestId("exam-generate-btn").click()
+  const tools = page.getByRole("button", { name: "工具与成果", exact: true })
+  if (await tools.isVisible()) await tools.click()
   await expect.poll(() => upstream.requests.length).toBe(2)
   const papers = async () => (await request.get(path + "/forge/exams")).json()
   const [first] = await papers()
@@ -1110,12 +1156,15 @@ withInterruptedExam("批量试卷第二套中断后可见首套，重试只补�
   await page.getByRole("button", { name: "套卷重试验收", exact: true }).click()
   await page.locator('[data-studio-item-id="exam-paper"]').click()
   const view = page.getByTestId("forge-exam-view")
+  await view.locator(".sn-custom-options > summary").click()
   await view.getByTestId("exam-free-gen-toggle").getByRole("checkbox").check()
   await view.getByTestId("exam-quality-fast").click()
   const count = view.getByTestId("exam-paper-count-input")
   await count.fill("2")
   await count.press("Tab")
   await view.getByTestId("exam-generate-btn").click()
+  const tools = page.getByRole("button", { name: "工具与成果", exact: true })
+  if (await tools.isVisible()) await tools.click()
   const failed = page.locator(".sn-forge-job-card").filter({ hasText: "已保存 1 套" })
   await expect(failed).toBeVisible({ timeout: 10000 })
   const papers = async () => (await request.get(path + "/forge/exams")).json()
@@ -1296,6 +1345,7 @@ for (const audio of [true, false]) {
     await page.locator(".sn-home-tools summary").click()
     await page.locator(audio ? '[data-studio-item-id="audio"]' : '[data-studio-item-id="slides"]').click()
     const view = page.getByTestId(audio ? "forge-audio-view" : "forge-ppt-view").filter({ visible: true })
+    await view.locator(".sn-custom-options > summary").click()
     const toggle = view.getByTestId(audio ? "audio-review-script-toggle" : "ppt-outline-first-toggle").getByRole("checkbox")
     const submit = view.getByTestId(audio ? "audio-generate-btn" : "ppt-generate-btn")
     const draft = view.getByTestId(audio ? "audio-script-draft" : "ppt-outline-draft")
@@ -1313,7 +1363,7 @@ for (const audio of [true, false]) {
 
     await page.route("**/api/v1/forge/models*", route => route.fulfill({ status: 503, json: { detail: "合成目录故障" } }))
     await field.fill("保留我的草稿")
-    await view.locator(".sn-plan-model summary").click()
+    await expect(view.getByTestId("forge-model-trigger")).toBeVisible()
     await view.getByTestId("forge-model-trigger").click()
     await page.getByRole("button", { name: "刷新可用模型列表" }).click()
     const refresh = view.getByTitle("重新检测模型列表")
@@ -1425,6 +1475,45 @@ test("闪卡旧窗口评分不重复记账并刷新卡组", async ({ page, reque
     expect(deck.due_queue).toEqual([])
   } finally {
     await other.close()
+  }
+})
+
+test("导图底栏明暗主题完整显示默认推理档位", async ({ page, request, baseURL }, info) => {
+  const { id } = await createCourse(request, baseURL!, "信号与系统")
+  const mapId = randomUUID()
+  seedRows(info, `INSERT INTO forge_assets
+    (id, notebook_id, kind, title, content_markdown, created_at, updated_at)
+    VALUES (?, ?, 'mindmap', '信号分类', ?, datetime('now'), datetime('now'))`,
+  [mapId, id, "# 信号分类\n## 时间域\n- 连续信号\n- 离散信号\n## 周期性\n- 周期信号\n- 非周期信号"])
+  await page.route("**/api/v1/forge/models*", route => route.fulfill({ json: {
+    available: true, default_key: "fixture", models: [{
+      key: "fixture", provider_kind: "hub", provider_id: "fixture",
+      provider_name: "模拟 API", model_id: "o4-mini", display_name: "o4-mini", reasoning_efforts: ["low", "medium", "high"],
+    }],
+  } }))
+  await page.setViewportSize({ width: 1360, height: 860 })
+  for (const themeMode of ["light", "dark"]) {
+    await page.goto("/")
+    await page.evaluate(mode => localStorage.setItem("examnotebook.workspace.prefs.v1", JSON.stringify({themeMode: mode})), themeMode)
+    await page.reload()
+    await page.getByRole("button", { name: "切换课程", exact: true }).click()
+    await page.getByRole("button", { name: "信号与系统", exact: true }).click()
+    await page.locator(`[data-forge-feed-id="${mapId}"]`).click()
+    const view = page.getByTestId("forge-mindmap-view").filter({ visible: true })
+    await expect(view.getByTestId("mindmap-canvas").getByText("周期性", { exact: true }).first()).toBeVisible()
+    const labels = view.locator(".sn-notch-label-btn")
+    await expect(labels).toHaveText(["默认", "低", "中", "高"])
+    const model = await view.getByTestId("forge-model-trigger").boundingBox()
+    const boxes = await labels.evaluateAll(nodes => nodes.map(n => ({
+      text: n.textContent, width: n.clientWidth, required: n.scrollWidth, left: n.getBoundingClientRect().left,
+    })))
+    await expect(page.locator(".sn-workspace")).toHaveAttribute("data-theme", themeMode)
+    if (process.env.EXAM_BROWSER_OUTPUT) await page.screenshot({
+      path: join(process.env.EXAM_BROWSER_OUTPUT, themeMode === "dark" ? "02_mindmap_slider_default_full.png" : "map-light.png"),
+      animations: "disabled",
+    })
+    expect(boxes[0].left).toBeGreaterThan(model!.x + model!.width)
+    for (const box of boxes) expect(box.width).toBeGreaterThanOrEqual(box.required)
   }
 })
 
@@ -2113,7 +2202,7 @@ test("导图首次渲染前不放行导出，首次可用即能下载完整内�
       expect(data.readUInt32BE(20)).toBeGreaterThan(100)
     } else {
       const body = kind === "svg" ? data.toString("utf8") : execFileSync(
-        fileURLToPath(new URL("../../.venv/Scripts/python.exe", import.meta.url)),
+        process.env.EXAMNOTEBOOK_TEST_PYTHON || fileURLToPath(new URL("../../.venv/Scripts/python.exe", import.meta.url)),
         ["-X", "utf8", "-c", "import sys,zipfile,json; print(json.loads(zipfile.ZipFile(sys.argv[1]).read('content.json')))", path],
         { encoding: "utf8" },
       )
@@ -2404,6 +2493,7 @@ syntheticDesktop("D2 模拟上游生成简答、任务与长回答排版", async
   await chooseDesktopCourse(page, title)
   await page.locator('[data-studio-item-id="quiz"]').click()
   const view = page.getByTestId("forge-quiz-view")
+  await view.locator(".sn-custom-options > summary").click()
   await view.getByTestId("quiz-free-gen-toggle").getByRole("checkbox").check()
   await view.getByRole("button", { name: "全部归零" }).click()
   await view.getByRole("spinbutton", { name: "简答题" }).fill("1")
@@ -2414,6 +2504,8 @@ syntheticDesktop("D2 模拟上游生成简答、任务与长回答排版", async
   await expect.poll(async () => (await quizzes()).length, { timeout: 10000 }).toBe(1)
   const [quiz] = await quizzes()
   expect(quiz.questions[0]).toMatchObject({ type: "short_answer", answer: null, explanation: "" })
+  const tools=page.getByRole("button",{name:"工具与成果",exact:true})
+  if(await tools.isVisible()) await tools.click()
   await page.locator('[data-forge-feed-id="' + quiz.id + '"]').click()
   await expect(page.getByText("如何看待有效限价？").first()).toBeVisible()
   await page.getByRole("tab", { name: /^对话/ }).click()
@@ -2597,7 +2689,7 @@ test("D3 三种讲义真实预览下载及试卷隔离", async ({ page, request,
     expect(resp.ok()).toBe(true)
     const out = info.outputPath(mode + ".pdf")
     writeFileSync(out, await resp.body())
-    const text = execFileSync(fileURLToPath(new URL("../../.venv/Scripts/python.exe", import.meta.url)), [
+    const text = execFileSync(process.env.EXAMNOTEBOOK_TEST_PYTHON || fileURLToPath(new URL("../../.venv/Scripts/python.exe", import.meta.url)), [
       "-X", "utf8", "-c", "from pypdf import PdfReader;import sys;print(''.join(p.extract_text() for p in PdfReader(sys.argv[1]).pages))", out,
     ], { encoding: "utf8", env: { ...process.env, PYTHONIOENCODING: "utf-8" } }).replace(/\s/g, "")
     expect(text.includes("解析专用标记")).toBe(mode === "teacher")
@@ -2693,9 +2785,9 @@ const chatDesk = testWithMockChat("本地模拟", [
 ])
 
 chatDesk("C3.1 首页、等高工具、真实会话与窄屏导航", async ({ page, request, baseURL, upstream }, info) => {
-  const title = "微观经济学"
+  const title = "微观经济学会话"
   const { id, path, headers } = await createCourse(request, baseURL!, title)
-  seedDesktopBook(info, id)
+  const {book}=seedDesktopBook(info,id)
   seedQuiz(info, id)
   const filename = "第三章 市场需求、供给与均衡价格的决定及其在现实中的应用.md"
   expect((await request.post(path + "/sources", { headers, multipart: {
@@ -2718,7 +2810,7 @@ chatDesk("C3.1 首页、等高工具、真实会话与窄屏导航", async ({ pa
   await expect(home.locator(".sn-course-art")).toHaveCount(0)
   await home.getByTitle("显示课程插画").click()
   await expect(page.locator(".sn-sources-filename").filter({ hasText: filename })).toBeVisible()
-  await expect(page.locator(".sn-home-index summary")).toBeVisible()
+  await expect(page.getByLabel("教材已读章节")).toBeVisible()
   await expect(page.getByRole("button", { name: "错题本", exact: true })).toBeVisible()
   await expect(page.getByRole("button", { name: "收藏夹", exact: true })).toBeVisible()
   const expectedBlue = await home.locator(".sn-home-recent button", { hasText: topic }).locator("svg").evaluate(el => getComputedStyle(el).stroke)
@@ -2739,7 +2831,7 @@ chatDesk("C3.1 首页、等高工具、真实会话与窄屏导航", async ({ pa
   expect(upstream.requests.at(-1)?.body.model).toBe("mock-v4-chat")
   await desktopShot(page, info, "chat")
   const footerActions = page.locator('[aria-label="助手回答"] .sn-v4-footer-actions')
-  for (const label of ["复制", "重新提问", "保存到笔记", "创建分支", "更多回答操作"]) {
+  for (const label of ["复制", "重新生成", "保存到笔记", "创建分支", "更多回答操作"]) {
     const btn = footerActions.getByRole("button", { name: label, exact: true })
     await expect(btn).toBeVisible()
     expect(await btn.getAttribute("title")).toBeTruthy()
@@ -2767,8 +2859,8 @@ chatDesk("C3.1 首页、等高工具、真实会话与窄屏导航", async ({ pa
   await page.getByTitle("退出全屏").click()
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(input).toBeInViewport()
-  await expect(page.locator(".sn-thread-title").getByTestId("composer-model-trigger")).toBeVisible()
-  await expect(page.locator(".sn-topbar")).toBeHidden()
+  await expect(page.locator(".fusion-model").getByTestId("composer-model-trigger")).toBeVisible()
+  await expect(page.locator(".sn-topbar")).toBeVisible()
   await desktopShot(page, info, "phone")
   const mobileFooterBoxes = await footerActions.locator("button").evaluateAll(nodes =>
     nodes.map(n => n.getBoundingClientRect()).map(r => ({ x: r.x, y: r.y, w: r.width, h: r.height })),
@@ -2811,7 +2903,7 @@ chatDesk("C3.1 首页、等高工具、真实会话与窄屏导航", async ({ pa
   await input.fill("")
   await expect(page.locator(".sn-conv-drawer-row.is-active")).not.toContainText("草稿")
   await page.getByRole("tab", { name: /^来源/ }).click()
-  await page.locator(".sn-home-index button").first().click()
+  await page.locator('[data-forge-feed-id="'+book+'"]').click()
   await expect(page.getByText("需求曲线反映在各个价格下的购买意愿。").first()).toBeVisible()
 })
 
@@ -2864,6 +2956,12 @@ test("C3.1 九项本地结构预览、切页与试卷草稿", async ({ page, req
     } })).ok()).toBeTruthy()
   }
   await page.setViewportSize({width:1440,height:900})
+  await page.route("**/api/v1/forge/models*", route => route.fulfill({ json: {
+    available: true, default_key: "fixture", models: [{
+      key: "fixture", provider_kind: "hub", provider_id: "fixture",
+      provider_name: "模拟 API", model_id: "o4-mini", display_name: "o4-mini", reasoning_efforts: ["low", "medium", "high"],
+    }],
+  } }))
   await page.goto("/")
   await chooseDesktopCourse(page, title)
   const sent: string[] = []
@@ -2883,6 +2981,18 @@ test("C3.1 九项本地结构预览、切页与试卷草稿", async ({ page, req
     const preview = rail.locator('.sn-plan[data-kind="' + kind + '"]')
     await expect(preview).toBeVisible()
     const form = page.locator(".sn-plan-form:visible")
+    await expect(form.locator(".sn-forge-model-picker")).toHaveCount(kind === "audio" ? 2 : 1)
+    await expect(form.locator(":scope > .sn-forge-model-picker")).toBeInViewport()
+    await expect(form.locator("details.sn-plan-model:not(:has(input[type=checkbox]))")).toHaveCount(0)
+    if (kind === "audio") await expect(form.getByTestId("audio-tts-model-picker")).toBeInViewport()
+    await expect(form.getByTestId("forge-model-trigger")).toBeInViewport()
+    if (process.env.MODEL_TOP_OUTPUT && (kind === "exam" || kind === "book")) {
+      const dark = kind === "book"
+      if (dark) await page.getByRole("button", { name: "切换明暗", exact: true }).click()
+      await expect(page.locator(".sn-workspace")).toHaveAttribute("data-theme", dark ? "dark" : "light")
+      await page.screenshot({ path: join(process.env.MODEL_TOP_OUTPUT,
+        dark ? "02_forge_model_top_dark.png" : "01_forge_model_top_light.png"), animations: "disabled" })
+    }
     await expect(form.locator(".sn-plan-submit")).toBeInViewport()
     if (kind === "exam") {
       await form.getByText("本地检查真题线索").click()
@@ -2890,6 +3000,7 @@ test("C3.1 九项本地结构预览、切页与试卷草稿", async ({ page, req
       await desktopShot(page, info, "exam")
       await form.getByText("自定义题型与分值", {exact:true}).click()
       await expect(preview).toContainText("合计")
+      await form.locator(".sn-custom-options > summary").click()
       await form.getByTestId("exam-extra-prompt").fill("优先考察子查询")
     }
     if (kind === "slides") await desktopShot(page, info, "slides")
@@ -3295,7 +3406,8 @@ test("R11 隐藏导图切窄屏无 rbox 异常且重新可见尺寸正常", asyn
   await page.setViewportSize({ width: 390, height: 552 })
   await page.waitForTimeout(120)
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole("button", { name: "工作区", exact: true }).click()
+  await expect(canvas).toBeHidden()
+  await feed(map).filter({visible:true}).first().click()
   await assertMindMapNarrowReadable()
 
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -3327,4 +3439,285 @@ test("R11 隐藏导图切窄屏无 rbox 异常且重新可见尺寸正常", asyn
   await expect(feed(map)).toHaveCount(0)
 
   expect(pageErrors).toEqual([])
+})
+
+test("Fusion 离线闪卡评分只同步一次且缓存不含学习请求",async({page,request,baseURL,context},info)=>{
+  const {open,narrow,shot}=await studyFixture(page,request,baseURL!,info,"离线复习")
+  await open("flashcard-deck")
+  await narrow()
+  const card=page.getByTestId("flashcard-review-card")
+  await expect(card).toBeVisible()
+  await page.evaluate(async()=>{await navigator.serviceWorker.ready})
+  let writes=0
+  page.on("request",req=>{if(req.method()==="POST" && req.url().endsWith("/review")) writes++})
+  await context.setOffline(true)
+  await expect(page.getByText(/离线复习 · 请保持/)).toBeVisible()
+  await card.locator(".sn-card-stack").click()
+  await page.getByTestId("flashcard-rate-2").click()
+  await expect(page.getByText(/待同步 1 张/)).toBeVisible()
+  await shot("offline-390")
+  expect(writes).toBe(0)
+  await context.setOffline(false)
+  const sync=page.getByRole("button",{name:"同步评分",exact:true})
+  await sync.click()
+  await expect(sync).toHaveCount(0)
+  expect(writes).toBe(1)
+  const paths=await page.evaluate(async()=>Promise.all((await caches.keys()).map(async name=>
+    (await (await caches.open(name)).keys()).map(req=>new URL(req.url).pathname))))
+  expect(paths.flat()).toEqual([])
+  await context.setOffline(true)
+  // Chromium can leave the worker network online when only pages are emulated offline.
+  await context.route(baseURL!,route=>route.abort("internetdisconnected"))
+  const offline=await context.newPage()
+  await offline.goto(baseURL!)
+  await expect(offline.getByRole("heading")).toHaveText("暂时无法连接工作区")
+})
+
+test("Fusion 离线编辑笔记后恢复连接手动同步",async({page,request,baseURL,context})=>{
+  const title="离线笔记课程"
+  const {headers,path}=await createCourse(request,baseURL!,title)
+  const note=await (await request.post(path+"/notes",{headers,data:{title:"复习清单",markdown:"第一节"}})).json()
+  await page.setViewportSize({width:1440,height:900})
+  await page.goto("/")
+  await chooseDesktopCourse(page,title)
+  await page.getByRole("button",{name:"笔记",exact:true}).click()
+  await expect(page.getByTestId("note-markdown-editor")).toBeVisible()
+  await page.setViewportSize({width:390,height:844})
+  await page.getByText("分享已保存的笔记").click()
+  const download = page.waitForEvent("download")
+  await page.getByRole("button",{name:"下载 Markdown",exact:true}).click()
+  expect((await download).suggestedFilename()).toBe("note.md")
+  await page.getByText("分享已保存的笔记").click()
+  await context.setOffline(true)
+  await page.getByPlaceholder("笔记标题").fill("离线更新清单")
+  await expect(page.getByText(/笔记尚未同步/)).toBeVisible()
+  const save=page.getByRole("button",{name:"保存",exact:true})
+  await expect(save).toBeDisabled()
+  await context.setOffline(false)
+  await save.click()
+  await expect.poll(async()=> (await (await request.get(path+"/notes")).json()).find((x:{id:string})=>x.id===note.id)?.title).toBe("离线更新清单")
+})
+
+test("Fusion 同一张卡在另一端已评分时保留待同步项且不覆盖", async ({ page, request, baseURL, context }, info) => {
+  const { open, narrow, cards } = await studyFixture(page, request, baseURL!, info, "离线冲突")
+  await open("flashcard-deck")
+  await narrow()
+  const card = page.getByTestId("flashcard-review-card")
+  await expect(card).toBeVisible()
+  await context.setOffline(true)
+  await expect(page.getByText(/离线复习 · 请保持/)).toBeVisible()
+  await card.locator(".sn-card-stack").click()
+  await page.getByTestId("flashcard-rate-2").click()
+  const waiting = page.getByText(/待同步 1 张/)
+  await expect(waiting).toBeVisible()
+  const pending = await page.evaluate(() => {
+    const key = Object.keys(sessionStorage).find(k => k.startsWith("edit:fsrs:"))!
+    return JSON.parse(sessionStorage.getItem(key)!)[0]
+  })
+  await context.setOffline(false)
+  const url = cards + "/" + pending.id + "/review"
+  const other = await request.post(url, {
+    headers: { Origin: baseURL!, "X-ExamNotebook-Action": "workspace" },
+    data: { rating: 3, base_updated_at: pending.version },
+  })
+  expect(other.ok()).toBe(true)
+  const response = page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === "POST")
+  await page.getByRole("button", { name: "同步评分", exact: true }).click()
+  expect((await response).status()).toBe(409)
+  await expect(page.getByText(/已停止同步/)).toBeVisible()
+  await expect(waiting).toBeVisible()
+})
+
+test("Fusion 断网关页重开复习包，评分笔记跨页保留并只同步一次", async ({ page, request, baseURL, context }, info) => {
+  const title = "重开复习包"
+  const {open,path} = await studyFixture(page,request,baseURL!,info,title)
+  const headers = {Origin:baseURL!, "X-ExamNotebook-Action":"workspace"}
+  const note = await (await request.post(path+"/notes",{headers,data:{title:"包内笔记",markdown:"原笔记"}})).json()
+  await open("flashcard-deck")
+  await page.evaluate(async()=>{await navigator.serviceWorker.ready})
+  const password = "test-passphrase-904"
+  async function usePack(tab:Page, action:string) {
+    const pack = tab.locator(".sn-offline-pack:visible").first()
+    if (!await pack.getAttribute("open") && !await pack.locator("input").isVisible()) await pack.locator(":scope > summary").click()
+    await pack.getByLabel("独立离线口令").fill(password)
+    await pack.getByRole("button",{name:action}).click()
+    return pack.getByRole("status")
+  }
+  await expect(await usePack(page,"保存待练卡")).toContainText("已加密保存")
+  await page.getByRole("button",{name:"笔记",exact:true}).click()
+  await expect(page.getByTestId("note-markdown-editor")).toBeVisible()
+  await expect(await usePack(page,"保存这篇笔记")).toContainText("1 篇笔记")
+  expect(await page.evaluate(()=>localStorage.getItem("exam.offline.pack.v1"))).not.toContain("原笔记")
+  await page.close()
+  await context.setOffline(true)
+  await context.route(baseURL!, route=>route.abort("internetdisconnected"))
+  async function reopen() {
+    const tab = await context.newPage()
+    await tab.setViewportSize({width:390,height:844})
+    await tab.goto(baseURL!)
+    await expect(tab.getByText("包内笔记")).toHaveCount(0)
+    await expect(tab.locator("main")).toContainText("清除本机暂存包并重设")
+    await tab.getByPlaceholder("独立离线口令").fill(password)
+    await tab.getByText("解锁暂存包").click()
+    return tab
+  }
+  const offline = await reopen()
+  await offline.getByText("翻面查看答案").click()
+  await offline.getByText(/不熟悉/).click()
+  await expect(offline.getByText(/待同步 1 项/)).toBeVisible()
+  await offline.getByLabel("离线笔记正文").fill("重开后的修改")
+  await offline.getByText("保存离线笔记").click()
+  await expect(offline.getByText(/待同步 2 项/)).toBeVisible()
+  await offline.close()
+  const again = await reopen()
+  await expect(again.getByLabel("离线笔记正文")).toHaveValue("重开后的修改")
+  await expect(again.getByText(/待同步 2 项/)).toBeVisible()
+  await again.screenshot({path:info.outputPath("offline-reopen.png")})
+  await again.close()
+  await context.unroute(baseURL!)
+  await context.setOffline(false)
+  const back = await context.newPage()
+  let writes=0
+  back.on("request", r=>{ if (r.method()!=="GET" && (r.url().endsWith("/review") || r.url().endsWith("/notes/"+note.id))) writes++ })
+  await back.setViewportSize({width:1440,height:980})
+  await back.goto("/")
+  await chooseDesktopCourse(back,title)
+  await back.getByRole("button",{name:"笔记",exact:true}).click()
+  await expect(await usePack(back,"同步回电脑")).toHaveText("已同步 2 项")
+  await expect(await usePack(back,"同步回电脑")).toHaveText("已同步 0 项")
+  expect(writes).toBe(2)
+  expect((await (await request.get(path+"/notes")).json()).find((n:{id:string})=>n.id===note.id).markdown).toBe("重开后的修改")
+
+  const conflict = await context.newPage()
+  await conflict.goto("/?offline=study")
+  await conflict.getByPlaceholder("独立离线口令").fill(password+"wrong")
+  await conflict.getByText("解锁暂存包").click()
+  await expect(conflict.getByText(/无法解锁/)).toBeVisible()
+  await expect(conflict.getByText("包内笔记")).toHaveCount(0)
+  await conflict.getByPlaceholder("独立离线口令").fill(password)
+  await conflict.getByText("解锁暂存包").click()
+  await conflict.getByLabel("离线笔记正文").fill("冲突保留")
+  await conflict.getByText("保存离线笔记").click()
+  await expect(conflict.getByText(/待同步 1 项/)).toBeVisible()
+  const other = await request.patch(path+"/notes/"+note.id,{headers,data:{markdown:"第二端"}})
+  expect(other.ok()).toBe(true)
+  await expect(await usePack(back,"同步回电脑")).toContainText("已停止")
+  expect((await (await request.get(path+"/notes")).json()).find((n:{id:string})=>n.id===note.id).markdown).toBe("第二端")
+  await conflict.reload()
+  await conflict.getByPlaceholder("独立离线口令").fill(password)
+  await conflict.getByText("解锁暂存包").click()
+  await expect(conflict.getByLabel("离线笔记正文")).toHaveValue("冲突保留")
+  back.once("dialog",dialog=>dialog.accept())
+  await expect(await usePack(back,"清除本机暂存包并重设")).toHaveText("已清除")
+  await expect(conflict.getByLabel("离线笔记正文")).toHaveCount(0)
+})
+
+const fusionLesson = testWithMockChat("数据库课程回环",[
+  "**关键在于，姓名只依赖学号。**\n\n在 SC 中，学号和课号共同决定成绩。但只要知道学号，就能确定姓名。姓名对组合码存在部分依赖。\n\n",
+  "| 决定因素 | 依赖类型 | 属性 |\n| --- | --- | --- |\n| 学号 | 部分依赖 | 姓名 |\n| 学号和课号 | 完全依赖 | 成绩 |\n\n",
+  "把姓名移到学生表 Student（学号，姓名），选课表只保留学号、课号和成绩。[S1]"
+])
+fusionLesson("Fusion 数据库课程同状态对照",async({page,request,baseURL,upstream},info)=>{
+  const title="数据库系统"
+  const {id,path,headers}=await createCourse(request,baseURL!,title)
+  const content="# 数据库系统概论\n\n## 6.2　第二范式\n\n设选课关系 SC（学号，课号，姓名，成绩），每个学生可以选修多门课，每门课允许多名学生选修。\n\n若关系满足第一范式，且每个非主属性完全函数依赖于每一个候选码，则该关系满足第二范式。\n\n| 属性 | 决定因素 |\n|---|---|\n|姓名|学号|\n|成绩|学号和课号|\n\n在 SC 中，学号与课号共同决定成绩，但只需知道学号，就能确定姓名。姓名对组合码存在部分依赖。"
+  const paper=await page.context().newPage()
+  await paper.setContent(`<!doctype html><html lang="zh"><meta charset="utf-8">
+    <style>@page{size:650px 605px;margin:48px}body{font:17px/1.8 SimSun,serif;color:#132834}h2{font-size:24px}small{color:#527082}</style>
+    <small>数据库系统概论　　　/　　　126</small><h2>6.2　第二范式</h2>
+    <p>设选课关系 SC（学号，课号，姓名，成绩），每个学生可以选修多门课，每门课允许多名学生选修。</p>
+    <p>若关系满足第一范式，且每个非主属性完全函数依赖于每一个候选码，则该关系满足第二范式。</p>
+    <svg width="486" height="125" style="background:#e8f1ef;border-radius:15px;margin:0 18px">
+      <g fill="white" stroke="#145c52" stroke-width="1.5">${[14,390].map(x=>[14,74].map(y=>`<rect x="${x}" y="${y}" width="82" height="39" rx="9"/>`).join("")).join("")}
+      <path d="M96 33H390M96 93H390M140 33V93"/></g>
+      <text x="37" y="40">学号</text><text x="37" y="100">课号</text><text x="411" y="40">姓名</text><text x="411" y="100">成绩</text>
+      <text x="212" y="26">部分依赖</text><text x="212" y="86">完全依赖</text></svg>
+    <p>在 SC 中，学号与课号共同决定成绩，但只需知道学号，就能确定姓名。姓名对组合码存在部分依赖。</p></html>`)
+  const pdf=await paper.pdf({preferCSSPageSize:true,printBackground:true})
+  const illustration=await paper.locator("svg").screenshot()
+  await paper.close()
+  for(const name of ["我的笔记.txt","期中复习要求.txt","规范化复习提纲.md","依赖关系图.png","选课成绩.csv","关系模式设计.md","数据库系统概论.pdf"]){
+    const res=await request.post(path+"/sources",{headers,multipart:{file:{name,mimeType:name.endsWith("pdf")?"application/pdf":name.endsWith("png")?"image/png":"text/plain",buffer:name.endsWith("pdf")?pdf:name.endsWith("png")?illustration:Buffer.from(name.endsWith("csv")?"学号,课号,成绩\n2,1,98":name+"\n"+content)}}})
+    expect(res.ok(),await res.text()).toBeTruthy()
+  }
+  await expect.poll(async()=> (await (await request.get(path+"/sources")).json()).find((s:{filename:string})=>s.filename==="数据库系统概论.pdf")?.index_status).toBe("ready")
+  seedDesktopBook(info,id)
+  seedQuiz(info,id)
+  seedExam(info,id)
+  seedRows(info,"UPDATE forge_books SET title=? WHERE notebook_id=?",["从函数依赖到第二范式",id])
+  seedRows(info,"UPDATE forge_quiz_sessions SET title=? WHERE notebook_id=?",["范式辨析 · 随手练",id])
+  seedRows(info,"UPDATE forge_assets SET title=? WHERE notebook_id=?",["数据库期中自测",id])
+  await request.post(path+"/conversations",{headers,data:{title:"第二范式"}})
+  await page.setViewportSize({width:390,height:844})
+  await page.goto("/")
+  await chooseDesktopCourse(page,title)
+  const nav=page.getByRole("navigation",{name:"主导航"})
+  const go=async(name:string)=>nav.getByRole("button",{name,exact:true}).click()
+  const shot=async(name:string)=>{
+    await page.evaluate(async()=>{await document.fonts.ready;await new Promise(r=>setTimeout(r,350))})
+    await page.screenshot({path:info.outputPath(name+".png"),animations:"disabled"})
+  }
+  await go("来源")
+  await expect(page.getByText("数据库系统概论.pdf").first()).toBeVisible()
+  await shot("sources390")
+  await go("Forge")
+  await expect(page.locator("[data-forge-feed-id]").first()).toBeVisible()
+  await shot("forge390")
+  const search=page.getByRole("searchbox",{name:"搜索学习成果"})
+  await search.fill("随手练")
+  await expect(page.locator("[data-forge-feed-id]:visible")).toHaveCount(1)
+  await search.fill("")
+  const filter=page.getByRole("combobox",{name:"筛选成果"})
+  await filter.selectOption("study_book")
+  await expect(page.locator("[data-forge-feed-id]:visible")).toHaveCount(1)
+  await filter.selectOption("")
+  await page.getByRole("button",{name:"任务历史"}).click()
+  await expect(page.getByText("暂无生成记录")).toBeVisible()
+  await page.getByRole("button",{name:"任务历史"}).click()
+  await page.getByRole("button",{name:"＋ 新建",exact:true}).click()
+  await shot("grid390")
+  await page.keyboard.press("Escape")
+  await go("对话")
+  const trigger=page.locator('[data-testid="composer-sources-trigger"]:visible').first()
+  await trigger.click()
+  const sources=page.getByRole("region",{name:"课程资料与回答依据"})
+  const boxes=sources.getByRole("checkbox")
+  for(const box of await boxes.all()) if(await box.isChecked())await box.uncheck()
+  await sources.getByLabel(/数据库系统概论.pdf/).check()
+  await page.getByRole("button",{name:"关闭资料选择菜单"}).click()
+  await page.getByRole("textbox",{name:"输入课程问题"}).fill("为什么选课表不满足第二范式？")
+  await page.getByRole("button",{name:"发送",exact:true}).click()
+  await expect(page.locator('[aria-label="助手回答"]').first()).toContainText("选课表只保留")
+  expect(upstream.requests.length).toBeGreaterThan(0)
+  await page.locator(".sn-journal-messages-wrap:visible").first().evaluate(el=>el.scrollTop=0)
+  await shot("chat390")
+  const cite=page.getByRole("button",{name:/查看引用 数据库系统概论/})
+  await cite.click()
+  const citeDialog=page.getByRole("dialog",{name:"引用原文"})
+  await expect(citeDialog).toBeVisible()
+  const locateBtn=citeDialog.getByRole("button",{name:"定位原件",exact:true})
+  const backBtn=citeDialog.getByRole("button",{name:"返回对话",exact:true})
+  await expect(locateBtn).toBeVisible()
+  await expect(backBtn).toBeVisible()
+  const locateBox=await locateBtn.boundingBox()
+  const backBox=await backBtn.boundingBox()
+  expect(locateBox && locateBox.y>=0 && locateBox.y+locateBox.height<=844).toBe(true)
+  expect(backBox && backBox.y>=0 && backBox.y+backBox.height<=844).toBe(true)
+  await shot("ref390")
+  await page.keyboard.press("Escape")
+  await page.setViewportSize({width:1180,height:820})
+  await go("来源")
+  await shot("sources1180")
+  await page.locator(".sn-sources-row").filter({hasText:"数据库系统概论.pdf"}).click()
+  await expect(page.locator(".fusion-side-tabs")).toBeVisible()
+  await expect(page.locator(".sn-reader-page-canvas:visible").first()).toBeVisible()
+  await shot("chat1180")
+  await cite.click()
+  await expect(page.locator(".sn-reader-page-canvas:visible").first()).toBeVisible()
+  await expect(page.locator(".fusion-pdf-match").first()).toBeVisible()
+  await shot("ref1180")
+  await go("Forge")
+  await shot("forge1180")
+  await page.getByRole("button",{name:"＋ 新建",exact:true}).click()
+  await shot("grid1180")
 })

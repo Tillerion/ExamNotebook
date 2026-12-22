@@ -1,3 +1,5 @@
+import { Choice } from "./../Choice"
+import { WorkspaceImage } from "../../cloud/Media"
 import { useEffect, useState } from "react"
 import { createPortal } from "react-dom"
 import { BookMarked, Check, Image as ImageIcon, Loader2, Sparkles, X } from "lucide-react"
@@ -261,7 +263,7 @@ export function ChatMistakeImportModal({
                   </span>
                   <div className="sn-chat-mistake-thumb-row">
                     {sourceImages.map((img) => (
-                      <img
+                      <WorkspaceImage
                         key={img.id}
                         src={img.preview_url || ""}
                         alt={img.filename}
@@ -333,7 +335,7 @@ export function ChatMistakeImportModal({
                         <div className="sn-chat-mistake-meta-grid">
                           <label>
                             <span>题型</span>
-                            <select
+                            <Choice
                               value={draft.question_type}
                               onChange={(e) =>
                                 updateDraft(idx, {
@@ -346,7 +348,7 @@ export function ChatMistakeImportModal({
                               <option value="true_false">判断题</option>
                               <option value="fill_blank">填空题</option>
                               <option value="review_only">解答 / 综合题</option>
-                            </select>
+                            </Choice>
                           </label>
                           <label>
                             <span>知识板块</span>
@@ -359,7 +361,7 @@ export function ChatMistakeImportModal({
                           </label>
                           <label>
                             <span>难度</span>
-                            <select
+                            <Choice
                               value={draft.difficulty}
                               onChange={(e) =>
                                 updateDraft(idx, { difficulty: e.target.value as ForgeDifficulty })
@@ -370,7 +372,7 @@ export function ChatMistakeImportModal({
                               <option value="L3">L3 中等</option>
                               <option value="L4">L4 较难</option>
                               <option value="L5">L5 压轴</option>
-                            </select>
+                            </Choice>
                           </label>
                           <label>
                             <span>标签（逗号分隔）</span>

@@ -1,3 +1,4 @@
+import { storageKey, storage as scopedStorage } from "../../cloud/client"
 import { sortSources } from "./formatters"
 import type { SourceFolder, SourceItem } from "./types"
 
@@ -219,8 +220,8 @@ export function notifyVaultChange(removedVaultId?: string): void {
   refreshVaultSources(removedVaultId)
   try {
     // Only an opaque ID or a refresh signal, never a path, title or document.
-    window.localStorage.setItem(VAULT_CHANGE, removedVaultId ?? "refresh")
-    window.localStorage.removeItem(VAULT_CHANGE)
+    scopedStorage("localStorage").setItem(VAULT_CHANGE, removedVaultId ?? "refresh")
+    scopedStorage("localStorage").removeItem(VAULT_CHANGE)
   } catch {
     // Local updates still work when browser storage is unavailable.
   }
@@ -243,8 +244,8 @@ function refreshCourseMount(notebookId: string, removedVaultId: string): void {
 export function notifyCourseMountChange(notebookId: string, removedVaultId = ""): void {
   refreshCourseMount(notebookId, removedVaultId)
   try {
-    window.localStorage.setItem(COURSE_MOUNT_CHANGE, JSON.stringify([notebookId, removedVaultId]))
-    window.localStorage.removeItem(COURSE_MOUNT_CHANGE)
+    scopedStorage("localStorage").setItem(COURSE_MOUNT_CHANGE, JSON.stringify([notebookId, removedVaultId]))
+    scopedStorage("localStorage").removeItem(COURSE_MOUNT_CHANGE)
   } catch {
     // Current-window readers have already been refreshed.
   }
@@ -252,7 +253,7 @@ export function notifyCourseMountChange(notebookId: string, removedVaultId = "")
 
 export function listenForVaultChanges(): () => void {
   const onStorage = (event: StorageEvent) => {
-    if (event.key === COURSE_MOUNT_CHANGE && event.newValue) {
+    if (event.key === storageKey(COURSE_MOUNT_CHANGE) && event.newValue) {
       let ids: unknown
       try {
         ids = JSON.parse(event.newValue)
@@ -263,7 +264,7 @@ export function listenForVaultChanges(): () => void {
         refreshCourseMount(ids[0], ids[1])
       }
     }
-    if (event.key === VAULT_CHANGE && event.newValue) {
+    if (event.key === storageKey(VAULT_CHANGE) && event.newValue) {
       refreshVaultSources(event.newValue === "refresh" ? undefined : event.newValue)
     }
   }

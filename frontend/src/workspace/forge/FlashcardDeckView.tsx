@@ -1,5 +1,13 @@
+import { CustomOptions } from "./CustomOptions"
+import { LayoutTemplate } from "lucide-react"
+import { HotPreview } from "../HotPreview"
+import {ReaderSlot} from "../ReaderBar"
+import { canSwipe } from "../usePageSwipe"
+import { OfflinePack } from "../OfflinePack"
+import { useConnection } from "../useConnection"
+import { storage } from "../../cloud/client"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   Brain, CheckCircle2, FlipHorizontal,
   Check,
@@ -152,6 +160,23 @@ export function FlashcardDeckView({
   onClearLaunchIntent,
   onBackToPath,
 }: FlashcardDeckViewProps) {
+  const online = useConnection()
+  type Pending = {id:string; rating:1|2|3; version:string}
+  const pendingKey="edit:fsrs:"+notebookId
+  function readPending():Pending[] {
+    try {
+      const value=JSON.parse(storage("sessionStorage").getItem(pendingKey)??"[]")
+      return Array.isArray(value) ? value.filter(p=>p && typeof p.id==="string" && typeof p.version==="string" && p.version && [1,2,3].includes(p.rating)) : []
+    } catch { return [] }
+  }
+  const [pending,setPending]=useState(readPending)
+  useEffect(()=>{setPending(readPending())},[notebookId])
+  function storePending(items:Pending[]) {
+    const store=storage("sessionStorage")
+    if (items.length) store.setItem(pendingKey,JSON.stringify(items))
+    else store.removeItem(pendingKey)
+    setPending(items)
+  }
   const initialCached = flashcardDeckMemoryCache.get(notebookId) ?? null
   const [deck, setDeck] = useState<FlashcardDeck | null>(() => initialCached)
   const [tab, setTab] = useState<"review" | "manage" | "generate">(() =>
@@ -256,7 +281,11 @@ export function FlashcardDeckView({
   // due queue. Unrated cards still have to be due unless practice was explicit.
   const reviewPane = useRef<HTMLDivElement>(null)
   const ratingPending = useRef(false)
-  const pointer = useRef<{ x: number; y: number; moved: boolean } | null>(null)
+  const pointer = useRef<{ id:number; x:number; y:number; axis?:"x"|"y"; moved:boolean } | null>(null)
+  function settle(stack:HTMLElement){
+    stack.removeAttribute("data-dragging")
+    stack.style.removeProperty("translate")
+  }
   const queue = useMemo(() => {
     if (!deck) return []
     if (!round) return deck.due_queue
@@ -284,13 +313,29 @@ export function FlashcardDeckView({
     reviewPane.current?.focus({ preventScroll: true })
   }
 
-  const move = useCallback((next: number) => {
+  const slide = useRef<HTMLDivElement>(null)
+  const incoming = useRef<{id:string;direction:number}|null>(null)
+  const sliding = useRef<Animation|null>(null)
+  useLayoutEffect(()=>{
+    const target=incoming.current
+    incoming.current=null
+    if(!target||target.id!==currentCard?.id||!slide.current||matchMedia("(prefers-reduced-motion: reduce)").matches)return
+    const animation=slide.current.animate([
+      {transform:`translateX(${target.direction*18}%)`,opacity:.45},
+      {transform:"translateX(0)",opacity:1},
+    ],{duration:220,easing:"cubic-bezier(.22,1,.36,1)"})
+    sliding.current=animation
+    return ()=>{animation.cancel();sliding.current=null}
+  },[currentCard?.id])
+
+  const move = useCallback((next: number, swipe=false) => {
     if (ratingPending.current || next < 0 || next >= queue.length) return
+    incoming.current=swipe?null:{id:queue[next].id,direction:Math.sign(next-safeIndex)}
     setRevealedVersion(null)
     setActiveIndex(next)
     reviewPane.current?.scrollTo(0, 0)
     reviewPane.current?.focus({ preventScroll: true })
-  }, [queue.length])
+  }, [queue,safeIndex])
 
   const flip = useCallback(() => {
     if (!currentCard || ratingPending.current) return
@@ -313,7 +358,7 @@ export function FlashcardDeckView({
       const target = e.target as HTMLElement | null
       if (!pane?.getClientRects().length || pane.closest('[hidden], [inert], [data-pane-active="false"]') ||
         e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.isComposing ||
-        target?.closest('input, textarea, select, a, summary, dialog, [role="dialog"], [contenteditable]') ||
+        target?.closest('input, textarea, select, a, summary, dialog, [role="dialog"], [role="textbox"], [role="slider"], [contenteditable]') ||
         document.querySelector('[role="dialog"]:not([hidden]):not([aria-hidden="true"])')?.getClientRects().length) return
       const button = target?.closest("button")
       if (button && (!pane.contains(button) || e.key === " ")) return
@@ -339,26 +384,50 @@ export function FlashcardDeckView({
     if (extra > 0) pane.scrollTop += Math.max(0, Math.min(extra, card.getBoundingClientRect().top - pane.getBoundingClientRect().top))
   }, [revealed])
 
+  async function syncPending(){
+    if (ratingPending.current || !online) return
+    ratingPending.current=true
+    setBusy(true)
+    setError(null)
+    try {
+      for(const item of readPending()){
+        await reviewFlashcard(notebookId,item.id,{rating:item.rating,base_updated_at:item.version})
+        storePending(readPending().filter(p=>p.id!==item.id))
+      }
+      onForgeDataChanged?.()
+    } catch(err){
+      setError((err instanceof Error ? err.message : "同步失败")+"。已停止同步，请核对最新评分，避免重复提交。")
+    } finally {
+      await loadDeck(true)
+      ratingPending.current=false
+      setBusy(false)
+    }
+  }
   const handleRate = async (rating: 1 | 2 | 3) => {
     if (!currentCard || !revealed || previousRating || ratingPending.current) return
     ratingPending.current = true
     setBusy(true)
     setError(null)
     try {
-      await reviewFlashcard(notebookId, currentCard.id, { rating, base_updated_at: currentCard.updated_at })
+      const waiting=readPending()
+      if (waiting.some(p=>p.id===currentCard.id)) throw Error("这张卡已有待同步评分")
+      if (!online) {
+        if (!currentCard.updated_at) throw Error("无法确认卡片版本，请联网后再试")
+        storePending([...waiting,{id:currentCard.id,rating,version:currentCard.updated_at}])
+      } else await reviewFlashcard(notebookId, currentCard.id, { rating, base_updated_at: currentCard.updated_at })
       const ratings = { ...round?.ratings, [currentCard.id]: rating }
       const ids = queue.map(card => card.id)
       // Present the next face and re-enable shortcuts together after refreshing FSRS.
-      await loadDeck(true)
+      if (online) await loadDeck(true)
       setRound({ practice: !!round?.practice, ids, ratings })
       const next = ids.findIndex((id, index) => index > safeIndex && !ratings[id])
       setActiveIndex(next >= 0 ? next : Math.max(0, ids.findIndex(id => !ratings[id])))
       reviewPane.current?.scrollTo(0, 0)
       reviewPane.current?.focus({ preventScroll: true })
-      onForgeDataChanged?.()
+      if (online) onForgeDataChanged?.()
     } catch (err) {
-      await loadDeck(true)
-      onForgeDataChanged?.()
+      if (online) await loadDeck(true)
+      if (online) onForgeDataChanged?.()
       setError(err instanceof Error ? err.message : "提交复习评分失败")
     } finally {
       setRevealedVersion(null)
@@ -443,7 +512,7 @@ export function FlashcardDeckView({
 
   return (
     <div className={`sn-forge-view${tab === "review" ? " sn-study-view sn-deck-view" : ""}`} data-testid="forge-flashcards-view">
-      <header className="sn-forge-header">
+      <ReaderSlot group="manage"><header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-flashcards">
             <Layers size={16} />
@@ -467,14 +536,14 @@ export function FlashcardDeckView({
             >
               开始复习
             </button>
-            <button
+            <ReaderSlot group="new"><button
               type="button"
               className={tab === "generate" ? "is-active" : ""}
               onClick={() => setTab("generate")}
               data-testid="flashcard-tab-generate"
             >
               AI 批量制卡
-            </button>
+            </button></ReaderSlot>
             <button
               type="button"
               className={tab === "manage" ? "is-active" : ""}
@@ -485,7 +554,7 @@ export function FlashcardDeckView({
             </button>
           </div>
         </div>
-      </header>
+      </header></ReaderSlot>
 
       {error && (
         <div className="sn-forge-alert is-error" role="alert">
@@ -499,9 +568,19 @@ export function FlashcardDeckView({
       )}
 
       {loading ? (
-        <div className="sn-forge-empty">正在加载闪卡盒…</div>
+        <HotPreview course={notebookId} resource="forge/flashcards"><div className="sn-forge-empty">正在加载闪卡盒…</div></HotPreview>
       ) : tab === "review" ? (
         <div className="sn-forge-body sn-study-body" ref={reviewPane} tabIndex={-1}>
+          {online && !pending.length && <ReaderSlot group="manage"><OfflinePack key={notebookId} course={notebookId} cards={queue.filter(c=>!round?.ratings[c.id])} refresh={()=>void loadDeck(true)} /></ReaderSlot>}
+          {(!online || pending.length>0) && <section role="status">
+            {!online && "离线复习 · 请保持本页打开。"}待同步 {pending.length} 张
+            {!!pending.length && <>
+              <button className="sn-btn" disabled={!online || busy} onClick={()=>void syncPending()}>同步评分</button>
+              <button className="sn-btn" disabled={busy} onClick={()=>{
+                if(window.confirm("清除本课程尚未同步的评分？")) {storePending([]);startRound()}
+              }}>放弃待同步评分</button>
+            </>}
+          </section>}
           <div className="sn-study-doc sn-review" data-testid={currentCard ? "flashcard-review-card" : undefined}>
             <div className="sn-study-heading">
               <h3>{deck?.title || notebookTitle}</h3>
@@ -528,21 +607,42 @@ export function FlashcardDeckView({
             ) : <>
               <div className="sn-card-stack" data-testid="flashcard-content-zoom-layer" style={contentZoomStyle}
                 onPointerDown={e => {
-                  pointer.current = { x: e.clientX, y: e.clientY, moved: false }
+                  sliding.current?.cancel()
+                  if(!e.isPrimary){
+                    if(pointer.current){pointer.current.id=-1;pointer.current.moved=true}
+                    settle(e.currentTarget)
+                    return
+                  }
+                  pointer.current = !ratingPending.current && canSwipe(e.target as Element,e.clientX)
+                    ? {id:e.pointerId,x:e.clientX,y:e.clientY,moved:false} : null
                 }}
                 onPointerMove={e => {
-                  const p = pointer.current
-                  if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 9) p.moved = true
+                  const p=pointer.current
+                  if(!p || p.id!==e.pointerId)return
+                  const dx=e.clientX-p.x,dy=e.clientY-p.y
+                  if(!p.axis && Math.hypot(dx,dy)>9){
+                    p.moved=true
+                    p.axis=Math.abs(dx)>1.5*Math.abs(dy)?"x":"y"
+                  }
+                  if(p.axis!=="x" || e.pointerType==="mouse" || window.getSelection()?.toString())return
+                  const edge=dx>0?safeIndex===0:safeIndex===queue.length-1
+                  e.currentTarget.dataset.dragging=""
+                  e.currentTarget.style.translate=(edge?dx*.18:dx)+"px"
                 }}
-                onPointerCancel={() => { if (pointer.current) pointer.current.moved = true }}
+                onPointerCancel={e => {
+                  settle(e.currentTarget)
+                  if(pointer.current){pointer.current.id=-1;pointer.current.moved=true}
+                }}
                 onPointerUp={e => {
-                  const p = pointer.current
-                  if (!p || (e.target as Element).closest("button, a, .sn-study-hint")) return
-                  const dx = e.clientX - p.x
-                  if (Math.abs(dx) > 48 && Math.abs(dx) > 1.5 * Math.abs(e.clientY - p.y)
-                    && !window.getSelection()?.toString().trim()) {
-                    p.moved = true
-                    move(safeIndex + (dx > 0 ? -1 : 1))
+                  const p=pointer.current
+                  settle(e.currentTarget)
+                  if(!p || p.id!==e.pointerId)return
+                  const dx=e.clientX-p.x
+                  p.id=-1
+                  if(p.axis!=="y" && Math.abs(dx)>48 && Math.abs(dx)>1.5*Math.abs(e.clientY-p.y)
+                    && !window.getSelection()?.toString().trim()){
+                    p.moved=true
+                    move(safeIndex+(dx>0?-1:1),true)
                   }
                 }}
                 onClick={e => {
@@ -550,7 +650,8 @@ export function FlashcardDeckView({
                     || window.getSelection()?.toString().trim()) return
                   flip()
                 }}>
-                <div key={currentCard.id} className="sn-card-leaf" data-flipped={revealed}>
+                <div key={currentCard.id} className="sn-card-slide" ref={slide}>
+                <div className="sn-card-leaf" data-flipped={revealed}>
                   {[false, true].map(back => (
                     <div key={String(back)} className={`sn-card-face${back ? " is-back" : ""}`}
                       aria-hidden={back !== revealed} inert={back !== revealed}>
@@ -574,6 +675,7 @@ export function FlashcardDeckView({
                       </div>
                     </div>
                   ))}
+                </div>
                 </div>
               </div>
               <nav className="sn-card-nav" aria-label="闪卡导航">
@@ -618,6 +720,7 @@ export function FlashcardDeckView({
               <div className="sn-plan-card">问答示例<br/>概念的定义是什么？<hr/>背面 · 定义与应用</div>
               <div className="sn-plan-card">挖空示例<br/>应用这一规律需满足［条件］。</div>
             </CreationPlan>
+            <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
             <ForgeSourcePicker compact
                 notebookId={notebookId}
                 label="制卡依据来源"
@@ -636,28 +739,25 @@ export function FlashcardDeckView({
                 onClearLaunchIntent?.()
               }}
             />
-            <div className="sn-forge-form-group">
-              <div className="sn-forge-group-head">
-                <h3 className="sn-forge-group-title">制卡策略</h3>
-                <p className="sn-forge-group-desc">选择用于提炼考点的模型、数量规划与难度档位</p>
-              </div>
+            <section className="sn-core-option">
+            <h3><LayoutTemplate size={17} aria-hidden="true"/>制卡策略</h3>
               <div className="sn-forge-form-grid">
                 <div className="sn-forge-field">
-                  <span>生成数量策略</span>
+                  <span>卡片数量</span>
                   <div className="sn-forge-seg" data-testid="flashcard-count-mode-toggle">
                     <button
                       type="button"
                       className={genCountMode === "auto" ? "is-active" : ""}
                       onClick={() => setGenCountMode("auto")}
                     >
-                      AI 智能按需定数
+                      自动数量
                     </button>
                     <button
                       type="button"
                       className={genCountMode === "fixed" ? "is-active" : ""}
                       onClick={() => setGenCountMode("fixed")}
                     >
-                      指定固定张数
+                      指定数量
                     </button>
                   </div>
                   {genCountMode === "fixed" ? (
@@ -674,30 +774,30 @@ export function FlashcardDeckView({
                     />
                   ) : (
                     <span className="sn-forge-field-hint">
-                      由 AI 根据所选资料密度与侧重点自动规划数量（上限 200 张，超出 25 张自动分批去重）。
+                      按资料与重点估算，最多 200 张，超过 25 张分批去重。
                     </span>
                   )}
                 </div>
                 <div className="sn-forge-field">
-                  <span>制卡难度档位</span>
+                  <span>制卡难度</span>
                   <NotchSlider
                     showHint
-                    ariaLabel="制卡难度档位"
+                    ariaLabel="制卡难度"
                     value={genDifficulty}
                     options={FORGE_DIFFICULTY_OPTIONS}
                     onChange={(next) => setGenDifficulty(next)}
                   />
                 </div>
               </div>
-            </div>
-
+            </section>
+            <CustomOptions error={error} tags={[genAllowFree && "自由制卡",!!genExtraPrompt && "补充要求",genFocusWeakPoints && "薄弱点",genFocusTags.join()!=="core_keypoints" && "侧重点"]}>
             <div className="sn-forge-form-group">
               <div className="sn-forge-group-head">
                 <h3 className="sn-forge-group-title">制卡侧重点与资料范围</h3>
               </div>
               <div className="sn-forge-sources-box">
                 <div className="sn-forge-sources-head">
-                  <span>制卡侧重点（可多选或自定义输入，辅助 AI 决定出卡粒度与数量）</span>
+                  <span>制卡重点（可多选或自定义）</span>
                 </div>
                 <TagPicker
                   allowCustom
@@ -743,9 +843,6 @@ export function FlashcardDeckView({
                 />
               </label>
             </div>
-
-            <details className="sn-plan-model">
-              <summary>高级设置与模型 <small>{modelAvailable ? "已选择模型" : "检查可用模型"}</small></summary>
               <label className="sn-forge-free-toggle" data-testid="flashcard-focus-weak-toggle">
                 <input
                   type="checkbox"
@@ -757,8 +854,7 @@ export function FlashcardDeckView({
                   <small>自动结合本课 L2 盲区台账与高频错题为薄弱知识点优先制作记忆卡</small>
                 </span>
               </label>
-              <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
-            </details>
+            </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={genAllowFree} available={modelAvailable}>{genCountMode === "fixed" ? genCount + " 张" : "自动规划卡量"}</PlanSummary>
               <Button

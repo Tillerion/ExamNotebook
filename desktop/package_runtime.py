@@ -58,7 +58,7 @@ def package(out: Path, base: Path, node: Path):
     copy(node, out / "runtime/node/node.exe")
     if (node.parent / "LICENSE").is_file():
         copy(node.parent / "LICENSE", out / "runtime/node/LICENSE")
-    for file in ("sidecar.py", "system-browser.cjs"):
+    for file in ("sidecar.py", "personal_host.py", "system-browser.cjs"):
         copy(PROJECT / "desktop" / file, out / "desktop" / file)
     # Do not collect local experiments, settings or synthetic fixtures.
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "backend"], cwd=PROJECT)

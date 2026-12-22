@@ -108,7 +108,7 @@ def is_visual_review_enabled() -> bool:
 
 
 def _is_workspace_responses_enabled() -> bool:
-    return os.environ.get(WORKSPACE_RESPONSES_ENV, "").strip() == "1"
+    return os.environ.get(WORKSPACE_RESPONSES_ENV, "1").strip() == "1"
 
 
 def get_visual_review_unavailable_reason(
@@ -126,7 +126,7 @@ def get_visual_review_unavailable_reason(
         return "视觉复核功能当前未启用，本轮未发送图片。"
     loader = grant_loader or subscription.grant
     if not subscription.has_usable_grant(loader()):
-        return "请先在本机通过授权脚本登录 ExamNotebook 后再使用视觉复核。"
+        return "请先在本机设置的模型与厂商中登录 Codex 订阅后再使用视觉复核。"
     configured = get_configured_vision_model()
     if not configured:
         return "尚未配置支持图像输入的订阅模型，无法执行视觉复核。"

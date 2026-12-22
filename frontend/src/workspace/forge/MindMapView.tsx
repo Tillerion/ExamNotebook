@@ -1,3 +1,16 @@
+import { CustomOptions } from "./CustomOptions"
+import { LayoutTemplate } from "lucide-react"
+import { saveBlob } from "../../cloud/Media"
+import { mindMapImage } from "./mindMapImage"
+import { HotPreview } from "../HotPreview"
+import {ReaderSlot} from "../ReaderBar"
+import {ActionPanel} from "../TouchOptions"
+import {storageKey} from "../../cloud/client"
+import { useTouchWorkspace } from "../ReaderBar"
+import { usePaneActive } from "./paneActive"
+import { ChatSheet } from "../journal/ChatSheet"
+import { SafeMarkdownContent as OutlineMarkdown } from "../markdown"
+import { Choice } from "./../Choice"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useReadingPalette } from "../readingPalette"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -53,6 +66,8 @@ import {
   type MindMapLayoutId,
   type MindMapStyleMode,
 } from "./simpleMindMapAdapter"
+import { HeaderFold } from "../HeaderFold"
+import { prepareLabels, anchorBranches, mapTextWidth, keepMapVisible } from "./mapGeometry"
 import "./forge.css"
 
 let mindMapLoaderPromise: Promise<typeof import("simple-mind-map").default> | null = null
@@ -61,16 +76,31 @@ async function loadSimpleMindMapEngine() {
   if (!mindMapLoaderPromise) {
     mindMapLoaderPromise = Promise.all([
       import("simple-mind-map"),
-      import("simple-mind-map/src/plugins/Export.js"),
-      import("simple-mind-map/src/plugins/ExportXMind.js"),
+      import("simple-mind-map/src/plugins/TouchEvent.js"),
       import("simple-mind-map/src/plugins/RainbowLines.js"),
-    ]).then(([mmMod, exportMod, xmindMod, rainbowMod]) => {
+    ]).then(([mmMod, touch, rainbowMod]) => {
       const MindMap = mmMod.default
-      MindMap.usePlugin(exportMod.default)
-        .usePlugin(xmindMod.default)
-        .usePlugin(rainbowMod.default)
+      // The stock plugin listens on window, including unrelated split panes.
+      class LocalTouch extends touch.default {
+        declare cleanup: AbortController
+        bindEvent(){
+          this.cleanup=new AbortController()
+          const host=this.mindMap.el
+          const handlers={touchstart:this.onTouchstart,touchmove:this.onTouchmove,
+            touchend:this.onTouchend,touchcancel:this.onTouchend}
+          for(const [name,fn] of Object.entries(handlers)){
+            host.addEventListener(name,event=>{
+              event.stopPropagation()
+              const e=event as TouchEvent
+              if(Array.from(e.touches).every(t=>host.contains(t.target as Node)))fn.call(this,e)
+            },{signal:this.cleanup.signal,passive:false})
+          }
+        }
+        unBindEvent(){ this.cleanup.abort() }
+      }
+      MindMap.usePlugin(LocalTouch).usePlugin(rainbowMod.default)
       return MindMap
-    })
+    }).catch(error=>{mindMapLoaderPromise=null;throw error})
   }
   return mindMapLoaderPromise
 }
@@ -155,26 +185,6 @@ export interface MindMapViewProps {
   onBackToPath?: () => void
 }
 
-function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement("a")
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
-function downloadDataUrl(dataUrl: string, filename: string) {
-  const a = document.createElement("a")
-  a.href = dataUrl
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-}
-
 function safeFilename(title: string): string {
   return title.replace(/[\\/:*?"<>|]/g, "_").trim() || "思维导图"
 }
@@ -199,7 +209,10 @@ export function MindMapView({
   onClearLaunchIntent,
   onBackToPath,
 }: MindMapViewProps) {
-  const cachedInit = mindMapsMemoryCache.get(notebookId)
+  const cacheKey=storageKey(JSON.stringify([notebookId,focusMode==="view"?focusAssetId:null]))
+  const cachedInit = mindMapsMemoryCache.get(cacheKey)
+  const loadToken=useRef(0)
+  const prefetch=useRef<ReturnType<typeof loadSimpleMindMapEngine>|null>(null)
   const [maps, setMaps] = useState<ForgeAsset[]>(() => cachedInit ?? [])
   const [activeId, setActiveId] = useState<string | null>(() => {
     if (focusAssetId && cachedInit?.some((m) => m.id === focusAssetId)) return focusAssetId
@@ -213,6 +226,14 @@ export function MindMapView({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [savingCard, setSavingCard] = useState(false)
+  const [interact,setInteract]=useState(false)
+  useEffect(()=>{
+    if(!interact)return
+    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape")setInteract(false)}
+    window.addEventListener("keydown",escape)
+    return ()=>window.removeEventListener("keydown",escape)
+  },[interact])
+  const [outlineOpen,setOutlineOpen]=useState(false)
   const [selectedNodeText, setSelectedNodeText] = useState<string | null>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
   const [modelAvailable, setModelAvailable] = useState(false)
@@ -241,8 +262,10 @@ export function MindMapView({
     setCreatingMode(true)
   }, [launchIntent, focusAssetId, focusMode])
 
+  const paneActive = usePaneActive()
+  const touchWorkspace = useTouchWorkspace()
   const containerRef = useRef<HTMLDivElement | null>(null)
-  const mmRef = useRef<SimpleMindMapInstance | null>(null)
+  const mmRef = useRef<SimpleMindMapInternals | null>(null)
   const exportMenuWrapRef = useRef<HTMLDivElement | null>(null)
   const moreMenuWrapRef = useRef<HTMLDivElement | null>(null)
   const exportTriggerRef = useRef<HTMLButtonElement | null>(null)
@@ -286,14 +309,24 @@ export function MindMapView({
     setDifficulty(defaultDifficulty)
   }, [defaultDifficulty, notebookId])
 
+  const activeRead = useRef<AbortController | null>(null)
+  const [readCancelled,setReadCancelled]=useState(false)
   const load = useCallback(
     async (opts?: { silent?: boolean; preferId?: string | null; forceCreate?: boolean }) => {
-      if (!opts?.silent && !mindMapsMemoryCache.has(notebookId)) setLoading(true)
+      const token=++loadToken.current
+      activeRead.current?.abort()
+      const controller = new AbortController()
+      activeRead.current=controller
+      setReadCancelled(false)
+      if(!opts?.silent) setLoading(true)
       setError(null)
       try {
-        const list = await listMindMaps(notebookId)
-        mindMapsMemoryCache.set(notebookId, list)
-        setMaps(list)
+        const list = await listMindMaps(notebookId,opts?.preferId,controller.signal)
+        if(token!==loadToken.current)return
+        if(mindMapsMemoryCache.size>=6)mindMapsMemoryCache.clear()
+        mindMapsMemoryCache.set(cacheKey, list)
+        setMaps(prev=>prev.length===list.length && list.every((map,i)=>prev[i].id===map.id &&
+          prev[i].revision===map.revision && prev[i].updated_at===map.updated_at) ? prev : list)
         if (list.length > 0) {
           const targetId = opts?.preferId
           if (opts?.forceCreate) {
@@ -311,27 +344,28 @@ export function MindMapView({
           setCreatingMode(true)
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : "加载思维导图失败")
+        if(token===loadToken.current)setError(err instanceof Error ? err.message : "加载思维导图失败")
       } finally {
-        setLoading(false)
+        if(token===loadToken.current)setLoading(false)
       }
     },
-    [notebookId],
+    [notebookId,cacheKey],
   )
 
+  const pausedRead = touchWorkspace && !paneActive && focusMode==="view"
   useEffect(() => {
+    if(pausedRead)return
+    if(focusMode==="view"){
+      prefetch.current=loadSimpleMindMapEngine()
+      void prefetch.current.catch(()=>{})
+    }
     void load({
-      silent: mindMapsMemoryCache.has(notebookId),
+      silent: mindMapsMemoryCache.has(cacheKey),
       preferId: focusMode === "view" ? focusAssetId : null,
       forceCreate: focusMode === "create",
     })
-  }, [load, notebookId])
-
-  useEffect(() => {
-    if (refreshNonce > 0) {
-      void load({ silent: true, preferId: focusMode === "view" ? focusAssetId : null })
-    }
-  }, [refreshNonce, focusMode, focusAssetId, load])
+    return ()=>{loadToken.current++;activeRead.current?.abort()}
+  }, [load,cacheKey,focusMode,focusAssetId,refreshNonce,pausedRead])
 
   useEffect(() => {
     if (!focusNonce) return
@@ -370,7 +404,7 @@ export function MindMapView({
   const palette = useReadingPalette()
   const isDarkTheme = palette.dark
 
-  const currentTree = useMemo(() => {
+  const fullTree = useMemo(() => {
     if (!active) return null
     return markdownToSimpleMindMapTree(
       active.content_markdown,
@@ -381,16 +415,29 @@ export function MindMapView({
     )
   }, [active, styleMode, isDarkTheme, palette])
 
+  const large=!!(touchWorkspace && active && active.content_markdown.split("\n").length>60)
+  const currentTree=fullTree
+  const [cancelled,setCancelled]=useState(false)
+  useEffect(()=>setCancelled(false),[active,paneActive])
   const [renderedMap, setRenderedMap] = useState<{
     tree: typeof currentTree
     layout: MindMapLayoutId
   } | null>(null)
+  const [attempt,retry]=useState(0)
+  const [slow,setSlow]=useState(false)
+  const camera=useRef<{tree:typeof currentTree,width:number,height:number,x:number,y:number,scale:number}|null>(null)
+  const labelSizes = useRef(new Map<string,{width:number;height:number}>())
   const canExport = renderedMap?.tree === currentTree && renderedMap.layout === layout
 
   useEffect(() => {
-    if (!active || creatingMode || !containerRef.current || !currentTree) return
+    if (cancelled || !paneActive || !active || creatingMode || !containerRef.current || !currentTree) return
     const container = containerRef.current
+    setSlow(false)
+    const patience=window.setTimeout(()=>setSlow(true),4500)
     let disposed = false
+    let remeasure:number|undefined
+    const refreshLabels=()=>{ if(!disposed)retry(n=>n+1) }
+    const invalidateFonts=()=>labelSizes.current.clear()
     let resizeObserver: ResizeObserver | null = null
     let waitSizeObserver: ResizeObserver | null = null
     let stopWaitVisibility: (() => void) | null = null
@@ -401,7 +448,12 @@ export function MindMapView({
     let refitTimer: number | null = null
     let revealRaf: number | null = null
 
-    const themeConfig = { ...buildSimpleMindMapThemeConfig(styleMode, layout, isDarkTheme), backgroundColor: palette.paper }
+    const themeConfig:Record<string,unknown> = { ...buildSimpleMindMapThemeConfig(styleMode, layout, isDarkTheme), backgroundColor: palette.paper }
+    if(touchWorkspace){
+      for(const level of ["root","second","node"]){
+        Object.assign(themeConfig[level] as object,{paddingX:8,paddingY:9,marginX:36})
+      }
+    }
 
     const waitForMeasurableBox = (): Promise<boolean> => {
       if (isMindMapContainerMeasurable(container)) {
@@ -440,14 +492,33 @@ export function MindMapView({
       })
     }
 
-    void Promise.all([loadSimpleMindMapEngine(), waitForMeasurableBox()])
-      .then(([MindMap, ready]) => {
+    const frame=()=>new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()))
+    // A cached map can start the synchronous font/layout pass in the
+    // opening click. Let the reader bar paint first, while the engine loads.
+    const readyForLayout = large
+      ? frame().then(frame).then(() => !disposed && waitForMeasurableBox())
+      : waitForMeasurableBox()
+    void Promise.all([prefetch.current ?? loadSimpleMindMapEngine(), readyForLayout])
+      .then(async ([MindMap, ready]) => {
         if (disposed || !ready || !container) return
-        if (!isMindMapContainerMeasurable(container)) return
+        if (!isMindMapContainerMeasurable(container)) {
+          void waitForMeasurableBox().then(visible=>{if(visible&&!disposed)retry(n=>n+1)})
+          return
+        }
+        const measuredWidth=container.clientWidth
+        const wrap=mapTextWidth(measuredWidth,touchWorkspace)
+        const label = await prepareLabels(container,currentTree,touchWorkspace,labelSizes.current,layout)
+        if(!disposed)document.fonts.addEventListener("loadingdone",invalidateFonts)
+        // Yield between the two synchronous phases so Back and Cancel can
+        // discard this layout before the engine starts building the SVG.
+        if (large && !disposed) await frame().then(frame)
+        if(disposed) return
         container.innerHTML = ""
         const mm = new MindMap({
           el: container,
           data: currentTree,
+          isUseCustomNodeContent: true,
+          customCreateNodeContent: label,
           layout,
           themeConfig,
           readonly: true,
@@ -455,7 +526,7 @@ export function MindMapView({
           alwaysShowExpandBtn: true,
           mousewheelAction: "zoom",
           enableFreeDrag: false,
-          textAutoWrapWidth: 360,
+          textAutoWrapWidth: wrap,
           rainbowLinesConfig: {
             open: true,
             colorsList: [palette.accent, ...XMIND_RAINBOW_COLORS],
@@ -464,6 +535,8 @@ export function MindMapView({
           exportPaddingY: 32,
         }) as SimpleMindMapInternals
         mmRef.current = mm
+        keepMapVisible(mm,container)
+        anchorBranches(mm,container)
 
         const rawResize = mm.resize.bind(mm)
         const rawFit = mm.view.fit.bind(mm.view)
@@ -508,7 +581,7 @@ export function MindMapView({
           }
           const isNarrow = container.clientWidth < NARROW_CANVAS_BREAKPOINT_PX
           rawFit(undefined, false, isNarrow ? 20 : 24)
-          if (isNarrow) {
+          if (isNarrow && !touchWorkspace) {
             const fittedScale = mm.view.scale
             if (typeof fittedScale === "number" && Number.isFinite(fittedScale) && fittedScale < MIN_READABLE_NARROW_SCALE) {
               mm.view.setScale?.(TARGET_NARROW_READABLE_SCALE)
@@ -550,14 +623,22 @@ export function MindMapView({
           if (disposed || mmRef.current !== mm) return
           if (!container.querySelector(".smm-node-container")?.childElementCount) return
           mm.off("node_tree_render_end", onRendered)
+          window.clearTimeout(patience)
           setRenderedMap({ tree: currentTree, layout })
           if (!isMindMapContainerMeasurable(container)) {
             needsRevealRefit = true
             return
           }
           safeAutoFitNow()
+          const prev=camera.current
+          if(prev && prev.tree===currentTree && prev.width===container.clientWidth && prev.height===container.clientHeight){
+            Object.assign(mm.view,{x:prev.x,y:prev.y,scale:prev.scale})
+            mm.view.transform()
+          }
         }
         mm.on("node_tree_render_end", onRendered)
+        queueMicrotask(onRendered)
+        mm.on("node_dblclick",node=>mm.renderer?.moveNodeToCenter?.(node,false))
 
         mm.on("node_click", (node: unknown) => {
           const n = node as { getData?: (key?: string) => unknown } | null
@@ -574,7 +655,7 @@ export function MindMapView({
           }
         })
 
-        fitTimer = window.setTimeout(() => {
+        if (!touchWorkspace) fitTimer = window.setTimeout(() => {
           fitTimer = null
           safeAutoFitNow()
         }, 80)
@@ -610,6 +691,10 @@ export function MindMapView({
 
           lastWidth = nextWidth
           lastHeight = nextHeight
+          window.clearTimeout(remeasure)
+          // Keep small viewport corrections from rebuilding the map after a manual reset.
+          if(Math.abs(nextWidth-measuredWidth)>=40&&mapTextWidth(nextWidth,touchWorkspace)!==wrap)
+            remeasure=window.setTimeout(refreshLabels,160)
 
           if (revealed) {
             wasMeasurable = true
@@ -649,7 +734,8 @@ export function MindMapView({
 
           wasMeasurable = true
           safeResizeNow()
-          if (significantResize) {
+          if (touchWorkspace && anyResize) safeAutoFitNow()
+          else if (significantResize) {
             scheduleRefitAfterLayout(120)
           }
         }
@@ -668,6 +754,11 @@ export function MindMapView({
 
     return () => {
       disposed = true
+      window.clearTimeout(remeasure)
+      document.fonts.removeEventListener("loadingdone",invalidateFonts)
+      window.clearTimeout(patience)
+      const view=mmRef.current?.view
+      if(view?.scale && hasMeasurableSvgDraw(container))camera.current={tree:currentTree,width:container.clientWidth,height:container.clientHeight,x:view.x,y:view.y,scale:view.scale}
       setRenderedMap(null)
       if (fitTimer !== null) window.clearTimeout(fitTimer)
       if (refitTimer !== null) window.clearTimeout(refitTimer)
@@ -701,7 +792,7 @@ export function MindMapView({
       }
       container.innerHTML = ""
     }
-  }, [active, creatingMode, currentTree, layout, styleMode, isDarkTheme, palette])
+  }, [cancelled, touchWorkspace, attempt, paneActive, active, creatingMode, currentTree, layout, styleMode, isDarkTheme, palette])
 
   useEffect(() => {
     setExportMenuOpen(false)
@@ -886,16 +977,21 @@ export function MindMapView({
   }
 
   const handleExportSvg = async () => {
-    if (!canExport || !mmRef.current?.doExport || !active) return
+    if (!canExport || !mmRef.current || !active) return
     setExportMenuOpen(false)
     setExportingKind("svg")
     setError(null)
     try {
+      const instance=mmRef.current
+      const plugin=await import("simple-mind-map/src/plugins/Export.js")
+      if(mmRef.current!==instance)return
+      if(!instance.doExport) instance.addPlugin(plugin.default)
+      if(!mmRef.current.doExport)throw Error("导出插件不可用")
       // The selection/notice bars can move the canvas without triggering ResizeObserver.
       mmRef.current.resize()
       const dataUrl = await mmRef.current.doExport.svg(safeFilename(active.title))
-      downloadDataUrl(dataUrl, `${safeFilename(active.title)}.svg`)
-      setNotice("已导出高清 SVG 矢量思维导图。")
+      saveBlob(await mindMapImage(dataUrl, "svg"), `${safeFilename(active.title)}.svg`)
+      setNotice("已发起保存高清 SVG 矢量思维导图。")
     } catch (err) {
       setError(err instanceof Error ? `导出 SVG 失败：${err.message}` : "导出 SVG 失败")
     } finally {
@@ -904,16 +1000,21 @@ export function MindMapView({
   }
 
   const handleExportPng = async () => {
-    if (!canExport || !mmRef.current?.doExport || !active) return
+    if (!canExport || !mmRef.current || !active) return
     setExportMenuOpen(false)
     setExportingKind("png")
     setError(null)
     try {
+      const instance=mmRef.current
+      const plugin=await import("simple-mind-map/src/plugins/Export.js")
+      if(mmRef.current!==instance)return
+      if(!instance.doExport) instance.addPlugin(plugin.default)
+      if(!mmRef.current.doExport)throw Error("导出插件不可用")
       // The selection/notice bars can move the canvas without triggering ResizeObserver.
       mmRef.current.resize()
       const dataUrl = await mmRef.current.doExport.png(safeFilename(active.title), false)
-      downloadDataUrl(dataUrl, `${safeFilename(active.title)}.png`)
-      setNotice("已导出高清 PNG 思维导图。")
+      saveBlob(await mindMapImage(dataUrl, "png"), `${safeFilename(active.title)}.png`)
+      setNotice("已发起保存高清 PNG 思维导图。")
     } catch (err) {
       setError(err instanceof Error ? `导出 PNG 失败：${err.message}` : "导出 PNG 失败，可改用「导出 SVG」。")
     } finally {
@@ -922,15 +1023,20 @@ export function MindMapView({
   }
 
   const handleExportXMind = async () => {
-    if (!canExport || !mmRef.current?.doExportXMind || !active || !currentTree) return
+    if (!canExport || !mmRef.current || !active || !currentTree) return
     setExportMenuOpen(false)
     setExportingKind("xmind")
     setError(null)
     try {
-      const cleanTree = stripRichTextForXMind(currentTree)
+      const instance=mmRef.current
+      const plugin=await import("simple-mind-map/src/plugins/ExportXMind.js")
+      if(mmRef.current!==instance)return
+      if(!instance.doExportXMind) instance.addPlugin(plugin.default)
+      if(!mmRef.current.doExportXMind)throw Error("导出插件不可用")
+      const cleanTree = stripRichTextForXMind(fullTree ?? currentTree)
       const blob = await mmRef.current.doExportXMind.xmind(cleanTree, safeFilename(active.title))
-      downloadBlob(blob, `${safeFilename(active.title)}.xmind`)
-      setNotice("已导出原生 .xmind 文件，可直接在 XMind 中打开继续编辑。")
+      saveBlob(blob, `${safeFilename(active.title)}.xmind`)
+      setNotice("已发起保存原生 .xmind 文件，可直接在 XMind 中打开继续编辑。")
     } catch (err) {
       setError(err instanceof Error ? `导出 XMind 失败：${err.message}` : "导出 XMind 失败")
     } finally {
@@ -940,7 +1046,7 @@ export function MindMapView({
 
   return (
     <div className="sn-forge-view" data-testid="forge-mindmap-view">
-      <header className="sn-forge-header">
+      <ReaderSlot group="manage"><header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-mindmap">
             <Brain size={16} />
@@ -971,7 +1077,7 @@ export function MindMapView({
               ))}
             </div>
           )}
-          <Button data-new-only={!active || undefined}
+          <ReaderSlot group="new"><Button data-new-only={!active || undefined}
             type="button"
             size="sm"
             variant={creatingMode ? "secondary" : "default"}
@@ -979,9 +1085,9 @@ export function MindMapView({
           >
             <Plus size={13} />
             <span>{creatingMode && active ? "返回导图" : "新建导图"}</span>
-          </Button>
+          </Button></ReaderSlot>
         </div>
-      </header>
+      </header></ReaderSlot>
 
       {error && (
         <div className="sn-forge-alert is-error" role="alert">
@@ -990,10 +1096,21 @@ export function MindMapView({
       )}
       {notice && <div className="sn-forge-alert">{notice}</div>}
 
-      {loading ? (
-        <div className="sn-forge-empty">正在加载思维导图…</div>
+      {readCancelled ? (
+        <div className="sn-forge-empty map-wait" role="status">已取消加载
+          <button className="sn-btn" onClick={()=>void load({preferId:focusAssetId})}>重试</button>
+        </div>
+      ) : loading ? (
+        <HotPreview course={notebookId} resource="forge/mindmaps"><div className="sn-forge-empty map-wait" role="status" aria-busy="true">正在加载思维导图…
+          {touchWorkspace && focusMode==="view" && <button className="sn-btn" onClick={()=>{
+            loadToken.current++
+            activeRead.current?.abort()
+            setReadCancelled(true)
+            setLoading(false)
+          }}>取消加载</button>}
+        </div></HotPreview>
       ) : focusAssetId && !active ? (
-        <div className="sn-forge-empty" role="status">此成果已移除或暂不可用。</div>
+        <div className="sn-forge-empty" role="status">此成果已移除或暂不可用。<button onClick={()=>void load({preferId:focusAssetId})}>重试</button></div>
       ) : creatingMode || !active ? (
         <div className="sn-forge-body">
           <div className="sn-plan-form sn-forge-form-card" style={contentZoomStyle}>
@@ -1003,6 +1120,7 @@ export function MindMapView({
                 {!selectedSourceIds.length && <p>一级主题 → 二级概念 → 示例</p>}
               </div><small>{MINDMAP_LAYOUT_OPTIONS.find(o => o.id === layout)?.hint}</small>
             </CreationPlan>
+            <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
             <ForgeSourcePicker compact
               notebookId={notebookId}
                 label="导图依据来源"
@@ -1021,20 +1139,11 @@ export function MindMapView({
                 onClearLaunchIntent?.()
               }}
             />
-            <div className="sn-forge-form-grid">
+            <section className="sn-core-option">
+            <h3><LayoutTemplate size={17} aria-hidden="true"/>导图设置</h3>
               <label className="sn-forge-field">
-                <span>导图中心主题（可选）</span>
-                <input
-                  type="text"
-                  className="sn-forge-input"
-                  placeholder={`${notebookTitle} · 知识体系全景图`}
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                />
-              </label>
-              <label className="sn-forge-field">
-                <span>细化深度档位</span>
-                <select
+                <span>细化深度</span>
+                <Choice
                   className="sn-forge-select"
                   value={difficulty}
                   onChange={(e) => setDifficulty(e.target.value as ForgeDifficulty)}
@@ -1044,12 +1153,12 @@ export function MindMapView({
                       {opt.label}
                     </option>
                   ))}
-                </select>
+                </Choice>
               </label>
 
               <label className="sn-forge-field">
-                <span>导图结构类型（生成前选定，AI 按该逻辑组织）</span>
-                <select
+                <span>导图结构</span>
+                <Choice
                   className="sn-forge-select"
                   value={layout}
                   onChange={(e) => setLayout(e.target.value as MindMapLayoutId)}
@@ -1060,14 +1169,25 @@ export function MindMapView({
                       {opt.label}
                     </option>
                   ))}
-                </select>
+                </Choice>
                 <span className="sn-forge-field-hint">
                   {MINDMAP_LAYOUT_OPTIONS.find((o) => o.id === layout)?.hint}
                 </span>
               </label>
-
+            </section>
+            <CustomOptions error={error} tags={[!!title && "主题",styleMode!==initialPrefs.styleMode && "样式",allowFreeGen && "自由构建",!!extraPrompt && "补充要求"]}>
+              <label className="sn-forge-field">
+                <span>中心主题（可选）</span>
+                <input
+                  type="text"
+                  className="sn-forge-input"
+                  placeholder={`${notebookTitle} · 知识体系全景图`}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                />
+              </label>
               <div className="sn-forge-field">
-                <span>视觉呈现样式</span>
+                <span>呈现样式</span>
                 <div className="sn-forge-seg" data-testid="mindmap-create-style-toggle">
                   {MINDMAP_STYLE_OPTIONS.map((opt) => (
                     <button
@@ -1086,9 +1206,6 @@ export function MindMapView({
                     : "经典线式彩色分支，节点紧凑轻盈，适合高密度大纲。"}
                 </span>
               </div>
-            </div>
-
-
             <label className="sn-forge-free-toggle" data-testid="mindmap-free-gen-toggle">
               <input
                 type="checkbox"
@@ -1116,10 +1233,7 @@ export function MindMapView({
               />
             </label>
 
-            <details className="sn-plan-model">
-              <summary>高级设置与模型 <small>{modelAvailable ? "已选择模型" : "检查可用模型"}</small></summary>
-              <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
-            </details>
+            </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{MINDMAP_LAYOUT_OPTIONS.find(opt => opt.id === layout)?.label ?? "导图"}</PlanSummary>
               <Button
@@ -1137,7 +1251,12 @@ export function MindMapView({
         </div>
       ) : (
         <div className="sn-forge-body">
-          <div className="sn-forge-paper-meta sn-mindmap-toolbar">
+          <ReaderSlot group="read"><div className="sn-forge-paper-meta sn-mindmap-toolbar">
+            <button className="sn-btn fusion-outline" onClick={()=>setOutlineOpen(true)}>大纲</button>
+            {outlineOpen && <ChatSheet className="fusion-create" aria-label="导图大纲" dismiss={()=>setOutlineOpen(false)}>
+              <button onClick={()=>setOutlineOpen(false)}>返回画布</button>
+              <OutlineMarkdown content={active.content_markdown}/>
+            </ChatSheet>}
             <div className="sn-mindmap-title-group">
               <Badge variant="accent" className="sn-mindmap-title-badge" title={active.title}>
                 {active.title}
@@ -1165,8 +1284,9 @@ export function MindMapView({
             </div>
 
             <div className="sn-forge-paper-ops sn-mindmap-ops">
+              <HeaderFold surface="map" />
               {/* 6 XMind layouts selector */}
-              <select
+              <Choice
                 className="sn-forge-select sn-forge-select-sm sn-mindmap-layout-select"
                 aria-label="导图结构布局"
                 data-testid="mindmap-layout-select"
@@ -1178,7 +1298,7 @@ export function MindMapView({
                     {opt.label}
                   </option>
                 ))}
-              </select>
+              </Choice>
 
               <div className="sn-mindmap-zoom-group" role="group" aria-label="画布缩放">
                 <Button
@@ -1214,7 +1334,7 @@ export function MindMapView({
                 </Button>
               </div>
 
-              <div className="sn-mindmap-menus-group">
+              <ReaderSlot group="manage"><div className="sn-mindmap-menus-group">
                 <div ref={exportMenuWrapRef} className="sn-mindmap-menu-wrap sn-mindmap-menu-wrap-export">
                   <Button
                     ref={exportTriggerRef}
@@ -1239,7 +1359,7 @@ export function MindMapView({
                       data-open={exportMenuOpen ? "true" : "false"}
                     />
                   </Button>
-                  {exportMenuOpen && (
+                  {exportMenuOpen && (<ActionPanel label={"导出思维导图"} dismiss={()=>setExportMenuOpen(false)}>
                     <div
                       className="sn-mindmap-menu"
                       role="menu"
@@ -1257,6 +1377,7 @@ export function MindMapView({
                         role="menuitem"
                         className="sn-mindmap-menu-item"
                         disabled={!canExport || exportingKind !== null}
+                        data-exam-export="svg"
                         onClick={() => void handleExportSvg()}
                         data-testid="mindmap-export-svg-btn"
                       >
@@ -1268,6 +1389,7 @@ export function MindMapView({
                         role="menuitem"
                         className="sn-mindmap-menu-item"
                         disabled={!canExport || exportingKind !== null}
+                        data-exam-export="png"
                         onClick={() => void handleExportPng()}
                         data-testid="mindmap-export-png-btn"
                       >
@@ -1285,7 +1407,7 @@ export function MindMapView({
                         <Download size={13} />
                         <span>导出 .xmind</span>
                       </button>
-                    </div>
+                    </div></ActionPanel>
                   )}
                 </div>
 
@@ -1307,7 +1429,7 @@ export function MindMapView({
                     <Ellipsis size={14} />
                     <span>更多</span>
                   </Button>
-                  {moreMenuOpen && (
+                  {moreMenuOpen && (<ActionPanel label={"更多操作"} dismiss={()=>setMoreMenuOpen(false)}>
                     <div
                       className="sn-mindmap-menu"
                       role="menu"
@@ -1394,12 +1516,12 @@ export function MindMapView({
                           <span>删除导图</span>
                         </button>
                       )}
-                    </div>
+                    </div></ActionPanel>
                   )}
                 </div>
-              </div>
+              </div></ReaderSlot>
             </div>
-          </div>
+          </div></ReaderSlot>
 
           {publishOpen && (
             <PublishForgeSourceDialog
@@ -1462,16 +1584,46 @@ export function MindMapView({
             </div>
           )}
 
-          <div className="sn-forge-mindmap-canvas" data-testid="mindmap-canvas">
+          <div className="sn-forge-mindmap-canvas" data-interact={interact||undefined} data-testid="mindmap-canvas">
+            {touchWorkspace && <div className="map-controls">
+              <button type="button" onClick={handleExplicitFit}>适配</button>
+              <button type="button" onClick={()=>{
+                const mm=mmRef.current
+                if (!mm) return
+                // Leave room for the adjacent branches at reading size.
+                // This is independent of fitting the entire tree.
+                const width=containerRef.current?.clientWidth??0
+                mm.view.setScale?.(width?Math.max(.8,Math.min(1,width/430)):1)
+                if(mm.renderer?.root) mm.renderer.moveNodeToCenter?.(mm.renderer.root,false)
+                const root=containerRef.current?.querySelector(".smm-node")?.getBoundingClientRect()
+                const bounds=containerRef.current?.getBoundingClientRect()
+                if(root?.width && bounds){
+                  mm.view.x+=bounds.left+bounds.width/2-root.left-root.width/2
+                  mm.view.y+=bounds.top+bounds.height/2-root.top-root.height/2
+                  mm.view.transform()
+                }
+              }}>复位</button>
+              <button type="button" className="map-interact" onClick={()=>setInteract(!interact)}>{interact?"退出全屏":"全屏交互"}</button>
+            </div>}
             <div ref={containerRef} className="sn-forge-mindmap-host" />
+            {!canExport && paneActive && <div className="map-loading">
+              <div role="status" aria-busy={!cancelled && !error}>
+                {cancelled ? "已取消绘制" : error ? "画布加载失败" : slow ? "导图较大，仍在绘制…" : "正在绘制导图…"}
+              </div>
+              {touchWorkspace && !cancelled && !error && <button className="sn-btn" onClick={()=>setCancelled(true)}>取消绘制</button>}
+              {(cancelled || slow || error) && <button className="sn-btn" onClick={()=>{
+                prefetch.current=null;setCancelled(false);setError(null);retry(n=>n+1)
+              }}>重新绘制</button>}
+
+            </div>}
             {narrowZoomHint && (
               <div className="sn-mindmap-canvas-hint" data-testid="mindmap-narrow-hint" role="status">
-                可拖动查看 · 按钮缩放 · 点「适配」看全图
+                {touchWorkspace ? "单指平移 · 双指缩放 · 适配看全图" : "可拖动查看 · 按钮缩放 · 点「适配」看全图"}
               </div>
             )}
           </div>
 
-          <div className="sn-forge-refine-bar">
+          <ReaderSlot group="edit"><div className="sn-forge-refine-bar">
             {refineJob && <div role="status" className="sn-forge-form-caption">
               {refineJob.stage_label} 可在工作台的制作进度中查看。
             </div>}
@@ -1501,7 +1653,7 @@ export function MindMapView({
                 <span>{refining ? "调整中…" : "调整导图"}</span>
               </Button>
             </div>
-          </div>
+          </div></ReaderSlot>
         </div>
       )}
     </div>

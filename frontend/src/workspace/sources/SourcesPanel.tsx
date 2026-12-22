@@ -1,3 +1,7 @@
+import {ChoiceRows} from "../TouchOptions"
+import {Camera as Capture, Images as Gallery, Upload as SendFile, ClipboardPaste as Paste, NotebookPen as WriteNote, FolderPlus as NewFolder} from "lucide-react"
+import { ChatSheet } from "../journal/ChatSheet"
+import { Choice } from "./../Choice"
 import { dispatchNotesUpdated } from "../journal/noteEvents"
 import {
   useEffect,
@@ -68,7 +72,7 @@ import {
   listSourceFolders,
   listSources,
   moveSources,
-  renameSourceFolder,
+  renameSourceFolder,renameWorkspaceSource,
   uploadSource,
   WorkspaceRequestError,
   type SourceIndexOptions,
@@ -179,7 +183,7 @@ export function SourcesPanel({
   confirmSourceDeletion,
   onSourceDeleted,
   refreshVersion = 0,
-  onOpenNote,
+  onOpenNote,onNotes,organizing,
   onOpenObsidianMount,
 }: SourcesPanelProps) {
   const [items, setItems] = useState<SourceItem[]>(
@@ -245,6 +249,14 @@ export function SourcesPanel({
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
 
+  useEffect(()=>{if(!organizing)setSelectedIds(new Set())},[organizing])
+  const [rename,setRename]=useState<{item:SourceItem,name:string}|null>(null)
+  const [addSource,setAddSource]=useState(false)
+  const [folderDraft,setFolderDraft]=useState<string|null>(null)
+  const [directory,setDirectory]=useState("")
+  const [pasteText,setPasteText]=useState<string|null>(null)
+  useEffect(()=>{setDirectory("");setFolderDraft(null);setAddSource(false);setPasteText(null)},[notebookId])
+  const destination=folders.some(f=>f.id===directory)?directory:null
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const uploadBtnRef = useRef<HTMLButtonElement | null>(null)
   const filterInputRef = useRef<HTMLInputElement | null>(null)
@@ -972,7 +984,7 @@ export function SourcesPanel({
     const files = Array.from(event.target.files ?? [])
     event.target.value = ""
     if (files.length > 0) {
-      handleSelectedFiles(files)
+      handleSelectedFiles(files,destination)
     }
   }
 
@@ -1223,7 +1235,7 @@ export function SourcesPanel({
     item: SourceItem,
   ) {
     setContextMenu(null)
-    const isMetaToggle = event.ctrlKey || event.metaKey
+    const isMetaToggle = organizing || event.ctrlKey || event.metaKey
     if (event.shiftKey) {
       event.preventDefault()
       const anchor =
@@ -1248,7 +1260,7 @@ export function SourcesPanel({
       setSelectedIds((prev) => {
         const next = new Set(prev)
         if (
-          next.size === 0 &&
+          !organizing && next.size === 0 &&
           selectedId &&
           selectedId !== item.id &&
           visibleSourceIds.includes(selectedId)
@@ -1737,15 +1749,37 @@ export function SourcesPanel({
     >
       <div className="sn-sources-action-bar">
         <div className="sn-sources-action-row">
+          <h2 className="fusion-only">来源</h2>
+          {addSource && <ChatSheet className="fusion-create source-add" aria-label="添加来源" dismiss={()=>folderDraft!==null?setFolderDraft(null):setAddSource(false)}>
+            {folderDraft!==null ? <div data-study-layer="source-folders">
+              <button type="button" onClick={()=>setFolderDraft(null)}>‹ 返回添加来源</button>
+              <h3>保存到 · 根目录</h3>
+              <ChoiceRows label="目标目录" options={[["","根目录"],...folders.map(f=>[f.id,f.name])]} value={folderDraft} onChange={setFolderDraft}/>
+              <button type="button" onClick={()=>{setDirectory(folderDraft);setFolderDraft(null)}}>确认目录</button>
+            </div> : <>
+            <button className="choice-trigger" onClick={()=>setFolderDraft(destination??"")}>保存到 <span>{folders.find(f=>f.id===destination)?.name || "根目录"} ›</span></button>
+            <button onClick={()=>{setAddSource(false);fileInputRef.current?.click()}}><SendFile color="#2678cb"/>上传文件</button>
+            <button onClick={()=>{setCreatingFolder(true);setNewFolderName("");setAddSource(false)}}><NewFolder color="#cb8524"/>新建文件夹</button>
+            {["拍照","相册"].map((label,i)=><label key={label}>{i?<Gallery color="#895ad4"/>:<Capture color="#159b83"/>}{label}<input type="file" hidden accept="image/*" capture={i?undefined:"environment"} multiple={!!i} onChange={e=>{handleFileChange(e);setAddSource(false)}}/></label>)}
+            <button onClick={()=>{setAddSource(false);onNotes?.()}}><WriteNote color="#088a78"/>笔记</button>
+            <button onClick={()=>setPasteText("")}><Paste color="#bb5b65"/>粘贴文字</button>
+            {pasteText!==null && <><textarea autoFocus placeholder="输入或粘贴内容" value={pasteText} onChange={e=>setPasteText(e.target.value)}/>
+              <button disabled={!pasteText.trim()} onClick={()=>{
+                handleSelectedFiles([new File([pasteText],"笔记-"+Date.now()+".md",{type:"text/markdown"})],destination)
+                setPasteText(null);setAddSource(false)
+              }}>保存为资料</button></>}
+            <button onClick={()=>setAddSource(false)}>取消</button></>}
+          </ChatSheet>}
           <button
             ref={uploadBtnRef}
             type="button"
             className="sn-sources-upload-btn"
             disabled={!notebookId || isUploading}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={e=>e.currentTarget.closest("[data-fusion]:not([data-fusion=desktop])")?setAddSource(true):fileInputRef.current?.click()}
           >
             <IconPlus size={14} />
-            <span>{isUploading ? "正在导入…" : "导入资料"}</span>
+            <span className="fusion-legacy">{isUploading ? "正在导入…" : "导入资料"}</span>
+            <span className="fusion-only">{isUploading?"导入中":"添加"}</span>
           </button>
           <button
             type="button"
@@ -1841,7 +1875,7 @@ export function SourcesPanel({
             value={filterQuery}
             onChange={(e) => setFilterQuery(e.target.value)}
             onKeyDown={handleFilterKeyDown}
-            placeholder="筛选文件名…"
+            placeholder="搜索课程资料"
             aria-label="按文件名筛选来源"
             disabled={!notebookId}
             autoComplete="off"
@@ -1871,7 +1905,7 @@ export function SourcesPanel({
           </span>
           <div className="sn-sources-batch-select-actions">
             {folders.length > 0 && (
-              <select
+              <Choice
                 className="sn-sources-batch-move-select"
                 aria-label="批量移动到文件夹"
                 value=""
@@ -1895,7 +1929,7 @@ export function SourcesPanel({
                       : folder.name}
                   </option>
                 ))}
-              </select>
+              </Choice>
             )}
             <button
               type="button"
@@ -2149,7 +2183,8 @@ export function SourcesPanel({
         </div>
       ) : items.length === 0 && folders.length === 0 ? (
         <div className="sn-sources-empty" data-empty-kind="empty-course">
-          <p>暂无来源文件，点击「导入资料」或拖入文件。</p>
+          <p className="fusion-only">点击「添加」导入资料。</p>
+          <p className="fusion-legacy">暂无来源文件，点击「导入资料」或拖入文件。</p>
         </div>
       ) : displayRows.length === 0 && trimmedFilter.length > 0 ? (
         <div
@@ -2167,7 +2202,23 @@ export function SourcesPanel({
           </button>
         </div>
       ) : (
-        <div className="sn-sources-list-scroll has-index-actions">
+        <div className="sn-sources-list-scroll has-index-actions"
+          onPointerOver={event => {
+            const list = event.currentTarget
+            const row = (event.target as Element).closest<HTMLElement>(".sn-sources-item-wrap")
+            const slot = row?.dataset.sourceId
+              ? list.querySelector('.sn-sources-index-slot[data-source-id="' + CSS.escape(row.dataset.sourceId) + '"]')
+              : row?.dataset.folderId
+                ? list.querySelector('[data-folder-slot-id="' + CSS.escape(row.dataset.folderId) + '"]')
+                : null
+            const previous = list.querySelector("[data-row-hover]")
+            if (previous !== slot) {
+              previous?.removeAttribute("data-row-hover")
+              if (event.pointerType !== "touch") slot?.setAttribute("data-row-hover", "")
+            }
+          }}
+          onPointerLeave={event => event.currentTarget.querySelector("[data-row-hover]")?.removeAttribute("data-row-hover")}
+        >
           <ul
             ref={listRef}
             className="sn-sources-list"
@@ -2245,7 +2296,7 @@ export function SourcesPanel({
                             ? `${folder.name}（课程笔记库，共 ${totalCount} 篇，自动索引可引用）`
                             : `${folder.name}（共 ${totalCount} 项，可拖入文件或右键管理）`
                         }
-                        onClick={() => toggleFolderExpanded(folder.id)}
+                        onClick={e=>{if(e.currentTarget.closest("[data-fusion]:not([data-fusion=desktop])"))setDirectory(collapsedFolderIds.has(folder.id)?folder.id:"");toggleFolderExpanded(folder.id)}}
                       >
                         <span
                           className={`sn-sources-folder-chevron${
@@ -2277,6 +2328,7 @@ export function SourcesPanel({
                         </span>
                       </button>
                     )}
+                    {!editingFolderId && <button className="source-options" aria-label={"文件夹操作 "+folder.name} onClick={e=>openFolderContextMenu(e,folder)}>•••</button>}
                   </li>
                 )
               }
@@ -2336,6 +2388,7 @@ export function SourcesPanel({
                         : `${item.filename} (${kindLabel}, ${formatFileSize(item.size)})`
                     }
                     onClick={(e) => handleSourceRowClick(e, item)}
+                    onAuxClick={e=>{if(e.button===1){e.preventDefault();onDoubleClick?.(item.id)}}}
                     onDoubleClick={() => onDoubleClick?.(item.id)}
                     onDragStart={(e) => handleSourceDragStart(e, item)}
                     onDragEnd={handleSourceDragEnd}
@@ -2355,6 +2408,7 @@ export function SourcesPanel({
                     >
                       {item.forge_provenance ? item.filename.replace(/^Forge 生成 · /, "") : item.filename}
                     </span>
+                    <small className="fusion-only">{kindLabel} · {formatFileSize(item.size)}</small>
                     {item.obsidian_link && (
                       <span
                         className="sn-obs-live-badge"
@@ -2384,6 +2438,7 @@ export function SourcesPanel({
                       </span>
                     )}
                   </button>
+                  <button className="source-options" aria-label={"资料操作 "+item.filename} onClick={e=>openSourceContextMenu(e,item)}>•••</button>
                 </li>
               )
             })}
@@ -2467,7 +2522,8 @@ export function SourcesPanel({
               return (
                 <div
                   key={item.id}
-                  className="sn-sources-index-slot"
+                  className={`sn-sources-index-slot${selectedId===item.id?" is-selected":""}`}
+                  data-alert={displayStatus==="failed"||isRowIndexing||undefined}
                   data-source-id={item.id}
                 >
                   {item.note_id && onOpenNote && (
@@ -2524,6 +2580,20 @@ export function SourcesPanel({
         </div>
       )}
 
+      {rename && notebookId && <ChatSheet className="fusion-create source-add" aria-label="重命名资料" dismiss={()=>setRename(null)}>
+        <input autoFocus value={rename.name} aria-label="资料名" onChange={e=>setRename({...rename,name:e.target.value})}/>
+        <button onClick={()=>setRename(null)}>取消</button>
+        <button disabled={!rename.name.trim() || rename.name===rename.item.filename} onClick={async()=>{
+          const target=notebookId
+          setRename(null)
+          try{
+            const updated=await renameWorkspaceSource(target,rename.item,rename.name)
+            if(activeNotebookRef.current!==target)return
+            setItems(upsertCachedSource(target,updated))
+            dispatchSourcesUpdated(target)
+          }catch(error){if(activeNotebookRef.current===target)setUploadError(describeError(error,"重命名失败"))}
+        }}>保存名称</button>
+      </ChatSheet>}
       {contextMenu && (
         <div
           ref={contextMenuRef}
@@ -2587,6 +2657,10 @@ export function SourcesPanel({
               >
                 打开阅读
               </button>
+              {!contextMenu.item.note_id && !contextMenu.item.obsidian_link && !contextMenu.item.forge_provenance &&
+                <button type="button" role="menuitem" className="sn-sources-context-item" onClick={()=>{
+                  setRename({item:contextMenu.item,name:contextMenu.item.filename});setContextMenu(null)
+                }}>重命名资料</button>}
               {contextMenu.item.note_id && onOpenNote && (
                 <button
                   type="button"

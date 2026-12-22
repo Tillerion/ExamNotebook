@@ -313,11 +313,62 @@ def _load_echarts_inline_snippet() -> str:
     return f"<script data-forge-lib=\"echarts\">{echarts_js}</script>"
 
 
+# Touch events inside an opaque-origin frame never reach the host reader.
+# Keep the gesture inside the preview, without a parent command or DOM access.
+_PREVIEW_PINCH = """
+document.addEventListener('DOMContentLoaded',function(){
+  const body=document.body, root=document.documentElement;
+  root.style.touchAction='pan-x pan-y';
+  let z=1, drag=null, frame=0;
+  function pair(t){
+    const a=t[0], b=t[1];
+    return {x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2,
+      d:Math.max(1,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY))};
+  }
+  function end(){
+    if(!drag)return;
+    cancelAnimationFrame(frame);frame=0;
+    const {u,v,x,y,next}=drag;
+    drag=null;z=next;
+    body.style.transform=z===1?'':'scale('+z+')';
+    root.style.overflowX=z===1?'':'auto';
+    const r=body.getBoundingClientRect();
+    window.scrollBy(r.left+u*z-x,r.top+v*z-y);
+  }
+  document.addEventListener('touchstart',e=>{
+    if(e.touches.length!==2){end();return;}
+    e.preventDefault();
+    const p=pair(e.touches), r=body.getBoundingClientRect();
+    body.style.transformOrigin='0 0';
+    drag={...p,p,u:(p.x-r.left)/z,v:(p.y-r.top)/z,next:z};
+  },{passive:false,capture:true});
+  document.addEventListener('touchmove',e=>{
+    if(!drag||e.touches.length!==2)return;
+    e.preventDefault();
+    const {x,y,d}=pair(e.touches);
+    Object.assign(drag,{x,y,next:Math.min(4,Math.max(1,z*d/drag.d))});
+    if(!frame)frame=requestAnimationFrame(()=>{
+      frame=0;
+      const {x,y,u,v,p,next}=drag;
+      body.style.transform='translate('+(x-p.x+u*(z-next))+'px,'+(y-p.y+v*(z-next))+'px) scale('+next+')';
+    });
+  },{passive:false,capture:true});
+  for(const name of ['touchend','touchcancel'])document.addEventListener(name,end,true);
+  document.addEventListener('dblclick',e=>{
+    if(z===1||e.target.closest('button,input,a,select,textarea'))return;
+    const r=body.getBoundingClientRect(), x=e.clientX,y=e.clientY;
+    drag={x,y,next:1,u:(x-r.left)/z,v:(y-r.top)/z};end();
+  });
+});
+"""
+
+
 def _build_preview_bridge(initial_theme: Literal["light", "dark"]) -> str:
     safe_theme = "dark" if initial_theme == "dark" else "light"
     return (
         "<script data-forge-bridge=\"1\">"
         "(function(){"
+        f"{_PREVIEW_PINCH}"
         f"try{{document.documentElement.setAttribute('data-theme','{safe_theme}');}}catch(e){{}}"
         "window.addEventListener('message',function(ev){"
         "if(!ev||!ev.data||typeof ev.data!=='object')return;"

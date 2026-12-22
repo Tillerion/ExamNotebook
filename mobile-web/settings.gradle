@@ -1,0 +1,2 @@
+rootProject.name = 'ExamNotebookWeb'
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }

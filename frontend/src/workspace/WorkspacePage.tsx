@@ -13,7 +13,7 @@ const slots: WorkspaceSlots = {
     onPinSource,
     confirmSourceDeletion,
     onSourceDeleted,
-    onOpenNote,
+    onOpenNote,onNotes,organizing,
     onOpenObsidianMount,
   }) => (
     <SourcesPanel
@@ -24,7 +24,7 @@ const slots: WorkspaceSlots = {
       onDoubleClick={onPinSource}
       confirmSourceDeletion={confirmSourceDeletion}
       onSourceDeleted={onSourceDeleted}
-      onOpenNote={onOpenNote}
+      onOpenNote={onOpenNote} onNotes={onNotes} organizing={organizing}
       onOpenObsidianMount={onOpenObsidianMount}
     />
   ),
@@ -43,8 +43,8 @@ const slots: WorkspaceSlots = {
       onCitationUnavailable={onCitationUnavailable}
     />
   ),
-  renderNotes: ({ notebookId, selectedNoteId, onNoteSaved, onDirtyChange, onOpenSource }) => (
-    <NotesPanel
+  renderNotes: ({ notebookId, selectedNoteId, onNoteSaved, onDirtyChange, onOpenSource,...layout }) => (
+    <NotesPanel {...layout}
       notebookId={notebookId}
       hideRailTitle
       selectedNoteId={selectedNoteId}

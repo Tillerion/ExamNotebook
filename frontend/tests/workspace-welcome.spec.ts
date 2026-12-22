@@ -27,7 +27,7 @@ test("C3.1 首次欢迎、设置返回、持久完成和 F1 重入", async ({ pa
   page.on("request",request => {
     if (request.url().includes("/forge/models")) automaticCatalog.push(request.url())
   })
-  await guide.getByText("选择默认模型").click()
+  await guide.getByRole("button",{name:"选择默认模型"}).click()
   await expect(page.getByTestId("settings-default-slots")).toBeVisible()
   expect(automaticCatalog).toEqual([])
   await expect(page.getByText("返回向导")).toBeVisible()

@@ -776,6 +776,8 @@ def _decode_base64_asset(data_b64: str, max_bytes: int = MAX_CAPTURED_ASSET_BYTE
         decoded = base64.b64decode(raw, validate=True)
     except Exception as exc:
         raise WorkspaceError(422, "invalid_input", "附件 Base64 数据格式无效。") from exc
+    from ..cloud.policy import check_file
+    check_file(len(decoded))
     if not decoded or len(decoded) > max_bytes:
         raise WorkspaceError(413, "payload_too_large", "单个导出媒体附件超过大小限制（8 MiB）。")
     return decoded

@@ -56,6 +56,10 @@ async def verify_bundled_html_async(
     timeout_sec: float = 40.0,
 ) -> HtmlVerificationReport:
     """Run verify_html.mjs in headless Chromium with outbound network hard-blocked."""
+    from ...cloud.policy import CLOUD
+    if CLOUD:
+        return HtmlVerificationReport(status="skipped", passed=False, checked_at=utc_now(),
+                                      summary="远程工作区未执行网页脚本体检。")
     node_exe = _resolve_node_executable()
     if not node_exe or not VERIFY_SCRIPT_PATH.exists():
         return HtmlVerificationReport(

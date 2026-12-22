@@ -1,0 +1,78 @@
+buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies { classpath 'com.android.tools.build:gradle:8.13.2' }
+}
+apply plugin: 'com.android.application'
+dependencies {
+    implementation 'com.google.zxing:core:3.5.3'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+// Opt-in offline Android UI tests. Normal unit tests need only JUnit.
+if (providers.gradleProperty('androidTestJars').isPresent()) {
+    dependencies { testImplementation 'org.robolectric:robolectric:4.16.1' }
+    android.sourceSets.test.java.srcDir('src/nativeTest/java')
+    android.testOptions.unitTests.includeAndroidResources = true
+    def sdkJars = providers.gradleProperty('androidTestJars').get()
+    tasks.withType(Test).configureEach {
+        systemProperty 'robolectric.offline', 'true'
+        systemProperty 'robolectric.dependency.dir', sdkJars
+    }
+}
+
+def signing = new Properties()
+def keys = [storeFile: 'EXAM_ANDROID_KEYSTORE', storePassword: 'EXAM_ANDROID_STORE_PASSWORD',
+            keyAlias: 'EXAM_ANDROID_KEY_ALIAS', keyPassword: 'EXAM_ANDROID_KEY_PASSWORD']
+// Never mix a partial environment with a different local signing identity.
+if (keys.values().any { System.getenv(it) != null }) {
+    keys.each { field, env -> signing[field] = System.getenv(env) ?: '' }
+} else if (file('keystore.properties').isFile()) {
+    file('keystore.properties').withReader('UTF-8') { signing.load(it) }
+}
+def complete = keys.keySet().every { signing[it]?.trim() }
+def verifyKey = tasks.register('verifyDistributionKey') {
+    doLast {
+        if (!complete || !file(signing.storeFile).isFile() ||
+            file(signing.storeFile).name.equalsIgnoreCase('debug.keystore') ||
+            signing.keyAlias.equalsIgnoreCase('androiddebugkey'))
+            throw new GradleException('Release requires a complete non-debug signing identity')
+    }
+}
+tasks.configureEach {
+    if (name in ['validateSigningRelease', 'packageRelease', 'signReleaseBundle',
+                 'packageReleaseBundle', 'assembleRelease', 'bundleRelease']) dependsOn verifyKey
+}
+
+android {
+    namespace 'dev.examnotebook.web'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    defaultConfig {
+        applicationId 'dev.examnotebook.web'
+        minSdk 26
+        targetSdk 36
+        versionCode 10000
+        versionName '1.0.0'
+    }
+    buildFeatures { buildConfig true }
+    signingConfigs {
+        release {
+            if (complete) {
+                storeFile file(signing.storeFile)
+                storePassword signing.storePassword
+                keyAlias signing.keyAlias
+                keyPassword signing.keyPassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            resValue 'string', 'app_name', 'ExamNotebook'
+        }
+        debug {
+            applicationIdSuffix '.local'
+            resValue 'string', 'app_name', 'ExamNotebook 本机'
+        }
+    }
+}

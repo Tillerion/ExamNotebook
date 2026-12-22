@@ -1,3 +1,9 @@
+import {ModelOption} from "./ModelOption"
+import {effortTitle,formatReasoningEffortLabel} from "../efforts"
+import { Choice } from "./../Choice"
+import { remote, supports } from "../../cloud/client"
+import { CodexLogin } from "./CodexLogin"
+import { PROVIDER_HUB_CHANGED_EVENT } from "./providerHubApi"
 import { SearchSettings } from "./SearchSettings"
 import type { SearchConfig } from "./providerHubApi"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -19,7 +25,7 @@ import {
   Zap,
 } from "lucide-react"
 import type { ForgeModelsResponse } from "../forge/forgeApi"
-import { CODEX_CATALOG_STATUS_LABELS, getSharedForgeModels } from "../forge/forgeModelCatalog"
+import { getSharedForgeModels } from "../forge/forgeModelCatalog"
 import {
   DEFAULT_GENERATION_PARAMS,
   fetchGlobalLearningSettings,
@@ -171,7 +177,7 @@ function withSearchConfig(slots: ProviderListResponse["slots"], config?: SearchC
   return slots.map(slot => slot.slot === "web_search" ? { ...slot, config: { ...config } } : slot)
 }
 
-export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {initialTab?:TopSectionTab; guided?:boolean}) {
+export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {initialTab?:TopSectionTab | "search"; guided?:boolean}) {
   const [presets, setPresets] = useState<ProviderPreset[]>([])
   const [overview, setOverview] = useState<ProviderListResponse | null>(null)
   // 刷新和其他槽位保存都返回整表。请求期间完成的搜索写入优先于旧回执。
@@ -181,34 +187,50 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
   const [notice, setNotice] = useState<string | null>(null)
 
   // Three-section top navigation (Cherry Studio + Orca pattern)
-  const [activeTab, setActiveTab] = useState<TopSectionTab>(initialTab)
+  const [activeTab, setActiveTab] = useState<TopSectionTab>(initialTab === "search" ? "slots" : initialTab)
   const [platformSearch, setPlatformSearch] = useState("")
   const [selectedApiId, setSelectedApiId] = useState<string | null>(null)
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
   const [codexCatalog, setCodexCatalog] = useState<ForgeModelsResponse | null>(null)
   const [loadingCodexCatalog, setLoadingCodexCatalog] = useState(false)
-  const [codexCatalogError, setCodexCatalogError] = useState<string | null>(null)
+  const catalogRequest = useRef(0)
 
   const loadCodexCatalog = useCallback(async (refresh = false) => {
     setLoadingCodexCatalog(true)
-    setCodexCatalogError(null)
+    const request = ++catalogRequest.current
     // Refresh the local authorization summary as well as bypassing the remote directory cache.
     if (refresh) {
       void fetchProvidersOverview()
-        .then(({ codex_siwc }) => setOverview((current) => current && { ...current, codex_siwc }))
+        .then(({ codex_siwc }) => {
+          if (request === catalogRequest.current) setOverview(current => current && { ...current, codex_siwc })
+        })
         .catch(() => {})
     }
     try {
-      setCodexCatalog(await getSharedForgeModels(refresh))
+      const result = await getSharedForgeModels(refresh)
+      if (request === catalogRequest.current) setCodexCatalog(result)
     } catch {
-      setCodexCatalogError("暂时无法读取 Codex 模型目录，请稍后刷新。")
+      if (request === catalogRequest.current) setCodexCatalog(null)
     } finally {
-      setLoadingCodexCatalog(false)
+      if (request === catalogRequest.current) setLoadingCodexCatalog(false)
     }
   }, [])
 
   useEffect(() => {
-    if (!guided && (activeTab === "agents" || activeTab === "slots")) void loadCodexCatalog()
+    if (remote) return
+    const changed = () => {
+      const request = ++catalogRequest.current
+      setLoadingCodexCatalog(false)
+      setCodexCatalog(null)
+      void fetchProvidersOverview().then(({ codex_siwc }) => {
+        if (request !== catalogRequest.current) return
+        setOverview(prev => prev && { ...prev, codex_siwc })
+        if (activeTab === "slots" && !guided && codex_siwc.available) void loadCodexCatalog()
+      }).catch(() => {})
+    }
+    window.addEventListener(PROVIDER_HUB_CHANGED_EVENT, changed)
+    if (!guided && activeTab === "slots") void loadCodexCatalog()
+    return () => window.removeEventListener(PROVIDER_HUB_CHANGED_EVENT, changed)
   }, [activeTab, guided, loadCodexCatalog])
 
   // Add-provider form state (shared by API & Coding Plan tabs)
@@ -372,7 +394,25 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
     }
   }
 
-  const handleCreateProvider = async () => {
+  const guidedEntry = useRef(false)
+  useEffect(() => {
+    if ((!guided && initialTab !== "search") || guidedEntry.current || !overview || loading) return
+    guidedEntry.current = true
+    if (initialTab === "api" && !apiProviders.length) openAddForm("api", "deepseek")
+    if (initialTab === "search") {
+      const search = document.querySelector<HTMLElement>('[data-slot="web_search"]')
+      if (search) {
+        search.tabIndex = -1
+        search.focus({preventScroll:true})
+        search.scrollIntoView({block:"start"})
+      }
+    }
+  }, [guided, initialTab, overview, loading, apiProviders.length])
+
+  const creating = useRef(false)
+  const handleCreateProvider = async (probe = false) => {
+    if (creating.current) return
+    creating.current = true
     const preset = presets.find((p) => p.id === selectedPresetId)
     setSavingAdd(true)
     setError(null)
@@ -389,7 +429,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
       const kind = addingKind
       setAddingKind(null)
       setNewApiKey("")
-      setNotice(`已添加「${created.name}」。建议点击「同步目录」拉取最新模型并勾选常用项。`)
+      setNotice("已添加厂商。可在默认模型中查看对话配置。")
       await loadAll()
       if (kind === "coding_plan") {
         setActiveTab("agents")
@@ -398,9 +438,11 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
         setActiveTab("api")
         setSelectedApiId(created.id)
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "添加厂商失败。")
+      if (probe) await handleTest(created.id, true)
+    } catch {
+      setError("添加厂商失败，请检查名称、协议和 API 地址。")
     } finally {
+      creating.current = false
       setSavingAdd(false)
     }
   }
@@ -462,7 +504,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
     }
   }
 
-  const handleTest = async (providerId: string) => {
+  const handleTest = async (providerId: string, justSaved = false) => {
     setTestingId(providerId)
     setError(null)
     setNotice(null)
@@ -474,9 +516,15 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
     try {
       const res = await testProviderConnection(providerId)
       if (res.ok) await loadAll()
-      setTestResults((prev) => ({ ...prev, [providerId]: res }))
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "测试连接失败。")
+      const prefix = justSaved ? "已保存。" : ""
+      const message = res.ok ? prefix + "连接成功。" + (res.model_count ? "已同步 " + res.model_count + " 个模型。" : "")
+        : prefix + "连接失败，请检查密钥、接口地址和网络后重试。"
+      setTestResults(prev => ({ ...prev, [providerId]: { ...res, message } }))
+    } catch {
+      setTestResults(prev => ({ ...prev, [providerId]: {
+        ok: false, models: [], latency_ms: 0, model_count: 0,
+        message: (justSaved ? "已保存。" : "") + "连接失败，请检查配置后点「测试连接」重试。",
+      } }))
     } finally {
       setTestingId(null)
     }
@@ -971,7 +1019,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
         </div>
 
         {testRes && (
-          <div className={`sn-v2-test-res ${testRes.ok ? "is-ok" : "is-err"}`}>
+          <div role="status" className={`sn-v2-test-res ${testRes.ok ? "is-ok" : "is-err"}`}>
             {testRes.message}
           </div>
         )}
@@ -986,7 +1034,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
               <>
                 <label className="sn-v2-field">
                   <span>接口协议</span>
-                  <select
+                  <Choice
                     value={editProtocol}
                     onChange={(e) => setEditProtocol(e.target.value as ProviderProtocol)}
                   >
@@ -995,7 +1043,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                         {proto.label}
                       </option>
                     ))}
-                  </select>
+                  </Choice>
                 </label>
                 <label className="sn-v2-field">
                   <span>API 地址</span>
@@ -1234,7 +1282,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
         </label>
         <label className="sn-v2-field">
           <span>接口协议</span>
-          <select
+          <Choice
             value={newProtocol}
             onChange={(e) => setNewProtocol(e.target.value as ProviderProtocol)}
           >
@@ -1243,7 +1291,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                 {proto.label}
               </option>
             ))}
-          </select>
+          </Choice>
         </label>
         <label className="sn-v2-field">
           <span>API 地址</span>
@@ -1262,11 +1310,14 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             type="button"
             className="sn-v2-btn is-primary"
             disabled={savingAdd}
-            onClick={() => void handleCreateProvider()}
+            onClick={() => void handleCreateProvider(true)}
           >
-            {savingAdd ? "保存中…" : "确认添加"}
+            {savingAdd ? "保存中…" : "保存并测试连接"}
           </button>
-          <button type="button" className="sn-v2-btn" onClick={() => setAddingKind(null)}>
+          <button type="button" className="sn-v2-btn" disabled={savingAdd} onClick={() => void handleCreateProvider()}>
+            确认添加
+          </button>
+          <button type="button" className="sn-v2-btn" disabled={savingAdd} onClick={() => setAddingKind(null)}>
             取消
           </button>
         </div>
@@ -1280,6 +1331,54 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
 
   const allProviders = overview?.providers ?? []
   const localClis = overview?.local_clis ?? []
+  const renderCli = (cli: typeof localClis[number]) => {
+    const isReady = Boolean(cli.launchable ?? cli.detected)
+    const isConnected = Boolean(cli.configured_provider_id)
+    return (
+      <div
+        key={cli.preset_id}
+        className={`sn-mhub-cli-card${isConnected ? " is-connected" : ""}`}
+      >
+        <div className="sn-mhub-cli-head">
+          <span className="sn-v2-heading-with-icon">
+            <ProviderBrandIcon presetId={cli.preset_id} protocol="local_cli" size={18} />
+            <strong>{cli.name}</strong>
+          </span>
+          <span
+            className={`sn-v2-pill${isReady ? " is-ok" : cli.detected ? " is-warn" : ""}`}
+          >
+            {isReady ? (isConnected ? "已接入" : "已安装") : cli.detected ? "已检测到" : "未安装"}
+          </span>
+        </div>
+        <p className="sn-v2-cli-muted">{cli.description}</p>
+        {cli.binary_path && (
+          <code className="sn-mhub-cli-path" title={cli.binary_path}>
+            {cli.binary_path}
+          </code>
+        )}
+        <div className="sn-mhub-cli-foot">
+          {isReady ? (
+            <button
+              type="button"
+              className={`sn-v2-btn${isConnected ? "" : " is-primary"}`}
+              disabled={enablingCliId === cli.preset_id}
+              onClick={() => void handleEnableLocalCli(cli)}
+            >
+              {enablingCliId === cli.preset_id
+                ? "同步中…"
+                : isConnected
+                  ? "同步最新模型"
+                  : "一键接入"}
+            </button>
+          ) : (
+            <span className="sn-v2-cli-muted">
+              {cli.status_message || `未检测到 ${cli.binary}`}
+            </span>
+          )}
+        </div>
+      </div>
+    )
+  }
   const codex = overview?.codex_siwc
   const slots = overview?.slots ?? []
   const slotMeta = overview?.slot_metadata ?? {}
@@ -1315,7 +1414,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
           data-testid="settings-tab-agents"
         >
           <Bot size={14} />
-          <span>智能体与订阅</span>
+          <span>{remote ? codex?.enabled ? "订阅与套餐" : "编程套餐" : "智能体与订阅"}</span>
           <span className="sn-mhub-tab-count">
             {agentAndPlanProviders.length + (codex?.available ? 1 : 0)}
           </span>
@@ -1431,6 +1530,10 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
       {/* ==================== TAB 2: AGENTS, SUBSCRIPTIONS & CODING PLANS ==================== */}
       {activeTab === "agents" && (
         <div className="sn-mhub-agents-view" data-testid="settings-agents-view">
+          {remote ? (codex?.enabled && <p className="sn-v2-desc" role="status">
+            {codex.available ? "已复用电脑端 Codex 订阅（登录管理请在电脑端操作）" :
+              "电脑端 Codex 订阅未登录或已过期（登录管理请在电脑端操作）"}
+          </p>) : <>
           <p className="sn-v2-desc">
             此分区集中管理你的 <strong>官方订阅账户</strong>、<strong>本机编程智能体 CLI</strong> 与{" "}
             <strong>包月 Coding Plan 编程套餐</strong>，与左侧按量计费的纯 API 完全分离，避免额度混淆。
@@ -1443,26 +1546,8 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                 <ProviderBrandIcon presetId="codex_siwc" size={17} />
                 <span>Codex 官方订阅（ExamNotebook 独立授权）</span>
               </h4>
-              <button
-                type="button"
-                className="sn-v2-btn sn-v2-codex-refresh"
-                disabled={loadingCodexCatalog}
-                onClick={() => void loadCodexCatalog(true)}
-              >
-                <RefreshCw size={13} />
-                <span>{loadingCodexCatalog ? "刷新中…" : "刷新 Codex 模型目录"}</span>
-              </button>
             </div>
-            <p className="sn-v2-cli-muted" role="status" data-testid="settings-codex-catalog-status">
-              {loadingCodexCatalog
-                ? "正在读取 Codex 模型目录…"
-                : codexCatalogError ??
-                  codexCatalog?.codex_notice ??
-                  (codexCatalog?.codex_status === "ready"
-                    ? `目录可用 · ${codexCatalog.models.filter((model) => model.provider_kind === "codex_siwc").length} 个订阅模型`
-                    : (codexCatalog && CODEX_CATALOG_STATUS_LABELS[codexCatalog.codex_status]) ??
-                      (codex?.available ? "已授权，可手动刷新目录" : codex?.enabled ? "需要登录授权" : "订阅通道未启用"))}
-            </p>
+            <CodexLogin />
           </section>
 
           {/* 2. Local Coding CLI Agents (Cherry Studio style) */}
@@ -1473,62 +1558,19 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                 已安装 {localClis.filter((c) => c.detected).length} / {localClis.length}
               </span>
             </div>
-            <div className="sn-mhub-cli-grid">
-              {localClis.map((cli) => {
-                const isReady = Boolean(cli.launchable ?? cli.detected)
-                const isConnected = Boolean(cli.configured_provider_id)
-                return (
-                  <div
-                    key={cli.preset_id}
-                    className={`sn-mhub-cli-card${isConnected ? " is-connected" : ""}`}
-                  >
-                    <div className="sn-mhub-cli-head">
-                      <span className="sn-v2-heading-with-icon">
-                        <ProviderBrandIcon presetId={cli.preset_id} protocol="local_cli" size={18} />
-                        <strong>{cli.name}</strong>
-                      </span>
-                      <span
-                        className={`sn-v2-pill${isReady ? " is-ok" : cli.detected ? " is-warn" : ""}`}
-                      >
-                        {isReady ? (isConnected ? "已接入" : "已安装") : cli.detected ? "已检测到" : "未安装"}
-                      </span>
-                    </div>
-                    <p className="sn-v2-cli-muted">{cli.description}</p>
-                    {cli.binary_path && (
-                      <code className="sn-mhub-cli-path" title={cli.binary_path}>
-                        {cli.binary_path}
-                      </code>
-                    )}
-                    <div className="sn-mhub-cli-foot">
-                      {isReady ? (
-                        <button
-                          type="button"
-                          className={`sn-v2-btn${isConnected ? "" : " is-primary"}`}
-                          disabled={enablingCliId === cli.preset_id}
-                          onClick={() => void handleEnableLocalCli(cli)}
-                        >
-                          {enablingCliId === cli.preset_id
-                            ? "同步中…"
-                            : isConnected
-                              ? "同步最新模型"
-                              : "一键接入"}
-                        </button>
-                      ) : (
-                        <span className="sn-v2-cli-muted">
-                          {cli.status_message || `未检测到 ${cli.binary}`}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
+            {localClis.filter(cli => cli.detected).length > 0 &&
+              <div className="sn-mhub-cli-grid">{localClis.filter(cli => cli.detected).map(renderCli)}</div>}
+            {localClis.some(cli => !cli.detected) && <details>
+              <summary>未安装的 CLI（{localClis.filter(cli => !cli.detected).length}）</summary>
+              <div className="sn-mhub-cli-grid">{localClis.filter(cli => !cli.detected).map(renderCli)}</div>
+            </details>}
           </section>
 
+          </>}
           {/* 3. Coding Plans & Connected Agent Details (Orca style) */}
           <section className="sn-v2-section">
             <div className="sn-v2-section-head">
-              <h4>已接入的智能体与编程套餐（Coding Plan）</h4>
+              <h4>{remote ? "编程套餐（Coding Plan）" : "已接入的智能体与编程套餐（Coding Plan）"}</h4>
               <button
                 type="button"
                 className="sn-v2-btn is-primary"
@@ -1544,7 +1586,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
 
             {agentAndPlanProviders.length === 0 ? (
               <p className="sn-v2-empty">
-                尚未接入本机智能体或 Coding Plan（如智谱 GLM Coding Plan、百炼 Coding Plan、Claude / MiniMax Coding Plan）。
+                尚未接入{!remote && "本机智能体或 "}Coding Plan（如智谱 GLM Coding Plan、百炼 Coding Plan、Claude / MiniMax Coding Plan）。
               </p>
             ) : (
               <div className="sn-mhub-split">
@@ -1588,7 +1630,11 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
         const helperSlotsOrder: CapabilitySlot[] = ["vision", "tts", "embedding"]
         const slotByKey = new Map(slots.map((s) => [s.slot, s]))
         const currentGenParams: GenerationParams = globalPrefs?.generation_params ?? DEFAULT_GENERATION_PARAMS
-        const currentDefaultEffort = globalPrefs?.default_reasoning_effort || "auto"
+        const chat=slotByKey.get("chat")
+        const owner=allProviders.find(p=>p.id===chat?.provider_id)
+        const tiers=owner?.models.find(m=>m.id===chat?.model_id)?.reasoning_efforts ??
+          codexCatalog?.models.find(m=>m.model_id===chat?.model_id)?.reasoning_efforts ?? []
+        const currentDefaultEffort = tiers.includes(globalPrefs?.default_reasoning_effort??"") ? globalPrefs?.default_reasoning_effort : "auto"
 
         const persistGenDefaults = async (patch: Partial<GlobalLearningSettings>) => {
           if (!globalPrefs) return
@@ -1626,7 +1672,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
           }> = []
 
           const codexSelected = slotItem.provider_kind === "codex_siwc"
-          if ((codex?.available || codexSelected) && ["chat", "chat_backup", "memory", "reasoning", "critic", "vision"].includes(slotKey)) {
+          if (!remote && (codex?.available || codexSelected) && ["chat", "chat_backup", "memory", "reasoning", "critic", "vision"].includes(slotKey)) {
             const rawCodexModels = (codexCatalog?.models ?? []).filter(
               (m) => m.provider_kind === "codex_siwc",
             )
@@ -1709,7 +1755,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                 providerId: prov.id,
                 modelId: m.id,
                 groupLabel: prov.name,
-                label: `${prov.name} · ${m.display_name}`,
+                label: `${prov.name} · ${m.display_name}${m.id===m.display_name?"":" · "+m.id}`,
               })
             }
           }
@@ -1736,7 +1782,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                 : slotKey === "vision"
                   ? "未指定视觉模型"
                   : slotKey === "tts"
-                    ? "Edge 在线语音（需联网）"
+                    ? supports("forge") ? "Edge 在线语音（需联网）" : "未设置（请选择 API 语音模型）"
                     : slotKey === "critic"
                       ? "复用当前命题模型（默认）"
                       : slotKey === "reasoning" || slotKey === "memory"
@@ -1749,7 +1795,14 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                 <strong>{meta.label}</strong>
                 <span>{meta.description}</span>
               </div>
-              <select
+              <Choice
+                decorate={value=>{
+                  const c=candidates.find(item=>item.value===value)
+                  if(!c)return null
+                  const provider=allProviders.find(item=>item.id===c.providerId)
+                  const m=provider?.models.find(item=>item.id===c.modelId)
+                  return <ModelOption model={m} presetId={provider?.preset_id??"codex_siwc"} modelId={c.modelId} size={16}/>
+                }}
                 aria-label={meta.label}
                 disabled={savingSlots}
                 value={candidates.some((c) => c.value === currentVal) ? currentVal : ""}
@@ -1773,7 +1826,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                     ))}
                   </optgroup>
                 ))}
-              </select>
+              </Choice>
             </div>
           )
         }
@@ -1783,7 +1836,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             <div className="sn-v2-slot-group">
               <div className="sn-v2-slot-group-head">
                 <h4>核心对话默认</h4>
-                {guided && codex?.available && <button className="sn-v2-btn" disabled={loadingCodexCatalog}
+                {!remote && guided && codex?.available && <button className="sn-v2-btn" disabled={loadingCodexCatalog}
                   onClick={() => void loadCodexCatalog(true)}>联网刷新订阅模型目录</button>}
                 <p>指定主力模型与常用思考档位。没有可选模型时，请先添加连接并启用模型。</p>
               </div>
@@ -1792,18 +1845,11 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
 
                 <div className="sn-v2-slot-row" data-slot="default_reasoning_effort">
                   <div className="sn-v2-slot-info">
-                    <strong>默认思考档位</strong>
+                    <strong>{effortTitle(owner?.preset_id,chat?.model_id,tiers)}</strong>
                     <span>新对话默认采用的推理档位；支持原厂多档的模型仍保留原厂细粒度档位。</span>
                   </div>
                   <div className="sn-v2-seg-group" role="radiogroup" aria-label="默认思考档位">
-                    {(
-                      [
-                        { id: "auto", label: "智能" },
-                        { id: "off", label: "极速" },
-                        { id: "medium", label: "标准" },
-                        { id: "high", label: "深思" },
-                      ] as const
-                    ).map((opt) => (
+                    {["auto",...tiers.filter(e=>e!=="auto"&&e!=="default")].map(id=>({id,label:formatReasoningEffortLabel(id)})).map(opt=>(
                       <button
                         key={opt.id}
                         type="button"

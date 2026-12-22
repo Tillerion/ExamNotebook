@@ -1,0 +1,8 @@
+<resources>
+    <color name="pine">#106357</color>
+    <!-- The launch window is light until the activity paints its own inset. -->
+    <style name="Container" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#FAFAFA</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

@@ -1,3 +1,4 @@
+import { CourseCache } from "./CourseCache"
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import {
   ArrowRight,
@@ -290,6 +291,9 @@ export function CourseStartHub({
             title={courseArt ? "隐藏课程插画" : "显示课程插画"} onClick={onToggleArt}>
             {courseArt ? <ImageOff size={16}/> : <Image size={16}/>}
           </button>
+          <div className="sn-offline-actions" key={notebookId}>
+            <CourseCache course={notebookId} title={notebookTitle}/>
+          </div>
           <button className="sn-home-action" onClick={onOpenNotes}><NotebookPen size={16}/>课堂笔记</button>
         </header>
 

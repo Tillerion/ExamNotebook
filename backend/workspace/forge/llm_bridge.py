@@ -58,13 +58,14 @@ def bind_forge_stream_progress(
         _ACTIVE_STAGE_CALLBACK.reset(token)
 
 
-def _codex_catalog_snapshot_path() -> Path | None:
+def _codex_catalog_snapshot_path(account=None) -> Path | None:
     # A stable scope survives token rotation without storing the account ID or tokens.
-    account = subscription.grant() or {}
+    if account is None:
+        account = subscription.grant() or {}
     subject, client = account.get("sub"), account.get("client_id")
     if not isinstance(subject, str) or not subject or not isinstance(client, str) or not client:
         return None
-    scope = hashlib.sha256(json.dumps([subject, client]).encode("utf-8")).hexdigest()
+    scope = hashlib.sha256(json.dumps(subscription.login_key(account)).encode("utf-8")).hexdigest()
     return _default_config_root() / f"forge-codex-catalog-{scope}.json"
 
 
@@ -102,7 +103,8 @@ def _write_codex_catalog_snapshot(path: Path, catalog: ModelCatalogResponse) -> 
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
             temp = Path(handle.name)
             handle.write(raw)
-        temp.replace(path)
+        if path == _codex_catalog_snapshot_path():
+            temp.replace(path)
     except OSError:
         # An unwritable local cache must not hide a successful directory response.
         pass
@@ -115,6 +117,7 @@ def _write_codex_catalog_snapshot(path: Path, catalog: ModelCatalogResponse) -> 
 async def _get_forge_codex_catalog(
     *, force_refresh: bool,
 ) -> tuple[ModelCatalogResponse | None, ForgeCodexStatus, str | None]:
+    generation = subscription.model_catalog_generation()
     snapshot_path = _codex_catalog_snapshot_path()
     try:
         catalog = await asyncio.wait_for(
@@ -126,6 +129,9 @@ async def _get_forge_codex_catalog(
     except Exception:
         notice = "暂时无法读取 Codex 模型目录，请稍后刷新。"
     else:
+        if ((not force_refresh and generation != subscription.model_catalog_generation())
+                or snapshot_path != _codex_catalog_snapshot_path()):
+            return None, "unauthorized", subscription.STALE_MESSAGE
         if catalog.status == "ready" and catalog.available and catalog.models:
             if snapshot_path is not None and snapshot_path == _codex_catalog_snapshot_path():
                 _write_codex_catalog_snapshot(snapshot_path, catalog)
@@ -136,8 +142,8 @@ async def _get_forge_codex_catalog(
             if snapshot_path is not None:
                 with suppress(OSError):
                     snapshot_path.unlink(missing_ok=True)
-            return None, "unauthorized", "Codex 订阅授权或模型权限不可用，请检查登录和订阅权限。"
-        notice = "Codex 模型目录暂不可用，请稍后刷新。"
+            return None, "unauthorized", catalog.message or subscription.SIGN_IN_MESSAGE
+        notice = catalog.message or "Codex 模型目录暂不可用，请稍后刷新。"
 
     # A cached model list never grants access or bypasses runtime catalog validation.
     if snapshot_path is not None and snapshot_path == _codex_catalog_snapshot_path():
@@ -242,10 +248,13 @@ async def _assemble_forge_models_response(
 
     codex_status: ForgeCodexStatus
     codex_notice: str | None
-    if is_responses_available():
+    from ...cloud import policy
+    if policy.CLOUD and not policy.local_codex():
+        catalog, codex_status, codex_notice = None, "disabled", "远程工作区请使用 API 模型，不能调用本机订阅。"
+    elif is_responses_available():
         catalog, codex_status, codex_notice = await _get_forge_codex_catalog(force_refresh=force_refresh)
     elif is_workspace_responses_enabled():
-        catalog, codex_status, codex_notice = None, "unauthorized", "请先登录 ExamNotebook，完成 Codex 订阅授权。"
+        catalog, codex_status, codex_notice = None, "unauthorized", subscription.sign_in_reason()
     else:
         catalog, codex_status, codex_notice = None, "disabled", "Codex 订阅通道未启用。"
 
@@ -340,6 +349,8 @@ async def _assemble_forge_models_response(
             "尚未检测到可用的 AI 模型。请先在「设置 → 模型与厂商」中启用厂商并配置 API Key，或完成官方 Codex 订阅授权。"
         )
     )
+    if policy.CLOUD and not options:
+        notice = codex_notice
     critic_slot_key: str | None = None
     critic_slot_label: str | None = None
     if critic_pair is not None:
@@ -413,6 +424,12 @@ def resolve_forge_provider_runtime(
     clean_model = (model or "").strip()
     clean_effort = (reasoning_effort or "").strip() or None
 
+    from ...cloud import policy
+    if policy.CLOUD:
+        policy.enabled()
+        if provider_kind == "codex_siwc":
+            policy.require_inference()
+
     # 1. Explicit user selection
     if provider_kind == "codex_siwc":
         if not is_responses_available():
@@ -471,6 +488,10 @@ def resolve_forge_provider_runtime(
     slot_order = ("chat", "reasoning") if prefer_fast else ("reasoning", "chat")
     for slot_name in slot_order:
         codex_model = get_codex_slot_model(conn, slot_name)
+        if policy.CLOUD and codex_model is not None:
+            policy.require_inference()
+            if not is_responses_available():
+                raise WorkspaceError(403, "cloud_forbidden", subscription.sign_in_reason())
         if codex_model is not None and is_responses_available():
             use_model = clean_model or codex_model
             return ForgeRuntimeTarget(
@@ -509,7 +530,7 @@ def resolve_forge_provider_runtime(
                 )
 
     # 3. Official Codex SIWC when authorized
-    if is_responses_available():
+    if not policy.CLOUD and is_responses_available():
         return ForgeRuntimeTarget(
             kind="codex_siwc",
             cfg=None,
@@ -517,6 +538,9 @@ def resolve_forge_provider_runtime(
             reasoning_effort=clean_effort,
             display_label=f"Codex · {clean_model or '默认模型'}",
         )
+
+    if policy.CLOUD:
+        raise WorkspaceError(422, "forge_model_required", "请先为远程工作区指定 API 模型。")
 
     # 4. First enabled non-codex_siwc Provider Hub model
     for prov in list_providers(conn):
@@ -641,6 +665,11 @@ async def call_forge_llm_with_runtime(
     generation_params: dict[str, Any] | None = None,
 ) -> ForgeLLMResult:
     """Execute real AI generation via Codex SIWC or Provider Hub (never falls back to offline)."""
+    from ...cloud import policy
+    if policy.CLOUD:
+        policy.enabled()
+        if target.kind == "codex_siwc":
+            policy.require_inference()
     if target.kind == "codex_siwc":
         use_wrapper = json_schema is None
         wire_schema = (
@@ -676,7 +705,7 @@ async def call_forge_llm_with_runtime(
             raise WorkspaceError(
                 503,
                 "forge_generation_failed",
-                f"Codex 模型生成失败：{exc}",
+                "订阅推理暂不可用，请在电脑端检查授权。" if policy.CLOUD else f"Codex 模型生成失败：{exc}",
             ) from exc
 
         raw_text = (res.output_text or "").strip()

@@ -1,3 +1,5 @@
+import version from "../../version.json"
+import { account, remote, supports, apiFetch as fetch } from "../../cloud/client"
 import { useEffect, useState, type ReactNode } from "react"
 import { BookOpen, ChevronRight, Database, Cpu, ScanText, GraduationCap } from "lucide-react"
 import { ChatSheet } from "../journal/ChatSheet"
@@ -28,7 +30,7 @@ const modelStatus = {
   loaded:"本机模型已加载",
   unverified:"尚未验证本机权重。首次使用可能需要联网下载，离线缺少权重时无法进行语义匹配",
 }
-export type GuideTarget = "storage" | "api" | "agents" | "slots" | "parsers" | "obsidian"
+export type GuideTarget = "storage" | "api" | "agents" | "slots" | "search" | "parsers" | "obsidian"
 type Props = {
   step: number
   setStep: (step: number) => void
@@ -56,7 +58,7 @@ export function WelcomeGuide({ step, setStep, configure, finish, course }: Props
     const controller = new AbortController()
     const signal = controller.signal
     setError("")
-    getWelcomeInfo(signal).then(value => {
+    if (supports("welcome")) getWelcomeInfo(signal).then(value => {
       if (!signal.aborted) setInfo(value)
     }).catch(() => {
       if (!signal.aborted) setError("工作区状态读取失败。请检查存储目录。")
@@ -73,6 +75,7 @@ export function WelcomeGuide({ step, setStep, configure, finish, course }: Props
     if (busy) return
     setBusy(true)
     try {
+      if (!supports("welcome")) return finish(action)
       const res = await fetch(endpoint, {method:"PUT", headers:{"Content-Type":"application/json","X-ExamNotebook-Action":"workspace"},
         body:JSON.stringify({status:skip ? "skipped" : "completed"})})
       if (!res.ok) throw new Error()
@@ -80,7 +83,8 @@ export function WelcomeGuide({ step, setStep, configure, finish, course }: Props
     } catch { setError("无法记录引导状态。可以重试，或关闭后按 F1 再次进入。") }
     finally { setBusy(false) }
   }
-  const link = (target: GuideTarget, label: string) => <button type="button" className="sn-btn" onClick={() => configure(target)}>{label}<ChevronRight size={14}/></button>
+  const personal = remote && account()?.profile === "personal"
+  const link = (target: GuideTarget, label: string) => personal || (remote && !["api","slots"].includes(target)) ? null : <button type="button" className="sn-btn" onClick={() => configure(target)}>{label}<ChevronRight size={14}/></button>
   const row = (name:string,value:ReactNode) => <div className="sn-welcome-row"><strong>{name}</strong><div>{value}</div></div>
   const currentProvider = providers?.slots.find(s => s.slot === "chat")?.provider_id || prefs?.default_provider_id
   const choice = info?.chat_model || (prefs?.default_provider === "offline" ? "未指定" :
@@ -122,7 +126,8 @@ export function WelcomeGuide({ step, setStep, configure, finish, course }: Props
         {link("storage","使用已有数据")}
         <p>按 F1 或在设置的「帮助与版本」中重新开始。</p>
       </>}
-      {step === 1 && <>
+      {step === 1 && remote && <p>资料保存在当前网关的工作区中。目录选择、迁移和备份请在服务器本机完成。</p>}
+      {step === 1 && !remote && <>
         <p>使用已有数据时可直接打开旧库，也可以复制到空目录，重启后使用独立副本。</p>
         {info && <>
           {row("当前目录",info.path)}
@@ -133,14 +138,20 @@ export function WelcomeGuide({ step, setStep, configure, finish, course }: Props
         <p>迁移会先检查目标并请求确认，复制校验成功后切换，失败保留原目录。桌面版请先保存编辑，迁移后重启以使用新目录对应的窗口与浏览器偏好。</p>
       </>}
       {step === 2 && <>
-        <p>选择你已有的接入方式。没有模型也可以直接开始阅读。</p>
-        {row("当前配置", info ? info.channels + " 个连接 · 对话默认 " + (prefs ? choice : "待读取") : "正在读取")}
-        <div>{link("api","API 或本地服务")}{link("agents","订阅与本机智能体")}</div>
-        <p>保存连接后，可手动测试、同步目录、勾选模型，再设为默认。保存不代表已连通，目录可见也不保证调用成功。测试可能访问厂商并计费。</p>
-        <button className="sn-btn" disabled={busy} onClick={readStatus}>查看本机连接状态</button>
+        {personal ? <p>请在电脑端切回单机，打开「设置 → 模型与厂商」填写 API Key。设置完成后再开启个人联网。</p> : <>
+        <p>选择 DeepSeek、硅基流动、通义千问、OpenRouter、OpenAI 或 Gemini，填写厂商提供的 API Key。{!remote && "本机 Ollama 默认可免密，需先启动服务并安装模型。"}</p>
+        <button type="button" className="sn-btn sn-btn-primary" onClick={()=>configure("api")}>填写 API Key</button>
+        <p>首次添加厂商时，未绑定的默认对话会选用首个启用的文本模型。测试可能计费。没有模型也能阅读。</p></>}
+        {row("当前配置", info ? info.channels + " 个厂商连接 · 对话默认 " + (prefs ? choice : "待读取") : "正在读取")}
+        {link("agents","其他方式 · Codex 订阅与本机 CLI")}
+        {!remote && <details><summary>可选 · 联网搜索</summary>
+          <p>可配置 Tavily 或 Brave，按需发送搜索词。跳过不影响课程资料检索。</p>
+          {link("search","默认模型 → 联网搜索")}
+        </details>}
+        {!personal && <button className="sn-btn" disabled={busy} onClick={readStatus}>查看本机连接状态</button>}
         {link("slots","选择默认模型")}
         {providers && <>
-          {row("Codex 订阅", providers.codex_siwc.available ? "可用" : providers.codex_siwc.authorized ? "已授权，当前不可用" : "未授权或未启用")}
+
           {providers.providers.map(p => {
             const m = p.models.find(m => m.id === choice && p.id === currentProvider)
             return <div key={p.id}><ProviderBrandIcon presetId={p.preset_id} protocol={p.protocol} size={16}/> {p.name} · {p.enabled ? "已启用" : "停用"} · {p.has_api_key ? "已保存密钥" : "无密钥"} · {p.models.filter(m=>m.enabled!==false).length} 个启用模型
@@ -149,7 +160,8 @@ export function WelcomeGuide({ step, setStep, configure, finish, course }: Props
           <small>这里仅查看已保存配置，不测试网络或推理。</small>
         </>}
       </>}
-      {step === 3 && <>
+      {step === 3 && remote && <p>远程使用内置解析和服务端配置的检索方式。无法从这里启动本机程序。</p>}
+      {step === 3 && !remote && <>
         <p>可复制文字的 PDF 和 Office 优先使用内置解析。扫描件、双栏、公式或复杂表格可选 MinerU。</p>
         {info && row("解析方式", "PDF · " + engines[info.pdf] + "　Office · " + engines[info.office] + "　图片 · " + engines[info.image] + (info.fallback ? "（允许内置回退）" : "（未启用回退）"))}
         {info && row("如何找资料", engines[info.retrieval] + " · 推荐自动。混合检索结合关键词与语义，PageIndex 适合有目录的长文。")}
@@ -173,17 +185,18 @@ export function WelcomeGuide({ step, setStep, configure, finish, course }: Props
       </>}
       {step === 4 && <>
         <p>可按需补充下列能力，跳过不会影响本地阅读。新建课程后，在来源栏点「导入资料」。</p>
-        {info && <>
+        {info && !remote && <>
           {row("工作区",info.path)}
           {row("学习配置",(prefs ? choice : "模型待确认") + " · PDF " + engines[info.pdf] + " · " + engines[info.retrieval] + " · " + engines[info.embedding])}
         </>}
-        <details><summary>可选功能与使用影响</summary>
+        {remote && <p>仅支持 API 模型。联网检索需要账号权限和逐轮授权。</p>}
+        {!remote && <details><summary>可选功能与使用影响</summary>
           <p>视觉识图需要视觉槽，还需在解析设置选择视觉优先或手动识图。跳过可用本机 OCR。独立联网搜索需要服务和必要密钥，按轮手动开启，跳过时课程检索仍可用。语音音色在音频概览中选择。默认 Edge 语音需联网，会发送讲稿，离线或服务不可用时无法完成配音。</p>
           <p>模型目录的图像输出标签只标记能力，当前不提供独立生图入口。备用聊天、记忆、推理和审题分工可在高级配置调整。</p>
           {link("slots","识图、语音与联网搜索")}{link("api","查看模型能力")}
           {link("parsers","选择图片解析方式")}
           <p>未绑定 Obsidian 笔记库时无法同步，仍可导出笔记和对话。</p>{link("obsidian","设置 Obsidian")}
-        </details>
+        </details>}
         <button className="sn-btn sn-btn-primary" disabled={busy} onClick={() => void done("create")}>新建课程</button>
         {course && <button className="sn-btn" disabled={busy} onClick={() => void done("import")}>向「{course}」导入资料</button>}
       </>}
@@ -206,11 +219,69 @@ const chapters = [
   ["备份与换目录", "在存储与数据确认当前路径。先关闭应用，再备份整个数据目录，密钥请另行妥善保管。要沿用旧课程，可直接打开已有工作区或复制为独立副本，重启后切换。密钥若无法解密，请重新填写。迁移当前工作区会立即切换，旧目录保留。"],
   ["常见问题", "目录失效先恢复磁盘或权限。检索不到时，检查来源提取状态、解析器和向量权重，再手动重索引。模型不可用时检查连接、已启用模型与分工。启动失败时记录错误阶段和诊断路径。"],
 ]
-export function QuickStart({onStart}:{onStart:()=>void}) {
+const repo="https://github.com/Tillerion/ExamNotebook"
+declare const __WORKSPACE_BUILD__: string
+export const buildLabel = "ExamNotebook v" + version + " · 构建 " +
+  (typeof __WORKSPACE_BUILD__ === "string" ? __WORKSPACE_BUILD__ : "未知")
+export function QuickStart({onStart,onConnect}:{onStart:()=>void;onConnect:()=>void}) {
+  const [state,note]=useState("")
+  const [release,setRelease]=useState<{name:string,text:string,tag:string}>()
+  const restricted=remote && account()?.profile!=="personal"
+  const [diagnostic,setDiagnostic]=useState("")
+  const host=Reflect.get(window,"__examHost")
+  const system=/Windows|Android|iPhone|iPad|Macintosh|Linux/.exec(navigator.userAgent)?.[0]??"未知系统"
+  const info=[buildLabel,system,host?"桌面版":"浏览器",remote?"远程工作区":"本机工作区",navigator.onLine?"在线":"离线"].join(" · ")
+  async function check(){
+    setRelease(undefined);note("正在检查…")
+    const abort=new AbortController()
+    const timer=setTimeout(()=>abort.abort(),8000)
+    try{
+      const response=await fetch("/api/v1/system/check-update",{signal:abort.signal,cache:"no-store"})
+      if(response.status===429)return note("更新服务暂时限流，请稍后重试。")
+      if(response.status===403)return note("当前账号无权检查更新。")
+      if(!response.ok)throw Error()
+      const latest=await response.json()
+      if(typeof latest.tag!=="string" || !/^v?\d+\.\d+\.\d+[-+.\w]*$/.test(latest.tag))throw Error()
+      const core=latest.tag.replace(/^v/,"").split(/[-+]/)[0]
+      if(new Intl.Collator("en",{numeric:true}).compare(core,version)<=0)
+        return note("当前已是最新版本（v"+version+"）")
+      note("发现新版本 "+latest.tag)
+      setRelease({tag:latest.tag,name:latest.name||latest.tag,text:latest.body||"暂无更新说明"})
+    }catch{note("无法检查更新，请检查网络、代理或稍后重试。")}
+    finally{clearTimeout(timer)}
+  }
   return <div className="sn-guide-copy">
-    <h3>ExamNotebook · C3.1 开发版</h3>
-    <p>按 F1 打开本页。随时再次进入向导，已有配置会保留。</p>
-    <button className="sn-btn sn-btn-primary" onClick={onStart}>重新打开欢迎向导</button>
-    {chapters.map(([name,body]) => <details key={name}><summary>{name}</summary><p>{body}</p></details>)}
+    {host && !restricted && <section><h4>个人联网与手机连接</h4>
+      <p>电脑和手机登录同一 Tailscale 网络，开启 MagicDNS 和 HTTPS 证书。在电脑设置远程访问密码，再用手机扫码，或将网址填入安卓 APK。保持电脑唤醒，可最小化到托盘。</p>
+      <button className="sn-btn" onClick={onConnect}>打开工作区与账号</button>
+    </section>}
+    {!host && <section><h4>安装、权限与直连</h4>
+      <p>{window.isSecureContext && "serviceWorker" in navigator && !document.documentElement.dataset.offlineUnavailable
+        ? "从浏览器菜单选择安装或添加到主屏幕。更新前先同步，再关闭所有页面并重新打开。"
+        : "离线组件不可用，请使用支持安装的浏览器和可信 HTTPS 地址。"}</p>
+      <p>使用已配置的私网与 HTTPS 网关，断开时先检查 Tailscale 和工作区地址。短暂断网时可保留原学习页。需要关页重开时，请提前从个人网关的记忆卡或已保存笔记打开「离线刷卡/记笔记暂存包」，另设口令并主动保存。断网重开首页后解锁，联网回原课程手动同步。退出或切换账号会清除离线数据。个人联网时也可在课程首页或课程列表下载「整课离线只读缓存」，各课共用一个独立口令。</p>
+      <p>只在拍照时申请相机权限，也可改选文件。{typeof navigator.share==="function"?"浏览器支持系统分享。":"可通过下载或复制分享。"}
+        {typeof screen.orientation?.lock==="function"?"方向控制取决于系统与全屏状态。":"请使用系统旋转控制。"}</p>
+    </section>}
+    <section><h4>版本与更新 · {buildLabel}</h4>
+    <nav><button className="sn-btn sn-btn-primary" disabled={restricted||state==="正在检查…"} onClick={check}>检查更新</button>
+      <a href={repo} target="_blank" rel="noreferrer">项目仓库</a>
+      <a href={repo+"#readme"} target="_blank" rel="noreferrer">使用文档</a></nav>
+    <p role="status">{restricted?"当前工作区不允许检查更新。":state}</p>
+    {release&&<section><strong>{release.name}</strong><p style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{release.text}</p>
+      <a href={repo+"/releases/tag/"+encodeURIComponent(release.tag)} target="_blank" rel="noreferrer">前往 GitHub 下载</a></section>}
+    </section>
+    <section><h4>反馈与诊断</h4>
+    <p>{info}</p>
+    <nav>{["报告 Bug","提出建议"].map(kind=><a key={kind} target="_blank" rel="noreferrer"
+      href={repo+"/issues/new?"+new URLSearchParams({title:"["+kind+"] ",body:info+"\n\n请补充说明，提交前请移除私人信息。"})}>{kind}</a>)}
+      <button className="sn-btn" onClick={async()=>{try{await navigator.clipboard.writeText(info);setDiagnostic("已复制脱敏诊断")}catch{setDiagnostic("无法使用剪贴板，请手动复制上方信息")}}}>复制脱敏诊断</button>
+      {!remote&&host&&!host.online&&<button className="sn-btn" onClick={()=>Reflect.get(window,"chrome").webview.postMessage(host.id+":logs")}>打开日志目录</button>}
+    </nav>
+    <span role="status">{diagnostic}</span></section>
+    <section><h4>欢迎向导与指南</h4>
+    <button className="sn-btn" onClick={onStart}>重新打开欢迎向导</button>
+    <details><summary>快速指南</summary>{chapters.map(([name,body]) => <details key={name}><summary>{name}</summary><p>{body}</p></details>)}</details>
+    <p>MIT 许可证 · 感谢 React、FastAPI、SQLite 和 WebView2 等项目。</p></section>
   </div>
 }

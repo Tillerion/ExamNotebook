@@ -1,0 +1,163 @@
+.map-loading {position:absolute;inset:0;overflow:auto;padding:24px;background:var(--sn-surface);z-index:2}
+.map-loading [role=status] {color:var(--sn-accent);margin-bottom:12px}
+.sn-workspace:not([data-fusion=desktop]) :is(.sn-study-body,.sn-card-stack,.sn-ppt-stage-main){touch-action:pan-y pinch-zoom}
+/* Reading chrome belongs to the active pane. The tab stays mounted. */
+.sn-workspace[data-reading-pane] {
+  & .sn-forge-toast-stack .is-success {display:none}
+  & .reader-bar {display:flex;width:100%;align-items:center;min-width:0}
+  & .reader-bar strong {flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:15px}
+  & .reader-bar .reader-primary button {
+    display:flex;align-items:center;gap:4px;max-width:29vw;white-space:nowrap;
+    color:var(--sn-accent);background:transparent;padding:0 4px;border-radius:12px;
+    & span {overflow:hidden;text-overflow:ellipsis}
+  }
+  & .reader-primary:empty {display:none}
+  @media(max-width:359px) {
+    & .reader-bar .reader-primary button {max-width:96px;box-shadow:none}
+    & .reader-primary svg {display:none}
+  }
+  & :is(.reader-bar button,.reader-reveal) {display:grid;place-items:center;border:0;background:transparent;color:inherit;min-width:44px;height:44px}
+  & .reader-reveal {position:fixed;top:env(safe-area-inset-top);right:0;z-index:40;background:var(--sn-surface);border-radius:16px;opacity:.78}
+  &:not([data-fusion=tablet]) {
+    /* The bottom divider occupies one pixel inside the border box. */
+    & > .sn-topbar {height:calc(45px + env(safe-area-inset-top));min-height:0;padding-inline:4px;flex:none}
+    & > .sn-topbar > :is(.sn-topbar-left,.sn-topbar-right), & > .sn-mobile-nav {display:none!important}
+    & .sn-pane-main {padding-bottom:env(safe-area-inset-bottom)}
+    &[data-immersive] > .sn-topbar {height:0;padding:0;border:0;overflow:visible}
+  }
+  &[data-fusion=tablet] .reader-bar {width:auto;max-width:38%;flex:1}
+  & .sn-studio-tab-scroll:not(:has(.sn-plan-form)) {padding:0;min-height:0}
+  & .sn-forge-view:not(:has(.sn-plan-form)) {
+    & > .sn-forge-header .sn-forge-header-left {display:none}
+    & .sn-forge-body {min-height:0;padding:0;gap:8px;overscroll-behavior:contain}
+    & .sn-forge-paper-sheet {flex:1 0 100%;min-height:0;overflow:auto;border:none;border-radius:0;padding:16px}
+    & .sn-typst-pdf-preview {flex:1 0 100%;min-height:0;height:100%}
+    & .sn-study-doc {box-sizing:border-box;padding-inline:12px}
+    & .sn-forge-mindmap-canvas {flex:1 1 0;min-height:min(220px,45dvh);height:auto;position:relative}
+    & .sn-forge-mindmap-host {height:100%;min-height:0;pointer-events:auto!important;touch-action:none}
+    & .sn-forge-mindmap-canvas[data-interact] {position:fixed}
+    & :is(.sn-study-text,.sn-rich-markdown) {min-width:0;overflow-wrap:anywhere}
+    & :is(.katex-display,pre,table) {max-width:100%;overflow-x:auto}
+    & img {max-width:100%}
+  }
+  &:not([data-reader-tools]):not([data-fusion=tablet]) .sn-tabbar:not(:has(.sn-return-thread)){display:none!important}
+  &:not([data-reader-tools]) .sn-forge-view:not(:has(.sn-plan-form)) {
+    & > .sn-forge-header:not(:has(.sn-mistake-undo)),
+    & :is(.sn-forge-paper-meta,.sn-forge-refine-bar,.sn-html-refine-bar,.sn-collection-nav,.sn-mistake-filterbar,.sn-offline-pack,.sn-ppt-thumb-rail,.sn-ppt-notes-box,.sn-html-reader-title-group,.sn-book-running-bar) {display:none!important}
+    & .sn-html-reader-actions > :not([data-testid=html-fullscreen-btn]) {display:none}
+    & .sn-ppt-stage-layout {grid-template-columns:minmax(0,1fr);min-height:0}
+    & .sn-ppt-stage-main {margin:auto;width:100%}
+    & .sn-forge-body:has(>.sn-forge-paper-sheet,>.sn-typst-pdf-preview) {overflow:hidden}
+    & .sn-forge-paper-sheet,& .sn-typst-pdf-preview {flex:1 1 auto}
+    & .sn-forge-quiz-card:has(.sn-mistake-card-header) {display:flex;flex-direction:column}
+    & .sn-mistake-card-header + .sn-study-text {order:-1}
+  }
+
+}
+@media (orientation:landscape) and (max-height:500px) {
+  .sn-workspace[data-reading-pane=slides]:not([data-reader-tools]) .sn-ppt-stage-main {max-width:calc((100dvh - 98px) * 16 / 9)}
+}
+
+.pdf-selectable {position:absolute;inset:0;overflow:clip;line-height:1;letter-spacing:normal;text-size-adjust:none;--min-font-size:1}
+.pdf-selectable :is(span,br) {position:absolute;color:transparent;white-space:pre;transform-origin:0 0;user-select:text;cursor:text;
+  font-size:calc(var(--total-scale-factor) * var(--min-font-size) * var(--font-height,0px));
+  transform:rotate(var(--rotate,0deg)) scaleX(var(--scale-x,1)) scale(calc(1 / var(--min-font-size)))}
+.pdf-selectable .markedContent {display:contents}
+.pdf-selectable ::selection {background:#148cdb55;color:transparent}
+.reader-phone-only,.sn-workspace .reader-phone-only {display:none}
+.sn-workspace:not([data-fusion=desktop]){
+  & .sn-selection-toolbar {position:fixed;left:8px!important;max-width:calc(100vw - 16px);overflow:auto;box-sizing:border-box}
+  & .sn-selection-toolbar button {min-height:44px;flex:none}
+  & .sn-reader-pdf .sn-reader-file-meta:not(:has(.sn-reader-citation-pill)){display:none}
+  & .sn-reader-pdf .sn-reader-toolbar-group {justify-content:center;max-width:100%;gap:4px}
+  & .sn-reader-pdf .sn-reader-toolbar {min-height:44px;padding-block:0}
+  & .sn-reader-pdf .sn-reader-toolbar button {min-height:44px}
+  &:not([data-reader-tools]) .fusion-pdf-actions:not(:has(+.fusion-pdf-text)){display:none}
+  &[data-immersive] .sn-reader-pdf .sn-reader-toolbar {display:none}
+}
+.sn-workspace:is([data-fusion=phone],[data-fusion=portrait]) {
+  & [data-testid=pdf-annotation-toolbar] {
+    gap:2px!important;padding:0 4px!important;max-height:30dvh;overflow:auto;
+    & .reader-phone-only {display:inline-flex}
+    & button {padding-inline:6px;min-height:44px}
+    & :is(.fusion-pen,[data-testid=annotation-tool-line],[data-testid=annotation-tool-dashed],[data-testid=annotation-tool-rect],[data-testid=annotation-tool-circle],[data-testid=annotation-tool-browse]) {display:none}
+    &:not([data-brush]) > div:not(:first-child) {display:none!important}
+  }
+  &:has([data-testid=pdf-annotation-toolbar]) .sn-reader-pdf .sn-reader-toolbar {display:none}
+}
+
+.sn-workspace:not([data-fusion=desktop]) .sn-selection-toolbar {
+  flex-wrap:wrap;white-space:normal;max-height:154px;overflow-y:auto;z-index:120;
+}
+.sn-workspace[data-reading-pane]:not([data-reader-tools]) .sn-book-kicker-model {display:none}
+.sn-workspace[data-reading-pane] .fusion-slide summary {font-weight:600;font-size:16px;line-height:1.5}
+.sn-workspace[data-reading-pane] .fusion-slide[open] {font-size:17px;line-height:1.7;max-height:none}
+
+.sn-workspace[data-reader-tools] .reader-bar select {width:88px;height:44px;border:0;color:inherit;background:var(--sn-surface)}
+.sn-workspace[data-reader-tools=actions] :is(.sn-forge-refine-bar,.sn-html-refine-bar) {display:none}
+.sn-workspace[data-reader-tools=modify] .sn-forge-view:not(:has(.sn-plan-form)) :is(.sn-forge-header,.sn-forge-paper-meta,.sn-html-reader-topbar) {display:none}
+.sn-workspace[data-reading-pane] .sn-html-view.is-fullscreen {height:100%!important;max-height:100%}
+.sn-workspace[data-reading-pane] .sn-forge-body:has(.sn-exam-question-selection) {overflow:auto!important}
+.sn-workspace[data-reading-pane] .sn-forge-body:has(.sn-exam-question-selection) .sn-forge-paper-sheet {min-height:56dvh}
+.sn-workspace[data-reading-pane] .sn-forge-view [data-testid=mistakes-start-retry-btn] {min-height:44px}
+.sn-workspace[data-reading-pane] .sn-forge-view .sn-ppt-nav-bar button {min-height:44px}
+.sn-workspace[data-reading-pane] .sn-study-body:has(.sn-markdown-table-scroll,.katex-display) {touch-action:pan-x pan-y}
+
+.sn-workspace div.mistake-details {display:contents}
+.mistake-details > summary {cursor:pointer;min-height:44px;padding:10px 0;color:var(--sn-accent)}
+.sn-forge-mindmap-host .smm-node foreignObject,
+.sn-forge-mindmap-host .smm-node foreignObject * {-webkit-user-select:none;user-select:none}
+.sn-forge-mindmap-canvas:has(.map-controls) {display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+.map-controls {display:flex;align-items:center;border-bottom:1px solid var(--sn-border);background:var(--sn-surface)}
+.map-loading {display:grid;place-content:center;justify-items:center;text-align:center}
+.map-controls button {min-height:44px;min-width:52px;border:0;background:transparent;color:inherit}
+
+.sn-workspace:is([data-fusion=phone],[data-fusion=portrait]) .sn-typst-pdf-preview {
+  & .sn-reader-toolbar {padding-inline:2px}
+  & .sn-reader-toolbar-group {gap:2px}
+  & .sn-reader-toolbar-group button {min-width:44px;padding-inline:4px}
+  & .sn-exam-pdf-select-button span {display:none}
+  & .sn-reader-page-input {width:44px}
+}
+.sn-workspace[data-fusion=desktop] .pdf-selectable {display:none}
+
+.sn-workspace[data-reading-pane]:not([data-fusion=tablet]) > .sn-body {overflow:clip}
+
+.sn-workspace[data-reading-pane=source]:not([data-fusion=tablet]):is([data-immersive],:has([data-testid=pdf-annotation-toolbar])) .sn-tabbar {display:none!important}
+
+.chart-pages {display:flex;align-items:center;gap:8px;overflow:auto;max-width:100%;overscroll-behavior-x:contain}
+.chart-pages button,.table-mode {min-height:44px;flex:none;padding-inline:12px;color:inherit;background:var(--fusion-soft);border-radius:10px}
+.chart-pages {justify-content:space-between}
+.sn-workspace .sn-markdown-table-scroll[data-rows] {
+ & :is(table,tbody,tr,td) {display:block;width:100%;min-width:0;max-inline-size:100%;white-space:normal;overflow-wrap:anywhere}
+ & thead {display:none}
+ & tr {margin-block:12px;border:1px solid var(--sn-border)}
+ & td::before {content:attr(data-column);display:block;font-weight:bold}
+}
+.sn-workspace .sn-journal-messages:has(>:nth-child(24)) > .sn-journal-message:not(:focus-within) {content-visibility:auto;contain-intrinsic-block-size:auto 220px}
+
+.sn-v4-mermaid-lightbox-stage path:is(.flowchart-link,.relation,.edge-thickness-normal){pointer-events:stroke;cursor:pointer}
+.sn-v4-mermaid-lightbox-stage path[data-traced]{stroke:#e67615!important;stroke-width:5px!important}
+.sn-v4-mermaid-lightbox-head,.sn-v4-mermaid-lightbox-tools{flex-wrap:wrap}
+.sn-workspace:not([data-fusion=desktop]) .note-tools{display:flex;flex-wrap:wrap;justify-content:space-between;flex:none}
+.note-tools:empty{display:none}
+.sn-workspace:not([data-fusion=desktop]) .note-tools:has(details[open]){display:block}
+.sn-workspace:not([data-fusion=desktop]) .sn-html-reader:not(.is-fullscreen) [data-testid=html-fullscreen-btn] span:after {content:"交互"}
+
+[data-document-pinch] {touch-action:pan-x pan-y;overflow-anchor:none}
+.sn-reader-cache .sn-cache-study {max-height:65dvh;overflow:auto}
+.sn-workspace:not([data-fusion=desktop]) :is(.sn-ppt-slide-transition-frame,.sn-book-live-surface)[data-document-pinch] {
+  overflow:auto;overscroll-behavior-x:contain;touch-action:pan-x pan-y;
+}
+.sn-workspace:not([data-fusion=desktop]) [data-document-pinch] > pre.sn-reader-plain-text {
+  overflow:visible;overscroll-behavior:auto;touch-action:pan-x pan-y
+}
+.sn-reader-image-stage[data-document-pinch] {overflow-anchor:none}
+.sn-workspace:not([data-fusion=desktop]) [data-document-scale]:not([data-document-scale="1"]) {
+  overflow:auto;overscroll-behavior:contain;
+  /* Sticky offsets use unscaled scroll coordinates. Keep cells in the transformed grid. */
+  & > .sn-reader-table :is(thead th,.sn-reader-row-num),
+  & .sn-markdown-table-scroll[data-pin]:not([data-rows]) :is(th,td):first-child {
+    position:static
+  }
+}

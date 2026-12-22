@@ -1,3 +1,5 @@
+import { Choice } from "./../Choice"
+import { apiFetch as fetch } from "../../cloud/client"
 import { useEffect, useMemo, useState } from "react"
 import { Calendar, Sparkles, Tag } from "lucide-react"
 import { Badge } from "../../components/ui/badge"
@@ -277,7 +279,7 @@ export function CourseOverviewView({
               <Tag size={13} />
               <span>学科分类</span>
             </span>
-            <select
+            <Choice
               className="sn-forge-select"
               value={subjectDraft}
               disabled={savingMeta}
@@ -297,7 +299,7 @@ export function CourseOverviewView({
               {subjectDraft && !(SUBJECT_PRESETS as readonly string[]).includes(subjectDraft) && (
                 <option value={subjectDraft}>{subjectDraft}</option>
               )}
-            </select>
+            </Choice>
           </label>
 
           <label className="sn-forge-field">

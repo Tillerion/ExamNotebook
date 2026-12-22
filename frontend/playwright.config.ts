@@ -19,7 +19,7 @@ export default defineConfig({
   timeout: 30000,
   use: { baseURL, headless: true },
   webServer: {
-    command: `"${fileURLToPath(new URL("../.venv/Scripts/python.exe", import.meta.url))}" -m uvicorn backend.app:app --host 127.0.0.1 --port ${port} --no-access-log`,
+    command: `"${process.env.EXAMNOTEBOOK_TEST_PYTHON || fileURLToPath(new URL("../.venv/Scripts/python.exe", import.meta.url))}" -m uvicorn backend.app:app --host 127.0.0.1 --port ${port} --no-access-log`,
     cwd: root,
     url: `${baseURL}/api/v1/health`,
     reuseExistingServer: false,

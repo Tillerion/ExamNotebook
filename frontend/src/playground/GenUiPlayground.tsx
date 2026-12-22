@@ -1,3 +1,4 @@
+import { apiFetch as fetch, storage as scopedStorage } from "../cloud/client"
 import { Moon, Play, RotateCcw, Square, Sun } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { AnswerCitations } from "../workspace/journal/AnswerCitations"
@@ -21,7 +22,7 @@ interface LiveProviderInfo {
 
 function loadSavedUiState(scenarioId: string): Record<string, unknown> {
   try {
-    const raw = window.localStorage.getItem(`${STORAGE_STATE_KEY}.${scenarioId}`)
+    const raw = scopedStorage("localStorage").getItem(`${STORAGE_STATE_KEY}.${scenarioId}`)
     if (!raw) return {}
     const parsed = JSON.parse(raw) as unknown
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -327,7 +328,7 @@ export default function GenUiPlayground() {
     (nextState: Record<string, unknown>) => {
       setUiStateSnapshot(nextState)
       try {
-        window.localStorage.setItem(
+        scopedStorage("localStorage").setItem(
           `${STORAGE_STATE_KEY}.${scenario.id}`,
           JSON.stringify(nextState),
         )

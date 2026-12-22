@@ -111,8 +111,10 @@ test("单击三份不同格式仅一临时槽、双击与菜单固定、刷新�
   await expect(page.getByRole("tab", { name: "笔记", exact: true })).toHaveCount(1)
   await page.getByRole("button", { name: "关闭 持久化测试会话", exact: true }).click()
 
-  const studioPane = page.locator("#sn-studio-pane")
+  await page.getByRole("button",{name:"切换课程",exact:true}).click()
+  const studioPane = page.getByRole("dialog",{name:"课程列表"})
   await studioPane.getByRole("button", { name: /课程概览/ }).dragTo(page.locator(".sn-main-viewport"))
+  await page.keyboard.press("Escape")
   await expect(page.getByRole("tab", { name: "课程概览", exact: true })).toHaveAttribute(
     "aria-selected",
     "true",
@@ -125,6 +127,14 @@ test("单击三份不同格式仅一临时槽、双击与菜单固定、刷新�
   await page.getByRole("button", { name: "打开新标签页", exact: true }).click()
   await page.getByRole("button", { name: "打开新标签页", exact: true }).click()
   await expect(page.getByRole("tab", { name: "新标签页", exact: true })).toHaveCount(1)
+  // Dirty previews are promoted to ordinary tabs. Exercise explicit close and
+  // recovery without treating the protected note as a second preview.
+  await expect(page.getByRole("tab",{name:"笔记",exact:true})).toBeVisible()
+  page.once("dialog",async dialog=>{
+    expect(dialog.message()).toContain("未保存")
+    await dialog.accept()
+  })
+  await page.getByRole("button",{name:"关闭 笔记",exact:true}).click()
   await expect(page.getByRole("tab", { name: "笔记", exact: true })).toHaveCount(0)
   await expect(page.locator('.sn-browser-tab[data-pinned="false"]')).toHaveCount(1)
   await page.getByTestId("course-start-hub").getByRole("button", { name: "新建会话", exact: true }).click()
@@ -336,7 +346,7 @@ test("折叠焦点恢复、reduced-motion 降级、130% 缩放、极端自定义
 
   // Narrow viewport 390x844 at 130% scale: zero horizontal overflow and settings/nav reachable
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole("button", { name: "来源 / 对话", exact: true }).click()
+  await page.locator(".sn-mobile-nav").getByRole("button", { name: "来源", exact: true }).click()
   await expect(page.locator("#sn-sources-pane")).toBeVisible()
   await page.getByRole("button", { name: "设置", exact: true }).click()
   await expect(page.getByRole("button", { name: "恢复默认", exact: true })).toBeVisible()

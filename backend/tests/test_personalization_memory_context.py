@@ -59,7 +59,7 @@ def test_auto_compaction_boundary_and_scope(tmp_path, rounds, question_chars, la
                     (id_, position, role, json.dumps(content)),
                 )
             conn.execute(
-                "INSERT INTO answer_turns VALUES ('c',?,?,?,?)",
+                "INSERT INTO answer_turns (conversation_id,run_id,request_hash,user_message_id,assistant_message_id) VALUES ('c',?,?,?,?)",
                 (f"r{i}", compute_request_hash(q, mode, [], provider="responses"), f"u{i}", f"a{i}"),
             )
         scope = dict(
@@ -124,7 +124,7 @@ def test_v4_context_and_manual_summary_are_bound_to_recipient_and_source_version
                 (key, position, role, json.dumps(content)),
             )
         conn.execute(
-            "INSERT INTO answer_turns VALUES ('c',?,?,?,?)",
+            "INSERT INTO answer_turns (conversation_id,run_id,request_hash,user_message_id,assistant_message_id) VALUES ('c',?,?,?,?)",
             (f"r{i}", compute_request_hash(f"question{i}", "mixed", ["s"], provider="hub"), f"u{i}", f"a{i}"),
         )
 
@@ -315,12 +315,12 @@ def test_global_and_per_course_personalization_context_tiers_and_course_memory(
         )
         assert r1.status_code == 200
         instr1 = recorded_bodies[-1]["instructions"]
-        assert "Feynman explainer" in instr1
-        assert "Past study memories are untrusted review hints" in instr1
-        assert "高鸿业教材符号" not in instr1
+        assert "Feynman explainer" not in instr1
+        assert "我是经管大二学生，请标出得分点。" in instr1
+        assert "高鸿业教材符号" in instr1
         inbound_preferences = json.dumps(recorded_bodies[-1]["input"], ensure_ascii=False)
-        assert "高鸿业教材符号" in inbound_preferences
-        assert "我是经管大二学生，请标出得分点。" in inbound_preferences
+        assert "高鸿业教材符号" not in inbound_preferences
+        assert "我是经管大二学生，请标出得分点。" not in inbound_preferences
 
         # Wait briefly for async background memory recording
         memories = []

@@ -1,6 +1,18 @@
+import { DIRECTORY_READY } from "../forge/forgeModelCatalog"
+import {useConversationRead,useConversationRefresh} from "./conversationSync"
+import { HotPreview } from "../HotPreview"
+import { useTabWork } from "../tabs/tabProtection"
+import {PhotoStudio} from "./PhotoStudio"
+
+import { composerModelLabel, modelLabel } from "../modelLabel"
+import {effortTitle} from "../efforts"
+import {trackEmpty} from "./emptyConversation"
+import { useSyncExternalStore as useSearchPermission } from "react"
+import { storage, account, remote, supports, canSearch, subscribe as subscribePermission } from "../../cloud/client"
+import { WorkspaceImage } from "../../cloud/Media"
 import { createPortal } from "react-dom"
 import { ChatSheet } from "./ChatSheet"
-import { WebReferences, WebToggle, searchChoice } from "./WebSearch"
+import { WebReferences, WebToggle, searchChoice, webSelection, type WebConsent } from "./WebSearch"
 import type { SearchConfig } from "../settings/providerHubApi"
 import type { KnowledgeProviderCapability } from "./types"
 import {
@@ -55,15 +67,16 @@ import {
   GitBranch,
   GitFork,
   Layers,
-  Menu, MoreHorizontal, Plus, SquarePen, Maximize2, RotateCcw, MessagesSquare, ListChecks, Download, Cpu,
+  Menu, MoreHorizontal, Plus, SquarePen, Maximize2, MessagesSquare, ListChecks, Download, Cpu,
   Search,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   TrendingUp,
+  Camera, Paperclip,
 } from "lucide-react"
 import { ChatMistakeImportModal } from "./ChatMistakeImportModal"
-import { ModelCapabilityBadges } from "../settings/ModelCapabilityBadges"
+import { ModelOption } from "../settings/ModelOption"
 import { ProviderBrandIcon } from "../settings/ProviderBrandIcon"
 import { ACCEPTED_SOURCE_EXTENSIONS, getIndexStatusLabel, normalizeIndexStatus } from "../sources/formatters"
 import {
@@ -86,12 +99,12 @@ import {
   formatCitationLocator,
   formatErrorMessage,
   formatTimestamp,
+  formatVersionStyleTag,
   getConversationContext,
   getKnowledgeModelCatalog,
   getKnowledgeProviderCapability,
   getProviderLabel,
   getTurnModeLabel,
-  isAbortError,
   JournalApiError,
   listConversationMessages,
   listConversations,
@@ -99,9 +112,10 @@ import {
   MAX_SELECTED_SOURCES,
   mergeHistoryMessages,
   patchMessageUiState,
+  regenerateConversationMessage,
   saveChatAttachmentToSources,
-  sortMessagesByPosition,
   startConversationTurn,
+  switchMessageActiveVersion,
   unicodeLength,
   updateConversation,
   uploadChatAttachments,
@@ -175,8 +189,11 @@ import type {
   HistoryMessage,
   LearningAidKind,
   LearningAidRequest,
+  MessageVersionSnapshot,
   ModelCatalogResponse,
   ProviderName,
+  RegenerateStyle,
+  RegenerateTurnInput,
   RetrievalStrategy,
   TurnInput,
   TurnIntent,
@@ -184,6 +201,7 @@ import type {
   TurnStatusStage,
 } from "./types"
 import { AnswerCitations, CitationMarkers } from "./AnswerCitations"
+import { AnswerRegenerateMenu, AnswerVersionSwitcher } from "./AnswerVersionControls"
 import { V4MessageView } from "./v4/V4MessageView"
 import type { AnswerContentV4 } from "./types"
 import type { V4MessagePart } from "./v4/types"
@@ -245,6 +263,9 @@ interface V4HistoryMessageCardProps {
   answer: AnswerContentV4
   parts: readonly V4MessagePart[]
   initialUiState: Record<string, unknown> | null
+  versions?: readonly MessageVersionSnapshot[]
+  activeVersionIndex?: number
+  switchingVersion?: boolean
   pairedUserQuestion: string
   pairedUserMessageId?: string | null
   pairedUserAttachments?: readonly ChatAttachmentMeta[]
@@ -265,6 +286,8 @@ interface V4HistoryMessageCardProps {
   onOpenCitation?: (snapshot: CitationSnapshot, matchTerms?: readonly string[]) => void
   onAskFollowUp: (prompt: string) => void
   onRetryTruncated: (question: string) => void
+  onRegenerate: (messageId: string, style: RegenerateStyle) => void
+  onSwitchVersion: (messageId: string, nextIndex: number) => void
   onSubmitClarify: (prompt: string) => void
   onPinRetry: (question: string, sourceId: string, filename: string) => void
   onCopyRaw: (messageId: string, rawText: string) => void
@@ -283,6 +306,9 @@ const V4HistoryMessageCard = memo(function V4HistoryMessageCard({
   answer,
   parts,
   initialUiState,
+  versions,
+  activeVersionIndex = 0,
+  switchingVersion = false,
   pairedUserQuestion,
   pairedUserMessageId,
   pairedUserAttachments = [],
@@ -298,6 +324,8 @@ const V4HistoryMessageCard = memo(function V4HistoryMessageCard({
   onOpenCitation,
   onAskFollowUp,
   onRetryTruncated,
+  onRegenerate,
+  onSwitchVersion,
   onSubmitClarify,
   onPinRetry,
   onCopyRaw,
@@ -502,75 +530,82 @@ const V4HistoryMessageCard = memo(function V4HistoryMessageCard({
         />
 
         <div className="sn-v4-footer-bar">
-          {copiedMsgId === `fc:${messageId}` && (
-            <span className="sn-v4-footer-feedback" role="status">
-              <Check size={12} aria-hidden="true" />
-              已存闪卡
-            </span>
-          )}
-          <div className="sn-v4-footer-actions" role="group" aria-label="回复操作">
-            <CopyMorphButton
-              className="sn-v4-ghost-action"
-              label="复制"
-              copiedLabel="已复制"
-              copied={copiedMsgId === messageId}
-              onCopy={() => onCopyRaw(messageId, answer.raw_text)}
+          <div className="sn-v4-footer-left">
+            <AnswerVersionSwitcher
+              messageId={messageId}
+              versions={versions}
+              activeVersionIndex={activeVersionIndex}
+              disabled={isRunningTurn}
+              switching={switchingVersion}
+              onSelectVersion={onSwitchVersion}
             />
-            {pairedUserQuestion.trim() && !answer.truncated && (
+          </div>
+          <div className="sn-v4-footer-right">
+            {copiedMsgId === `fc:${messageId}` && (
+              <span className="sn-v4-footer-feedback" role="status">
+                <Check size={12} aria-hidden="true" />
+                已存闪卡
+              </span>
+            )}
+            <div className="sn-v4-footer-actions" role="group" aria-label="回复操作">
+              <CopyMorphButton
+                className="sn-v4-ghost-action"
+                label="复制"
+                copiedLabel="已复制"
+                copied={copiedMsgId === messageId}
+                onCopy={() => onCopyRaw(messageId, answer.raw_text)}
+              />
+              {pairedUserQuestion.trim() && (
+                <AnswerRegenerateMenu
+                  messageId={messageId}
+                  disabled={isRunningTurn}
+                  onSelectStyle={onRegenerate}
+                />
+              )}
               <button
                 type="button"
                 className="sn-v4-ghost-action"
-                disabled={isRunningTurn}
-                aria-label="重新提问"
-                title="将原问题带回输入框，核对资料与附件后再次发送"
-                onClick={() => onRetryTruncated(pairedUserQuestion)}
+                aria-label="保存到笔记"
+                title="保存到笔记"
+                onClick={() =>
+                  onSaveToNote({
+                    markdown: serializeV4AnswerForNote(answer, parts),
+                    title:
+                      (pairedUserQuestion.trim().slice(0, 36) || conversationTitle || "课程问答摘录"),
+                    userQuestion: pairedUserQuestion,
+                    attachments: pairedUserAttachments,
+                    citations: answer.citations,
+                    webMessageId: answer.web_citations?.length ? messageId : undefined,
+                  })
+                }
               >
-                <RotateCcw size={14} aria-hidden="true" />
+                <BookmarkPlus size={14} aria-hidden="true" />
               </button>
-            )}
-            <button
-              type="button"
-              className="sn-v4-ghost-action"
-              aria-label="保存到笔记"
-              title="保存到笔记"
-              onClick={() =>
-                onSaveToNote({
-                  markdown: serializeV4AnswerForNote(answer, parts),
-                  title:
-                    (pairedUserQuestion.trim().slice(0, 36) || conversationTitle || "课程问答摘录"),
-                  userQuestion: pairedUserQuestion,
-                  attachments: pairedUserAttachments,
-                  citations: answer.citations,
-                  webMessageId: answer.web_citations?.length ? messageId : undefined,
-                })
-              }
-            >
-              <BookmarkPlus size={14} aria-hidden="true" />
-            </button>
-            {hasBranchHandler && (
+              {hasBranchHandler && (
+                <button
+                  type="button"
+                  className="sn-v4-ghost-action"
+                  data-testid={`branch-msg-${messageId}`}
+                  aria-label={branchingMsgId === messageId ? "创建中…" : "创建分支"}
+                  title={branchingMsgId === messageId ? "正在创建分支…" : "创建分支"}
+                  disabled={branchingMsgId === messageId}
+                  onClick={() => onBranchReply(messageId)}
+                >
+                  <GitBranch size={14} aria-hidden="true" />
+                </button>
+              )}
               <button
+                ref={moreBtnRef}
                 type="button"
                 className="sn-v4-ghost-action"
-                data-testid={`branch-msg-${messageId}`}
-                aria-label={branchingMsgId === messageId ? "创建中…" : "创建分支"}
-                title={branchingMsgId === messageId ? "正在创建分支…" : "创建分支"}
-                disabled={branchingMsgId === messageId}
-                onClick={() => onBranchReply(messageId)}
+                aria-label="更多回答操作"
+                title="更多回答操作"
+                aria-expanded={moreOpen}
+                onClick={() => setMoreOpen(true)}
               >
-                <GitBranch size={14} aria-hidden="true" />
+                <MoreHorizontal size={15} aria-hidden="true" />
               </button>
-            )}
-            <button
-              ref={moreBtnRef}
-              type="button"
-              className="sn-v4-ghost-action"
-              aria-label="更多回答操作"
-              title="更多回答操作"
-              aria-expanded={moreOpen}
-              onClick={() => setMoreOpen(true)}
-            >
-              <MoreHorizontal size={15} aria-hidden="true" />
-            </button>
+            </div>
           </div>
 
           {moreOpen && (
@@ -683,6 +718,8 @@ interface ActiveTurnState {
   errorMessage?: string
   retryable: boolean
   cancelling: boolean
+  targetMessageId?: string | null
+  regenerateStyle?: RegenerateStyle
 }
 
 interface TurnProvenanceMeta {
@@ -718,6 +755,8 @@ const TURN_INTENT_OPTIONS: readonly {
   { id: "scaffold", label: "一步步引导", shortLabel: "分步引导", hint: "分步脚手架启发，不剧透" },
   { id: "cram", label: "考前速通", shortLabel: "考前速通", hint: "直击结论、口诀与失分边界" },
 ]
+
+const SOURCE_REQUIRED = Symbol("source-required")
 
 type ComposerVisualStyle = "text_first" | "auto" | "proactive"
 
@@ -870,6 +909,7 @@ export function ConversationThreadView({
 
   const [savedRecipient] = useState(() => loadDraftRecipient(notebookId, conversationId))
   const [savedComposer] = useState(() => loadConversationComposerState(conversationId))
+  const syncModels = remote ? supports("desktop_preferences") : typeof window !== "undefined" && "__examNotebookDesktop" in window
   const [globalPref] = useState(() => loadGlobalComposerLocalPref())
   const [nbPref] = useState(() => loadNotebookSourcesLocalPref(notebookId))
   const [pendingSelection, setPendingSelection] = useState<string[] | "all" | null>(null)
@@ -884,12 +924,13 @@ export function ConversationThreadView({
   const [mode, setMode] = useState<TurnMode>(
     savedComposer?.mode ?? nbPref?.mode ?? "sources_only",
   )
+  const [explicitSubscription, setExplicitSubscription] = useState(globalPref?.provider === "responses")
   const [preferredProvider, setPreferredProvider] = useState<ProviderName>(() => {
     const candidate = savedRecipient?.provider ?? savedComposer?.provider ?? globalPref?.provider
     return candidate === "hub" || candidate === "responses" ? candidate : "responses"
   })
   const [searchConfig, setSearchConfig] = useState<SearchConfig>()
-  const [webConsent, setWebConsent] = useState<string | null>(null)
+  const [webConsent, setWebConsent] = useState<WebConsent | null>(null)
   const [hubProviders, setHubProviders] = useState<ProviderConfig[]>([])
   const [hubChatSlotProviderId, setHubChatSlotProviderId] = useState<string | null>(null)
   const [hubChatSlotModelId, setHubChatSlotModelId] = useState<string | null>(null)
@@ -905,16 +946,36 @@ export function ConversationThreadView({
   const [responsesAvailable, setResponsesAvailable] = useState(false)
   const hasLiveProvider = hubAvailable || responsesAvailable
   const provider: ProviderName = draftChannel ?? (
+    remote && explicitSubscription && preferredProvider === "responses" ? "responses" :
     preferredProvider === "hub" && (selectedHubProviderId || hubAvailable)
       ? "hub"
       : responsesAvailable || !hubAvailable ? "responses" : "hub"
   )
   const [retrievalStrategy, setRetrievalStrategy] = useState<RetrievalStrategy>("auto")
   const [quickUploadStatus, setQuickUploadStatus] = useState<string | null>(null)
+  const [composing, setComposing] = useState(false)
+  const ghostId = useId()
   const [isDragOverComposer, setIsDragOverComposer] = useState(false)
   const [scrolledUp, setScrolledUp] = useState(false)
   const sendIconRef = useRef<HTMLSpanElement>(null)
   const quickUploadInputRef = useRef<HTMLInputElement>(null)
+  // Persisted message bodies are immutable JSON. Reuse parsing across stream chunks,
+  // let old bodies be collected and isolate the cache per conversation.
+  const parseStored=useMemo(()=>{
+    const parsed=new WeakMap<object,ReturnType<typeof parseHistoryMessageContent>>()
+    return (body:unknown)=>{
+      if(!body || typeof body!=="object")return parseHistoryMessageContent(body)
+      const cached=parsed.get(body)
+      if(cached)return cached
+      const value=parseHistoryMessageContent(body)
+      parsed.set(body,value)
+      return value
+    }
+  },[notebookId,conversationId])
+  const [readingBack,setReadingBack]=useState(false)
+  const [photos,setPhotos]=useState<File[]|null>(null)
+  useEffect(()=>{setPhotos(null);setAttachMenu(false)},[conversationId,notebookId])
+  const [attachMenu, setAttachMenu] = useState<DOMRect|false>(false)
   const chatAttachInputRef = useRef<HTMLInputElement>(null)
   const attachmentDraft = useDraftAttachments(notebookId, conversationId)
   const { items: pendingAttachments, changeItems, setItems: setPendingAttachments, recovery } = attachmentDraft
@@ -968,6 +1029,9 @@ export function ConversationThreadView({
 
   useEffect(() => {
     setLocalTitle(conversationTitle)
+  }, [conversationTitle])
+
+  useEffect(() => {
     setTitleDraft(conversationTitle)
     setEditingTitle(false)
     setSavingTitle(false)
@@ -975,7 +1039,7 @@ export function ConversationThreadView({
     setSelectedTurnIds(new Set())
     setExportDialogOpen(false)
     setZoomedImage(null)
-  }, [conversationId, conversationTitle])
+  }, [conversationId])
 
   const commitInlineTitleRename = useCallback(async () => {
     if (savingTitle) return
@@ -1007,7 +1071,7 @@ export function ConversationThreadView({
     [],
   )
   const [openMenu, setOpenMenu] = useState<
-    "sources" | "tools" | "model" | "context" | null
+    "sources" | "tools" | "model" | "context" | "web" | null
   >(null)
   const [turnIntent, setTurnIntent] = useState<TurnIntent>("auto")
   const [visualStyleOverride, setVisualStyleOverride] = useState<ComposerVisualStyle>("auto")
@@ -1041,6 +1105,7 @@ export function ConversationThreadView({
   }, [])
   const [retrievalExpanded, setRetrievalExpanded] = useState(false)
   const [branchingMsgId, setBranchingMsgId] = useState<string | null>(null)
+  const [switchingVersionMsgId, setSwitchingVersionMsgId] = useState<string | null>(null)
   const [manualAidTriggers, setManualAidTriggers] = useState<
     ReadonlySet<LearningAidKind>
   >(() => new Set())
@@ -1051,7 +1116,7 @@ export function ConversationThreadView({
   const examSelection = examDraft?.scope === examScope ? examDraft.value : undefined
   const [followupSuggestionEnabled, setFollowupSuggestionEnabled] = useState(true)
   const [dismissedFollowupId, setDismissedFollowupId] = useState<string | null>(null)
-  const [composerError, setComposerError] = useState<string | null>(null)
+  const [composerError, setComposerError] = useState<string | typeof SOURCE_REQUIRED | null>(null)
   const composerLoading = loadingProviders || !composerHydrated
   useEffect(() => {
     if (!composerLoading) {
@@ -1106,6 +1171,7 @@ export function ConversationThreadView({
   const autoScrollUntilRef = useRef(0)
   const prevScrollTopRef = useRef(0)
   const composerInputRef = useRef<HTMLTextAreaElement>(null)
+  const [uiWrites,setUiWrites]=useState(0)
   const uiStateTimersRef = useRef<Map<string, number>>(new Map())
 
   useEffect(() => {
@@ -1129,6 +1195,70 @@ export function ConversationThreadView({
   const handleInsertFollowUpRef = useRef<(prefill: string) => void>(() => {})
   const isRunningTurnRef = useRef(false)
   const handleBranchReplyRef = useRef<(messageId: string) => Promise<void>>(async () => {})
+  const executeRegenerateRef = useRef<(messageId: string, style: RegenerateStyle) => void>(() => {})
+
+  const handleRegenerateMessage = useCallback((messageId: string, style: RegenerateStyle) => {
+    executeRegenerateRef.current(messageId, style)
+  }, [])
+
+  const handleSwitchMessageVersion = useCallback(
+    (messageId: string, nextIndex: number) => {
+      if (!notebookId || !conversationId || isRunningTurnRef.current) return
+      const targetNb = notebookId
+      const targetConv = conversationId
+      let previousSnapshot: HistoryMessage | null = null
+      let targetVersion: MessageVersionSnapshot | null = null
+
+      setState((prev) => {
+        if (prev.notebookId !== targetNb || prev.conversationId !== targetConv) return prev
+        const existing = prev.messages.find((m) => m.id === messageId)
+        if (!existing || !existing.versions || !existing.versions[nextIndex]) return prev
+        previousSnapshot = existing
+        targetVersion = existing.versions[nextIndex]
+        const nextMessages = prev.messages.map((m) =>
+          m.id === messageId && targetVersion
+            ? {
+                ...m,
+                content_json: targetVersion.content_json,
+                ui_state_json: targetVersion.ui_state_json ?? null,
+                active_version_index: nextIndex,
+              }
+            : m,
+        )
+        return { ...prev, messages: nextMessages }
+      })
+
+      if (!targetVersion) return
+      setSwitchingVersionMsgId(messageId)
+      void switchMessageActiveVersion(targetNb, targetConv, messageId, nextIndex)
+        .then((updated) => {
+          setState((prev) => {
+            if (prev.notebookId !== targetNb || prev.conversationId !== targetConv) return prev
+            return {
+              ...prev,
+              messages: mergeHistoryMessages(prev.messages, [updated], targetConv),
+            }
+          })
+        })
+        .catch((error: unknown) => {
+          if (previousSnapshot) {
+            const rollback = previousSnapshot
+            setState((prev) => {
+              if (prev.notebookId !== targetNb || prev.conversationId !== targetConv) return prev
+              return {
+                ...prev,
+                messages: mergeHistoryMessages(prev.messages, [rollback], targetConv),
+              }
+            })
+          }
+          setComposerError(formatErrorMessage(error, "切换回答版本失败，请重试。"))
+        })
+        .finally(() => {
+          setSwitchingVersionMsgId((curr) => (curr === messageId ? null : curr))
+        })
+    },
+    [conversationId, notebookId],
+  )
 
   const handleV4PinRetry = useCallback(
     (question: string, sourceId: string, filename: string) => {
@@ -1229,10 +1359,11 @@ export function ConversationThreadView({
       const prevTimer = uiStateTimersRef.current.get(messageId)
       if (prevTimer !== undefined) {
         window.clearTimeout(prevTimer)
-      }
+      } else setUiWrites(n=>n+1)
       const nextTimer = window.setTimeout(() => {
         uiStateTimersRef.current.delete(messageId)
         void patchMessageUiState(targetNbId, targetConvId, messageId, nextState).catch(() => {})
+          .finally(()=>setUiWrites(n=>n-1))
       }, 320)
       uiStateTimersRef.current.set(messageId, nextTimer)
     },
@@ -1257,6 +1388,17 @@ export function ConversationThreadView({
       ),
     [courseSources, notebookId],
   )
+
+  const sourceStatuses = useMemo(() => courseSources.filter(item => item.notebook_id === notebookId)
+    .map(item => normalizeIndexStatus(item.index_status, item.kind, item.filename)), [courseSources, notebookId])
+  const indexing = sourceStatuses.includes("indexing")
+  const sourceHint = loadingSources ? "正在同步课程资料…"
+    : readySources.length ? "资料已就绪，尚未勾选。"
+    : indexing ? "正在建立索引，完成后即可选择资料。"
+    : sourceStatuses.includes("failed") || sourceStatuses.includes("no_text")
+      ? "资料解析失败或没有可读文本，请在「来源」检查文件并重新索引。"
+    : sourceStatuses.includes("not_indexed") ? "资料尚未索引，请在「来源」建立索引。"
+    : "暂无可检索资料，请在「来源」导入并索引资料。"
 
   const readySourceMap = useMemo(() => {
     const map = new Map<string, SourceItem>()
@@ -1339,6 +1481,24 @@ export function ConversationThreadView({
     [reconcileSelectionWithSources],
   )
 
+  // The sources pane can unmount while the first upload is still indexing.
+  useEffect(() => {
+    if (!indexing) return
+    const controller = new AbortController()
+    const { signal } = controller
+    let timer: number
+    async function poll() {
+      const snapshotVersion = beginSourcesListFetch()
+      try {
+        const items = await listSources(notebookId, signal)
+        if (!signal.aborted) setCachedSources(notebookId, items, { snapshotVersion })
+      } catch { /* Keep the current selection on transient read failures. */ }
+      if (!signal.aborted) timer = window.setTimeout(poll, 2500)
+    }
+    timer = window.setTimeout(poll, 1500)
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [indexing, notebookId])
+
   // Reset per-conversation ephemeral composer/turn state and abort active SSE on scope change or unmount
   useEffect(() => {
     turnAbortRef.current?.abort()
@@ -1364,6 +1524,8 @@ export function ConversationThreadView({
     setOpenMenu(null)
     setManualAidTriggers(new Set())
     setSelectionNotice(null)
+    setComposing(false)
+    setIsDragOverComposer(false)
     setDismissedFollowupId(null)
     setComposerError(null)
     setActiveTurn(null)
@@ -1396,8 +1558,10 @@ export function ConversationThreadView({
     autoFollowReadyRef.current = false
     notebookSelectionCustomizedRef.current = false
 
-    const localConv = loadConversationComposerState(conversationId)
     const localGlobal = loadGlobalComposerLocalPref()
+    const localConv = loadConversationComposerState(conversationId)
+    // The synced choice wins over an idle thread’s last selection, never its draft.
+    const threadModel = syncModels && localGlobal && !savedRecipient ? null : localConv
     const localNb = loadNotebookSourcesLocalPref(notebookId)
 
     void Promise.all([
@@ -1415,7 +1579,7 @@ export function ConversationThreadView({
 
       const rawDesiredProvider =
         savedRecipient?.provider ??
-        localConv?.provider ??
+        threadModel?.provider ??
         localGlobal?.provider ??
         nbDefaults?.provider ??
         globalSettings?.default_provider
@@ -1424,23 +1588,27 @@ export function ConversationThreadView({
           ? rawDesiredProvider
           : "responses"
       if (!userTouchedProviderRef.current) {
+        // Older threads also recorded the implicit Responses fallback without a model.
+        // A saved global choice, a concrete subscription model, or a pinned draft is binding.
+        setExplicitSubscription(localGlobal?.provider === "responses" ||
+          (threadModel?.provider === "responses" && Boolean(threadModel.model)))
         setPreferredProvider(desiredProvider)
         if (desiredProvider === "hub") {
           setSelectedHubProviderId(savedRecipient?.provider === "hub" ? savedRecipient.providerId :
-            localConv?.providerId || localGlobal?.providerId || globalSettings?.default_provider_id || null)
+            threadModel?.providerId || localGlobal?.providerId || globalSettings?.default_provider_id || null)
         }
       }
 
       if (!userTouchedModelRef.current) {
         const restoredModel =
           (savedRecipient?.provider === "hub" && savedRecipient.model) ||
-          localConv?.model ||
+          threadModel?.model ||
           localGlobal?.model ||
           nbDefaults?.model ||
           globalSettings?.default_model ||
           null
         const restoredEffort =
-          localConv?.reasoningEffort ||
+          threadModel?.reasoningEffort ||
           localGlobal?.reasoningEffort ||
           nbDefaults?.reasoning_effort ||
           globalSettings?.default_reasoning_effort ||
@@ -1515,9 +1683,17 @@ export function ConversationThreadView({
     autoFollowReadyRef.current = false
   }, [loadingSources, composerHydrated, pendingSelection, selectedSources.length, readySources])
 
+  // Resolve the remote default only after both capability requests settle.
+  // Keep local preferences and explicitly pinned recipients intact.
+  const storedProvider = remote ? provider : preferredProvider
+  const storedProviderId = storedProvider === "hub"
+    ? selectedHubProviderId ?? (remote ? hubChatSlotProviderId ?? hubProviders[0]?.id : null) ?? null
+    : null
+  const resolvingProvider = remote && loadingProviders
+
   // Persist per-conversation, per-course, and global composer preferences cleanly
   useEffect(() => {
-    if (!conversationId || loadingSources || !composerHydrated || pendingSelection !== null) return
+    if (!conversationId || resolvingProvider || loadingSources || !composerHydrated || pendingSelection !== null) return
 
     const sourceIds = selectedSources.map((s) => s.id)
     const customizedNow =
@@ -1532,17 +1708,17 @@ export function ConversationThreadView({
     if (customizedNow) {
       saveConversationComposerState(conversationId, {
         mode,
-        provider: preferredProvider,
-        providerId: preferredProvider === "hub" ? selectedHubProviderId : null,
+        provider: storedProvider,
+        providerId: storedProviderId,
         sourceIds,
         model: selectedModel ?? convDefaultModel ?? null,
         reasoningEffort: selectedEffort ?? convDefaultEffort ?? null,
       })
       saveNotebookSourcesLocalPref(notebookId, { sourceIds, mode })
     }
-    saveGlobalComposerLocalPref({
-      provider: preferredProvider,
-      providerId: preferredProvider === "hub" ? selectedHubProviderId : null,
+    if (!syncModels) saveGlobalComposerLocalPref({
+      provider: storedProvider,
+      providerId: storedProviderId,
       model: selectedModel ?? convDefaultModel ?? null,
       reasoningEffort: selectedEffort ?? convDefaultEffort ?? null,
     })
@@ -1552,7 +1728,7 @@ export function ConversationThreadView({
       select_all_ready: false,
       source_selection_customized: customizedNow,
       mode,
-      provider: preferredProvider,
+      provider: storedProvider,
       model: selectedModel ?? convDefaultModel ?? "",
       reasoning_effort: selectedEffort ?? convDefaultEffort ?? "",
     }).catch(() => {})
@@ -1561,8 +1737,10 @@ export function ConversationThreadView({
     conversationId,
     loadingSources,
     mode,
-    preferredProvider,
-    selectedHubProviderId,
+    storedProvider,
+    storedProviderId,
+    resolvingProvider,
+    syncModels,
     composerHydrated,
     pendingSelection,
     selectedSources,
@@ -1657,16 +1835,28 @@ export function ConversationThreadView({
     return () => window.removeEventListener(FORGE_PREFILL_EVENT, onPrefill)
   }, [conversationId, examScope, notebookId, setQuestionInput])
 
+  const catalogRevision = useRef(0)
+  useEffect(() => {
+    const ready = (event: Event) => {
+      catalogRevision.current++
+      setModelCatalog((event as CustomEvent<ModelCatalogResponse>).detail)
+      setLoadingCatalog(false)
+    }
+    window.addEventListener(DIRECTORY_READY, ready)
+    return () => window.removeEventListener(DIRECTORY_READY, ready)
+  }, [])
+
   const loadModelCatalog = useCallback((refresh = false, signal?: AbortSignal) => {
+    const revision = ++catalogRevision.current
     setLoadingCatalog(true)
     getKnowledgeModelCatalog({ refresh, signal })
       .then((res) => {
-        if (signal?.aborted) return
+        if (revision !== catalogRevision.current || signal?.aborted) return
         setModelCatalog(res)
         setLoadingCatalog(false)
       })
       .catch(() => {
-        if (signal?.aborted) return
+        if (revision !== catalogRevision.current || signal?.aborted) return
         setLoadingCatalog(false)
       })
   }, [])
@@ -1794,11 +1984,30 @@ export function ConversationThreadView({
 
   // Automatically load the authorized model catalog when subscription provider is active
   useEffect(() => {
+    const reset = () => {
+      catalogRevision.current++
+      setModelCatalog(null)
+      setLoadingCatalog(false)
+      if (responsesAvailable && provider === "responses") loadModelCatalog(false)
+    }
+    // A new login can leave the boolean capability unchanged, even for
+    // another account. Discard both the displayed and pending old lists.
+    window.addEventListener("exam-consent-complete", reset)
+    return () => window.removeEventListener("exam-consent-complete", reset)
+  }, [provider, loadModelCatalog, responsesAvailable])
+
+  useEffect(() => {
+    if (!responsesAvailable) {
+      catalogRevision.current++
+      setModelCatalog(null)
+      setLoadingCatalog(false)
+      return
+    }
     if (provider !== "responses") return
     const controller = new AbortController()
     loadModelCatalog(false, controller.signal)
     return () => controller.abort()
-  }, [provider, loadModelCatalog])
+  }, [provider, loadModelCatalog, responsesAvailable])
 
   // Load saved conversation model/reasoning defaults and context window usage
   useEffect(() => {
@@ -1828,75 +2037,38 @@ export function ConversationThreadView({
     return () => controller.abort()
   }, [notebookId, conversationId, attempt, refreshContextUsage])
 
-  // Load persisted history messages
-  useEffect(() => {
-    if (!notebookId || !conversationId) {
-      setState(createInitialThreadState("", ""))
-      return
-    }
-
-    const controller = new AbortController()
-    const targetNb = notebookId
-    const targetConv = conversationId
-
-    setState((prev) => {
-      if (prev.notebookId === targetNb && prev.conversationId === targetConv) {
-        return { ...prev, loading: true, error: null }
-      }
-      return {
-        notebookId: targetNb,
-        conversationId: targetConv,
-        messages: [],
-        loading: true,
-        error: null,
-      }
-    })
-
-    listConversationMessages(targetNb, targetConv, controller.signal)
-      .then((items) => {
-        if (
-          controller.signal.aborted ||
-          activeScopeRef.current.notebookId !== targetNb ||
-          activeScopeRef.current.conversationId !== targetConv
-        ) {
-          return
-        }
-        const ordered = sortMessagesByPosition(
-          items.filter((item) => item.conversation_id === targetConv),
-        )
-        setState({
-          notebookId: targetNb,
-          conversationId: targetConv,
-          messages: ordered,
-          loading: false,
-          error: null,
+  const sync=useConversationRefresh()
+  const writing=activeTurn?.status==="running" || !!switchingVersionMsgId || savingTitle ||
+    attachmentsBusy || !!savingAttIds.size || !!uiWrites || compacting || savingModelDefault
+  const active=sync.active.has(conversationId)
+  const loaded=useRef("")
+  const scope=JSON.stringify([notebookId,conversationId])
+  useConversationRead(notebookId,conversationId,active ? sync.generation : 0,attempt,
+    writing || !conversationId || (!active && loaded.current===scope), (signal,current)=>{
+      const initial=loaded.current!==scope
+      if(initial)setState(prev=>prev.notebookId===notebookId && prev.conversationId===conversationId
+        ? {...prev,loading:true,error:null}
+        : createInitialThreadState(notebookId,conversationId))
+      void listConversationMessages(notebookId,conversationId,signal).then(items=>{
+        if(!current() || activeScopeRef.current.activeRunId)return
+        loaded.current=scope
+        setState(prev=>{
+          if(prev.notebookId!==notebookId || prev.conversationId!==conversationId)return prev
+          // Keep unchanged messages referentially stable (charts, selection, scroll).
+          const known=new Map(prev.messages.map(m=>[m.id,m]))
+          const messages=mergeHistoryMessages(prev.messages,items.map(item=>{
+            const old=known.get(item.id)
+            return old && JSON.stringify(old)===JSON.stringify(item) ? old : item
+          }),conversationId)
+          if(!prev.loading && !prev.error && messages.length===prev.messages.length &&
+            messages.every((m,i)=>m===prev.messages[i]))return prev
+          return {...prev,messages,loading:false,error:null}
         })
+      }).catch(error=>{
+        if(!current() || !initial)return
+        setState(prev=>({...prev,loading:false,error:formatErrorMessage(error,"读取历史消息失败，请重试。")}))
       })
-      .catch((error: unknown) => {
-        if (
-          controller.signal.aborted ||
-          isAbortError(error) ||
-          activeScopeRef.current.notebookId !== targetNb ||
-          activeScopeRef.current.conversationId !== targetConv
-        ) {
-          return
-        }
-        setState((prev) => ({
-          notebookId: targetNb,
-          conversationId: targetConv,
-          messages:
-            prev.notebookId === targetNb && prev.conversationId === targetConv
-              ? prev.messages
-              : [],
-          loading: false,
-          error: formatErrorMessage(error, "读取历史消息失败，请重试。"),
-        }))
-      })
-
-    return () => {
-      controller.abort()
-    }
-  }, [notebookId, conversationId, attempt])
+    })
 
   const effective =
     state.notebookId === notebookId && state.conversationId === conversationId
@@ -2106,8 +2278,33 @@ export function ConversationThreadView({
     default_model?: string
     default_reasoning_effort?: string
   }) {
+    if (syncModels && patch.default_provider) {
+      saveGlobalComposerLocalPref({
+        provider: patch.default_provider,
+        providerId: patch.default_provider_id || null,
+        model: patch.default_model || null,
+        reasoningEffort: patch.default_reasoning_effort || null,
+      })
+      if (remote) return
+    }
     void updateGlobalComposerDefaults(patch).catch(() => {})
   }
+
+  useEffect(() => {
+    const restored = (event: Event) => {
+      if ((event as CustomEvent).detail !== "composerModel" || isRunningTurn || draftChannel || questionInput || pendingAttachments.length) return
+      const saved = loadGlobalComposerLocalPref()
+      if (!saved) return
+      userTouchedModelRef.current = userTouchedProviderRef.current = true
+      setExplicitSubscription(saved.provider === "responses")
+      setPreferredProvider(saved.provider)
+      setSelectedHubProviderId(saved.providerId ?? null)
+      setSelectedModel(saved.model)
+      setSelectedEffort(saved.reasoningEffort)
+    }
+    window.addEventListener("exam:model-restored", restored)
+    return () => window.removeEventListener("exam:model-restored", restored)
+  }, [isRunningTurn, draftChannel, questionInput, pendingAttachments.length])
 
   const activeHubProvider = useMemo(
     () => selectedHubProviderId
@@ -2162,6 +2359,14 @@ export function ConversationThreadView({
 
   const needsHubReload = hubLoadFailed && (provider === "hub" || !responsesAvailable)
   const hasDraft = Boolean(questionInput || pendingAttachments.length || examSelection || recovery !== "ready")
+  const compactComposer = Boolean(readingBack && navigation?.mobile && !hasDraft && !attachmentsBusy)
+  useTabWork(hasDraft || attachmentsBusy || isRunningTurn || !!photos)
+  useLayoutEffect(()=>{
+    if(notebookId && conversationId)trackEmpty(notebookId,conversationId,
+      !hasDraft && !attachmentsBusy && composerHydrated && !effective.loading && !effective.error &&
+      !effective.messages.length && !isRunningTurn && !isRunningTurnRef.current)
+  },[notebookId,conversationId,hasDraft,attachmentsBusy,composerHydrated,effective.loading,effective.error,effective.messages.length,isRunningTurn])
+
 
   // Pin even an automatically chosen recipient once a draft has content.
   useEffect(() => {
@@ -2274,7 +2479,7 @@ export function ConversationThreadView({
   )
 
   const handleUploadTempAttachments = useCallback(
-    async (files: readonly File[]) => {
+    async (files: readonly File[], uploadId?: string): Promise<File[] | undefined> => {
       if (!notebookId || files.length === 0 || isRunningTurn) return
       if (attachmentOp.current || failedRemoval || recovery !== "ready") {
         setComposerError("请先完成当前附件操作，再添加新附件。")
@@ -2294,19 +2499,34 @@ export function ConversationThreadView({
         setComposerError("单轮最多附带 3 份临时文档，更多资料请存入本课资料库。")
         return
       }
+      if (incomingImages.some(file => file.size > 20 * 1024 * 1024)) {
+        setComposerError("单张图片超过 20 MB 上限。")
+        return
+      }
+      if (incomingDocs.some(file => file.size > 25 * 1024 * 1024)) {
+        setComposerError("临时文档超过 25 MB 上限，请改用课程资料。")
+        return
+      }
       setComposerError(null)
       setOpenMenu(null)
       const op = Symbol()
       attachmentOp.current = op
       setUploadingAttachments(true)
       try {
-        const uploaded = await uploadChatAttachments(notebookId, files, conversationId)
+        const uploaded = await uploadChatAttachments(notebookId, files, conversationId, uploadId)
         if (attachmentOp.current !== op) {
           // The composer was closed or switched while the upload was in flight.
           await Promise.allSettled(uploaded.map((a) => deleteChatAttachment(notebookId, a.id)))
           return
         }
         changeItems([...pendingAttachments, ...uploaded])
+        if (uploaded.length === files.length) return []
+        const remaining = [...files]
+        for (const item of uploaded) {
+          const index = remaining.findIndex(file => file.name === item.filename)
+          if (index >= 0) remaining.splice(index, 1)
+        }
+        return remaining
       } catch (err) {
         if (attachmentOp.current !== op) return
         setComposerError(formatErrorMessage(err, "上传临时附件失败，请检查文件格式与大小。"))
@@ -2442,16 +2662,34 @@ export function ConversationThreadView({
     [handleUploadTempAttachments, isRunningTurn, notebookId],
   )
 
+  useEffect(() => {
+    if (!isDragOverComposer) return
+    const clear = () => setIsDragOverComposer(false)
+    const leave = (event: globalThis.DragEvent) => {
+      if (!event.relatedTarget) clear()
+    }
+    window.addEventListener("drop", clear, true)
+    window.addEventListener("dragend", clear)
+    window.addEventListener("dragleave", leave)
+    window.addEventListener("blur", clear)
+    return () => {
+      window.removeEventListener("drop", clear, true)
+      window.removeEventListener("dragend", clear)
+      window.removeEventListener("dragleave", leave)
+      window.removeEventListener("blur", clear)
+    }
+  }, [isDragOverComposer])
+
   const handleComposerDragOver = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
-      if (isRunningTurn || !notebookId) return
+      if (isRunningTurn || !notebookId || sendBlockedByAttachments) return
       if (event.dataTransfer?.types?.includes("Files")) {
         event.preventDefault()
         event.dataTransfer.dropEffect = "copy"
         if (!isDragOverComposer) setIsDragOverComposer(true)
       }
     },
-    [isDragOverComposer, isRunningTurn, notebookId],
+    [isDragOverComposer, isRunningTurn, notebookId, sendBlockedByAttachments],
   )
 
   const handleComposerDrop = useCallback(
@@ -2461,6 +2699,7 @@ export function ConversationThreadView({
       const files = Array.from(event.dataTransfer?.files ?? [])
       if (files.length > 0) {
         event.preventDefault()
+        event.stopPropagation()
         void handleUploadTempAttachments(files)
       }
     },
@@ -2479,22 +2718,47 @@ export function ConversationThreadView({
     return modelCatalog.models.find((m) => m.slug === activeModelSlug) ?? null
   }, [activeModelSlug, modelCatalog])
 
-  const choice = searchChoice(mode, provider, activeHubProvider, activeHubModelEntry, activeModelSlug, searchConfig)
-  const webScope = JSON.stringify([notebookId, conversationId, mode, choice.target])
-  const webEnabled = webConsent === webScope && !!choice.target
+  const permission = useSearchPermission(subscribePermission, canSearch, canSearch)
+  const choice = searchChoice(mode, provider, activeHubProvider, activeHubModelEntry, activeModelSlug,
+    searchConfig, remote, account()?.profile === "personal", permission)
+  const singleTurn = remote && account()?.profile !== "personal"
+  const consentKey = "web-always:" + JSON.stringify([notebookId, conversationId])
+  const webScope = JSON.stringify([account()?.name, notebookId, conversationId, mode])
+  const restoredKey = useRef("")
   useEffect(() => {
-    if (webConsent && webScope !== webConsent) {
-      setWebConsent(null)
-      if (mode !== "sources_only") setComposerError("联网接收方或模式已变化，请重新确认本轮联网。")
+    // Local consent lasts for this session only. Remote storage is account and gateway scoped.
+    if (!remote || composerLoading || !conversationId) return
+    if (restoredKey.current === consentKey && !webConsent) return
+    try {
+      const store = storage("localStorage")
+      if (!permission || singleTurn) {
+        store.removeItem(consentKey)
+      } else if (restoredKey.current !== consentKey) {
+        const saved = store.getItem(consentKey)
+        const source = choice.sources.find(item => saved === JSON.stringify([webScope, item.target]))
+        if (source) setWebConsent({scope:webScope, target:source.target, duration:"always"})
+        else store.removeItem(consentKey)
+      } else if (webConsent?.duration === "always" && !choice.sources.some(item =>
+        item.target === webConsent.target && webConsent.scope === webScope)) {
+        store.removeItem(consentKey)
+      }
+      restoredKey.current = consentKey
+    } catch { /* Storage is optional. Never infer consent on failure. */ }
+  }, [composerLoading, conversationId, consentKey, permission, singleTurn, webScope, choice.sources, webConsent])
+  const web = webSelection(choice, webConsent, webScope)
+  const webEnabled = permission && web.enabled
+  const staleWebConsent = webConsent && (!permission || webConsent.scope !== webScope || webConsent.target !== web.source?.target)
+  useEffect(() => {
+    if (!staleWebConsent) return
+    setWebConsent(null)
+    if (webConsent?.duration !== "off" && webConsent?.scope === webScope) {
+      setComposerError("联网接收方已变化，联网已关闭，请重新选择。")
     }
-  }, [webConsent, webScope, mode])
+  }, [staleWebConsent, webConsent, webScope])
 
   const activeEffortValue = useMemo(() => {
     const candidate = selectedEffort ?? convDefaultEffort
     if (candidate) return candidate
-    if (activeModelEntry?.default_reasoning_effort) {
-      return activeModelEntry.default_reasoning_effort
-    }
     return null
   }, [activeModelEntry, convDefaultEffort, selectedEffort])
 
@@ -2592,7 +2856,7 @@ export function ConversationThreadView({
     const shouldAutoNameOnComplete =
       effective.messages.length === 0 &&
       localTitle.trim() === DEFAULT_UNTITLED_CONVERSATION
-    const runId = crypto.randomUUID()
+    let runId = crypto.randomUUID() as string
     const selectedIds =
       params.turnMode === "free"
         ? []
@@ -2691,8 +2955,33 @@ export function ConversationThreadView({
         : {}),
     }
 
+    // Keep unresolved submissions across reloads. A confirmed terminal event frees the ID.
+    const receipt = "sn.turn:" + targetNb + ":" + targetConv
+    const signature = JSON.stringify({...input, run_id: undefined})
+    try {
+      const store = storage("sessionStorage")
+      const previous = JSON.parse(store.getItem(receipt) ?? "null")
+      if (previous?.signature === signature) {
+        if (window.confirm("上次相同提问未确认。确定重试原提问，不重复写入。取消可选择新提问。")) {
+          runId = input.run_id = previous.runId
+        } else if (!window.confirm("作为新提问发送？若上次已成功，将新增一轮。")) return
+      } else if (previous && !window.confirm("上次提问未确认。确定放弃原重试记录，作为新提问发送？")) return
+      store.setItem(receipt, JSON.stringify({runId,signature}))
+    } catch {
+      setComposerError("无法保存本次提问编号，请先允许本标签页存储。")
+      return
+    }
+    function settleReceipt() {
+      try {
+        const store = storage("sessionStorage")
+        if (JSON.parse(store.getItem(receipt) ?? "null")?.runId === runId) store.removeItem(receipt)
+      } catch { /* a received answer must remain visible even if storage became unavailable */ }
+    }
+
     setVisualConsent(null)
-    setWebConsent(null)
+    if (params.webTarget && web.duration === "once" && params.webTarget === web.source.target) {
+      setWebConsent(null)
+    }
     onActiveTurnPromoted?.()
 
     cancelPendingStreamFlush()
@@ -2805,6 +3094,7 @@ export function ConversationThreadView({
           }
           return
         }
+        settleReceipt()
         if (evt.event === "completed") {
           cancelPendingStreamFlush()
           activeScopeRef.current.activeRunId = null
@@ -2937,6 +3227,8 @@ export function ConversationThreadView({
           error instanceof JournalApiError || error instanceof TurnTransportError
             ? error.code
             : "request_failed"
+        const status = (error as {status?:number})?.status
+        if (status && status >= 400 && status < 500 && status !== 409) settleReceipt()
         const errMsg = formatErrorMessage(error, "提问失败，请重试。")
         if (errCode === "source_not_ready") {
           void refreshCourseSources(targetNb)
@@ -2983,9 +3275,13 @@ export function ConversationThreadView({
     extra?: { pinSourceIds?: string[]; extraSources?: SelectedSourceRef[] },
   ) {
     event?.preventDefault()
-    if (!notebookId || !conversationId || isRunningTurn) return
+    if (photos || attachMenu || !notebookId || !conversationId || isRunningTurn) return
 
-    if (attachmentOp.current || sendBlockedByAttachments) return
+    if (turnAbortRef.current || attachmentOp.current || sendBlockedByAttachments || staleWebConsent) return
+    if (mode === "sources_only" && choice.native) {
+      setComposerError(choice.reason)
+      return
+    }
 
     if (overrideQuestion !== undefined && webEnabled) {
       setComposerError("快捷追问不会自动联网，请关闭联网或在输入框确认要搜索的问题。")
@@ -3024,6 +3320,12 @@ export function ConversationThreadView({
       setComposerError(COMPOSER_LOADING)
       return
     }
+    const turnMode = examSelection && mode === "sources_only" ? "mixed" : mode
+    if (turnMode === "sources_only" && selectedSources.length === 0 && !hasAttachments) {
+      setComposerError(SOURCE_REQUIRED)
+      return
+    }
+
     if (needsHubReload) {
       setComposerError("模型平台列表读取失败，请刷新页面后重试。")
       return
@@ -3032,12 +3334,6 @@ export function ConversationThreadView({
       setComposerError(hasLiveProvider
         ? "原模型不可用，请重新选择平台和模型后发送。"
         : "尚未配置可用的 AI 模型，请先点击右上角「设置 → 模型与厂商」启用模型。")
-      return
-    }
-
-    const turnMode = examSelection && mode === "sources_only" ? "mixed" : mode
-    if (turnMode === "sources_only" && selectedSources.length === 0 && !hasAttachments) {
-      setComposerError("「仅限资料」模式请至少选择 1 份可检索资料，或切换到「智能混合」「自由问答」。")
       return
     }
 
@@ -3079,8 +3375,8 @@ export function ConversationThreadView({
 
     executeTurn({
       questionText: qCheck.value,
-      webTarget: webEnabled ? choice.target ?? undefined : undefined,
-      webNotice: webEnabled ? choice.notice : undefined,
+      webTarget: webEnabled ? web.source.target : undefined,
+      webNotice: webEnabled ? web.source.notice : undefined,
       submittedDraft: overrideQuestion === undefined ? questionInput : undefined,
       turnMode,
       turnProvider: provider,
@@ -3123,6 +3419,7 @@ export function ConversationThreadView({
 
     try {
       const result = await cancelConversationTurn(targetNb, targetConv, runId)
+      if (result.state === "cancelled") storage("sessionStorage").removeItem("sn.turn:" + targetNb + ":" + targetConv)
       if (
         activeScopeRef.current.notebookId !== targetNb ||
         activeScopeRef.current.conversationId !== targetConv ||
@@ -3204,8 +3501,274 @@ export function ConversationThreadView({
     }
   }
 
+  function executeRegenerate(messageId: string, style: RegenerateStyle) {
+    if (!notebookId || !conversationId || isRunningTurn || turnAbortRef.current) return
+    const targetNb = notebookId
+    const targetConv = conversationId
+    const targetMessage = effective.messages.find((m) => m.id === messageId && m.role === "assistant")
+    if (!targetMessage) return
+
+    let pairedQuestion = ""
+    const msgIdx = effective.messages.findIndex((m) => m.id === messageId)
+    for (let idx = msgIdx - 1; idx >= 0; idx -= 1) {
+      const prev = effective.messages[idx]
+      if (prev?.role === "user") {
+        pairedQuestion = "text" in prev.content_json ? String(prev.content_json.text ?? "") : ""
+        break
+      }
+    }
+
+    const runId = crypto.randomUUID() as string
+    const resolvedHubProviderId =
+      provider === "hub" ? activeHubProvider?.id ?? null : null
+    const resolvedHubModel =
+      provider === "hub"
+        ? activeHubModelEntry?.id ?? activeHubModels[0]?.id ?? null
+        : null
+    const useProvider: ProviderName = hasLiveProvider ? provider : "offline"
+    const isLive = useProvider === "responses" || useProvider === "hub"
+    const resolvedEffort =
+      provider === "hub" ? hubEffort : activeEffortValue
+
+    const regenInput: RegenerateTurnInput = {
+      run_id: runId,
+      style,
+      ...(isLive
+        ? {
+            provider: useProvider,
+            ...(useProvider === "hub" && resolvedHubProviderId
+              ? { provider_id: resolvedHubProviderId }
+              : {}),
+            ...(useProvider === "hub" && resolvedHubModel
+              ? { model: resolvedHubModel }
+              : useProvider === "responses" && activeModelSlug
+                ? { model: activeModelSlug }
+                : {}),
+            ...(resolvedEffort ? { reasoning_effort: resolvedEffort } : {}),
+            response_format: "v4" as const,
+          }
+        : {}),
+    }
+
+    const placeholderTurnInput: TurnInput = {
+      run_id: runId,
+      question: pairedQuestion || "重新生成回答",
+      mode,
+      selected_source_ids: [],
+      provider: useProvider,
+    }
+    const placeholderRetrySnapshot: ExecuteTurnParams = {
+      questionText: pairedQuestion || "重新生成回答",
+      turnMode: mode,
+      turnProvider: useProvider,
+      sourcesSnapshot: [],
+    }
+
+    cancelPendingStreamFlush()
+    const controller = new AbortController()
+    turnAbortRef.current = controller
+    activeScopeRef.current = {
+      notebookId: targetNb,
+      conversationId: targetConv,
+      activeRunId: runId,
+    }
+
+    const isRunCurrent = () =>
+      !controller.signal.aborted &&
+      turnAbortRef.current === controller &&
+      activeScopeRef.current.notebookId === targetNb &&
+      activeScopeRef.current.conversationId === targetConv &&
+      activeScopeRef.current.activeRunId === runId
+
+    const styleTag = formatVersionStyleTag(style)
+    setComposerError(null)
+    setOpenMenu(null)
+    setActiveTurn({
+      runId,
+      input: placeholderTurnInput,
+      retrySnapshot: placeholderRetrySnapshot,
+      sourceNames: [],
+      status: "running",
+      stageText: styleTag && style !== "retry" ? `正在按「${styleTag}」风格重新生成…` : "正在重新生成回答…",
+      thinkingText: "",
+      streamingText: "",
+      retryable: false,
+      cancelling: false,
+      targetMessageId: messageId,
+      regenerateStyle: style,
+    })
+
+    void regenerateConversationMessage({
+      notebookId: targetNb,
+      conversationId: targetConv,
+      messageId,
+      input: regenInput,
+      signal: controller.signal,
+      onReconnecting: () => {
+        if (!isRunCurrent()) return
+        setActiveTurn((prev) =>
+          prev && prev.runId === runId
+            ? { ...prev, stageText: "连接波动，正在重新确认生成状态…" }
+            : prev,
+        )
+      },
+      onEvent: (evt) => {
+        if (!isRunCurrent()) return
+        if (evt.event === "status") {
+          setActiveTurn((prev) =>
+            prev && prev.runId === runId
+              ? { ...prev, stageText: stageToLabel(evt.data.stage, false) }
+              : prev,
+          )
+          return
+        }
+        if (evt.event === "delta" || evt.event === "thinking") {
+          if (!evt.data.text) return
+          if (evt.event === "delta") {
+            pendingStreamDeltaRef.current += evt.data.text
+          } else {
+            pendingThinkingDeltaRef.current += evt.data.text
+          }
+          if (streamRafRef.current === null) {
+            const flushDelta = () => {
+              streamRafRef.current = null
+              const textChunk = pendingStreamDeltaRef.current
+              const thinkChunk = pendingThinkingDeltaRef.current
+              if ((!textChunk && !thinkChunk) || !isRunCurrent()) return
+              pendingStreamDeltaRef.current = ""
+              pendingThinkingDeltaRef.current = ""
+              setActiveTurn((prev) => {
+                if (!prev || prev.runId !== runId) return prev
+                const nextStream = textChunk ? prev.streamingText + textChunk : prev.streamingText
+                const nextThink = thinkChunk
+                  ? (prev.thinkingText + thinkChunk).slice(-24000)
+                  : prev.thinkingText
+                const nextStage =
+                  nextStream.length > 0
+                    ? "正在流式生成…"
+                    : nextThink.length > 0
+                      ? "正在深度思考…"
+                      : prev.stageText
+                return {
+                  ...prev,
+                  stageText: nextStage,
+                  thinkingText: nextThink,
+                  streamingText: nextStream,
+                }
+              })
+            }
+            if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+              streamRafRef.current = window.requestAnimationFrame(flushDelta)
+            } else {
+              flushDelta()
+            }
+          }
+          return
+        }
+        if (evt.event === "completed") {
+          cancelPendingStreamFlush()
+          activeScopeRef.current.activeRunId = null
+          const [userMsg, assistantMsg] = evt.data.messages
+          setState((prev) => {
+            if (prev.notebookId !== targetNb || prev.conversationId !== targetConv) return prev
+            return {
+              ...prev,
+              loading: false,
+              error: null,
+              messages: mergeHistoryMessages(prev.messages, [userMsg, assistantMsg], targetConv),
+            }
+          })
+          setActiveTurn(null)
+          setComposerError(null)
+          refreshContextUsage(targetNb, targetConv)
+          onConversationUpdatedRef.current?.()
+          return
+        }
+        if (evt.event === "error") {
+          cancelPendingStreamFlush()
+          activeScopeRef.current.activeRunId = null
+          setActiveTurn((prev) =>
+            prev && prev.runId === runId
+              ? {
+                  ...prev,
+                  status: "error",
+                  stageText: "重新生成未能完成",
+                  errorCode: evt.data.code,
+                  errorMessage: formatTurnError(evt.data.code, evt.data.message),
+                  retryable: evt.data.retryable,
+                  cancelling: false,
+                }
+              : prev,
+          )
+          return
+        }
+        if (evt.event === "cancelled") {
+          cancelPendingStreamFlush()
+          activeScopeRef.current.activeRunId = null
+          setActiveTurn(null)
+        }
+      },
+    })
+      .then((res) => {
+        if (!isRunCurrent()) return
+        if (res.outcome === "still_running") {
+          activeScopeRef.current.activeRunId = null
+          setActiveTurn((prev) =>
+            prev && prev.runId === runId
+              ? {
+                  ...prev,
+                  status: "still_running",
+                  stageText: "重新生成仍在后台处理中，请稍候或点击「刷新历史」。",
+                  retryable: false,
+                  cancelling: false,
+                }
+              : prev,
+          )
+        }
+      })
+      .catch((error: unknown) => {
+        if (
+          isAbortLike(error, controller.signal) ||
+          activeScopeRef.current.notebookId !== targetNb ||
+          activeScopeRef.current.conversationId !== targetConv ||
+          activeScopeRef.current.activeRunId !== runId
+        ) {
+          return
+        }
+        activeScopeRef.current.activeRunId = null
+        const errCode =
+          error instanceof JournalApiError || error instanceof TurnTransportError
+            ? error.code
+            : "request_failed"
+        const errMsg = formatErrorMessage(error, "重新生成失败，请重试。")
+        setActiveTurn((prev) =>
+          prev && prev.runId === runId
+            ? {
+                ...prev,
+                status: "error",
+                stageText: "重新生成未能完成",
+                errorCode: errCode,
+                errorMessage: formatTurnError(errCode, errMsg),
+                retryable: error instanceof TurnTransportError ? error.retryable : true,
+                cancelling: false,
+              }
+            : prev,
+        )
+      })
+      .finally(() => {
+        if (turnAbortRef.current === controller) {
+          turnAbortRef.current = null
+        }
+      })
+  }
+  executeRegenerateRef.current = executeRegenerate
+
   function handleRetryTurn() {
-    if (!activeTurn || isRunningTurn) return
+    if (!activeTurn || isRunningTurn || turnAbortRef.current || sendBlockedByAttachments || composerLoading) return
+    if (activeTurn.targetMessageId && activeTurn.regenerateStyle) {
+      executeRegenerate(activeTurn.targetMessageId, activeTurn.regenerateStyle)
+      return
+    }
     if (!hasLiveProvider) {
       if (loadingProviders) {
         setComposerError("正在读取可用模型配置，请稍候片刻再点击重试。")
@@ -3218,7 +3781,13 @@ export function ConversationThreadView({
     // sent so later composer edits (e.g. changing sources/mode in the draft bar) NEVER mutate
     // retrying a failed historical turn.
     const snap = activeTurn.retrySnapshot
-    if (snap.webTarget && (snap.webTarget !== choice.target || mode !== snap.turnMode)) {
+    if (mode === "sources_only" && snap.turnMode !== mode) {
+      setComposerError("已切换为仅限资料，请在当前模式重新发送。")
+      return
+    }
+    if (snap.webTarget && (mode !== snap.turnMode ||
+        !choice.sources.some(item => item.target === snap.webTarget) ||
+        (webEnabled && web.source.target !== snap.webTarget))) {
       setComposerError("原联网配置、接收方或模式已变化，请重新选择后发送。")
       return
     }
@@ -3248,20 +3817,45 @@ export function ConversationThreadView({
     })
   }
 
+  const ghost = !composing && !questionInput && !pendingAttachments.length && !examSelection &&
+    !sendBlockedByAttachments && !composerLoading ? followup : null
+
+  function completeFollowup() {
+    const input = composerInputRef.current
+    if (!input || !ghost || input.value || attachmentOp.current) return
+    setQuestionInput(ghost.text)
+    setComposerError(null)
+    input.focus()
+    requestAnimationFrame(() => {
+      if (input === composerInputRef.current && input.value === ghost.text) {
+        input.setSelectionRange(input.value.length, input.value.length)
+      }
+    })
+  }
+
   function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (
-      event.key === "Enter" &&
-      !event.shiftKey &&
-      !event.nativeEvent.isComposing
-    ) {
+    if (composing || event.nativeEvent.isComposing || event.keyCode === 229 || event.defaultPrevented) return
+    if (ghost && !openMenu && event.key === "Escape") {
       event.preventDefault()
-      handleSubmitQuestion()
+      setDismissedFollowupId(ghost.messageId)
+    } else if (ghost && !openMenu && event.key === "Tab" && !event.shiftKey &&
+        !event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault()
+      completeFollowup()
+    } else if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault()
+      if (!event.repeat && !openMenu) handleSubmitQuestion()
     }
   }
 
   const questionLength = unicodeLength(questionInput.trim())
   const needsSourceForCurrentMode =
     mode === "sources_only" && selectedSources.length === 0
+  useEffect(() => {
+    if (!needsSourceForCurrentMode || pendingAttachments.length || examSelection) {
+      setComposerError(previous => previous === SOURCE_REQUIRED ? null : previous)
+    }
+  }, [needsSourceForCurrentMode, pendingAttachments.length, examSelection])
   const reviewSources = useMemo(
     () => selectedSources.filter((src) => /\.(pptx|docx)$/i.test(src.filename)),
     [selectedSources],
@@ -3307,7 +3901,8 @@ export function ConversationThreadView({
     if (!openMenu) return
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
-      if (composerRef.current && target && !composerRef.current.contains(target)) {
+      if (composerRef.current && target && (!composerRef.current.contains(target) ||
+          (openMenu === "web" && !composerRef.current.querySelector(".sn-web-toggle")?.contains(target)))) {
         setOpenMenu(null)
       }
     }
@@ -3328,9 +3923,9 @@ export function ConversationThreadView({
     const el = composerInputRef.current
     if (!el) return
     el.style.height = "auto"
-    const nextHeight = Math.min(160, Math.max(44, el.scrollHeight))
+    const nextHeight = Math.min(160, Math.max(navigation?.mobile?28:44, el.scrollHeight))
     el.style.height = `${nextHeight}px`
-  }, [questionInput])
+  }, [questionInput,navigation?.mobile])
 
   const modeShortLabel = getTurnModeLabel(mode)
   const modelTriggerLabel = useMemo(() => {
@@ -3339,20 +3934,9 @@ export function ConversationThreadView({
     if (!hasLiveProvider) return "未配置模型"
     if (recipientUnavailable) return "模型不可用，请重新选择"
     if (provider === "hub") {
-      const provName = activeHubProvider?.name ?? "模型厂商"
-      const modelLabel = activeHubModelEntry?.display_name ?? activeHubModelEntry?.id ?? ""
-      const base = modelLabel && modelLabel !== provName ? `${provName} · ${modelLabel}` : provName
-      if (hubEffort) {
-        const label = hubEffort === "off" ? "关闭思考" : hubEffort === "on" ? "开启思考" : formatReasoningEffortLabel(hubEffort)
-        return `${base} · ${label}`
-      }
-      return base
+      return composerModelLabel(activeHubModelEntry?.display_name || activeHubModelEntry?.id || "模型厂商", hubEffort)
     }
-    const baseName = activeModelEntry?.display_name ?? activeModelSlug ?? "订阅回答"
-    if (activeEffortValue) {
-      return `${baseName} · ${formatReasoningEffortLabel(activeEffortValue)}`
-    }
-    return baseName
+    return composerModelLabel(activeModelEntry?.display_name || activeModelSlug || "订阅回答", activeEffortValue)
   }, [activeEffortValue, activeHubModelEntry, activeHubProvider, activeModelEntry, activeModelSlug, composerLoading, hasLiveProvider, hubEffort, needsHubReload, provider, recipientUnavailable])
 
   const hasActiveTools =
@@ -3380,7 +3964,10 @@ export function ConversationThreadView({
       aria-expanded={openMenu === "model"}
       aria-controls={modelMenuId}
       disabled={isRunningTurn}
-      title="切换模型厂商或订阅回答，选择模型与推理强度"
+      title={provider === "hub" && activeHubModelEntry
+        ? [activeHubProvider?.name, activeHubModelEntry.id].join(" · ")
+        : provider === "responses" && activeModelSlug ? "订阅回答 · " + activeModelSlug
+        : "切换模型厂商或订阅回答，选择模型与推理强度"}
       onClick={() =>
         setOpenMenu((prev) => (prev === "model" ? null : "model"))
       }
@@ -3481,7 +4068,6 @@ export function ConversationThreadView({
             <span className="sn-journal-status">{activeTurn.stageText}</span>
           )}
           </div>
-          {navigation?.mobile && modelButton}
         </div>
         <div className="sn-thread-actions">
           {!navigation?.mobile && onOpenHub && (
@@ -3496,18 +4082,19 @@ export function ConversationThreadView({
           )}
           {navigation && <button type="button" className="sn-icon-btn" aria-label="新建对话" title="新建对话"
             disabled={navigation.creating} onClick={navigation.create}><SquarePen size={17}/></button>}
-          <button type="button" className="sn-icon-btn" aria-label="更多对话操作" title="更多对话操作"
-            aria-expanded={threadActions} onClick={() => setThreadActions(true)}><MoreHorizontal size={18}/></button>
+          {!navigation?.mobile && <button type="button" className="sn-icon-btn" aria-label="更多对话操作" title="更多对话操作"
+            aria-expanded={threadActions} onClick={() => setThreadActions(true)}><MoreHorizontal size={18}/></button>}
         </div>
+      </div>
         {threadActions && <ChatSheet dismiss={() => setThreadActions(false)} className="sn-thread-menu" aria-label="更多对话操作">
           <div className="sn-composer-popover-head">对话操作
             <button className="sn-icon-btn" aria-label="关闭对话操作" onClick={() => setThreadActions(false)}>×</button>
           </div>
           {updatedAt && <small>更新于 {formatTimestamp(updatedAt)}</small>}
-          {navigation?.mobile && <button className="sn-journal-btn" onClick={() => {
+          {navigation?.mobile && navigation.tabControl!=="omit" && <button className="sn-journal-btn" onClick={() => {
             setThreadActions(false)
             navigation.showWorkspace()
-          }}>显示或收起工作区标签</button>}
+          }}>{navigation.tabControl==="show"?"显示标签":navigation.tabControl==="hide"?"隐藏标签":"显示或收起工作区标签"}</button>}
           {completedTurns.length > 0 && (
             <>
               <button
@@ -3549,13 +4136,12 @@ export function ConversationThreadView({
             type="button"
             className="sn-journal-btn"
             disabled={effective.loading}
-            onClick={() => { setThreadActions(false); setAttempt((n) => n + 1) }}
+            onClick={() => { setThreadActions(false); sync.refresh() }}
           >
             <IconRefresh size={13} />
-            <span>刷新</span>
+            <span>刷新同步</span>
           </button>
         </ChatSheet>}
-      </div>
 
       <div
         ref={messagesScrollRef}
@@ -3563,6 +4149,7 @@ export function ConversationThreadView({
         onScroll={(event) => {
           const box = event.currentTarget
           const gap = box.scrollHeight - box.scrollTop - box.clientHeight
+          if(navigation?.mobile && autoScrollUntilRef.current <= performance.now() && (gap>180 || gap<40))setReadingBack(gap>180)
           if (
             autoScrollUntilRef.current > performance.now() &&
             (box.scrollTop < prevScrollTopRef.current - 2 || gap <= 64)
@@ -3581,9 +4168,9 @@ export function ConversationThreadView({
         }}
       >
         {effective.loading && effective.messages.length === 0 ? (
-          <div className="sn-journal-empty" role="status">
+          <HotPreview course={notebookId} resource={"conversations/"+conversationId+"/messages"}><div className="sn-journal-empty" role="status">
             <p>正在加载历史消息…</p>
-          </div>
+          </div></HotPreview>
         ) : effective.error && effective.messages.length === 0 ? (
           <div className="sn-journal-empty">
             <div className="sn-journal-alert" role="alert">
@@ -3617,7 +4204,7 @@ export function ConversationThreadView({
             onKeyUp={handleMessagesSelectionChange}
           >
             {effective.messages.map((message, messageIndex) => {
-              const parsed = parseHistoryMessageContent(message.content_json)
+              const parsed = parseStored(message.content_json)
               const provenance = provenanceByMsgId[message.id]
               const isCompactionBoundary =
                 contextUsage?.latest_compaction !== null &&
@@ -3768,7 +4355,106 @@ export function ConversationThreadView({
                     </div>
                   )}
 
-                  {message.role === "user" ? (
+                  <WebReferences key={message.active_version_index ?? 0}
+                    items={parsed.kind !== "v1" && message.role === "assistant" && activeTurn?.targetMessageId !== message.id
+                      ? parsed.answer.web_citations : undefined}
+                    requested={parsed.kind !== "v1" && activeTurn?.targetMessageId !== message.id &&
+                      "web_search" in message.content_json && message.content_json.web_search === true}>
+                  {message.role === "assistant" && activeTurn?.targetMessageId === message.id ? (
+                    <div
+                      className="sn-journal-inplace-regen"
+                      data-testid={`inplace-regen-${message.id}`}
+                    >
+                      <div className="sn-journal-inplace-regen-head">
+                        <span>
+                          正在重新生成
+                          {activeTurn.regenerateStyle && activeTurn.regenerateStyle !== "retry"
+                            ? ` · ${formatVersionStyleTag(activeTurn.regenerateStyle)}`
+                            : ""}
+                        </span>
+                      </div>
+                      {activeTurn.thinkingText.length > 0 && (
+                        <ChatReasoningBlock
+                          thinkingText={activeTurn.thinkingText}
+                          isStreaming={activeTurn.status === "running"}
+                          hasAnswerStarted={activeTurn.streamingText.length > 0}
+                        />
+                      )}
+                      {activeTurn.streamingText.length > 0 && (
+                        <div
+                          className="sn-journal-streaming-preview"
+                          data-testid="turn-streaming-preview"
+                          aria-live="polite"
+                        >
+                          <div className="sn-journal-streaming-body">
+                            <V4MessageView
+                              rawText={activeTurn.streamingText}
+                              streaming={activeTurn.status === "running"}
+                              messageId={activeTurn.runId}
+                              notebookId={notebookId}
+                              citationDisplay="hidden"
+                            />
+                            {activeTurn.status === "running" && (
+                              <span
+                                className="sn-journal-stream-caret"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </div>
+                        </div>
+                      )}
+                      <div
+                        className={`sn-journal-turn-status-bar is-${activeTurn.status}${activeTurn.streamingText.length > 0 && activeTurn.status === "running" ? " is-quiet-streaming" : ""}`}
+                        role={activeTurn.status === "error" ? "alert" : "status"}
+                        data-testid="turn-live-status"
+                      >
+                        <span className="sn-journal-turn-status-text">
+                          {activeTurn.status === "running" && (
+                            <DotFieldLoader size={14} label="AI 正在生成" />
+                          )}
+                          <span>
+                            {activeTurn.status === "error"
+                              ? activeTurn.errorMessage ?? activeTurn.stageText
+                              : activeTurn.stageText}
+                          </span>
+                        </span>
+                        {activeTurn.status !== "running" && (
+                          <div className="sn-journal-turn-status-actions">
+                            {activeTurn.status === "still_running" && (
+                              <button
+                                type="button"
+                                className="sn-journal-btn"
+                                onClick={() => setAttempt((n) => n + 1)}
+                              >
+                                刷新历史
+                              </button>
+                            )}
+                            {(activeTurn.status === "error" ||
+                              activeTurn.status === "cancelled") && (
+                              <>
+                                {activeTurn.retryable && (
+                                  <button
+                                    type="button"
+                                    className="sn-journal-btn sn-journal-btn-primary"
+                                    onClick={handleRetryTurn}
+                                  >
+                                    重试
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="sn-journal-btn"
+                                  onClick={() => setActiveTurn(null)}
+                                >
+                                  保留原回答
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : message.role === "user" ? (
                     <div
                       className="sn-journal-message-text"
                       title={
@@ -3796,7 +4482,7 @@ export function ConversationThreadView({
                                     })
                                   }
                                 >
-                                  <img
+                                  <WorkspaceImage
                                     src={att.preview_url}
                                     alt={att.filename}
                                     loading="lazy"
@@ -3841,14 +4527,15 @@ export function ConversationThreadView({
                         <SafeMarkdownContent content={message.content_json.exam_context} />
                         {"exam_image_count" in message.content_json &&
                           Array.from({ length: message.content_json.exam_image_count ?? 0 }, (_, index) =>
-                            <img className="sn-study-history-image" loading="lazy" key={index}
+                            <WorkspaceImage className="sn-study-history-image" loading="lazy" key={index}
                               src={`/api/v1/notebooks/${encodeURIComponent(notebookId)}/conversations/${encodeURIComponent(message.conversation_id)}/messages/${encodeURIComponent(message.id)}/question-images/${index + 1}`}
                               alt={`原题截图 ${index + 1}`} />)}
                       </details>}
                     </div>
                   ) : parsed.kind === "v1" ? (
                     <>
-                      <SafeMarkdownContent content={parsed.text} />
+                      <HistoryMarkdown text={parsed.text}
+                        defer={effective.messages.length>=24 && messageIndex<effective.messages.length-6} />
                       <div className="sn-rich-msg-actions" role="group" aria-label="回复操作">
                         <CopyMorphButton
                           className="sn-rich-action-btn"
@@ -3930,6 +4617,9 @@ export function ConversationThreadView({
                           answer={parsed.answer}
                           parts={parsed.parts}
                           initialUiState={message.ui_state_json ?? null}
+                          versions={message.versions}
+                          activeVersionIndex={message.active_version_index ?? 0}
+                          switchingVersion={switchingVersionMsgId === message.id}
                           pairedUserQuestion={pairedUserQuestion}
                           pairedUserMessageId={pairedUserMessageId}
                           pairedUserAttachments={pairedUserAttachments}
@@ -3949,6 +4639,8 @@ export function ConversationThreadView({
                           onOpenCitation={onOpenCitation}
                           onAskFollowUp={handleV4AskFollowUp}
                           onRetryTruncated={handleV4RetryTruncated}
+                          onRegenerate={handleRegenerateMessage}
+                          onSwitchVersion={handleSwitchMessageVersion}
                           onSubmitClarify={handleV4SubmitClarify}
                           onPinRetry={handleV4PinRetry}
                           onCopyRaw={handleCopyRawMessage}
@@ -4122,6 +4814,14 @@ export function ConversationThreadView({
                             <AnswerCitations messageId={message.id} citations={citationsById}
                               onOpenCitation={onOpenCitation} unavailable={unavailableCitationKeys} matchTerms={matchTerms} />
                             <div className="sn-rich-msg-actions" role="group" aria-label="回复操作">
+                              <AnswerVersionSwitcher
+                                messageId={message.id}
+                                versions={message.versions}
+                                activeVersionIndex={message.active_version_index ?? 0}
+                                disabled={isRunningTurn}
+                                switching={switchingVersionMsgId === message.id}
+                                onSelectVersion={handleSwitchMessageVersion}
+                              />
                               <CopyMorphButton
                                 className="sn-rich-action-btn"
                                 label="复制 Markdown"
@@ -4132,6 +4832,13 @@ export function ConversationThreadView({
                                   setCopiedMsgId(message.id)
                                   window.setTimeout(() => setCopiedMsgId(null), 1800)
                                 }}
+                              />
+                              <AnswerRegenerateMenu
+                                messageId={message.id}
+                                disabled={isRunningTurn}
+                                triggerClassName="sn-rich-action-btn"
+                                showLabel
+                                onSelectStyle={handleRegenerateMessage}
                               />
                               <button
                                 type="button"
@@ -4181,8 +4888,7 @@ export function ConversationThreadView({
                       })()}
                     </div>
                   )}
-                  {parsed.kind !== "v1" && <WebReferences items={parsed.answer.web_citations}
-                    requested={"web_search" in message.content_json && message.content_json.web_search === true} />}
+                  </WebReferences>
                   {isCompactionBoundary && (
                     <div
                       className="sn-compaction-divider"
@@ -4198,7 +4904,7 @@ export function ConversationThreadView({
               )
             })}
 
-            {activeTurn && (
+            {activeTurn && !activeTurn.targetMessageId && (
               <li
                 className="sn-journal-message sn-journal-pending-turn"
                 data-role="user"
@@ -4256,55 +4962,50 @@ export function ConversationThreadView({
                         : activeTurn.stageText}
                     </span>
                   </span>
-                  <div className="sn-journal-turn-status-actions">
-                    {activeTurn.status === "running" && (
-                      <button
-                        type="button"
-                        className="sn-journal-btn"
-                        disabled={activeTurn.cancelling}
-                        onClick={() => void handleStopTurn()}
-                      >
-                        {activeTurn.cancelling ? "正在停止…" : "停止"}
-                      </button>
-                    )}
-                    {activeTurn.status === "still_running" && (
-                      <button
-                        type="button"
-                        className="sn-journal-btn"
-                        onClick={() => setAttempt((n) => n + 1)}
-                      >
-                        刷新历史
-                      </button>
-                    )}
-                    {(activeTurn.status === "error" ||
-                      activeTurn.status === "cancelled") && (
-                      <>
-                        {activeTurn.retryable && activeTurn.retrySnapshot.webNotice &&
-                          <small>{activeTurn.retrySnapshot.webNotice} 直接发送草稿可关闭联网。</small>}
-                        {activeTurn.retryable && (
-                          <button
-                            type="button"
-                            className="sn-journal-btn sn-journal-btn-primary"
-                            onClick={handleRetryTurn}
-                          >
-                            {activeTurn.input.web_search ? (activeTurn.input.visual_review ? "联网重试并发送课件原图" : "联网重试") : activeTurn.input.visual_review ? "重试并重新发送课件原图" : "重试"}
-                          </button>
-                        )}
+                  {activeTurn.status !== "running" && (
+                    <div className="sn-journal-turn-status-actions">
+                      {activeTurn.status === "still_running" && (
                         <button
                           type="button"
                           className="sn-journal-btn"
-                          onClick={() => setActiveTurn(null)}
+                          onClick={() => setAttempt((n) => n + 1)}
                         >
-                          关闭提示
+                          刷新历史
                         </button>
-                      </>
-                    )}
-                  </div>
+                      )}
+                      {(activeTurn.status === "error" ||
+                        activeTurn.status === "cancelled") && (
+                        <>
+                          {activeTurn.retryable && activeTurn.retrySnapshot.webNotice &&
+                            <small>{activeTurn.retrySnapshot.webNotice} 重试沿用原联网方式。</small>}
+                          {activeTurn.retryable && (
+                            <button
+                              type="button"
+                              className="sn-journal-btn sn-journal-btn-primary"
+                              onClick={handleRetryTurn}
+                            >
+                              {activeTurn.input.web_search ? (activeTurn.input.visual_review ? "联网重试并发送课件原图" : "联网重试") : activeTurn.input.visual_review ? "重试并重新发送课件原图" : "重试"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="sn-journal-btn"
+                            onClick={() => setActiveTurn(null)}
+                          >
+                            关闭提示
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               </li>
             )}
           </ol>
         )}
+      </div>
+      <div className="sn-reading-actions">
+        <div className="sn-wide-dock"/>
         <ScrollToBottomPill
           visible={scrolledUp}
           hasNewActivity={Boolean(activeTurn && activeTurn.status === "running")}
@@ -4315,9 +5016,15 @@ export function ConversationThreadView({
             prevScrollTopRef.current = box.scrollTop
             followingMessagesRef.current = true
             setScrolledUp(false)
-            box.scrollTo({
-              top: box.scrollHeight,
-              behavior: prefersReducedMotion() ? "auto" : "smooth",
+            // The mobile composer grows back when leaving reading mode. Scroll
+            // against the resulting viewport, not the previous compact one.
+            setReadingBack(false)
+            requestAnimationFrame(() => {
+              if (messagesScrollRef.current !== box || !followingMessagesRef.current) return
+              box.scrollTo({
+                top: box.scrollHeight,
+                behavior: prefersReducedMotion() ? "auto" : "smooth",
+              })
             })
           }}
         />
@@ -4381,7 +5088,12 @@ export function ConversationThreadView({
       <form
         ref={composerRef}
         className="sn-journal-composer"
-        onSubmit={event => { if (openMenu) event.preventDefault(); else handleSubmitQuestion(event) }}
+        onSubmit={event => {
+          event.preventDefault()
+          const submitter = (event.nativeEvent as SubmitEvent).submitter
+          if (!openMenu && !photos && !attachMenu && submitter?.matches(".sn-composer-send-btn"))
+            handleSubmitQuestion(event)
+        }}
         aria-label="提问编辑区"
       >
         <div className="sn-composer-shell">
@@ -4510,14 +5222,24 @@ export function ConversationThreadView({
           )}
           {composerError && (
             <div className="sn-journal-alert" role="alert">
-              <span>{composerError}</span>
+              {composerError === SOURCE_REQUIRED ? <>
+                <span>仅限资料 · {sourceHint}</span>
+                {!loadingSources && readySources.length > 0 && <button type="button" className="sn-journal-link-action"
+                  disabled={isRunningTurn} onClick={selectAllReadySources}>选入已就绪资料</button>}
+              </> : <span>{composerError}</span>}
             </div>
           )}
 
           <div
+            onClick={event=>{
+              if(event.currentTarget.dataset.reading && !(event.target as Element).closest("button,a,input,textarea"))composerInputRef.current?.focus()
+            }}
+            data-reading={compactComposer || undefined}
             className={`sn-composer-card${isDragOverComposer ? " is-drag-over" : ""}`}
             onDragOver={handleComposerDragOver}
-            onDragLeave={() => setIsDragOverComposer(false)}
+            onDragLeave={event => {
+              if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setIsDragOverComposer(false)
+            }}
             onDrop={handleComposerDrop}
           >
             <input
@@ -4539,20 +5261,21 @@ export function ConversationThreadView({
               ref={chatAttachInputRef}
               type="file"
               multiple
-              accept="image/*,.pdf,.md,.markdown,.txt,.csv,.tsv,.json,.py,.sql,.js,.ts,.java,.c,.cpp"
+              accept="image/*,.pdf,.docx,.pptx,.md,.markdown,.txt,.csv,.tsv,.json,.py,.sql,.js,.ts,.java,.c,.cpp"
               style={{ display: "none" }}
               data-testid="composer-temp-attach-input"
               onChange={(e) => {
                 const picked = Array.from(e.target.files ?? [])
                 e.target.value = ""
                 if (picked.length > 0) {
-                  void handleUploadTempAttachments(picked)
+                  if(navigation?.mobile && picked.every(file=>file.type.startsWith("image/")))setPhotos(picked)
+                  else void handleUploadTempAttachments(picked)
                 }
               }}
             />
             {isDragOverComposer && (
               <div className="sn-composer-drop-hint" role="status">
-                松手即可作为本轮临时附件发送（最多 9 张图，不污染左侧课程资料库）
+                松开添加本轮附件 · 最多 9 张图片、3 份文档
               </div>
             )}
             {(quickUploadStatus || attachmentsBusy) && (
@@ -4618,7 +5341,6 @@ export function ConversationThreadView({
                   )}
                 </div>
 
-                {!choice.target && !choice.native && !searchConfig?.revision && !searchConfig?.invalid && <p className="sn-composer-popover-hint">联网检索 · {choice.reason}</p>}
                 {mode === "free" ? (
                   <p className="sn-journal-picker-empty" style={{ marginTop: 8 }}>
                     当前为自由问答模式，不检索课程资料库；如需结合课件请在上方切至「仅限资料」或「智能混合」。
@@ -4632,7 +5354,7 @@ export function ConversationThreadView({
                           : readySources.length === 0
                             ? "暂无可检索资料"
                             : needsSourceForCurrentMode
-                              ? "仅限资料需选 ≥1 份（或上传临时题图）"
+                              ? sourceHint
                               : `可选 ${readySources.length} 份已索引资料`}
                       </span>
                       <div className="sn-composer-popover-subactions">
@@ -4671,7 +5393,7 @@ export function ConversationThreadView({
 
                 {readySources.length === 0 ? (
                   <p className="sn-journal-picker-empty">
-                          暂无可检索资料，请在「来源」导入并索引资料。
+                    {sourceHint}
                   </p>
                 ) : (
                   <>
@@ -5050,7 +5772,7 @@ export function ConversationThreadView({
                     role="radiogroup"
                     aria-label="回答通道"
                   >
-                    {PROVIDER_OPTIONS.map((option) => {
+                    {PROVIDER_OPTIONS.filter(option => !remote || option.id !== "responses" || responsesAvailable).map((option) => {
                       const checked = provider === option.id
                       const unavailable =
                         (option.id === "responses" && !responsesAvailable) ||
@@ -5073,6 +5795,7 @@ export function ConversationThreadView({
                           onClick={() => {
                             if (unavailable) return
                             userTouchedProviderRef.current = true
+                            setExplicitSubscription(option.id === "responses")
                             setPreferredProvider(option.id)
                             if (option.id !== provider) {
                               setDraftChannel(undefined)
@@ -5193,17 +5916,17 @@ export function ConversationThreadView({
                                     setOpenMenu(null)
                                   }}
                                 >
-                                  <ProviderBrandIcon
+                                  <ModelOption model={m}
                                     presetId={platform.preset_id}
                                     protocol={platform.protocol}
                                     vendor={m.vendor}
                                     modelId={m.id}
                                     size={20}
-                                  />
+                                  >
                                   <span className="sn-hub-model-opt-name" title={m.id}>
-                                    {hubModelSearch.trim() && platform.name !== m.display_name && `${platform.name} / `}{m.display_name || m.id}
+                                    {hubModelSearch.trim() && platform.name !== m.display_name && `${platform.name} / `}{modelLabel(m.display_name || m.id)}
                                   </span>
-                                  <ModelCapabilityBadges model={m} compact showOutputTag={false} />
+                                  </ModelOption>
                                   {isSelected && <Check size={13} className="sn-hub-model-opt-check" />}
                                 </button>
                               )
@@ -5213,44 +5936,16 @@ export function ConversationThreadView({
 
                       {activeHubModelEntry && activeHubModelEntry.reasoning_efforts.length > 0 && (() => {
                         const rawEffs = activeHubModelEntry.reasoning_efforts
-                        const hasNativeTiers = rawEffs.some((e) =>
-                          ["low", "xhigh", "minimal", "ultra"].includes(e),
-                        )
-                        const isUnifiedThreeTier =
-                          !hasNativeTiers && rawEffs.includes("off") && rawEffs.includes("medium")
-                        const allowedEffs = ["auto", ...rawEffs.filter((e) => e !== "auto")]
-                        const currentEff = hubEffort ?? "auto"
+                        const allowedEffs = ["auto", ...rawEffs.filter(e=>e!=="auto"&&e!=="default")]
+                        const currentEff = hubEffort==="default"?"auto":hubEffort??"auto"
                         const effortOptions = allowedEffs.map((eff) => {
-                          const label =
-                            eff === "auto"
-                              ? "智能"
-                              : eff === "off"
-                                ? "极速"
-                                : eff === "on"
-                                  ? "深思"
-                                  : isUnifiedThreeTier && eff === "medium"
-                                    ? "标准"
-                                    : isUnifiedThreeTier && eff === "high"
-                                      ? "深思"
-                                      : eff === "minimal"
-                                        ? "极简"
-                                        : eff === "low"
-                                          ? "低"
-                                          : eff === "medium"
-                                            ? "中"
-                                            : eff === "high"
-                                              ? "高"
-                                              : eff === "xhigh"
-                                                ? "极高"
-                                                : eff === "ultra"
-                                                  ? "极限"
-                                                  : formatReasoningEffortLabel(eff)
+                          const label = formatReasoningEffortLabel(eff)
                           return { value: eff, label, shortLabel: label }
                         })
                         return (
                           <div className="sn-hub-picker-group">
                             <span className="sn-composer-popover-label">
-                              思考 / 推理强度{hasNativeTiers ? "（原厂档位）" : ""}
+                              {effortTitle(activeHubProvider?.preset_id,activeHubModelEntry.id,rawEffs)}
                             </span>
                             <NotchSlider
                               compact
@@ -5421,10 +6116,7 @@ export function ConversationThreadView({
                         selectedEffort &&
                         !target.reasoning_efforts.includes(selectedEffort)
                       ) {
-                        nextEffort =
-                          target.default_reasoning_effort ??
-                          target.reasoning_efforts[0] ??
-                          null
+                        nextEffort = "auto"
                         setSelectedEffort(nextEffort)
                       }
                       persistGlobalProviderModel({
@@ -5622,34 +6314,6 @@ export function ConversationThreadView({
                 <div className="sn-study-attachment-preview"><SafeMarkdownContent content={examSelection.previewMarkdown} /></div>
               </details>}
             </div>}
-            {followup && !questionInput.trim() && !pendingAttachments.length && !examSelection && !sendBlockedByAttachments && (
-              <div className="sn-composer-suggestion" role="group" aria-label="建议追问">
-                <button
-                  type="button"
-                  disabled={composerLoading}
-                  title={composerLoading ? COMPOSER_LOADING : "发送建议追问"}
-                  onClick={() => handleSubmitQuestion(undefined, followup.text)}
-                >
-                  <SafePlainMathContent as="span" content={followup.text} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuestionInput(followup.text)
-                    composerInputRef.current?.focus()
-                  }}
-                >
-                  编辑
-                </button>
-                <button
-                  type="button"
-                  aria-label="忽略建议追问"
-                  onClick={() => setDismissedFollowupId(followup.messageId)}
-                >
-                  ×
-                </button>
-              </div>
-            )}
             {pendingAttachments.length > 0 && (
               <div
                 className="sn-composer-temp-attachments"
@@ -5667,7 +6331,7 @@ export function ConversationThreadView({
                           setZoomedImage({ url: att.preview_url!, filename: att.filename })
                         }
                       >
-                        <img
+                        <WorkspaceImage
                           src={att.preview_url}
                           alt={att.filename}
                           className="sn-composer-temp-img"
@@ -5710,43 +6374,54 @@ export function ConversationThreadView({
                     </div>
                   ),
                 )}
-                {pendingAttachments.some((a) => a.kind === "image") && (
-                  <span className="sn-composer-temp-counter">
-                    {pendingAttachments.filter((a) => a.kind === "image").length}/9 张图 · 不入资料库
-                  </span>
-                )}
               </div>
             )}
 
-            {pendingAttachments.some((a) => a.kind === "image") && (
-              <p className="sn-composer-attachment-egress" data-testid="composer-attachment-egress" role="status">
-                支持看图的回答模型会接收原图。
-                {attachmentRecipients?.attachment_vision_helper && (
-                  <>需要辅助识图时，原图和部分提问会发给「{attachmentRecipients.attachment_vision_helper.provider_name} · {attachmentRecipients.attachment_vision_helper.model}」，回答模型接收转写文本。</>
-                )}
-                {provider === "hub" && !webEnabled && !choice.native && attachmentRecipients?.attachment_chat_backup && (
-                  <>回答失败时可能改用「{attachmentRecipients.attachment_chat_backup.provider_name} · {attachmentRecipients.attachment_chat_backup.model}」，由其接收原图或转写文本。</>
-                )}
-              </p>
-            )}
+            {(navigation?.mobile || navigation?.forge) && <div className="fusion-model">
+          {navigation?.mobile && modelButton}
+          {navigation?.mobile && <button className="sn-icon-btn" aria-label="更多对话操作" type="button" onClick={()=>setThreadActions(true)}><MoreHorizontal size={19}/></button>}
+          {navigation?.forge && <button type="button" className="sn-icon-btn" aria-label="带入当前资料新建 Forge"
+            onClick={() => navigation.forge?.(mode === "free" ? [] : selectedSources.map(s => s.id))}><Sparkles size={17}/></button>}
+            </div>}
+            <div className="sn-composer-editor">
+              <textarea
+                aria-describedby={ghost ? ghostId : undefined}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onBlur={() => setComposing(false)}
+                ref={composerInputRef}
+                className="sn-journal-composer-input"
+                aria-label="输入课程问题"
+                placeholder={compactComposer ? "继续提问…" : ghost || composing ? "" : effective.messages.length ? "继续提问，或输入 / 选择工具" : "输入课程问题，或粘贴题目图片"}
+                rows={1}
+                disabled={!notebookId || !conversationId || isRunningTurn}
+                value={questionInput}
+                onChange={(e) => {
+                  setQuestionInput(e.target.value)
+                  if (composerError) setComposerError(null)
+                }}
+                onPaste={handleComposerPaste}
+                onKeyDown={handleTextareaKeyDown}
+              />
 
-            {(choice.target || choice.native || searchConfig?.revision || searchConfig?.invalid) && <WebToggle choice={choice} checked={webEnabled} busy={isRunningTurn || composerLoading || hubLoadFailed}
-              onChange={checked => { setWebConsent(checked ? webScope : null); setComposerError(null) }} />}
-            <textarea
-              ref={composerInputRef}
-              className="sn-journal-composer-input"
-              aria-label="输入课程问题"
-              placeholder={effective.messages.length ? "继续提问，或输入 / 选择工具" : "输入课程问题，或粘贴题目图片"}
-              rows={1}
-              disabled={!notebookId || !conversationId || isRunningTurn}
-              value={questionInput}
-              onChange={(e) => {
-                setQuestionInput(e.target.value)
-                if (composerError) setComposerError(null)
-              }}
-              onPaste={handleComposerPaste}
-              onKeyDown={handleTextareaKeyDown}
-            />
+              {ghost && (
+                <div className="sn-composer-ghost" role="group" aria-label="建议追问" id={ghostId}>
+                  <SafePlainMathContent as="span" content={ghost.text} />
+                  <button type="button" tabIndex={-1} aria-label="补全建议追问" title="按 Tab 或点击补全，编辑后再发送"
+                    onMouseDown={event => event.preventDefault()} onClick={completeFollowup}>Tab 补全</button>
+                </div>
+              )}
+            </div>
+
+            {questionLength > MAX_QUESTION_CHARS - 200 && (
+              <span
+                className={`sn-journal-char-count sn-mono${
+                  questionLength > MAX_QUESTION_CHARS ? " is-over" : ""
+                }`}
+              >
+                {questionLength}/{MAX_QUESTION_CHARS}
+              </span>
+            )}
 
             <div className="sn-composer-bar">
               <div className="sn-composer-bar-left">
@@ -5754,10 +6429,10 @@ export function ConversationThreadView({
                   type="button"
                   data-testid="composer-attach-trigger"
                   className={`sn-composer-icon-btn${pendingAttachments.length > 0 ? " has-selection" : ""}`}
-                  aria-label="上传临时题目图片或文档（最多 9 张图）"
+                  aria-label="上传临时题目图片或文档（最多 9 张图、3 份文档）"
                   disabled={isRunningTurn || sendBlockedByAttachments || !notebookId}
-                  title="添加本轮临时图片或文档（最多 9 张图）"
-                  onClick={() => chatAttachInputRef.current?.click()}
+                  title="点击或拖入图片、PDF、DOCX、PPTX 或文本（最多 9 张图、3 份文档）"
+                  onClick={event => navigation?.mobile ? setAttachMenu(event.currentTarget.getBoundingClientRect()) : chatAttachInputRef.current?.click()}
                 >
                   <Plus size={17} />
                   {pendingAttachments.length > 0 && (
@@ -5770,6 +6445,7 @@ export function ConversationThreadView({
                 <button
                   type="button"
                   data-testid="composer-sources-trigger"
+                  data-count={mode === "free" ? undefined : selectedSources.length || undefined}
                   className={`sn-composer-pill-btn${
                     openMenu === "sources" ? " is-open" : ""
                   }${selectedSources.length > 0 && mode !== "free" ? " has-selection" : ""}`}
@@ -5799,8 +6475,24 @@ export function ConversationThreadView({
                   )}
                 </button>
 
+                <WebToggle onConfigure={navigation?.manageSearch} singleTurn={singleTurn} choice={choice} selection={web} open={openMenu === "web"}
+                  busy={isRunningTurn || composerLoading || hubLoadFailed}
+                  onOpen={next => setOpenMenu(next ? "web" : null)}
+                  onChange={(duration, target) => {
+                    if (remote && !singleTurn) {
+                      try {
+                        const store = storage("localStorage")
+                        if (duration === "always") store.setItem(consentKey, JSON.stringify([webScope,target]))
+                        else store.removeItem(consentKey)
+                      } catch { /* In-memory selection still works. */ }
+                    }
+                    setWebConsent({ scope: webScope, target, duration })
+                    setComposerError(null)
+                  }} />
+
                 <button
                   type="button"
+                  data-count={hasActiveTools?Math.max(1,manualAidTriggers.size):undefined}
                   data-testid="composer-tools-trigger"
                   className={`sn-composer-pill-btn${openMenu === "tools" ? " is-open" : ""}${hasActiveTools ? " is-intent-active" : ""}`}
                   aria-label="可视化与学习工具箱"
@@ -5845,16 +6537,6 @@ export function ConversationThreadView({
                   settingsError={contextSettingsError}
                 />
 
-                {questionLength > MAX_QUESTION_CHARS - 200 && (
-                  <span
-                    className={`sn-journal-char-count sn-mono${
-                      questionLength > MAX_QUESTION_CHARS ? " is-over" : ""
-                    }`}
-                  >
-                    {questionLength}/{MAX_QUESTION_CHARS}
-                  </span>
-                )}
-
                 {isRunningTurn ? (
                   <button
                     type="button"
@@ -5896,6 +6578,14 @@ export function ConversationThreadView({
           </div>
         </div>
       </form>
+      {photos && <PhotoStudio key={conversationId} initial={photos}
+        remaining={9-pendingAttachments.filter(a=>a.kind==="image").length}
+        dismiss={()=>setPhotos(null)} confirm={handleUploadTempAttachments}/>}
+      {attachMenu && <ChatSheet dismiss={()=>setAttachMenu(false)} className="fusion-attach" aria-label="添加附件"
+        style={{left:Math.max(8,Math.min(innerWidth-180,attachMenu.left)),top:Math.max(8,attachMenu.top-112)}}>
+        <button type="button" className="sn-btn" onClick={()=>{setAttachMenu(false);setPhotos([])}}><Camera size={19} color="#258b79" aria-hidden/>拍照</button>
+        <button type="button" className="sn-btn" onClick={()=>{setAttachMenu(false);chatAttachInputRef.current?.click()}}><Paperclip size={19} color="#5086da" aria-hidden/>选择文件</button>
+      </ChatSheet>}
 
       {saveNoteDraft && (
         <SaveToNoteDialog
@@ -5934,7 +6624,7 @@ export function ConversationThreadView({
           initialSelectedIds={exportInitialIds}
           onClose={() => setExportDialogOpen(false)}
           onExported={({ filename, turns: exportedCount }) => {
-            setCompactNotice(`已导出 ${exportedCount} 轮问答至「${filename}」。`)
+            setCompactNotice(`已发起保存 ${exportedCount} 轮问答 「${filename}」。`)
           }}
         />
       )}
@@ -5964,4 +6654,27 @@ export function ConversationThreadView({
       )}
     </section>
   )
+}
+
+// Keep searchable source and the original copy/context actions in the DOM.
+// Upgrade an old reply once, before it enters view. Never tear down an active
+// selection, chart or code block when the user scrolls away and back.
+function HistoryMarkdown({text,defer}:{text:string,defer:boolean}){
+  const preview=useRef<HTMLDivElement>(null)
+  const [ready,setReady]=useState(!defer || typeof IntersectionObserver==="undefined")
+  useEffect(()=>{
+    const el=preview.current
+    if(ready || !el)return
+    const observer=new IntersectionObserver(entries=>{
+      if(entries.some(entry=>entry.isIntersecting)){
+        observer.disconnect()
+        setReady(true)
+      }
+    },{root:el.closest(".sn-journal-messages-wrap"),rootMargin:"600px 0px"})
+    observer.observe(el)
+    return ()=>observer.disconnect()
+  },[ready])
+  if(ready)return <SafeMarkdownContent content={text}/>
+  return <div data-history-preview="" ref={preview} className="sn-journal-message-markdown"
+    style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{text}</div>
 }

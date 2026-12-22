@@ -9,6 +9,9 @@ import {
   type ShikiHighlightResult,
 } from "./shikiHighlighter"
 
+import {WideViewer} from "../WideViewer"
+import {WideTools} from "../WideTools"
+
 export interface CodeBlockViewProps {
   code: string
   language?: string
@@ -257,6 +260,7 @@ export function CodeBlockView({
           {lines.length > 1 ? ` · ${lines.length} 行` : ""}
         </span>
         <div className="sn-code-block-actions">
+
           {lines.length >= 10 && (
             <button
               type="button"
@@ -277,6 +281,7 @@ export function CodeBlockView({
         </div>
       </div>
 
+      <WideTools><WideViewer name="代码"><pre><code>{code}</code></pre></WideViewer></WideTools>
       <pre
         className={`sn-code-block-pre${applyThemeSurface ? " has-theme-surface" : ""}`}
         style={preStyle}

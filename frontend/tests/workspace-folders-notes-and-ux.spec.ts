@@ -87,7 +87,8 @@ test("composer focus, start tab, conversation rename, source folders & notes syn
     .click({ modifiers: ["Control"] })
   const batchBar = sourcesPanel.getByRole("region", { name: "批量操作栏" })
   await expect(batchBar).toContainText("已选 2 项")
-  await batchBar.getByLabel("批量移动到文件夹").selectOption({ label: "第一周讲义" })
+  await batchBar.getByRole("combobox", { name: "批量移动到文件夹" }).click()
+  await page.getByRole("option", { name: "第一周讲义", exact: true }).click()
   await expect(batchBar).toHaveCount(0)
   await expect(
     sourceList.locator(`[data-source-id="${src1.id}"]`),
@@ -135,12 +136,12 @@ test("composer focus, start tab, conversation rename, source folders & notes syn
     .getByRole("button", { name: "新建笔记", exact: true })
     .click()
   await page.getByLabel("标题", { exact: true }).fill("动量守恒复习笔记")
-  await page
-    .getByLabel("正文", { exact: true })
-    .fill("动量守恒定理要求系统合外力为零，碰撞前后总动量保持不变。")
+  await page.getByTestId("note-markdown-editor").locator(".cm-content").click()
+  await page.keyboard.insertText("动量守恒定理要求系统合外力为零，碰撞前后总动量保持不变。")
   await page.getByRole("button", { name: "创建笔记", exact: true }).click()
 
   // Special 「笔记」 folder appears with system_kind="notes" and mirrored note source becomes ready
+  await page.getByRole("tab",{name:/^来源/}).first().click()
   const notesFolderLi = sourceList.locator('[data-system-kind="notes"]')
   await expect(notesFolderLi).toBeVisible()
   await expect(notesFolderLi).toContainText("笔记")
@@ -228,7 +229,7 @@ test("composer focus, start tab, conversation rename, source folders & notes syn
 
   // Verify narrow mobile viewport (390x844) layout without horizontal overflow
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole("button", { name: "来源 / 对话", exact: true }).click()
+  await page.locator(".sn-mobile-nav").getByRole("button", { name: "来源", exact: true }).click()
   await page.getByRole("tab", { name: /^来源/ }).click()
   await expect(page.locator(".sn-workspace")).toHaveAttribute("data-mobile-pane", "sources")
   await expect(sourceList.locator('[data-system-kind="notes"]')).toBeVisible()

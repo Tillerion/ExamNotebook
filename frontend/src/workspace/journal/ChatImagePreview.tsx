@@ -1,3 +1,4 @@
+import { WorkspaceImage } from "../../cloud/Media"
 import { useLayoutEffect, useRef } from "react"
 import { X } from "lucide-react"
 
@@ -36,7 +37,7 @@ export function ChatImagePreview({ image, onClose }: Props) {
       >
         <X size={18} />
       </button>
-      <img src={image.url} alt={image.filename} className="sn-chat-img-lightbox-img" />
+      <WorkspaceImage src={image.url} alt={image.filename} className="sn-chat-img-lightbox-img" />
     </dialog>
   )
 }

@@ -1,3 +1,4 @@
+import {GraphicPreview} from "../../WideViewer"
 import { useId, useMemo, useState } from "react"
 import { SafeMarkdownContent } from "../SafeMarkdownContent"
 import { MathTspans } from "./RichDiagramBlock"
@@ -356,7 +357,7 @@ export function RichInteractiveLabBlock({
       )}
 
       {/* Dynamic SVG plot with KaTeX + Songti typography */}
-      <div className="sn-rich-svg-scroll">
+      <GraphicPreview className="sn-rich-svg-scroll">
         <svg
           className="sn-rich-diagram-svg"
           viewBox={`0 0 ${width} ${height}`}
@@ -603,7 +604,7 @@ export function RichInteractiveLabBlock({
             )
           })}
         </svg>
-      </div>
+      </GraphicPreview>
 
       {block.caption && <p className="sn-learning-caption">{block.caption}</p>}
       {citationsSlot}

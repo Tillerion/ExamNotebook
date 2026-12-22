@@ -1,3 +1,4 @@
+import { HeaderFold } from "../HeaderFold"
 import { useDeferredValue, useEffect, useState } from "react"
 import { FolderOpen } from "lucide-react"
 import { Button } from "../../components/ui/button"
@@ -90,12 +91,13 @@ export function ForgeLibraryView({
         </div>
       </header>}
       <div className="sn-collection-nav sn-collection-controls">
-        <div className="sn-forge-seg sn-forge-library-shortcuts" role="group" aria-label="成果浏览方式">
+        <HeaderFold surface="library" />
+        {!embedded && <div className="sn-forge-seg sn-forge-library-shortcuts" role="group" aria-label="成果浏览方式">
           {OPTIONS.map(([value, label]) => (
             <button type="button" key={value} aria-pressed={value === mode} className={value === mode ? "is-active" : ""}
               onClick={() => { setMode(value); goBack() }}>{label}</button>
           ))}
-        </div>
+        </div>}
         {mode === "folders" && !folderId && (
           <Button size="sm" variant="outline" onClick={() => setFolderAction({ type: "create" })}>新建文件夹</Button>
         )}

@@ -1,3 +1,10 @@
+import { CustomOptions } from "./CustomOptions"
+import { LayoutTemplate, Settings2 } from "lucide-react"
+import {ReaderSlot} from "../ReaderBar"
+import {ActionPanel} from "../TouchOptions"
+import {useTouchWorkspace} from "../ReaderBar"
+import { useTabWork } from "../tabs/tabProtection"
+import { Choice } from "./../Choice"
 import { checkExamReferences } from "./forgeApi"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -21,6 +28,7 @@ import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import { ForgeHandoffBanner, type ForgeLaunchIntent } from "./forgeLaunchIntent"
 import { ForgeModelPicker } from "./ForgeModelPicker"
 import { DraftCardSkeleton, HoldConfirmButton, NotchSlider, SplitActionButton } from "../motion"
+import { ReaderSelectionToolbar } from "./ReaderSelectionToolbar"
 import { PublishForgeSourceButton } from "./PublishForgeSourceButton"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
 import { NumberStepper } from "./NumberStepper"
@@ -137,6 +145,8 @@ export function ExamPaperView({
   onClearLaunchIntent,
   onBackToPath,
 }: ExamPaperViewProps) {
+  const touchActions=useTouchWorkspace()
+  const [moreActions,setMoreActions]=useState(false)
   const initialCached = examPapersMemoryCache.get(notebookId)
   const [papers, setPapers] = useState<ForgeAsset[]>(() => initialCached ?? [])
   const [loading, setLoading] = useState(() => !initialCached)
@@ -195,12 +205,14 @@ export function ExamPaperView({
   const modelsReady = (modelAvailable && isCriticReady(qualityMode, criticCatalog, criticOverride))
   const [blueprintDraft, setBlueprintDraft, beginPreview] = usePreviewDraft<PropositionBlueprint>()
   const [loadingBlueprint, setLoadingBlueprint] = useState(false)
+  useTabWork(loadingBlueprint || !!blueprintDraft)
 
   // Refine bar state
   const [refineText, setRefineText] = useState("")
   const [refineStyle, setRefineStyle] = useState<ExamStyle>("training")
   const [refineAnswerMode, setRefineAnswerMode] = useState<ExamAnswerMode>("blank_plus_key")
 
+  const paperRef=useRef<HTMLDivElement>(null)
   const lastConsumedIntentNonce = useRef<number>(0)
   useEffect(() => {
     if (!launchIntent || launchIntent.target !== "exam-paper") return
@@ -431,11 +443,11 @@ export function ExamPaperView({
       a.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
       if (fallback === "no-svg") {
-        setNotice(`已下载 PDF：「${filename}」（部分插图语法异常已自动跳过以保障导出成功）。`)
+        setNotice(`已发起保存 PDF 「${filename}」（部分插图语法异常已自动跳过）。`)
       } else if (fallback === "plain-math") {
-        setNotice(`已下载 PDF：「${filename}」（部分复杂公式已自动降级为纯文本排版以保障导出成功）。`)
+        setNotice(`已发起保存 PDF 「${filename}」（部分复杂公式已自动降级为纯文本排版）。`)
       } else {
-        setNotice(`已由 Typst 排版引擎编译并下载出版级 PDF：「${filename}」。`)
+        setNotice(`已发起保存出版级 PDF 「${filename}」。`)
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "PDF 导出失败")
@@ -503,7 +515,7 @@ export function ExamPaperView({
   return (
     <div className="sn-forge-view" data-testid="forge-exam-view">
       {/* Top Bar */}
-      <header className="sn-forge-header">
+      <ReaderSlot group="manage"><header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-exam">
             <ClipboardList size={16} />
@@ -535,7 +547,7 @@ export function ExamPaperView({
               ))}
             </div>
           )}
-          <Button data-new-only={!activePaper || undefined}
+          <ReaderSlot group="new"><Button data-new-only={!activePaper || undefined}
             type="button"
             size="sm"
             variant={creatingMode ? "secondary" : "default"}
@@ -544,9 +556,9 @@ export function ExamPaperView({
           >
             <Plus size={13} />
             <span>{creatingMode && activePaper ? "返回当前试卷" : "新建试卷"}</span>
-          </Button>
+          </Button></ReaderSlot>
         </div>
-      </header>
+      </header></ReaderSlot>
 
       {!creatingMode && verificationSummary?.l3_status === "incomplete" && (
         <div className="sn-forge-alert is-info" role="status">
@@ -590,6 +602,7 @@ export function ExamPaperView({
               </>}
               {paperCount > 1 && <p>跨套防重 · {paperCount} 套平行卷</p>}
             </CreationPlan>
+            <ForgeModelPicker disabled={busy} onChange={handleModelChange} />
             <ForgeSourcePicker compact
                 notebookId={notebookId}
                 label="命题依据来源"
@@ -598,21 +611,6 @@ export function ExamPaperView({
                 onChange={setSelectedSourceIds}
               />
 
-              <label className="sn-forge-free-toggle" data-testid="exam-free-gen-toggle">
-                <input
-                  type="checkbox"
-                  checked={allowFreeGen}
-                  onChange={(e) => {
-                    const next = e.target.checked
-                    setAllowFreeGen(next)
-                    if (next) setSelectedSourceIds([])
-                  }}
-                />
-                <span>
-                  <strong>自由命题（不限课程资料）</strong>
-
-                </span>
-              </label>
             <ForgeHandoffBanner
               intent={launchIntent}
               target="exam-paper"
@@ -625,10 +623,8 @@ export function ExamPaperView({
                 onClearLaunchIntent?.()
               }}
             />
-            <div className="sn-forge-form-group">
-              <div className="sn-forge-group-head">
-                <h3 className="sn-forge-group-title">试卷结构</h3>
-              </div>
+            <section className="sn-core-option">
+            <h3><LayoutTemplate size={17} aria-hidden="true"/>试卷结构</h3>
               <div className="sn-forge-field">
 
                 <div className="sn-forge-seg sn-plan-choice">
@@ -679,7 +675,7 @@ export function ExamPaperView({
                   <div className="sn-forge-sections-list">
                     {sections.map((sec, idx) => (
                       <div key={`${sec.type}-${idx}`} className="sn-forge-section-row">
-                        <select
+                        <Choice
                           className="sn-forge-select sn-forge-select-sm"
                           value={sec.type}
                           onChange={(e) => {
@@ -699,7 +695,7 @@ export function ExamPaperView({
                               {p.defaultLabel}
                             </option>
                           ))}
-                        </select>
+                        </Choice>
                         <input
                           type="text"
                           className="sn-forge-input"
@@ -758,23 +754,10 @@ export function ExamPaperView({
                 !selectedSourceIds.length ? "未选参考真题，无法沿用原卷题型。可选已索引真题或自定义题型。" :
                   "已选 " + selectedSourceIds.length + " 份可检索资料。生成时检查真题与分值，未识别时按默认结构出卷。"}
               </div>}
-            </div>
-            <div className="sn-forge-form-group">
-              <div className="sn-forge-group-head">
-                <h3 className="sn-forge-group-title">基本要求</h3>
-              </div>
+            </section>
+            <section className="sn-core-option secondary">
+            <h3><Settings2 size={17} aria-hidden="true"/>难度与时长</h3>
               <div className="sn-forge-form-grid">
-                <label className="sn-forge-field" style={{gridColumn:"1 / -1"}}>
-                  <span>试卷标题（可选）</span>
-                  <input
-                    type="text"
-                    className="sn-forge-input"
-                    placeholder={`${notebookTitle} · 期末全真模拟卷`}
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                  />
-                </label>
-
                 <div className="sn-forge-field" style={{gridColumn:"1 / -1"}}>
                   <span>整体难度 · {forgeDifficultyLabel(difficulty)}</span>
                   <div className="sn-exam-levels" role="group" aria-label="整体难度档位" data-testid="exam-difficulty-select">
@@ -796,6 +779,34 @@ export function ExamPaperView({
                     ariaLabel="建议考试时长"
                   />
                 </div>
+            </div>
+            </section>
+            <CustomOptions error={error} preview={blueprintDraft} tags={[allowFreeGen && "自由命题",!!title && "标题",paperCount!==1 && "平行卷",examStyle!=="training" && "全真卷",answerMode!=="blank_plus_key" && "教师版",smartWhitespace!=="standard" && "留白",qualityMode!=="standard" && "命题质量",confirmBlueprintFirst && "先看蓝图",!!extraPrompt && "补充要求",creativityLevel!==2 && "发散度",focusWeakPoints && "薄弱点"]}>
+              <label className="sn-forge-free-toggle" data-testid="exam-free-gen-toggle">
+                <input
+                  type="checkbox"
+                  checked={allowFreeGen}
+                  onChange={(e) => {
+                    const next = e.target.checked
+                    setAllowFreeGen(next)
+                    if (next) setSelectedSourceIds([])
+                  }}
+                />
+                <span>
+                  <strong>自由命题（不限课程资料）</strong>
+
+                </span>
+              </label>
+                <label className="sn-forge-field" style={{gridColumn:"1 / -1"}}>
+                  <span>试卷标题（可选）</span>
+                  <input
+                    type="text"
+                    className="sn-forge-input"
+                    placeholder={`${notebookTitle} · 期末全真模拟卷`}
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                  />
+                </label>
                 <div className="sn-forge-field">
                   <span>生成套数（1–10 套平行卷）</span>
                   <NumberStepper
@@ -810,13 +821,10 @@ export function ExamPaperView({
                     inputTestId="exam-paper-count-input"
                   />
                 </div>
-              </div>
-            </div>
-
             <div className="sn-forge-form-group">
               <div className="sn-forge-group-head">
                 <h3 className="sn-forge-group-title">卷面与答案</h3>
-                <p className="sn-forge-group-desc">平行卷自动跨套防重题</p>
+                <p className="sn-forge-group-desc">平行卷跨套去重</p>
               </div>
               <div className="sn-forge-form-grid">
                 <div className="sn-forge-field">
@@ -903,7 +911,7 @@ export function ExamPaperView({
               />
 
               <label className="sn-forge-field">
-                <span>补充命题提示词（可选：指定章节范围、重点考点或避开内容）</span>
+                <span>补充命题要求（可选）</span>
                 <textarea
                   rows={3}
                   className="sn-forge-textarea"
@@ -915,24 +923,22 @@ export function ExamPaperView({
               </label>
             </div>
 
-            <details className="sn-plan-model">
-              <summary>高级设置与模型 <small>{modelsReady ? "已选择模型" : "检查可用模型"}</small></summary>
-                <div className="sn-forge-field" style={{ gridColumn: "1 / -1" }}>
-                  <span>思维发散度（保守 → 开放）</span>
-                  <NotchSlider
-                    showHint
-                    ariaLabel="思维发散度"
-                    testId="exam-creativity-select"
-                    value={creativityLevel}
-                    options={FORGE_CREATIVITY_OPTIONS.map((opt) => ({
-                      value: opt.level,
-                      label: opt.label,
-                      shortLabel: opt.shortLabel,
-                      hint: opt.hint,
-                    }))}
-                    onChange={(next) => setCreativityLevel(next)}
-                  />
-                </div>
+            <div className="sn-forge-field" style={{ gridColumn: "1 / -1" }}>
+              <span>思维发散度</span>
+              <NotchSlider
+                showHint
+                ariaLabel="思维发散度"
+                testId="exam-creativity-select"
+                value={creativityLevel}
+                options={FORGE_CREATIVITY_OPTIONS.map((opt) => ({
+                  value: opt.level,
+                  label: opt.label,
+                  shortLabel: opt.shortLabel,
+                  hint: opt.hint,
+                }))}
+                onChange={(next) => setCreativityLevel(next)}
+              />
+            </div>
               <label className="sn-forge-free-toggle" data-testid="exam-focus-weak-toggle">
                 <input
                   type="checkbox"
@@ -944,8 +950,7 @@ export function ExamPaperView({
                   <small>开启后自动提高本课 L2 置顶盲区与高频错题考点的出题覆盖权重</small>
                 </span>
               </label>
-              <ForgeModelPicker disabled={busy} onChange={handleModelChange} />
-            </details>
+            </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelsReady}>{durationMinutes + " 分钟 · " + paperCount + " 套"}</PlanSummary>
               <Button
@@ -979,14 +984,16 @@ export function ExamPaperView({
         </div>
       ) : (
         /* Rendered Exam Paper + Multi-turn Refinement */
-        <div className="sn-forge-body sn-forge-exam-reading">
+        <div ref={paperRef} className="sn-forge-body sn-forge-exam-reading">
+          {onAskTutor && <ReaderSelectionToolbar key={activePaper.id+viewMode} containerRef={paperRef}
+            notebookId={notebookId} sourceTitle={activePaper.title} onAskTutor={onAskTutor}/>}
           <ExamQuestionSelector key={`${notebookId}:${activePaper.id}:${activePaper.revision}`}
             notebookId={notebookId} assetId={activePaper.id} revision={activePaper.revision}
             view={viewMode} mode={pdfExportMode} smartWhitespace={activeWhitespace}
             onAskTutor={onAskTutor} onForgeDataChanged={onForgeDataChanged}>
             {(controls) => (
               <>
-                <div className="sn-forge-paper-meta">
+                <ReaderSlot group="read"><div className="sn-forge-paper-meta">
                   <div className="sn-forge-paper-badges">
                     <Badge variant="accent">
                       {activePaper.config.exam_style === "standard" ? "全真标准卷" : "模拟训练卷"}
@@ -1027,7 +1034,7 @@ export function ExamPaperView({
                   PDF 预览
                 </button>
               </div>
-              <select
+              <Choice
                 className="sn-forge-select sn-forge-select-sm sn-exam-pdf-mode-select"
                 aria-label="试卷版本"
                 data-testid="exam-pdf-mode-select"
@@ -1041,8 +1048,8 @@ export function ExamPaperView({
                     : "完整版"}
                 </option>
                 <option value="student">空白答题卷</option>
-              </select>
-              <select
+              </Choice>
+              <Choice
                 className="sn-forge-select sn-forge-select-sm sn-exam-pdf-mode-select"
                 aria-label="智能留白"
                 data-testid="exam-preview-whitespace-select"
@@ -1057,16 +1064,17 @@ export function ExamPaperView({
                 {WHITESPACE_OPTIONS.map((option) => (
                   <option key={option.value} value={option.value}>{option.label}</option>
                 ))}
-              </select>
-              <SplitActionButton
+              </Choice>
+              <ReaderSlot group="manage"><SplitActionButton
                 variant="default"
                 size="sm"
                 label="下载 PDF"
                 busyLabel="编译中…"
-                doneLabel="已导出"
+                doneLabel="已发起保存"
                 icon={<Download size={13} />}
                 busy={downloadingPdf}
                 primaryTestId="exam-download-pdf-btn"
+                exportFormat="pdf"
                 menuAriaLabel="更多试卷导出与打印选项"
                 onPrimaryClick={() => handleDownloadPdf()}
                 menuItems={[
@@ -1089,10 +1097,32 @@ export function ExamPaperView({
                     onSelect: () => window.print(),
                   },
                 ]}
-              />
+              /></ReaderSlot>
               {viewMode === "sheet" && controls.button}
               <span className="sn-exam-publish-direct">{publishPaper}</span>
-              <details className="sn-exam-more" onKeyDown={(event) => {
+              {touchActions ? <>
+                <button type="button" className="sn-btn" onClick={()=>setMoreActions(true)}>更多</button>
+                {moreActions && <ActionPanel label="试卷操作" dismiss={()=>setMoreActions(false)}>
+                  <div className="sn-exam-more-actions" onClick={e=>{if((e.target as Element).closest("button:not(.sn-exam-delete)"))setMoreActions(false)}}>
+                  <span className="sn-exam-publish-menu">{publishPaper}</span>
+                  <Button type="button" size="sm" variant="ghost" onClick={() => window.print()} data-testid="exam-print-pdf-btn">
+                    <Printer size={13} /> 打印
+                  </Button>
+                  <Button type="button" size="sm" variant="ghost" onClick={handleSharePaper} data-testid="exam-share-btn">
+                    <Share2 size={13} /> 分享
+                  </Button>
+                  <HoldConfirmButton
+                    className="sn-exam-delete"
+                    label="删除试卷"
+                    holdingLabel="继续按住删除…"
+                    doneLabel="已删除"
+                    hintText="长按以永久删除这份试卷"
+                    icon={<Trash2 size={13} />}
+                    onConfirm={() => handleDelete(activePaper.id)}
+                  />
+                </div>
+              </ActionPanel>}
+              </> : <details className="sn-exam-more" onKeyDown={(event) => {
                 if (event.key !== "Escape" || !event.currentTarget.open) return
                 event.stopPropagation()
                 event.currentTarget.open = false
@@ -1117,9 +1147,9 @@ export function ExamPaperView({
                     onConfirm={() => handleDelete(activePaper.id)}
                   />
                 </div>
-              </details>
+              </details>}
                   </div>
-                </div>
+                </div></ReaderSlot>
 
                 {viewMode === "pdf" ? (
                   <Suspense fallback={
@@ -1128,6 +1158,8 @@ export function ExamPaperView({
                     </div>
                   }>
                     <LazyTypstPdfPreview
+                      title={activePaper.title}
+                      onOpenSource={onOpenSource}
                       notebookId={notebookId}
                       assetId={activePaper.id}
                       revision={activePaper.revision}
@@ -1154,13 +1186,13 @@ export function ExamPaperView({
             )}
           </ExamQuestionSelector>
 
-          <div className="sn-forge-refine-bar">
+          <ReaderSlot group="edit"><div className="sn-forge-refine-bar">
             {refineJob && <div role="status" className="sn-forge-form-caption">
               {refineJob.stage_label} 可在工作台的制作进度中查看。
             </div>}
             <ForgeModelPicker compact disabled={refining} onChange={handleModelChange} />
             <div className="sn-forge-refine-toggles">
-              <select
+              <Choice
                 className="sn-forge-select sn-forge-select-sm"
                 value={refineStyle}
                 onChange={(e) => setRefineStyle(e.target.value as ExamStyle)}
@@ -1168,8 +1200,8 @@ export function ExamPaperView({
               >
                 <option value="training">模拟训练卷</option>
                 <option value="standard">全真标准卷</option>
-              </select>
-              <select
+              </Choice>
+              <Choice
                 className="sn-forge-select sn-forge-select-sm"
                 value={refineAnswerMode}
                 onChange={(e) => setRefineAnswerMode(e.target.value as ExamAnswerMode)}
@@ -1177,7 +1209,7 @@ export function ExamPaperView({
               >
                 <option value="blank_plus_key">空白卷 + 文末答案</option>
                 <option value="teacher_annotated">教师解析版</option>
-              </select>
+              </Choice>
             </div>
             <div className="sn-forge-refine-input-row">
               <input
@@ -1206,7 +1238,7 @@ export function ExamPaperView({
                 <span>{refining ? "微调中…" : "微调试卷"}</span>
               </Button>
             </div>
-          </div>
+          </div></ReaderSlot>
         </div>
       )}
     </div>

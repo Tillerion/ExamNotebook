@@ -125,9 +125,9 @@ def _create_nb_and_conv(client: TestClient) -> tuple[str, str]:
 def test_model_catalog_disabled_and_mocked_capabilities(batch_b_app, monkeypatch):
     _, client = batch_b_app
     subscription.clear_model_catalog_cache()
-    monkeypatch.delenv("EXAMNOTEBOOK_WORKSPACE_RESPONSES", raising=False)
+    monkeypatch.setenv("EXAMNOTEBOOK_WORKSPACE_RESPONSES", "0")
 
-    # Disabled by default -> zero network calls, honest disabled status
+    # Explicitly disabled -> zero network calls, honest disabled status
     res_disabled = client.get("/api/v1/knowledge/models")
     assert res_disabled.status_code == 200
     body = res_disabled.json()

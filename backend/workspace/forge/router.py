@@ -263,6 +263,8 @@ async def api_list_forge_models(
     refresh: bool = False,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ForgeModelsResponse:
+    from ...cloud.policy import catalog_read
+    catalog_read(refresh)
     return await list_selectable_forge_models_from_store(store, force_refresh=refresh)
 
 
@@ -1247,11 +1249,12 @@ def api_export_report(
 )
 def api_list_mindmaps(
     notebook_id: str,
+    asset_id: str | None = None,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> list[ForgeAssetResponse]:
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
-        return list_forge_assets(conn, notebook_id, kind="mindmap")
+        return list_forge_assets(conn, notebook_id, kind="mindmap", asset_id=asset_id)
 
 
 @router.post(
@@ -1669,6 +1672,8 @@ def api_list_tts_options(
     refresh: bool = False,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> TtsOptionsResponse:
+    from ...cloud.policy import catalog_read
+    catalog_read(refresh)
     with store.transaction(write=False) as conn:
         return list_selectable_tts_options(conn, fetch_remote=refresh)
 

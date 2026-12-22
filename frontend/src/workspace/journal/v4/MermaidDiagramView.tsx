@@ -1,3 +1,6 @@
+import { useTouchWorkspace } from "../../ReaderBar"
+import { usePlotPinch } from "./usePlotPinch"
+import { WideTools } from "../../WideTools"
 import { useReadingPalette } from "../../readingPalette"
 import { Maximize2, Minus, Plus } from "lucide-react"
 import mermaid from "mermaid"
@@ -250,7 +253,19 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
   const stageRef = useRef<HTMLDivElement>(null)
   const [availableWidth, setAvailableWidth] = useState(0)
   const [inlineStep, setInlineStep] = useState(0)
+  const [relation,setRelation]=useState<number|null>(null)
+  function traceEdge(end:boolean){
+    const stage=lightboxStageRef.current
+    if(!stage || relation===null)return
+    const path=stage.querySelectorAll<SVGPathElement>("path.flowchart-link,path.relation,path.edge-thickness-normal")[relation]
+    const matrix=path?.getScreenCTM()
+    if(!matrix)return
+    const point=path.getPointAtLength(end?path.getTotalLength():0).matrixTransform(matrix)
+    const rect=stage.getBoundingClientRect()
+    stage.scrollBy({left:point.x-rect.left-rect.width/2,top:point.y-rect.top-rect.height/2,behavior:"smooth"})
+  }
   const [zoomScale, setZoomScale] = useState(1)
+  const pinch=usePlotPinch(zoomScale,value=>setZoomScale(clampZoom(value)))
   const [copied, setCopied] = useState(false)
   const lightboxStageRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<{ active: boolean; startX: number; startY: number; scrollLeft: number; scrollTop: number }>({
@@ -274,7 +289,7 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
       return Math.round(Math.max(Math.min(width * 1.08, 760), Math.min(width, 460)))
     }
     if (width > 760) {
-      return Math.round(Math.max(680, Math.min(width, 1180)))
+      return Math.round(Math.max(680, Math.min(width, 4096)))
     }
     return Math.round(Math.max(Math.min(width * 1.06, 740), Math.min(width, 320)))
   }, [svgDims])
@@ -287,10 +302,10 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
     return () => observer.disconnect()
   }, [svgHtml, errorMsg])
 
-  // Fit small overflows. Large graphs scroll locally instead of scaling all
-  // the way down to a phone width. Zoom steps start at the fitted size.
+  // Touch starts with the complete graph. Desktop retains its readable minimum.
   const minimumWidth = Math.round(inlineRenderWidth * Math.max(.72, 13 / (labelSize + 2)))
-  const baseWidth = Math.max(minimumWidth, Math.min(availableWidth || inlineRenderWidth, inlineRenderWidth))
+  const fit = Math.min(availableWidth || inlineRenderWidth, inlineRenderWidth)
+  const baseWidth = useTouchWorkspace() ? fit : Math.max(minimumWidth, fit)
   const displayWidth = Math.round(baseWidth * (1 + inlineStep * .2))
   const scrollHint = availableWidth > 0 && displayWidth > availableWidth + 1
 
@@ -307,6 +322,9 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
 
   useEffect(() => {
     if (!zoomed) return
+    const trigger = document.activeElement
+    lightboxStageRef.current?.closest('[role="dialog"]')?.querySelector("button")?.focus({preventScroll:true})
+    setRelation(null)
     setZoomScale(1)
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -324,7 +342,10 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
       }
     }
     window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
+    return () => {
+      window.removeEventListener("keydown", onKeyDown)
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({preventScroll:true})
+    }
   }, [zoomed])
 
   useEffect(() => {
@@ -462,17 +483,34 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
               <button
                 type="button"
                 className="sn-v4-btn"
-                onClick={() => setZoomScale(1)}
+                onClick={() => {
+                  const stage=lightboxStageRef.current
+                  if(!stage)return
+                  stage.scrollTo(0,0)
+                  setZoomScale(Math.min((stage.clientWidth-48)/lightboxBaseWidth,(stage.clientHeight-48)*svgDims.width/(lightboxBaseWidth*svgDims.height),1))
+                }}
               >
                 适应
               </button>
+              <button type="button" className="sn-v4-btn" onClick={()=>{setZoomScale(1);lightboxStageRef.current?.scrollTo(0,0)}}>复位</button>
               <button type="button" className="sn-v4-btn" onClick={() => setZoomed(false)}>
                 关闭
               </button>
             </div>
           </div>
+          {relation!==null && <div className="chart-pages">
+            <button onClick={()=>traceEdge(false)}>定位起点</button>
+            <span>连线 {relation+1}</span>
+            <button onClick={()=>traceEdge(true)}>定位终点</button>
+          </div>}
           <div
-            ref={lightboxStageRef}
+            onClick={event=>{
+              const paths=Array.from(event.currentTarget.querySelectorAll("path.flowchart-link,path.relation,path.edge-thickness-normal"))
+              const index=paths.indexOf(event.target as Element)
+              paths.forEach((path,i)=>path.toggleAttribute("data-traced",i===index))
+              setRelation(index<0?null:index)
+            }}
+            {...pinch} ref={lightboxStageRef}
             className="sn-v4-mermaid-lightbox-stage"
             onWheel={(e) => {
               if (e.ctrlKey || e.metaKey) {
@@ -564,7 +602,9 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
         </div>
       ) : svgHtml ? (
         <>
-          {scrollHint && <div className="sn-v4-mermaid-hint">左右滚动查看完整图示，或全屏查看</div>}
+          <WideTools always={scrollHint} className="sn-v4-mermaid-hint">
+            <button type="button" className="sn-btn" onClick={()=>setZoomed(true)}>完整查看</button>
+          </WideTools>
           <div
             ref={stageRef}
             className="sn-v4-mermaid-stage"

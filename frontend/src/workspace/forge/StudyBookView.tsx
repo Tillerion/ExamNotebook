@@ -1,3 +1,11 @@
+import { documentPinch } from "../documentPinch"
+import { CustomOptions } from "./CustomOptions"
+import { LayoutTemplate, Settings2 } from "lucide-react"
+import { HeaderFold } from "../HeaderFold"
+import {ActionPanel} from "../TouchOptions"
+import {ReaderSlot} from "../ReaderBar"
+import {storage as scopedBookStorage} from "../../cloud/client"
+import { Choice } from "./../Choice"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { BookPublication, hasHandout } from "./BookPublication"
 import { GradingContext, ReadingActions } from "../StudyPreferences"
@@ -250,13 +258,15 @@ export function StudyBookView({
   forgeJobs,
   onStartForgeJob,
 }: StudyBookViewProps) {
+  let recent: string|null=null
+  try { recent=scopedBookStorage("localStorage").getItem("exam.lastBook."+notebookId) } catch { /* optional */ }
   const cachedSummaries = bookSummaryCache.get(notebookId)
   const initialTargetId =
     focusMode === "create"
       ? null
       : (focusAssetId && (!cachedSummaries || cachedSummaries.some((b) => b.id === focusAssetId))
           ? focusAssetId
-          : cachedSummaries?.[0]?.id ?? null)
+          : cachedSummaries?.find(b=>b.id===recent)?.id ?? cachedSummaries?.[0]?.id ?? null)
   const initialCachedDetail = initialTargetId ? bookDetailCache.get(initialTargetId) ?? null : null
 
   const [books, setBooks] = useState<BookSummaryItem[]>(() => cachedSummaries ?? [])
@@ -296,7 +306,10 @@ export function StudyBookView({
   const [toolsOpen, setToolsOpen] = useState(false)
   const [stylePopoverOpen, setStylePopoverOpen] = useState(false)
   const [layoutPopoverOpen, setLayoutPopoverOpen] = useState(false)
-  const [readerPrefs, setReaderPrefs] = useState<BookReaderPreferences>(() => loadBookReaderPrefs())
+  const [readerPrefs, setReaderPrefs] = useState<BookReaderPreferences>(() => {
+    const prefs=loadBookReaderPrefs()
+    return typeof window !== "undefined" && window.matchMedia?.("(pointer:coarse)").matches ? {...prefs,layout:"scroll"} : prefs
+  })
   const stageBodyRef = useRef<HTMLDivElement>(null)
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== "undefined" ? Math.max(360, window.innerWidth) : 1200,
@@ -322,6 +335,10 @@ export function StudyBookView({
 
   // Floating Side Companion Q&A + Save-to-Note Dialog
   const readerScrollRef = useRef<HTMLDivElement>(null)
+  const attachChapter = useCallback((el: HTMLDivElement | null) => {
+    readerScrollRef.current = el
+    return documentPinch(el)
+  }, [])
   const [companionCtx, setCompanionCtx] = useState<BookSelectionContext | null>(null)
   const [saveNoteDraft, setSaveNoteDraft] = useState<{
     title: string
@@ -464,6 +481,7 @@ export function StudyBookView({
   const applyBookDetail = useCallback(
     (detail: BookDetailItem, opts?: { preserveOutlineDraft?: boolean }) => {
       bookDetailCache.set(detail.id, detail)
+      try { scopedBookStorage("localStorage").setItem("exam.lastBook."+notebookId,detail.id) } catch { /* private browsing */ }
       setActiveBook(detail)
       setActiveBookId(detail.id)
       setLoadFailedBookId(null)
@@ -631,7 +649,7 @@ export function StudyBookView({
     setCompanionCtx(null)
     void loadBooks({
       silent: Boolean(bookSummaryCache.get(notebookId)),
-      preferId: focusAssetId,
+      preferId: focusAssetId || recent,
       forceCreate: false,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1857,7 +1875,7 @@ export function StudyBookView({
     >
       {/* Keep full Forge header ONLY on Create / Outline / Error screens; Reading mode uses minimal book running bar! */}
       {!isReadingMode && (
-        <header className="sn-forge-header">
+        <ReaderSlot group="manage"><header className="sn-forge-header">
           <div className="sn-forge-header-left">
             <span className="sn-forge-header-icon sn-forge-tone-book">
               <BookOpen size={16} />
@@ -1865,30 +1883,17 @@ export function StudyBookView({
             <h2 className="sn-forge-header-title" title={notebookTitle}>交互式精讲教材</h2>
           </div>
           <div className="sn-forge-header-actions">
-            {!focusAssetId && books.length > 0 && (
-              <div className="sn-forge-asset-pills">
-                {books.slice(0, 4).map((b) => (
-                  <button
-                    key={b.id}
-                    type="button"
-                    className={`sn-forge-pill${!creatingMode && activeBook?.id === b.id ? " is-active" : ""}`}
-                    onClick={() => {
-                      if (onOpenItemInTab) {
-                        onOpenItemInTab(b.id, b.title)
-                        return
-                      }
-                      void openBookById(b.id)
-                    }}
-                  >
-                    <span>{b.title}</span>
-                    <span className="sn-mono sn-forge-pill-rev">
-                      {b.status === "outline_draft" ? "大纲" : `${b.ready_chapters}/${b.total_chapters}章`}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-            <Button data-new-only={!activeBook || undefined}
+            {creatingMode && books.length===1 && <button type="button" className="sn-btn"
+              onClick={()=>void openBookById(books[0].id)}>返回《{books[0].title}》</button>}
+            {books.length>1 && <Choice aria-label="切换本课教材" value={activeBook?.id??""}
+              onChange={e=>{
+                const b=books.find(item=>item.id===e.target.value)
+                if(b) {if(onOpenItemInTab)onOpenItemInTab(b.id,b.title);else void openBookById(b.id)}
+              }}>
+              {!activeBook&&<option value="" disabled>选择教材</option>}
+              {books.map(b=><option key={b.id} value={b.id}>{b.title} · 已编 {b.ready_chapters} 章 · {new Date(b.created_at).toLocaleString()}</option>)}
+            </Choice>}
+            <ReaderSlot group="new"><Button data-new-only={!activeBook || undefined}
               type="button"
               size="sm"
               variant={creatingMode ? "secondary" : "default"}
@@ -1897,9 +1902,9 @@ export function StudyBookView({
             >
               <Plus size={13} />
               <span>{creatingMode && activeBook ? "返回当前教材" : "新建精讲教材"}</span>
-            </Button>
+            </Button></ReaderSlot>
           </div>
-        </header>
+        </header></ReaderSlot>
       )}
 
       {error && (
@@ -1958,6 +1963,7 @@ export function StudyBookView({
                 <li key={i}>{outlineRows[i]?.title || (chapterCountMode === "auto" ? "按来源规划目录" : "第 " + (i+1) + " 章")}</li>)}</ol>
               <small>生成大纲后可调整章节顺序和目标。</small>
             </CreationPlan>
+            <ForgeModelPicker disabled={Boolean(busyMsg)} onChange={handleModelChange} />
             {!allowFreeGen && (
                 <ForgeSourcePicker compact
                   notebookId={notebookId}
@@ -1967,15 +1973,65 @@ export function StudyBookView({
                   onChange={setSelectedSourceIds}
                 />
               )}
-            <div className="sn-forge-form-group">
-              <div className="sn-forge-group-head">
-                <h3 className="sn-forge-group-title">篇幅与讲解风格</h3>
-                <p className="sn-forge-group-desc">
-                  确认目录后，默认先编排第 1 章，后续章节按需编写。
-                </p>
+            <section className="sn-core-option">
+            <h3><LayoutTemplate size={17} aria-hidden="true"/>每章篇幅</h3>
+                <div className="sn-book-depth-grid" role="radiogroup" aria-label="教材篇幅档位">
+                  {BOOK_DEPTH_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={depthPreset === opt.value}
+                      className={`sn-book-depth-card${depthPreset === opt.value ? " is-active" : ""}`}
+                      onClick={() => setDepthPreset(opt.value)}
+                      data-testid={`book-depth-${opt.value}`}
+                    >
+                      <div className="sn-book-depth-head">
+                        <strong>{opt.label}</strong>
+                        <span className="sn-mono">{opt.badge}</span>
+                      </div>
+                      <p>{opt.hint}</p>
+                    </button>
+                  ))}
+                </div>
+            </section>
+            <section className="sn-core-option secondary">
+            <h3><Settings2 size={17} aria-hidden="true"/>章节规划</h3>
+              <div className="sn-forge-inline-controls">
+                <div className="sn-forge-field" style={{ flex: 1 }}>
+                  <span>章节数量</span>
+                  <div className="sn-forge-seg">
+                    <button
+                      type="button"
+                      className={chapterCountMode === "auto" ? "is-active" : ""}
+                      onClick={() => setChapterCountMode("auto")}
+                    >
+                      AI 依据资料自适应（最多 20 章）
+                    </button>
+                    <button
+                      type="button"
+                      className={chapterCountMode === "fixed" ? "is-active" : ""}
+                      onClick={() => setChapterCountMode("fixed")}
+                    >
+                      自定义章数
+                    </button>
+                  </div>
+                </div>
+                {chapterCountMode === "fixed" && (
+                  <div className="sn-forge-field">
+                    <span>指定章数</span>
+                    <NumberStepper
+                      value={chapterCountFixed}
+                      min={2}
+                      max={20}
+                      unit="章"
+                      onChange={setChapterCountFixed}
+                    />
+                  </div>
+                )}
               </div>
-
-
+            </section>
+            <CustomOptions error={error} tags={[!!titleDraft && "名称",writingStyleDraft!=="follow_personalization" && "风格",!!customStyleNoteDraft && "微调",allowFreeGen && "自由规划",!!extraPrompt && "补充要求",focusWeakPoints && "薄弱点"]}>
               <label className="sn-forge-field">
                 <span>教材名称（可选）</span>
                 <input
@@ -1989,7 +2045,7 @@ export function StudyBookView({
               </label>
 
               <div className="sn-forge-field">
-                <span>写作风格（决定生成正文的结构与讲法，支持每章多版本并存）</span>
+                <span>写作风格（每章可保留多个版本）</span>
                 <div className="sn-book-style-groups" role="radiogroup" aria-label="教材写作风格">
                   {BOOK_WRITING_STYLE_GROUPS.map((grp) => (
                     <div key={grp.key} className="sn-book-style-group-row">
@@ -2027,64 +2083,6 @@ export function StudyBookView({
                   data-testid="book-create-custom-style-note"
                 />
               </div>
-
-              <div className="sn-forge-field">
-                <span>每章篇幅档位</span>
-                <div className="sn-book-depth-grid" role="radiogroup" aria-label="教材篇幅档位">
-                  {BOOK_DEPTH_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={depthPreset === opt.value}
-                      className={`sn-book-depth-card${depthPreset === opt.value ? " is-active" : ""}`}
-                      onClick={() => setDepthPreset(opt.value)}
-                      data-testid={`book-depth-${opt.value}`}
-                    >
-                      <div className="sn-book-depth-head">
-                        <strong>{opt.label}</strong>
-                        <span className="sn-mono">{opt.badge}</span>
-                      </div>
-                      <p>{opt.hint}</p>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="sn-forge-inline-controls">
-                <div className="sn-forge-field" style={{ flex: 1 }}>
-                  <span>章节数量</span>
-                  <div className="sn-forge-seg">
-                    <button
-                      type="button"
-                      className={chapterCountMode === "auto" ? "is-active" : ""}
-                      onClick={() => setChapterCountMode("auto")}
-                    >
-                      AI 依据资料自适应（最多 20 章）
-                    </button>
-                    <button
-                      type="button"
-                      className={chapterCountMode === "fixed" ? "is-active" : ""}
-                      onClick={() => setChapterCountMode("fixed")}
-                    >
-                      自定义章数
-                    </button>
-                  </div>
-                </div>
-                {chapterCountMode === "fixed" && (
-                  <div className="sn-forge-field">
-                    <span>指定章数</span>
-                    <NumberStepper
-                      value={chapterCountFixed}
-                      min={2}
-                      max={20}
-                      unit="章"
-                      onChange={setChapterCountFixed}
-                    />
-                  </div>
-                )}
-              </div>
-
               <label className="sn-forge-checkbox-row">
                 <input
                   type="checkbox"
@@ -2108,8 +2106,6 @@ export function StudyBookView({
                 />
               </label>
 
-            <details className="sn-plan-model">
-              <summary>高级设置与模型 <small>{modelAvailable ? "已选择模型" : "检查可用模型"}</small></summary>
               <label className="sn-forge-checkbox-row">
                 <input
                   type="checkbox"
@@ -2118,8 +2114,7 @@ export function StudyBookView({
                 />
                 <span>结合本课薄弱知识点，优先将薄弱章节标为「重点深讲」</span>
               </label>
-              <ForgeModelPicker disabled={Boolean(busyMsg)} onChange={handleModelChange} />
-            </details>
+            </CustomOptions>
               <div className="sn-plan-submit sn-forge-submit-row">
               <PlanSummary count={allowFreeGen ? 0 : selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{chapterCountMode === "auto" ? "自动规划章节" : chapterCountFixed + " 章"}</PlanSummary>
                 <Button
@@ -2137,7 +2132,6 @@ export function StudyBookView({
                   </span>
                 </Button>
               </div>
-            </div>
           </div>
         </div>
       ) : isOutlineGate ? (
@@ -2149,7 +2143,7 @@ export function StudyBookView({
                 第二步：审阅与调整章节大纲（支持预留空章与自定义首批编排）
               </h3>
               <p className="sn-forge-group-desc">
-                你可以改标题、调顺序、新增空章并用「AI 补目标」自动生成学习目标，也可以更新关联资料，并自由选择本次先编哪几章（未选章节随时按需补编）。
+                可调整标题、顺序和资料，新增章节后用「AI 补目标」。未选章节可稍后补编。
               </p>
             </div>
 
@@ -2165,7 +2159,7 @@ export function StudyBookView({
               </label>
               <label className="sn-forge-field" style={{ flex: 1 }}>
                 <span>篇幅档位</span>
-                <select
+                <Choice
                   className="sn-forge-select"
                   value={outlineDepth}
                   onChange={(e) => setOutlineDepth(e.target.value as BookDepthPreset)}
@@ -2175,11 +2169,11 @@ export function StudyBookView({
                       {o.label}
                     </option>
                   ))}
-                </select>
+                </Choice>
               </label>
               <label className="sn-forge-field" style={{ flex: 1 }}>
                 <span>默认风格</span>
-                <select
+                <Choice
                   className="sn-forge-select"
                   value={outlineStyle}
                   onChange={(e) => setOutlineStyle(e.target.value as BookWritingStyle)}
@@ -2193,7 +2187,7 @@ export function StudyBookView({
                       ))}
                     </optgroup>
                   ))}
-                </select>
+                </Choice>
               </label>
             </div>
 
@@ -2471,6 +2465,18 @@ export function StudyBookView({
 
             {activeBook.status === "outline_draft" && (
               <div className="sn-book-initial-compile-panel" data-testid="book-initial-compile-panel">
+                {initialCompileMode !== "none" && (
+                  <div className="sn-book-initial-model-row">
+                    <span className="sn-book-initial-compile-label">编排模型与档位</span>
+                    <ForgeModelPicker
+                      compact
+                      disabled={Boolean(busyMsg) || Boolean(activeBookCompileJob)}
+                      preferredSelection={bookPreferredModel}
+                      preferredKey={`outline:${activeBook.id}`}
+                      onChange={handleModelChange}
+                    />
+                  </div>
+                )}
                 <div className="sn-book-initial-compile-row">
                   <span className="sn-book-initial-compile-label">首批编排范围</span>
                   <div className="sn-forge-seg" role="radiogroup" aria-label="首批编排章节范围">
@@ -2553,19 +2559,6 @@ export function StudyBookView({
                       清空
                     </button>
                     <small>直接勾选上方每章前的复选框，可留出待补资料的末尾空章暂不编排</small>
-                  </div>
-                )}
-
-                {initialCompileMode !== "none" && (
-                  <div className="sn-book-initial-model-row">
-                    <span className="sn-book-initial-compile-label">编排模型与档位</span>
-                    <ForgeModelPicker
-                      compact
-                      disabled={Boolean(busyMsg) || Boolean(activeBookCompileJob)}
-                      preferredSelection={bookPreferredModel}
-                      preferredKey={`outline:${activeBook.id}`}
-                      onChange={handleModelChange}
-                    />
                   </div>
                 )}
               </div>
@@ -2857,16 +2850,41 @@ export function StudyBookView({
           {/* Center Direction-C Book Stage */}
           <div className="sn-book-stage-col">
             {/* Minimal Running Book Header + Triangle Toggle for Hideable Tools */}
-            <div className="sn-book-running-bar" data-testid="book-running-bar">
+            <ReaderSlot group="read"><div className="sn-book-running-bar" data-testid="book-running-bar">
               <div className="sn-book-running-left">
                 {navigation && <button type="button" className="sn-book-chrome-btn" title="返回课程首页"
                   aria-label="返回课程首页" onClick={navigation.home}><ArrowLeft size={17}/></button>}
-                {activeChapter && <span className="sn-book-running-crumb" title={activeBook.title}>
+                  {books.length > 1 && (
+                    <Choice
+                      aria-label="切换本课教材"
+                      className="sn-book-switcher-select" summary={activeBook.title}
+                      value={activeBook.id}
+                      onChange={(e) => {
+                        const target = books.find((b) => b.id === e.target.value)
+                        if (!target) return
+                        if (onOpenItemInTab) {
+                          onOpenItemInTab(target.id, target.title)
+                        } else {
+                          void openBookById(target.id)
+                        }
+                      }}
+                    >
+                      {books.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.title} · 已编 {b.ready_chapters} 章 · {new Date(b.created_at).toLocaleString()}
+                        </option>
+                      ))}
+                    </Choice>
+                  )}
+                {books.length>1&&<button type="button" title="新建教材" aria-label="新建教材" className="sn-book-chrome-btn"
+                  onClick={() => (focusAssetId && onOpenCreate ? onOpenCreate() : setCreatingMode(true))}><Plus size={15}/></button>}
+                {books.length<=1 && activeChapter && <span className="sn-book-running-crumb" title={activeBook.title}>
                   精讲教材<span className="sn-book-running-sep"> / </span>
                   <strong>第 {activeChapter.chapter_index} 章</strong> / {activeBook.chapters.length}
                 </span>}
               </div>
               <div className="sn-book-running-right">
+                <HeaderFold surface="book" />
                 <button
                   type="button"
                   className={`sn-book-chrome-btn${tocOpen ? " is-active" : ""}`}
@@ -2928,7 +2946,7 @@ export function StudyBookView({
                       )}
                     </button>
                     {stylePopoverOpen && (
-                      <div
+                      <ActionPanel label="本章风格" dismiss={()=>setStylePopoverOpen(false)}><div
                         className="sn-book-style-popover"
                         role="dialog"
                         aria-label="本章写作风格与多版本切换"
@@ -3028,13 +3046,12 @@ export function StudyBookView({
                             </span>
                           </div>
                         )}
-                      </div>
+                      </div></ActionPanel>
                     )}
                   </div>
                 )}
 
-                {/* Triangle Toggle for Hideable Top Action Bar (collapsed by default!) */}
-                <button
+                <ReaderSlot group="manage"><button
                   type="button"
                   className={`sn-book-chrome-btn sn-book-tools-toggle${toolsOpen ? " is-active" : ""}`}
                   onClick={() => setToolsOpen((v) => !v)}
@@ -3043,15 +3060,15 @@ export function StudyBookView({
                   title="教材工具与导出" data-testid="book-tools-toggle-btn"
                 >
                   <Ellipsis size={18}/><span className="sn-book-action-label">{toolsOpen ? "收起工具" : "工具"}</span>
-                </button>
+                </button></ReaderSlot>
               </div>
-            </div>
+            </div></ReaderSlot>
 
             {publication && <BookPublication key={activeBook.id} book={activeBook}
               chapter={activeChapter} onClose={() => setPublication(false)} />}
             {/* Hideable Tools Drawer (hidden by default for distraction-free reading!) */}
             {toolsOpen && (
-              <div
+              <ReaderSlot group="manage"><ActionPanel label="教材工具" dismiss={()=>setToolsOpen(false)}><div
                 id="book-tools-drawer"
                 className="sn-book-tools-drawer"
                 data-testid="book-tools-drawer"
@@ -3083,6 +3100,7 @@ export function StudyBookView({
                     variant="outline"
                     disabled={Boolean(exportingFormat)}
                     onClick={() => void handleExport("md")}
+                    data-exam-export="md"
                     data-testid="book-export-md-btn"
                   >
                     {exportingFormat === "md" ? (
@@ -3109,28 +3127,6 @@ export function StudyBookView({
                 </div>
 
                 <div className="sn-book-tools-group">
-                  {!focusAssetId && books.length > 1 && (
-                    <select
-                      aria-label="切换本课教材"
-                      className="sn-book-switcher-select"
-                      value={activeBook.id}
-                      onChange={(e) => {
-                        const target = books.find((b) => b.id === e.target.value)
-                        if (!target) return
-                        if (onOpenItemInTab) {
-                          onOpenItemInTab(target.id, target.title)
-                        } else {
-                          void openBookById(target.id)
-                        }
-                      }}
-                    >
-                      {books.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.title}
-                        </option>
-                      ))}
-                    </select>
-                  )}
                   {activeChapter && activeChapter.status === "ready" && (
                     <Button
                       type="button"
@@ -3158,7 +3154,7 @@ export function StudyBookView({
                     <ListTree size={12.5} />
                     <span>调整目录</span>
                   </Button>
-                  <Button
+                  <ReaderSlot group="new"><Button
                     type="button"
                     size="sm"
                     variant="outline"
@@ -3167,8 +3163,8 @@ export function StudyBookView({
                   >
                     <Plus size={12.5} />
                     <span>新建教材</span>
-                  </Button>
-                  <button
+                  </Button></ReaderSlot>
+                  <ReaderSlot group="manage"><button
                     type="button"
                     aria-label="删除教材"
                     title="删除这本精讲教材"
@@ -3176,12 +3172,12 @@ export function StudyBookView({
                     onClick={() => void handleDeleteBook()}
                   >
                     <Trash2 size={14} />
-                  </button>
+                  </button></ReaderSlot>
                 </div>
 
                 <div className="sn-book-tools-style-row" data-testid="book-default-style-row">
                   <span className="sn-book-tools-style-label">后续章节默认风格</span>
-                  <select
+                  <Choice
                     aria-label="后续章节默认风格"
                     className="sn-book-switcher-select"
                     value={defaultStyleDraft}
@@ -3196,7 +3192,7 @@ export function StudyBookView({
                         ))}
                       </optgroup>
                     ))}
-                  </select>
+                  </Choice>
                   <input
                     type="text"
                     className="sn-book-tools-style-input"
@@ -3217,7 +3213,7 @@ export function StudyBookView({
                     <span>保存默认</span>
                   </Button>
                 </div>
-              </div>
+              </div></ActionPanel></ReaderSlot>
             )}
 
             {/* Main Paper Reading Canvas (Paginated Single/Spread OR Continuous Scroll) */}
@@ -3303,7 +3299,7 @@ export function StudyBookView({
                             />
                             <label className="sn-book-pending-style-row">
                               <span>本章风格</span>
-                              <select
+                              <Choice
                                 className="sn-forge-select"
                                 value={pendingCompileStyle ?? bookDefaultStyle}
                                 onChange={(e) =>
@@ -3322,7 +3318,7 @@ export function StudyBookView({
                                     ))}
                                   </optgroup>
                                 ))}
-                              </select>
+                              </Choice>
                             </label>
                           </div>
                           <small className="sn-book-pending-style-hint">
@@ -4325,7 +4321,7 @@ export function StudyBookView({
                   return (
                     <main
                       className="sn-book-paper-stage"
-                      ref={readerScrollRef}
+                      ref={attachChapter}
                       data-testid="book-scroll-stage"
                       data-effective-layout="scroll"
                     >

@@ -28,6 +28,80 @@ async function openChat(page: Page, baseURL: string, title: string) {
 
 const sample = { name: "课堂附件.txt", mimeType: "text/plain", buffer: Buffer.from("实验数据第一行".repeat(300)) }
 
+test("外部文件拖放只在输入区上传，离开和非目标释放清除高亮并阻止导航", async ({ page, baseURL }, info) => {
+  const { input, thread, path } = await openChat(page, baseURL!, "附件拖放")
+  const url = page.url()
+  const hint = thread.locator(".sn-composer-drop-hint")
+  const uploads: string[] = []
+  page.on("request", req => {
+    if (req.method() === "POST" && req.url().endsWith(path + "/chat-attachments")) uploads.push(req.url())
+  })
+  const dispatch = async (zone: "body" | "input", type: string, names: string[]) =>
+    (zone === "input" ? input : page.locator("body")).evaluate((target, { type, names }) => {
+      const dataTransfer = new DataTransfer()
+      for (const name of names) dataTransfer.items.add(new File(["# 合成正文"], name))
+      if (!names.length) dataTransfer.setData("text/plain", "internal")
+      return target.dispatchEvent(new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true }))
+    }, { type, names })
+  const files = ["合成.md"]
+  expect(await dispatch("body", "dragover", [])).toBe(true)
+  expect(await dispatch("body", "drop", [])).toBe(true)
+  expect(await dispatch("body", "dragover", files)).toBe(false)
+  await expect(hint).toHaveCount(0)
+  expect(await dispatch("input", "dragover", files)).toBe(false)
+  await expect(hint).toBeVisible()
+  await page.screenshot({ path: info.outputPath("drag.png") })
+  expect(await dispatch("body", "drop", files)).toBe(false)
+  await expect(hint).toHaveCount(0)
+  await dispatch("input", "dragover", files)
+  await dispatch("input", "dragleave", files)
+  await expect(hint).toHaveCount(0)
+  expect(uploads).toHaveLength(0)
+  await dispatch("input", "dragover", files)
+  expect(await dispatch("input", "drop", files)).toBe(false)
+  const pending = thread.getByTestId("composer-pending-attachments")
+  await expect(pending).toContainText("合成.md")
+  await expect(hint).toHaveCount(0)
+  expect(uploads).toHaveLength(1)
+  await dispatch("input", "drop", ["1.md", "2.md", "3.md"])
+  await expect(thread).toContainText("单轮最多附带 3 份")
+  expect(uploads).toHaveLength(1)
+  await input.evaluate(target => {
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(new File([new Uint8Array(20 * 1024 * 1024 + 1)], "超限.png"))
+    target.dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true }))
+  })
+  await expect(thread).toContainText("单张图片超过 20 MB")
+  expect(uploads).toHaveLength(1)
+  await dispatch("input", "drop", ["无效.exe"])
+  await expect(thread).toContainText("暂不支持该格式")
+  await expect(pending).toContainText("合成.md")
+  expect(page.url()).toBe(url)
+  await expect(input).toBeEditable()
+  await input.evaluate(target => {
+    const canvas = document.createElement("canvas")
+    const bytes = Uint8Array.from(atob(canvas.toDataURL().split(",")[1]), c => c.charCodeAt(0))
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(new File([bytes], "题图.png", { type: "image/png" }))
+    target.dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true }))
+  })
+  await expect(pending.getByRole("button", { name:"移除图片 题图.png" })).toBeVisible()
+  await expect(pending).not.toContainText("1/9 张图")
+  await expect(thread.locator(".sn-composer-attachment-egress,.sn-composer-temp-counter")).toHaveCount(0)
+  const before = uploads.length
+  await page.getByRole("tab", { name: /^来源/ }).click()
+  const sources = page.getByRole("region", { name: "课程来源库" })
+  await sources.evaluate(target => {
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(new File(["# 课程资料"], "讲义.md", { type: "text/markdown" }))
+    for (const type of ["dragover", "drop"]) {
+      target.dispatchEvent(new DragEvent(type, { dataTransfer, bubbles: true, cancelable: true }))
+    }
+  })
+  await expect(sources).toContainText("讲义.md")
+  expect(uploads).toHaveLength(before)
+})
+
 test("临时附件回执丢失后原批次可恢复并移除", async ({ page, baseURL }) => {
   const { path, thread, input, pick } = await openChat(page, baseURL!, "附件回执")
   await input.fill("解释实验")
@@ -174,7 +248,7 @@ chat("建议追问不能直接发出另一条提问暂存的附件", async ({ pa
   }))
   await page.reload()
   await enter()
-  const follow = thread.getByRole("button", { name: "给出几个例子？" })
+  const follow = thread.getByRole("button", { name: "补全建议追问" })
   await expect(follow).toBeVisible()
   await pick.setInputFiles(sample)
   const tray = thread.getByTestId("composer-pending-attachments")
@@ -188,6 +262,10 @@ chat("建议追问不能直接发出另一条提问暂存的附件", async ({ pa
   await thread.getByRole("radio", { name: "自由问答" }).click()
   await thread.getByRole("button", { name: "关闭资料选择菜单" }).click()
   await follow.click()
+  const input = thread.getByLabel("输入课程问题")
+  await expect(input).toHaveValue("给出几个例子？")
+  expect(upstream.requests).toHaveLength(0)
+  await input.press("Enter")
   await expect(thread).toContainText("存档实验答复")
   expect(upstream.requests).toHaveLength(1)
   expect(JSON.stringify(upstream.requests[0].body)).not.toContain("实验数据第一行")

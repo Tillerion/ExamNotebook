@@ -1,0 +1,19 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
+    <application android:label="@string/app_name" android:icon="@mipmap/book"
+        android:allowBackup="false" android:usesCleartextTraffic="false"
+        android:theme="@style/Container">
+        <provider android:name=".QrPhoto" android:authorities="${applicationId}.scan"
+            android:exported="false" android:grantUriPermissions="true"/>
+        <activity android:name=".Handoff" android:process=":handoff" android:exported="false"/>
+        <activity android:name=".MainActivity" android:launchMode="singleTask" android:exported="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

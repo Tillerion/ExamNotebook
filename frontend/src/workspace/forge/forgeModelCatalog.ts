@@ -12,6 +12,13 @@ export const CODEX_CATALOG_STATUS_LABELS: Record<ForgeCodexStatus, string> = {
   error: "目录暂不可用",
 }
 
+export const DIRECTORY_READY = "exam-directory-ready"
+
+export function publishForgeModels(result: ForgeModelsResponse) {
+  inFlight = null
+  cached = { result, expiresAt: Date.now() + FORGE_MODELS_CLIENT_TTL_MS }
+}
+
 export function invalidateForgeModels(): void {
   cached = null
   inFlight = null

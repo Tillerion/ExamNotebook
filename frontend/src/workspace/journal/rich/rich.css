@@ -80,7 +80,7 @@
   display: block;
   width: 100%;
   max-width: 100%;
-  min-width: 280px;
+  min-width: 0;
   height: auto;
 }
 
@@ -124,11 +124,13 @@
 /* Metric cards grid */
 .sn-rich-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(140px,100%), 1fr));
   gap: calc(8px * var(--sn-scale, 1));
 }
 
 .sn-rich-metric-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -924,12 +926,6 @@ dialog.sn-save-note-modal::backdrop {
 }
 
 /* Sortable Data Table */
-.sn-rich-table-scroll {
-  overflow-x: auto;
-  border: 1px solid var(--journal-border, #d7ddd9);
-  border-radius: 8px;
-}
-
 .sn-rich-sortable-table {
   width: 100%;
   border-collapse: collapse;
@@ -946,7 +942,6 @@ dialog.sn-save-note-modal::backdrop {
 .sn-rich-sortable-table thead th {
   background: var(--journal-bg, #f3f6f5);
   font-weight: 600;
-  white-space: nowrap;
 }
 
 .sn-rich-sortable-table tbody tr:last-child td {

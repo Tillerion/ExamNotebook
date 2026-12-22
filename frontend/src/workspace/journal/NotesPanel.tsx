@@ -1,3 +1,12 @@
+import { HotPreview } from "../HotPreview"
+import { HeaderFold } from "../HeaderFold"
+import {ActionPanel} from "../TouchOptions"
+import {useTouchWorkspace} from "../ReaderBar"
+import { OfflinePack } from "../OfflinePack"
+import { useConnection } from "../useConnection"
+import { onResume, recovered, useRecovery } from "../../cloud/drafts"
+import {createPortal} from "react-dom"
+import {storage,remote} from "../../cloud/client"
 import { useNoteCreation } from "./useNoteCreation"
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react"
 import {
@@ -21,7 +30,9 @@ import "./journal.css"
 
 const MarkdownEditor = lazy(() => import("../markdown/MarkdownEditor"))
 
+type Draft=Pick<NotesState,"draftBase"|"draftTitle"|"draftMarkdown"|"conflict"|"saveError"|"editorView">
 interface NotesState {
+  parked:Record<string,Draft>
   notebookId: string
   notes: Note[]
   loading: boolean
@@ -42,6 +53,7 @@ function createInitialNotesState(notebookId: string): NotesState {
   return {
     notebookId,
     notes: [],
+    parked:{},
     loading: Boolean(notebookId),
     loadError: null,
     mode: "view",
@@ -57,7 +69,25 @@ function createInitialNotesState(notebookId: string): NotesState {
   }
 }
 
+// Keep the original revision of every edited note. Restoring from a freshly
+// fetched list would otherwise silently bypass the server's conflict check.
+function openDraft(prev:NotesState,note:Note|null,discard=false):NotesState {
+  const key=note?.id??"new"
+  const parked={...prev.parked}
+  const draftBase=prev.draftBase??prev.notes.find(n=>n.id===prev.selectedNoteId)??null
+  const {draftTitle,draftMarkdown,conflict,saveError,editorView}=prev
+  if(!discard && (prev.mode==="create"?draftTitle||draftMarkdown:draftBase&&buildNotePatch(draftBase,draftTitle,draftMarkdown))){
+    parked[prev.mode==="create"?"new":draftBase!.id]={draftBase:prev.mode==="view"?draftBase:null,draftTitle,draftMarkdown,conflict,saveError,editorView}
+  }
+  const saved:Partial<Draft>=parked[key]??{}
+  delete parked[key]
+  return {...prev,parked,mode:note?"view":"create",selectedNoteId:note?.id??prev.selectedNoteId,
+    draftTitle:note?.title??"",draftMarkdown:note?.markdown??"",draftBase:null,editorView:"edit",
+    conflict:false,saveNotice:null,saveError:null,...saved}
+}
+
 export function NotesPanel({
+  railHost,phone,editing,onEditing,onSelected,
   notebookId,
   hideRailTitle = false,
   selectedNoteId: externalSelectedNoteId = null,
@@ -65,11 +95,16 @@ export function NotesPanel({
   onDirtyChange,
   onOpenSource,
 }: NotesPanelProps) {
-  const [state, setState] = useState<NotesState>(() =>
-    createInitialNotesState(notebookId),
-  )
+  const online = useConnection()
+  const draftKey = "note:"+notebookId
+  const [state, setState] = useState<NotesState>(() => ({
+    ...createInitialNotesState(notebookId),
+    selectedNoteId:recovered<string>("selection:"+draftKey),
+    ...recovered<Draft & Pick<NotesState,"mode"|"selectedNoteId"|"parked">>(draftKey),
+  }))
   const [loadAttempt, setLoadAttempt] = useState(0)
 
+  useEffect(() => onResume(() => setLoadAttempt(n => n+1)), [])
   const activeNotebookRef = useRef(notebookId)
   activeNotebookRef.current = notebookId
   const onNoteSavedRef = useRef(onNoteSaved)
@@ -77,30 +112,16 @@ export function NotesPanel({
   const onDirtyChangeRef = useRef(onDirtyChange)
   onDirtyChangeRef.current = onDirtyChange
 
+  const opened=useRef<string|null>(null)
   useEffect(() => {
-    if (!externalSelectedNoteId) return
-    const active = state.draftBase ?? state.notes.find((note) => note.id === state.selectedNoteId)
-    const unsaved = state.mode === "create" ? state.draftTitle || state.draftMarkdown
-      : active && buildNotePatch(active, state.draftTitle, state.draftMarkdown)
-    if (externalSelectedNoteId !== state.selectedNoteId && unsaved &&
-      !window.confirm("笔记有未保存的改动，确定切换笔记？")) return
-    setState((prev) => {
-      if (prev.notebookId !== notebookId || prev.saving) return prev
-      const match = prev.notes.find((n) => n.id === externalSelectedNoteId)
-      if (!match || (prev.mode === "view" && prev.selectedNoteId === match.id)) return prev
-      return {
-        ...prev,
-        mode: "view",
-        conflict: false,
-        draftBase: null,
-        selectedNoteId: match.id,
-        draftTitle: match.title,
-        draftMarkdown: match.markdown,
-        saveError: null,
-        saveNotice: null,
-      }
-    })
-  }, [externalSelectedNoteId, notebookId])
+    if(!externalSelectedNoteId){opened.current=null;return}
+    if(state.loading||state.saving||opened.current===externalSelectedNoteId)return
+    const note=state.notes.find(n=>n.id===externalSelectedNoteId&&n.notebook_id===notebookId)
+    if(!note)return
+    opened.current=note.id
+    onSelected?.()
+    if(state.mode!=="view"||state.selectedNoteId!==note.id)setState(prev=>openDraft(prev,note))
+  },[externalSelectedNoteId,notebookId,state.loading,state.saving,state.notes])
 
   const { createNote, resetCreation } = useNoteCreation()
   const mutationAbortRef = useRef<AbortController | null>(null)
@@ -179,7 +200,8 @@ export function NotesPanel({
             if (!preserved) {
               return {
                 ...prev, notes: scoped, loading: false, loadError: null,
-                mode: "create", selectedNoteId: null, draftBase: null, conflict: true, saveNotice: null,
+                // Keep the deleted note's id distinct from a parked new draft.
+                mode: "view", selectedNoteId: original.id, draftBase: original, conflict: true, saveNotice: null,
                 saveError: "原笔记已删除，请另存为新笔记保留草稿。",
               }
             }
@@ -247,16 +269,33 @@ export function NotesPanel({
   const isDirty = effective.mode === "create"
     ? Boolean(effective.draftTitle || effective.draftMarkdown) : pendingPatch !== null
 
+  const latest = effective.notes.find(item => item.id === effective.selectedNoteId)
+  const pending=isDirty||Object.keys(effective.parked).length>0
+  const snapshot={
+    parked:effective.parked,conflict:effective.conflict,saveError:effective.saveError,editorView:effective.editorView,
+    mode: effective.mode, selectedNoteId: effective.selectedNoteId,
+    draftBase: selectedNote, draftTitle: effective.draftTitle, draftMarkdown: effective.draftMarkdown,
+  }
+  const ready=!effective.loading&&!effective.loadError
+  useRecovery(draftKey,pending,snapshot,ready)
+  useEffect(()=>{
+    if(!ready)return
+    try{
+      const store=storage("sessionStorage")
+      store.setItem("selection:"+draftKey,JSON.stringify(effective.selectedNoteId))
+      if(pending&&!remote)store.setItem("edit:"+draftKey,JSON.stringify(snapshot))
+    }catch{/* Keep the in-memory draft and beforeunload guard when storage is blocked. */}
+  },[draftKey,ready,pending,snapshot])
   useEffect(() => {
-    onDirtyChangeRef.current?.(isDirty)
-    if (!isDirty) return
+    onDirtyChangeRef.current?.(pending)
+    if (!pending) return
     const warn = (event: BeforeUnloadEvent) => event.preventDefault()
     window.addEventListener("beforeunload", warn)
     return () => {
       window.removeEventListener("beforeunload", warn)
       onDirtyChangeRef.current?.(false)
     }
-  }, [isDirty])
+  }, [pending])
 
   function mayLeaveDraft() {
     return !isDirty || window.confirm("笔记有未保存的改动，确定离开当前笔记？")
@@ -266,45 +305,21 @@ export function NotesPanel({
     if (note.notebook_id !== notebookId || state.notebookId !== notebookId) {
       return
     }
-    if (note.id === selectedNote?.id || !mayLeaveDraft()) return
-    setState((prev) => {
-      if (prev.notebookId !== notebookId) return prev
-      return {
-        ...prev,
-        mode: "view",
-        conflict: false,
-        draftBase: null,
-        selectedNoteId: note.id,
-        draftTitle: note.title,
-        draftMarkdown: note.markdown,
-        editorView: "edit",
-        saveError: null,
-        saveNotice: null,
-      }
-    })
+    onEditing?.(true)
+    if(note.id!==selectedNote?.id)setState(prev=>openDraft(prev,note))
   }
 
   function startCreate() {
-    if (!notebookId || state.notebookId !== notebookId || !mayLeaveDraft()) return
+    if(!notebookId||state.notebookId!==notebookId||state.saving)return
+    onEditing?.(true)
+    if(state.mode==="create")return
     resetCreation()
-    setState((prev) => {
-      if (prev.notebookId !== notebookId) return prev
-      return {
-        ...prev,
-        mode: "create",
-        conflict: false,
-        draftBase: null,
-        draftTitle: "",
-        draftMarkdown: "",
-        editorView: "edit",
-        saveError: null,
-        saveNotice: null,
-      }
-    })
+    setState(prev=>openDraft(prev,null))
   }
 
   function cancelCreate() {
     if (state.notebookId !== notebookId || !mayLeaveDraft()) return
+    if(phone)onEditing?.(false)
     setState((prev) => {
       if (prev.notebookId !== notebookId) return prev
       const fallback =
@@ -313,22 +328,14 @@ export function NotesPanel({
           : null) ??
         prev.notes[0] ??
         null
-      return {
-        ...prev,
-        mode: "view",
-        conflict: false,
-        draftBase: null,
-        selectedNoteId: fallback ? fallback.id : null,
-        draftTitle: fallback ? fallback.title : "",
-        draftMarkdown: fallback ? fallback.markdown : "",
-        editorView: "edit",
-        saveError: null,
-        saveNotice: null,
-      }
+      if(fallback)return openDraft(prev,fallback,true)
+      return {...prev,mode:"view",selectedNoteId:null,draftTitle:"",draftMarkdown:"",draftBase:null,
+        conflict:false,saveNotice:null,saveError:null}
     })
   }
 
-  async function handleSave(asCopy = false) {
+  async function handleSave(asCopy = false, overwrite = false) {
+    if (!online) return
     if (
       !notebookId ||
       state.notebookId !== notebookId ||
@@ -338,7 +345,7 @@ export function NotesPanel({
       return
     }
 
-    if (effective.conflict && !asCopy) {
+    if (effective.conflict && !asCopy && !overwrite) {
       setState((prev) => ({ ...prev, saveError: "未覆盖原笔记，请点击「另存为新笔记」保留当前草稿。" }))
       return
     }
@@ -451,12 +458,15 @@ export function NotesPanel({
       return
     }
 
+    const base = overwrite ? latest : selectedNote
+    if (!base) return
     const patch = buildNotePatch(
-      selectedNote,
+      base,
       effective.draftTitle,
       effective.draftMarkdown,
     )
     if (patch === null) {
+      if (overwrite) setState(prev => ({...prev, draftBase:null, conflict:false, saveError:null}))
       return
     }
 
@@ -475,7 +485,7 @@ export function NotesPanel({
       const updated = await updateNote(
         targetNotebookId,
         targetNoteId,
-        { ...patch, expected_updated_at: selectedNote.updated_at },
+        { ...patch, expected_updated_at: base.updated_at },
         controller.signal,
       )
 
@@ -502,6 +512,7 @@ export function NotesPanel({
         return {
           ...prev,
           notes: nextNotes,
+          conflict: false,
           draftBase: null,
           draftTitle: stillEditingUpdated ? updated.title : prev.draftTitle,
           draftMarkdown: stillEditingUpdated
@@ -557,8 +568,11 @@ export function NotesPanel({
 
   const showEditor = effective.mode === "create" || selectedNote !== null
 
-  return (
-    <section className="sn-journal sn-notes-panel" aria-label="课程笔记">
+  // A deleted background note still has a route to Save As.
+  const missing=Object.values(effective.parked).flatMap(({draftBase})=>
+    draftBase&&draftBase.notebook_id===notebookId&&!effective.notes.some(n=>n.id===draftBase.id)?[draftBase]:[])
+  if(selectedNote&&isDirty&&!latest)missing.unshift(selectedNote)
+  const rail=(
       <aside className="sn-journal-rail" aria-label="笔记列表">
         <div
           className={`sn-journal-rail-header${hideRailTitle ? " sn-journal-rail-header-compact" : ""}`}
@@ -570,11 +584,18 @@ export function NotesPanel({
             disabled={!notebookId || effective.loading || effective.saving}
             onClick={startCreate}
           >
-            新建笔记
+            {effective.parked.new?"继续新笔记":"新建笔记"}
           </button>
+              {!railHost&&!phone&&<HeaderFold surface="notes" />}
         </div>
 
         <div className="sn-journal-list-wrap">
+          {ready&&missing.map(note=><button className="sn-journal-item-btn" type="button" key={note.id}
+            disabled={effective.loading||effective.saving} onClick={()=>{
+              onEditing?.(true)
+              if(note.id===selectedNote?.id)return
+              setState(prev=>({...openDraft(prev,note),conflict:true,saveError:"原笔记已删除，请另存为新笔记保留草稿。"}))
+            }}>{note.title} · 已删除，保留草稿</button>)}
           {effective.loading ? (
             <div className="sn-journal-rail-state" role="status">
               <p>正在加载笔记…</p>
@@ -613,7 +634,7 @@ export function NotesPanel({
                     >
                       <span className="sn-journal-item-title">{note.title}</span>
                       <span className="sn-journal-item-meta">
-                        {formatTimestamp(note.updated_at)}
+                        {effective.parked[note.id]||isSelected&&isDirty?"草稿 · ":""}{formatTimestamp(note.updated_at)}
                       </span>
                     </button>
                   </li>
@@ -623,7 +644,11 @@ export function NotesPanel({
           )}
         </div>
       </aside>
-
+  )
+  return (
+    <section className="sn-journal sn-notes-panel" aria-label="课程笔记"
+      data-notes-view={railHost?"docked":phone?(editing&&showEditor?"edit":"list"):undefined}>
+      {railHost?createPortal(<div className="sn-journal sn-notes-panel">{rail}</div>,railHost):rail}
       <div className="sn-journal-main">
         {!notebookId ? (
           <div className="sn-journal-empty">
@@ -632,6 +657,7 @@ export function NotesPanel({
         ) : showEditor ? (
           <>
             <div className="sn-journal-toolbar">
+              {phone&&<button type="button" className="sn-journal-btn" onClick={()=>onEditing?.(false)}>返回列表</button>}
               <div className="sn-journal-toolbar-group">
                 <div className="sn-journal-tabs" role="group" aria-label="笔记视图">
                   <button
@@ -698,7 +724,7 @@ export function NotesPanel({
                   type="button"
                   className="sn-journal-btn sn-journal-btn-primary"
                   disabled={
-                    effective.saving || (effective.mode === "view" && !isDirty)
+                    !online || effective.saving || (effective.mode === "view" && !isDirty)
                   }
                   onClick={() => void handleSave(Boolean(effective.conflict))}
                 >
@@ -707,7 +733,18 @@ export function NotesPanel({
               </div>
             </div>
 
-            <div className="sn-journal-editor" onKeyDown={handleEditorKeyDown}>
+            <div className="note-tools">
+            {selectedNote && !isDirty && <NoteShare key={selectedNote.id} note={selectedNote}/>}
+            {online && !isDirty && selectedNote && <OfflinePack key={notebookId} course={notebookId} note={selectedNote} />}
+            </div>
+            {!online && <p role="status">离线 · {isDirty ? "笔记尚未同步，保留本页，联网后点击保存。" : "可以继续编辑已打开的笔记。"}</p>}
+            {effective.conflict && latest && <div className="sn-conflict">
+              <span>其他设备已修改这篇笔记，草稿仍保留。</span>
+              <button disabled={effective.loading || effective.saving} onClick={()=>setState(prev=>({...prev,draftTitle:latest.title,draftMarkdown:latest.markdown,draftBase:null,conflict:false,saveError:null}))}>刷新取最新</button>
+              <button disabled={effective.loading || effective.saving || !!effective.loadError} onClick={()=>{if(window.confirm("用当前草稿覆盖已读取的新版本？")) void handleSave(false,true)}}>覆盖最新版本</button>
+            </div>}
+            <div className="sn-journal-editor" onKeyDown={handleEditorKeyDown}
+              onFocusCapture={()=>{if(!editing)onEditing?.(true)}}>
               {effective.saveError && (
                 <div className="sn-journal-alert" role="alert">
                   <span>{effective.saveError}</span>
@@ -783,9 +820,9 @@ export function NotesPanel({
             </div>
           </>
         ) : effective.loading ? (
-          <div className="sn-journal-empty" role="status">
+          <HotPreview course={notebookId} resource="notes"><div className="sn-journal-empty" role="status">
             <p>正在加载笔记…</p>
-          </div>
+          </div></HotPreview>
         ) : effective.loadError ? (
           <div className="sn-journal-empty">
             <div className="sn-journal-alert" role="alert">
@@ -814,4 +851,35 @@ export function NotesPanel({
       </div>
     </section>
   )
+}
+
+function NoteShare({note}: {note: Note}) {
+  const [open,setOpen]=useState(false)
+  const touch=useTouchWorkspace()
+  const [notice,setNotice] = useState("")
+  const data = {title:note.title, text:note.markdown}
+  const supported = typeof navigator.share === "function" && (!navigator.canShare || navigator.canShare(data))
+  const actions=<>
+    <p>将包含标题和正文，请先检查隐私信息。</p>
+    {supported && <button className="sn-btn" type="button" onClick={async()=>{
+      try { await navigator.share(data); setNotice("") }
+      catch (error) {
+        setNotice(error instanceof DOMException && error.name==="AbortError" ? "已取消" : "无法分享，请下载或手动复制正文。")
+      }
+    }}>打开系统分享</button>}
+    {"download" in HTMLAnchorElement.prototype ? <button type="button" data-exam-export="md" className="sn-btn" onClick={()=>{
+      const link=document.createElement("a")
+      link.download="note.md"
+      link.href=URL.createObjectURL(new Blob(["# "+note.title+"\n\n"+note.markdown],{type:"text/markdown;charset=utf-8"}))
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      setTimeout(()=>URL.revokeObjectURL(link.href),30000)
+    }}>下载 Markdown</button> : <span>可长按复制正文。</span>}
+    <span role="status">{notice}</span>
+  </>
+  return touch ? <>
+    <button className="sn-btn" onClick={()=>setOpen(true)}>分享已保存的笔记</button>
+    {open && <ActionPanel label="分享笔记" dismiss={()=>setOpen(false)}>{actions}</ActionPanel>}
+  </> : <details className="fusion-note-share"><summary>分享已保存的笔记</summary>{actions}</details>
 }

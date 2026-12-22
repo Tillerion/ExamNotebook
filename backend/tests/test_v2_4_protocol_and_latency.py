@@ -252,7 +252,7 @@ def test_codex_siwc_v4_keeps_zero_tools_and_omits_json_schema(tmp_path, monkeypa
     assert captured[0]["store"] is False
     assert captured[0]["stream"] is True
     assert "text" not in captured[0]
-    assert "Step-by-Step" in captured[0]["instructions"]
+    assert "Step-by-Step" not in captured[0]["instructions"]
     assert "StepScaffold" in captured[0]["instructions"]
 
 
@@ -736,96 +736,15 @@ def test_v246_smart_auto_triggers_keep_casual_chat_clean_and_inject_on_demand_ca
 
 
 def test_v247_adaptive_reasoning_router_and_live_thinking_sse(tmp_path, monkeypatch):
-    from backend.workspace.knowledge.learning import LearningAidRequest
     from backend.workspace.knowledge.v4_protocol import resolve_adaptive_reasoning_effort
 
-    # 1. Routine questions default to fast mode ("off" on toggle providers, "minimal"/"low" on tiered)
-    assert (
-        resolve_adaptive_reasoning_effort(
-            None,
-            provider_preset_id="zhipu_coding",
-            model="glm-5",
-            available_efforts=["off", "on"],
-            question="帮我画一张学生-选修-课程的 ER 图",
-        )
-        == "off"
-    )
-    assert (
-        resolve_adaptive_reasoning_effort(
-            "auto",
-            provider_preset_id="deepseek",
-            model="deepseek-chat",
-            available_efforts=["off", "on"],
-            question="解释一下什么是 B+ 树索引",
-        )
-        == "off"
-    )
-    assert (
-        resolve_adaptive_reasoning_effort(
-            "auto",
-            provider_preset_id="gemini",
-            model="gemini-3-flash-preview",
-            available_efforts=["minimal", "low", "medium", "high"],
-            question="总结数据库三级模式结构",
-        )
-        == "minimal"
-    )
-
-    # 2. Complex derivations, error diagnosis, interactive widgets escalate to deep reasoning
-    assert (
-        resolve_adaptive_reasoning_effort(
-            "auto",
-            provider_preset_id="zhipu_coding",
-            model="glm-5",
-            available_efforts=["off", "on"],
-            question="帮我证明这个关系分解是否满足无损连接并求候选码",
-        )
-        == "on"
-    )
-    assert (
-        resolve_adaptive_reasoning_effort(
-            None,
-            provider_preset_id="zhipu_coding",
-            model="glm-5",
-            available_efforts=["off", "on"],
-            question="看下我的步骤哪里错了",
-            turn_intent="diagnose",
-        )
-        == "on"
-    )
-    assert (
-        resolve_adaptive_reasoning_effort(
-            "auto",
-            provider_preset_id="zhipu_coding",
-            model="glm-5",
-            available_efforts=["off", "on"],
-            question="给个滑块看看参数变化",
-            learning_aids=LearningAidRequest(requested=["interactive"]),
-        )
-        == "on"
-    )
-
-    # 3. Explicit user overrides are always honored verbatim
-    assert (
-        resolve_adaptive_reasoning_effort(
-            "on",
-            provider_preset_id="zhipu_coding",
-            model="glm-5",
-            available_efforts=["off", "on"],
-            question="什么是主码",
-        )
-        == "on"
-    )
-    assert (
-        resolve_adaptive_reasoning_effort(
-            "off",
-            provider_preset_id="zhipu_coding",
-            model="glm-5",
-            available_efforts=["off", "on"],
-            question="严格证明无损连接分解",
-        )
-        == "off"
-    )
+    for value in (None, "", "default", "auto", " AUTO "):
+        for question in ("你好", "严格证明" * 200):
+            assert resolve_adaptive_reasoning_effort(
+                value, question=question, available_efforts=["off", "on"], has_exam_images=True,
+            ) is None
+    for value in ("off", "on", "minimal", "high"):
+        assert resolve_adaptive_reasoning_effort(value, question="证明") == value
 
     # 4. End-to-end SSE emits live `thinking` events from reasoning_content without polluting answer text
     _, _, client = _build_isolated_app(tmp_path)
@@ -918,3 +837,43 @@ def test_v247_zhipu_flashx_always_thinking_uses_top_level_reasoning_effort(monke
     assert res_deep.reasoning_effort == "high"
     assert captured_bodies[-1].get("reasoning_effort") == "high"
     assert "thinking" not in captured_bodies[-1]
+
+
+def test_defaults_are_silent_and_legacy_persona_is_inert():
+    from backend.workspace.knowledge.v4_protocol import build_v4_system_instructions
+    from backend.workspace.preferences import EffectiveLearningProfile
+
+    def system(profile):
+        return build_v4_system_instructions("free", has_evidence=False, has_context=False, learning_profile=profile)[0]
+
+    baseline = system(None)
+    assert system(EffectiveLearningProfile()) == baseline
+    assert system(EffectiveLearningProfile(
+        custom_instruction="  ", course_instruction=" ", exam_standard=" ", teaching_style="mentor",
+        global_background_notes="old", guidance_mode="direct", math_style="formal", boundary_remind="proactive",
+    )) == baseline
+    prompt = system(EffectiveLearningProfile(
+        explanation_style="guided", examples="more", traps="more", custom_instruction="先说定义",
+        exam_standard="同济七版", course_instruction="按章编号",
+    ))
+    for term in ("禁止直接给最终答案", "一个具体数值", "边界反例", "先说定义", "同济七版", "按章编号"):
+        assert prompt.count(term) == 1
+
+
+def test_router_families_and_flashx():
+    from backend.workspace.providers.registry import (
+        ProviderModelEntry,
+        infer_reasoning_efforts,
+    )
+
+    def tiers(model, preset="openrouter"):
+        entry = ProviderModelEntry(id=model, display_name=model, supports_reasoning=True, reasoning_efforts=["off"])
+        return infer_reasoning_efforts(entry, preset)[0]
+
+    for model in ("o3-mini", "o4-mini", "deepseek-r1", "deepseek-reasoner", "gemini-2.5-pro",
+                  "gemini-3-pro", "gemini-3.1-pro-preview", "gemini-3.5-flash-lite"):
+        assert not {"off", "xhigh"} & set(tiers("vendor/" + model + ":free"))
+    assert "xhigh" in tiers("openai/gpt-5.4")
+    for pid in ("zhipu", "zhipu_coding"):
+        assert tiers("glm-5.3-flashx", pid) == ["low", "high", "xhigh"]
+        assert tiers("glm-5", pid) == ["off", "on"]

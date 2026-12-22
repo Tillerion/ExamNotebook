@@ -1,3 +1,4 @@
+import { Choice } from "./../Choice"
 import { useMemo } from "react"
 import { CodeBlockView } from "../markdown/CodeBlockView"
 import {
@@ -83,7 +84,7 @@ export function CodePaletteSettingsCard() {
           <p className="sn-cp-desc">用于正文、表格和代码块。可为课程单独指定语言。</p>
         </div>
         <input
-          className="sn-cp-enabled" type="checkbox"
+          className="sn-cp-enabled" role="switch" type="checkbox"
           aria-label="启用代码配色"
           checked={settings.enabled}
           onChange={(e) => {
@@ -130,7 +131,7 @@ export function CodePaletteSettingsCard() {
             <div className="sn-cp-row-label">
               <strong>配色切换方式</strong>
             </div>
-            <select
+            <Choice
               className="sn-cp-select"
               aria-label="代码配色切换方式"
               value={settings.theme_mode}
@@ -141,7 +142,7 @@ export function CodePaletteSettingsCard() {
             >
               <option value="auto">跟随工作台明暗模式</option>
               <option value="fixed">固定单一配色</option>
-            </select>
+            </Choice>
           </div>
 
           {settings.theme_mode === "auto" ? (
@@ -150,7 +151,7 @@ export function CodePaletteSettingsCard() {
                 <div className="sn-cp-row-label">
                   <strong>浅色模式配色</strong>
                 </div>
-                <select
+                <Choice
                   className="sn-cp-select"
                   aria-label="浅色代码配色"
                   value={settings.light_theme}
@@ -164,13 +165,13 @@ export function CodePaletteSettingsCard() {
                       {t.name}
                     </option>
                   ))}
-                </select>
+                </Choice>
               </div>
               <div className="sn-cp-row">
                 <div className="sn-cp-row-label">
                   <strong>深色模式配色</strong>
                 </div>
-                <select
+                <Choice
                   className="sn-cp-select"
                   aria-label="深色代码配色"
                   value={settings.dark_theme}
@@ -184,7 +185,7 @@ export function CodePaletteSettingsCard() {
                       {t.name}
                     </option>
                   ))}
-                </select>
+                </Choice>
               </div>
             </>
           ) : (
@@ -192,7 +193,7 @@ export function CodePaletteSettingsCard() {
               <div className="sn-cp-row-label">
                 <strong>固定代码配色</strong>
               </div>
-              <select
+              <Choice
                 className="sn-cp-select"
                 aria-label="固定代码配色"
                 value={settings.fixed_theme}
@@ -206,7 +207,7 @@ export function CodePaletteSettingsCard() {
                     {t.name}（{t.dark ? "深色" : "浅色"}）
                   </option>
                 ))}
-              </select>
+              </Choice>
             </div>
           )}
 
@@ -230,7 +231,7 @@ export function CodePaletteSettingsCard() {
                       : "非编程课建议保持默认（不着色行内代码）"}
                   </small>
                 </div>
-                <select
+                <Choice
                   className="sn-cp-select"
                   aria-label="当前课程默认代码语言"
                   data-testid="code-palette-course-lang"
@@ -253,7 +254,7 @@ export function CodePaletteSettingsCard() {
                       {lang.name}
                     </option>
                   ))}
-                </select>
+                </Choice>
               </div>
 
               {activeRule.enabled && (
@@ -262,7 +263,7 @@ export function CodePaletteSettingsCard() {
                     <div className="sn-cp-row-label">
                       <strong>已有语言标签的代码块</strong>
                     </div>
-                    <select
+                    <Choice
                       className="sn-cp-select"
                       aria-label="已有语言代码块策略"
                       value={activeRule.existing_code_policy}
@@ -274,7 +275,7 @@ export function CodePaletteSettingsCard() {
                     >
                       <option value="keep">保留原声明语言（推荐）</option>
                       <option value="replace">统一按本课默认语言高亮</option>
-                    </select>
+                    </Choice>
                   </div>
 
                   <label className="sn-cp-row">
@@ -313,7 +314,7 @@ export function CodePaletteSettingsCard() {
               <strong>行内代码背景风格</strong>
               <small>默认采用工作台柔和灰底 + 语法文字着色；也可切为跟随代码主题底色</small>
             </div>
-            <select
+            <Choice
               className="sn-cp-select"
               aria-label="行内代码背景风格"
               value={settings.inline_background}
@@ -324,7 +325,7 @@ export function CodePaletteSettingsCard() {
             >
               <option value="surface">工作台柔和底衬（推荐）</option>
               <option value="theme">跟随代码配色底色</option>
-            </select>
+            </Choice>
           </div>
 
           <label className="sn-cp-row">

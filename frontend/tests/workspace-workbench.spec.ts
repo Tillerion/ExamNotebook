@@ -67,11 +67,11 @@ test("工作台双侧栏折叠恢复、拖宽持久化与窄屏独立切换", as
   // Switch to narrow mobile viewport while desktop panes are collapsed:
   // bottom navigation MUST still open 来源 and Forge cleanly.
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole("button", { name: "来源 / 对话", exact: true }).click()
+  await page.locator(".sn-mobile-nav").getByRole("button", { name: "来源", exact: true }).click()
   await expect(sourcesPane).toBeVisible()
   await page.getByRole("button", { name: "Forge", exact: true }).click()
   await expect(studioPane).toBeVisible()
-  await page.getByRole("button", { name: "工作区", exact: true }).click()
+  await page.locator(".sn-mobile-nav").getByRole("button", { name: "对话", exact: true }).click()
 
   // Restore desktop viewport: desktop collapsed state stays, then reopen both and verify widths settle
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -206,12 +206,15 @@ test("多标签会话打开关闭重开、笔记草稿保留、Studio 拖放与�
     "切标签不应丢失此草稿",
   )
 
-  // Studio: click opens 课程检查 (ephemeral), drag opens 课程概览
-  const studioPane = page.locator("#sn-studio-pane")
+  // C3.1 moved these draggable Studio actions into the course switcher.
+  const studioPane = page.getByRole("dialog", { name: "课程列表" })
+  const switcher = page.getByRole("button", { name: "切换课程", exact: true })
+  await switcher.click()
   await studioPane.getByRole("button", { name: /课程检查/ }).click()
   await expect(
     page.getByRole("tab", { name: "课程检查", exact: true }),
   ).toHaveAttribute("aria-selected", "true")
+  await switcher.click()
   await expect(studioPane.getByRole("button", { name: /课程检查/ })).toBeVisible()
 
   await studioPane
@@ -222,8 +225,9 @@ test("多标签会话打开关闭重开、笔记草稿保留、Studio 拖放与�
   ).toHaveAttribute("aria-selected", "true")
   await expect(page.getByRole("heading", { name: "宏观经济学" })).toBeVisible()
   await expect(studioPane.getByRole("button", { name: /课程概览/ })).toBeVisible()
-  // Both Forge tabs remain open as regular tabs
-  await expect(page.getByRole("tab", { name: "课程检查", exact: true })).toHaveCount(1)
+  await page.keyboard.press("Escape")
+  // Untouched studio previews share the same slot.
+  await expect(page.getByRole("tab", { name: "课程检查", exact: true })).toHaveCount(0)
 
   // External / wrong-course drop payload must not create a tab
   const tabCountBeforeDrop = await page.getByRole("tab").count()
@@ -231,7 +235,7 @@ test("多标签会话打开关闭重开、笔记草稿保留、Studio 拖放与�
     const dt = new DataTransfer()
     dt.setData(
       "application/x-examnotebook-studio-item",
-      JSON.stringify({ notebookId: "wrong-course", itemId: "course-overview" }),
+      JSON.stringify({ notebookId: "wrong-course", itemId: "analytics" }),
     )
     el.dispatchEvent(
       new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }),
@@ -242,7 +246,7 @@ test("多标签会话打开关闭重开、笔记草稿保留、Studio 拖放与�
   // Switch to Course 2 -> Course 1 tabs and conversations must not leak
   await page.getByRole("button", { name: "切换课程" }).click()
   page.once("dialog", (dialog) => dialog.accept())
-  await page.getByRole("button", { name: /数据结构/ }).click()
+  await page.getByRole("button", { name: /数据结构 课程二简介/ }).click()
   await expect(page.getByRole("tab", { name: "会话甲", exact: true })).toHaveCount(0)
   await page.getByRole("tab", { name: /^对话/ }).click()
   await expect(page.getByTestId("left-conversations-drawer").getByRole("button", { name: /课程二专属会话/ })).toBeVisible()
@@ -388,10 +392,11 @@ test("已挂载会话列表同步标签栏快捷新建与表单新建，关闭�
       res.status() === 201,
   )
   const drawerRefreshGetPromise = page.waitForResponse(
-    (res) =>
-      res.url().endsWith(`/api/v1/notebooks/${nb1.id}/conversations`) &&
-      res.request().method() === "GET" &&
-      res.status() === 200,
+    async (res) => {
+      if(!res.url().endsWith(`/api/v1/notebooks/${nb1.id}/conversations`) || res.request().method()!=="GET" || res.status()!==200)return false
+      const createdId=(await (await quickPostPromise).json()).id
+      return (await res.json()).some((item:{id:string})=>item.id===createdId)
+    },
   )
   await page.getByTestId("course-start-hub").getByRole("button", { name: "新建会话", exact: true }).click()
   const quickConv = await (await quickPostPromise).json()
@@ -459,4 +464,114 @@ test("已挂载会话列表同步标签栏快捷新建与表单新建，关闭�
   expect(
     consoleIssues.filter((line) => /Cannot update a component|Warning:|\[error\]/i.test(line)),
   ).toEqual([])
+})
+
+test("窄桌面保留标签搜索，技能详情与快捷入口",async({page,request,baseURL},info)=>{
+  const title="代数选讲"
+  const response=await request.post("/api/v1/notebooks",{headers:{Origin:baseURL!,"X-ExamNotebook-Action":"workspace"},data:{title}})
+  expect(response.ok()).toBe(true)
+  await page.setViewportSize({width:1440,height:900})
+  await page.goto("/")
+  await page.locator(".sn-settings-trigger").first().click()
+  await page.getByRole("tab",{name:"技能库"}).click()
+  await page.locator(".skill-summary").first().click()
+  await expect(page.locator(".skill-detail")).not.toContainText("source_kind:")
+  await expect(page.locator(".skill-detail")).not.toContainText("category: discipline")
+  const detail=page.locator(".skill-detail")
+  await expect(detail).toContainText("系统内置 · 适用范围")
+  await expect(detail.locator(".skill-detail-name")).toHaveText(await page.locator(".skill-summary strong").first().innerText())
+  expect(new Set(await page.locator(".skill-summary svg").evaluateAll(icons=>icons.map(i=>i.getAttribute("stroke")))).size).toBeGreaterThan(5)
+  await expect(page.locator(".sn-settings-nav label").first()).toBeInViewport({ratio:1})
+  await page.screenshot({path:info.outputPath("skills.png")})
+  await detail.evaluate(el=>el.scrollTop=el.scrollHeight)
+  expect(await detail.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop)).toBeLessThan(2)
+  await page.screenshot({path:info.outputPath("skills-end.png")})
+  await page.keyboard.press("Escape")
+  await expect(page.locator(".sn-home-collections:visible").first()).toHaveCSS("display","grid")
+  await page.setViewportSize({width:680,height:820})
+  const list=page.getByRole("button",{name:"已打开标签",exact:true})
+  await list.click()
+  const dialog=page.getByRole("dialog",{name:"已打开标签",exact:true})
+  await dialog.getByRole("searchbox").fill("未知页面")
+  await expect(dialog.getByText("关闭右侧")).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(dialog).toBeHidden()
+})
+
+for(const touch of [false,true]) test("混合来源整行与操作 "+(touch?"触屏":"鼠标"), async({browser,request,baseURL},info)=>{
+  const headers={Origin:baseURL!,"X-ExamNotebook-Action":"workspace"}
+  const title="数据系统研讨"+(touch?"甲":"乙")
+  const {id}=await (await request.post("/api/v1/notebooks",{headers,data:{title}})).json()
+  const root="/api/v1/notebooks/"+id
+  await request.post(root+"/source-folders",{headers,data:{name:"第 1 章 · 参考文献"}})
+  for(const name of ["第 2 章 数据库系统中的完整性约束与多表关联案例分析（修订本）.md","拓展阅读.txt","数据库讲义.md"]){
+    expect((await request.post(root+"/sources",{headers,multipart:{file:{name,mimeType:"text/plain",buffer:Buffer.from("# "+name+"\n数据库关系代数")}}})).ok()).toBeTruthy()
+  }
+  const page=await browser.newPage({baseURL,hasTouch:touch,viewport:{width:1440,height:880}})
+  try {
+    if(touch) await page.addInitScript(()=>Object.defineProperty(window,"__examNotebookDesktop",{value:true}))
+    await page.goto("/")
+    await page.getByRole("button",{name:"切换课程",exact:true}).click()
+    await page.getByRole("button",{name:title,exact:true}).click()
+    const rows=page.locator(".sn-sources-item-wrap[data-source-id]")
+    await expect(rows).toHaveCount(3)
+    await rows.first().locator(".sn-sources-row").click()
+    await page.mouse.move(660,400)
+    const slots=page.locator(".sn-sources-index-slot[data-source-id]")
+    await expect(page.locator(".sn-sources-index-slot[data-alert]")).toHaveCount(0)
+    const selected=page.locator(".sn-sources-index-slot.is-selected")
+    await expect(selected).toBeVisible()
+    const rowBox=(await page.locator(".sn-sources-row.is-selected").boundingBox())!
+    const slotBox=(await selected.boundingBox())!
+    expect(Math.abs(rowBox.x+rowBox.width-slotBox.x)).toBeLessThan(1)
+    expect(Math.abs(rowBox.y-slotBox.y)).toBeLessThan(1)
+    if(touch) {
+      await expect(selected.locator("button").last()).toHaveCSS("opacity","1")
+      await expect(slots.last().locator("button").last()).toHaveCSS("opacity","0")
+    } else {
+      await expect(slots.last().locator("button").last()).toHaveCSS("opacity","0")
+      await page.locator(".sn-sources-folder-item").first().hover()
+      await expect(page.locator(".is-folder-slot button").first()).toHaveCSS("opacity","1")
+      await rows.nth(1).hover()
+      await expect(page.locator(".is-folder-slot button").first()).toHaveCSS("opacity","0")
+      await expect(slots.nth(1).locator("button").last()).toHaveCSS("opacity","1")
+      await expect(slots.last().locator("button").last()).toHaveCSS("opacity","0")
+      await page.screenshot({path:info.outputPath("hover.png")})
+      await page.mouse.move(660,400)
+    }
+    await page.screenshot({path:info.outputPath("sources.png")})
+  } finally {await page.close()}
+})
+
+test("桌面生成设置按容器等分档位",async({page,request,baseURL},info)=>{
+  const title="离散数学 · 分段控件"
+  const headers={Origin:baseURL!,"X-ExamNotebook-Action":"workspace"}
+  expect((await request.post("/api/v1/notebooks",{headers,data:{title}})).ok()).toBeTruthy()
+  await page.route("**/api/v1/forge/models*",route=>route.fulfill({json:{available:true,default_key:"fixture",models:[
+    {key:"fixture",provider_kind:"hub",provider_id:"fixture",provider_name:"模拟 API",model_id:"fixture",display_name:"测试模型",reasoning_efforts:["low","high"]}]}}))
+  await page.setViewportSize({width:1440,height:900})
+  await page.goto("/")
+  await page.getByRole("button",{name:"切换课程",exact:true}).click()
+  await page.getByRole("button",{name:title,exact:true}).click()
+  await page.locator('[data-studio-item-id="quiz"]').click()
+  const form=page.locator(".sn-plan-form:visible")
+  await expect(form).toContainText("推理强度")
+  await form.locator(".sn-custom-options > summary").click()
+  for(const width of [1440,1024]){
+    await page.setViewportSize({width,height:900})
+    if(width===1024) await page.getByRole("button",{name:"切换明暗"}).click()
+    for(const n of [3,5,6]){
+      const group=form.locator('[data-segments="'+n+'"]').first()
+      const buttons=group.locator(".sn-notch-label-btn")
+      await expect(buttons).toHaveCount(n)
+      await group.evaluate(el=>el.scrollIntoView({block:"center"}))
+      for(let i=0;i<n;i++){
+        await buttons.nth(i).click({timeout:2500})
+        await expect(buttons.nth(i)).toHaveAttribute("aria-pressed","true")
+      }
+      const widths=await buttons.evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect().width))
+      expect(Math.max(...widths)-Math.min(...widths)).toBeLessThan(1)
+      await page.screenshot({path:info.outputPath("quiz-"+width+"-"+n+".png"),animations:"disabled"})
+    }
+  }
 })

@@ -665,7 +665,9 @@ test.describe("Phase 2 工作台：知识索引、流式问答与引用定位", 
     // Empty source selection validation in sources_only mode
     await thread.getByLabel("输入课程问题").fill("缺失值怎么处理")
     await thread.getByRole("button", { name: "发送", exact: true }).click()
-    await expect(thread).toContainText("请至少选择 1 份可检索资料")
+    await expect(thread.getByRole("alert")).toContainText("资料已就绪，尚未勾选")
+    await expect(thread.getByRole("button", {name:"选入已就绪资料"})).toBeEnabled()
+    await expect(thread.getByLabel("输入课程问题")).toHaveValue("缺失值怎么处理")
     expect(turnRequests).toHaveLength(0)
 
     // Open source picker: only active-course ready sources (no 扫描课件.pdf, no 流程图.png, no Course B 市场均衡.pdf!)
@@ -1544,7 +1546,7 @@ test.describe("Phase 2 工作台：知识索引、流式问答与引用定位", 
 
     // Check Sources pane on mobile portrait (no horizontal overflow)
     const mobileNavigation = page.getByRole("navigation", { name: "主导航" })
-    await mobileNavigation.getByRole("button", { name: "来源 / 对话", exact: true }).click()
+    await mobileNavigation.getByRole("button", { name: "来源", exact: true }).click()
     await page.getByRole("tab", { name: /^来源/ }).click()
     await expect(page.locator("#sn-sources-pane")).toBeVisible()
     await expect(

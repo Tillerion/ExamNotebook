@@ -1,3 +1,19 @@
+import {ConversationSync,useConversationSync} from "./journal/conversationSync"
+import { TabWork, WorkContext, workKey, batchTargets, closeApproved, hasTabJob, protectPreviews, type Batch } from "./tabs/tabProtection"
+import { PaneActive } from "./forge/paneActive"
+import { useStudyHistory } from "./useStudyHistory"
+import { Sparkles as FusionStar, Library as FusionBooks, History as FusionHistory, SquarePen as FusionWrite } from "lucide-react"
+import { ChatSheet } from "./journal/ChatSheet"
+import { ForgeSeed } from "./forge/ForgeSourcePicker"
+import { mobileOrder, COMPACT_TILE_LABELS } from "./studio/StudioPanel"
+import version from "../version.json"
+import {sweepEmpty,holdConversation} from "./journal/emptyConversation"
+import {actions,commands,chord,Shortcuts} from "./Shortcuts"
+import "./polish.css"
+import "./desktop21.css"
+import { ConnectionSettings } from "../cloud/Access"
+import { account, remote, supports, apiFetch as fetch, storage as bookStorage } from "../cloud/client"
+import { useChatHeader } from "./journal/useChatHeader"
 import { useChatViewport } from "./journal/useChatViewport"
 import {
   lazy,
@@ -9,6 +25,7 @@ import {
   type PointerEvent,
   type ReactNode,
   useCallback,
+  useLayoutEffect,
   useEffect,
   useId,
   useMemo,
@@ -42,7 +59,6 @@ import {
   IconSettings,
   IconStudio,
   IconSun,
-  IconWorkspace,
   IconZoomIn,
   IconZoomOut,
   SourceKindIcon,
@@ -52,7 +68,7 @@ import {
   type ForgeLaunchIntent,
 } from "./forge/forgeLaunchIntent"
 import { fetchStorageSettings } from "./settings/storageApi"
-import { WelcomeGuide, getWelcomeInfo, QuickStart, type GuideTarget } from "./settings/WelcomeGuide"
+import { buildLabel, WelcomeGuide, getWelcomeInfo, QuickStart, type GuideTarget } from "./settings/WelcomeGuide"
 import { CodePaletteProvider } from "./markdown/codePaletteContext"
 import { listenForProviderChanges, PROVIDER_HUB_CHANGED_EVENT } from "./settings/providerHubApi"
 import { invalidateForgeModels } from "./forge/forgeModelCatalog"
@@ -94,6 +110,7 @@ import {
 import { useWorkspacePreferences } from "./useWorkspacePreferences"
 import { useForgeTools } from "./studio/useForgeTools"
 import { WorkspaceScaleControl } from "./WorkspaceScaleControl"
+import { CourseCache } from "./CourseCache"
 import { CourseStartHub, type ForgeCourseSummary, type ForgeModuleShortcut } from "./CourseStartHub"
 import {
   cancelForgeJob,
@@ -211,6 +228,12 @@ import "../styles/theme-v2.css"
 import { GradingContext, ReadingActions, StudyPreferences, useResolvedTheme } from "./StudyPreferences"
 import "./study.css"
 import "./workspace.css"
+import "./fusion.css"
+import "./reader.css"
+import { ReaderDeck, ReaderBar, TouchWorkspace, useReaderBar } from "./ReaderBar"
+import { activeFusionNav, fusionLayout } from "./fusion"
+import { TabletTools } from "./TabletTools"
+import { MessageCircle, Settings } from "lucide-react"
 import "./motion/motion.css"
 import "./desktop.css"
 import { CourseSearch } from "./CourseSearch"
@@ -220,16 +243,18 @@ import { HueOrbitPicker, TideRingLoader, useSlidingIndicator } from "./motion"
 
 function LeftRailSegmentedTabs({
   activeTab,
+  showNotes,
   sourcesCount,
   conversationsCount,
   hasStreamingConversation,
   onSelect,
 }: {
-  activeTab: "sources" | "conversations"
+  showNotes:boolean
+  activeTab: "sources" | "conversations" | "notes"
   sourcesCount: number
   conversationsCount: number
   hasStreamingConversation: boolean
-  onSelect: (tab: "sources" | "conversations") => void
+  onSelect: (tab: "sources" | "conversations" | "notes") => void
 }) {
   const barRef = useRef<HTMLDivElement>(null)
   const indicator = useSlidingIndicator(barRef, activeTab)
@@ -268,10 +293,13 @@ function LeftRailSegmentedTabs({
           <span className="sn-rail-seg-dot" aria-label="有对话正在生成" />
         )}
       </button>
+      {showNotes && <button type="button" role="tab" aria-label="笔记列表" aria-selected={activeTab==="notes"}
+        className={`sn-rail-seg-btn${activeTab==="notes"?" is-active":""}`} onClick={()=>onSelect("notes")}>笔记</button>}
     </div>
   )
 }
 
+const SharingControl = lazy(() => import("./settings/LearningPersonalizationPanel").then(m=>({default:m.SharingControl})))
 const LearningPersonalizationPanel = lazy(() => import("./settings/LearningPersonalizationPanel")
   .then(({ LearningPersonalizationPanel }) => ({ default: LearningPersonalizationPanel })))
 const ParserRetrievalSettingsPanel = lazy(() => import("./settings/ParserRetrievalSettingsPanel")
@@ -299,6 +327,7 @@ export interface Notebook {
 export type WorkspaceTab = "reader" | "notes" | "conversations"
 export type WorkspacePane = "sources" | "main" | "studio"
 export type SettingsSectionId =
+  | "connection"
   | "appearance"
   | "providers"
   | "parsers"
@@ -318,6 +347,8 @@ export interface WorkspaceSlots {
     confirmSourceDeletion?: (ids: string[]) => boolean
     onSourceDeleted?: (sourceId: string) => void
     onOpenNote?: (noteId: string) => void
+    onNotes?: () => void
+    organizing?: boolean
     onOpenObsidianMount?: () => void
   }) => ReactNode
   renderReader?: (ctx: {
@@ -328,6 +359,11 @@ export interface WorkspaceSlots {
     onCitationUnavailable?: (detail: CitationUnavailableDetail) => void
   }) => ReactNode
   renderNotes?: (ctx: {
+    railHost?:HTMLElement|null
+    phone?:boolean
+    editing?:boolean
+    onEditing?:(value:boolean)=>void
+    onSelected?:()=>void
     notebookId: string
     selectedNoteId?: string | null
     onNoteSaved?: () => void
@@ -549,6 +585,10 @@ interface PaneMenuState {
   triggerEl: HTMLElement | null
 }
 
+function isFusionPreview() {
+  return new URLSearchParams(location.search).get("preview")==="fusion" || "__examDevPreview" in window
+}
+
 const MOBILE_PORTRAIT_QUERY =
   "(max-width: 767px) and (orientation: portrait), (pointer: coarse) and (orientation: portrait)"
 
@@ -593,7 +633,9 @@ export function Workspace({
     initialNotebookId,
   )
   const [mobilePane, setMobilePane] = useState<WorkspacePane>("main")
-  const [leftRailTab, setLeftRailTab] = useState<"sources" | "conversations">("sources")
+  const [railChoice, setLeftRailTab] = useState<"sources" | "conversations" | "notes">("sources")
+  const [notesRail,setNotesRail]=useState<HTMLDivElement|null>(null)
+  const [editingCourse,setEditingCourse]=useState<string|null>(null)
   const [streamingConvIdsByNotebook, setStreamingConvIdsByNotebook] = useState<
     Record<string, Record<string, true>>
   >({})
@@ -701,7 +743,7 @@ export function Workspace({
     const sources = dirtySources.current.get(id)?.size
     if (!notes && !sources) return true
     const label = notes ? (sources ? "笔记和资料" : "笔记") : "资料"
-    return window.confirm(`${label}有未保存的改动，确定放弃改动并${action}？`)
+    return window.confirm(`${label}有未保存的改动，${notes?"笔记草稿保留在当前窗口。":""}${sources?"资料改动会放弃。":""}确定${action}？`)
   }, [])
   const [forgeToasts, setForgeToasts] = useState<ForgeJob[]>([])
   const [pendingCrossCourseForgeOpen, setPendingCrossCourseForgeOpen] = useState<{
@@ -713,6 +755,14 @@ export function Workspace({
   const initializedJobsNotebookRef = useRef<Set<string>>(new Set())
   const [forgeSummaryNonce, setForgeSummaryNonce] = useState(0)
   const [quizRemediationPrompt, setQuizRemediationPrompt] = useState("")
+  const [historyCourse,setHistoryCourse]=useState<string>()
+  const [tabQuery,setTabQuery]=useState("")
+  const [tabList,setTabList]=useState(false)
+  const [sourceTools,setSourceTools]=useState(false)
+  useEffect(()=>{setSourceTools(false)},[selectedNotebookId,mobilePane])
+  const [newForge, setNewForge] = useState<{course:string; ids:string[]}>()
+  const [seedByTool, setSeedByTool] = useState<Record<string,{course:string; ids:string[]}>>({})
+  useEffect(()=>{setNewForge(undefined);setSeedByTool({})},[selectedNotebookId])
   const [forgeLaunchIntent, setForgeLaunchIntent] = useState<ForgeLaunchIntent | null>(null)
   const forgeLaunchNonceRef = useRef(0)
   const [activeNoteIdByNotebook, setActiveNoteIdByNotebook] = useState<
@@ -729,19 +779,12 @@ export function Workspace({
 
   const [focusMode, setFocusMode] = useState(false)
   useEffect(() => { setFocusMode(false) }, [selectedNotebookId])
-  useEffect(() => {
-    if (!focusMode) return
-    const leaveFocus = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || document.querySelector('dialog[open], [aria-modal="true"]:not([hidden])')) return
-      if (event.key === "Escape" || (event.altKey && ["1", "2"].includes(event.key))) setFocusMode(false)
-    }
-    window.addEventListener("keydown", leaveFocus)
-    return () => window.removeEventListener("keydown", leaveFocus)
-  }, [focusMode])
+  const [searchEntry, setSearchEntry] = useState(false)
   const [settingsQuery, setSettingsQuery] = useState("")
   const [sectionList, setSectionList] = useState(true)
   const [guideStep, setGuideStep] = useState<number | null>(null)
   const [guideTarget, setGuideTarget] = useState<GuideTarget>()
+  const [welcomeChat, setWelcomeChat] = useState<string | null>(null)
   const [firstLaunch, setFirstLaunch] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] =
@@ -770,6 +813,16 @@ export function Workspace({
   const [statusNotice, setStatusNotice] = useState<string | null>(null)
 
   const workspaceRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const root = workspaceRef.current
+    if (!root || window !== window.top) return
+    root.setAttribute("data-android-settings", "")
+    window.dispatchEvent(new Event("exam:android-settings"))
+    return () => {
+      root.removeAttribute("data-android-settings")
+      window.dispatchEvent(new Event("exam:android-settings"))
+    }
+  }, [])
   const bodyRef = useRef<HTMLDivElement>(null)
   const mainViewportRef = useRef<HTMLDivElement>(null)
   const sourcesPaneRef = useRef<HTMLElement>(null)
@@ -817,6 +870,19 @@ export function Workspace({
   } | null>(null)
   const instantResizeTimerRef = useRef<number | null>(null)
   const quickConvAbortRef = useRef<AbortController | null>(null)
+  const quickList = useRef<AbortController | null>(null)
+  const pendingCreates = useRef(new Map<string, Promise<Conversation>>())
+  const [opening, setOpening] = useState<{course:string, failed:boolean} | null>(null)
+  const resetQuickRequests = useCallback(() => {
+    quickList.current?.abort()
+    quickList.current = null
+    quickConvAbortRef.current?.abort()
+    quickConvAbortRef.current = null
+    setCreatingQuickConv(false)
+    setOpening(null)
+  }, [])
+  // Includes create, archive, restore and initial selection, not just the switcher.
+  useLayoutEffect(resetQuickRequests, [selectedNotebookId, resetQuickRequests])
 
   const courseDialogTitleId = useId()
   const courseTitleInputId = useId()
@@ -855,11 +921,46 @@ export function Workspace({
   const isActiveCourseSelected =
     selectedNotebook !== null && !selectedNotebook.archived
 
-  const compactLayout = useMemo(
-    () => containerWidth < getCompactBreakpointPx(prefs.uiScale),
-    [containerWidth, prefs.uiScale],
-  )
-
+  const [previewDevice,setPreviewDevice] = useState(isFusionPreview)
+  useEffect(()=>{
+    const sync = () => setPreviewDevice(isFusionPreview())
+    window.addEventListener("popstate",sync)
+    window.addEventListener("pageshow",sync)
+    return ()=>{
+      window.removeEventListener("popstate",sync)
+      window.removeEventListener("pageshow",sync)
+    }
+  },[])
+  const touchDevice = !("__examNotebookDesktop" in window) && navigator.maxTouchPoints > 0 &&
+    (window.matchMedia("(pointer: coarse)").matches || /Android|iPhone|iPad/.test(navigator.userAgent))
+  const detectedLayout = fusionLayout(containerWidth, touchDevice, previewDevice)
+  const [tabletMode,setTabletMode]=useState(()=>{
+    try{return localStorage.getItem("fusion-tablet-layout") || "auto"}catch{return "auto"}
+  })
+  const preferDual=tabletMode==="dual" && containerWidth>=840 && detectedLayout!=="desktop"
+  const fusion=preferDual ? "tablet" : detectedLayout
+  const tablet = tabletMode!=="single" && fusion==="tablet"
+  const [audioPlayer,setAudioPlayer]=useState<HTMLAudioElement>()
+  useEffect(()=>{
+    const play=(event:Event)=>{
+      const node=event.target
+      if (node instanceof HTMLAudioElement && node.closest(".sn-audio-player-card")) {
+        if(audioPlayer && audioPlayer!==node)audioPlayer.pause()
+        setAudioPlayer(node)
+      }
+    }
+    document.addEventListener("play",play,true)
+    return ()=>document.removeEventListener("play",play,true)
+  },[audioPlayer])
+  useEffect(()=>()=>{audioPlayer?.pause()},[audioPlayer,selectedNotebookId])
+  const [expanded, setExpanded] = useState<number | null>(null)
+  useEffect(() => {
+    const exit = (e: globalThis.KeyboardEvent) => { if (e.key === "Escape") setExpanded(null) }
+    window.addEventListener("keydown", exit)
+    return () => window.removeEventListener("keydown", exit)
+  }, [])
+  const compactLayout = fusion !== "desktop" || containerWidth < getCompactBreakpointPx(prefs.uiScale)
+  const leftRailTab=compactLayout&&railChoice==="notes"?"sources":railChoice
   const currentNotebookTabs: NotebookTabsState = useMemo(() => {
     if (!selectedNotebook || selectedNotebook.archived) {
       return createEmptyNotebookTabs(selectedNotebook?.id ?? "")
@@ -960,6 +1061,18 @@ export function Workspace({
   const activeConversationId =
     activeTab?.kind === "conversation" ? activeTab.conversationId : null
 
+  const syncThreads = useMemo(() => {
+    const ids = new Set<string>()
+    if (activeConversationId) ids.add(activeConversationId)
+    for (const tab of currentNotebookTabs.tabs) {
+      if (tab.kind === "conversation" && currentNotebookTabs.split?.paneTabIds.includes(tab.id)) ids.add(tab.conversationId)
+    }
+    return ids
+  }, [activeConversationId, currentNotebookTabs])
+  const courseIdForSync = selectedNotebook && !selectedNotebook.archived ? selectedNotebook.id : ""
+  const sync = useConversationSync(courseIdForSync, syncThreads, creatingQuickConv || renameConvBusy ||
+    !!Object.keys(streamingConvIdsByNotebook[courseIdForSync] ?? {}).length)
+
   const clampedWidths = useMemo(
     () =>
       clampPaneWidths({
@@ -1025,22 +1138,18 @@ export function Workspace({
   useEffect(() => {
     const query = window.matchMedia(MOBILE_PORTRAIT_QUERY)
     const update = () => {
-      setSplitEnabled(!query.matches)
-      if (!query.matches) return
+      setSplitEnabled(preferDual || !query.matches)
+      if (preferDual || !query.matches) return
       setSplitPicker(null)
       setPaneMenu(null)
       splitDragSessionRef.current = null
       setSplitResizing(false)
-      setTabsByNotebook((current) => {
-        const courses = Object.entries(current)
-        if (!courses.some(([, tabs]) => tabs.split)) return current
-        return Object.fromEntries(courses.map(([id, tabs]) => [id, exitSplitMode(tabs)]))
-      })
+      // Keep the split in the tab model while portrait renders only the focused pane.
     }
     update()
     query.addEventListener("change", update)
     return () => query.removeEventListener("change", update)
-  }, [])
+  }, [preferDual])
 
   useEffect(() => {
     if (!statusNotice) return
@@ -1050,12 +1159,45 @@ export function Workspace({
 
   useEffect(() => {
     return () => {
+      quickList.current?.abort()
       quickConvAbortRef.current?.abort()
       if (instantResizeTimerRef.current !== null) {
         window.clearTimeout(instantResizeTimerRef.current)
       }
     }
   }, [])
+
+  const workByTab = useRef(new Map<string, TabWork>())
+  function workFor(tab: WorkspaceCenterTab) {
+    const key = workKey(tab)
+    let work = workByTab.current.get(key)
+    if (!work) {
+      work = new TabWork()
+      workByTab.current.set(key, work)
+    }
+    return work
+  }
+  useEffect(() => {
+    const open = new Set(Object.values(tabsByNotebook).flatMap(state => state.tabs.map(workKey)))
+    for (const key of workByTab.current.keys()) if (!open.has(key)) workByTab.current.delete(key)
+  }, [tabsByNotebook])
+
+  const protectedTab = useRef<(tab: WorkspaceCenterTab) => boolean>(() => false)
+  protectedTab.current = tab => {
+    const id = tab.notebookId
+    if (tab.pinned || workByTab.current.get(workKey(tab))?.protected) return true
+    if (tab.kind === "studio") return hasTabJob(tab, forgeJobsByNotebook[id] ?? [])
+    if (tab.kind === "notes") return dirtyNotesNotebook.current === id
+    if (tab.kind === "source") return !!dirtySources.current.get(id)?.has(tab.sourceId)
+    if (tab.kind === "conversation") {
+      if (streamingConvIdsByNotebook[id]?.[tab.conversationId]) return true
+      try {
+        return ["sn.draft:", "sn.pending:"].some(prefix =>
+          !!bookStorage("sessionStorage").getItem(prefix + id + ":" + tab.conversationId))
+      } catch { return true }
+    }
+    return false
+  }
 
   const applyTabMutation = useCallback(
     (
@@ -1065,7 +1207,7 @@ export function Workspace({
     ) => {
       setTabsByNotebook((prev) => {
         const current = prev[notebookId] ?? createEmptyNotebookTabs(notebookId)
-        const next = mutator(current)
+        const next = mutator(protectPreviews(current, protectedTab.current))
         if (next === current) return prev
 
         const hadNotes = current.tabs.some((t) => t.kind === "notes")
@@ -1258,19 +1400,36 @@ export function Workspace({
         const nextReady = nextCached.filter((s) => s.index_status === "ready").length
         if (nextReady !== lastReadyCount) {
           lastReadyCount = nextReady
-          setForgeSummaryNonce((n) => n + 1)
+          if (supports("forge")) setForgeSummaryNonce((n) => n + 1)
         }
       }
     })
   }, [reconcileSourcesForNotebook, selectedNotebook])
 
-  // Hydrate CourseStartHub real data (conversations, notes count, effective difficulty)
+  // Saving a note refreshes the hub notes without reloading unrelated cloud data.
+  useEffect(() => {
+    if (!selectedNotebook || selectedNotebook.archived) return
+    const nbId = selectedNotebook.id
+    const controller = new AbortController()
+    void listNotes(nbId, controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted || selectedIdRef.current !== nbId) return
+        setHomeNotes(prev => ({ ...prev, [nbId]: list.map(({ id, title, updated_at }) => ({ id, title, updated_at })) }))
+      })
+      .catch(() => {})
+
+    return () => controller.abort()
+  }, [selectedNotebook, settingsOpen, forgeSummaryNonce])
+
+  const localForgeRevision = supports("forge") ? forgeSummaryNonce : 0
+  // Hydrate CourseStartHub conversations, effective difficulty and local Forge data
   useEffect(() => {
     if (!selectedNotebook || selectedNotebook.archived) return
     const nbId = selectedNotebook.id
     const controller = new AbortController()
 
-    void listConversations(nbId, controller.signal)
+    // The mounted drawer owns the list, including when its rail is hidden.
+    if (!slots?.renderConversationsDrawer) void listConversations(nbId, controller.signal)
       .then((list) => {
         if (controller.signal.aborted || selectedIdRef.current !== nbId) return
         const map: Record<string, Conversation> = {}
@@ -1281,13 +1440,6 @@ export function Workspace({
           ...prev,
           [nbId]: { ...(prev[nbId] ?? {}), ...map },
         }))
-      })
-      .catch(() => {})
-
-    void listNotes(nbId, controller.signal)
-      .then((list) => {
-        if (controller.signal.aborted || selectedIdRef.current !== nbId) return
-        setHomeNotes(prev => ({ ...prev, [nbId]: list.map(({ id, title, updated_at }) => ({ id, title, updated_at })) }))
       })
       .catch(() => {})
 
@@ -1316,21 +1468,21 @@ export function Workspace({
     }
     window.addEventListener(LEARNING_SETTINGS_CHANGED_EVENT, onLearningSettingsChanged)
 
-    void fetchForgeSummary(nbId, controller.signal)
+    if (supports("forge")) void fetchForgeSummary(nbId, controller.signal)
       .then((summary) => {
         if (controller.signal.aborted || selectedIdRef.current !== nbId) return
         setForgeSummaryByNotebook((prev) => ({ ...prev, [nbId]: summary }))
       })
       .catch(() => {})
 
-    void fetchForgeFeed(nbId, controller.signal)
+    if (supports("forge")) void fetchForgeFeed(nbId, controller.signal)
       .then((feed) => {
         if (controller.signal.aborted || selectedIdRef.current !== nbId) return
         setForgeFeedByNotebook((prev) => ({ ...prev, [nbId]: feed }))
       })
       .catch(() => {})
 
-    void listForgeJobs(nbId, controller.signal)
+    if (supports("forge")) void listForgeJobs(nbId, controller.signal)
       .then((jobs) => {
         if (controller.signal.aborted || selectedIdRef.current !== nbId) return
         if (!initializedJobsNotebookRef.current.has(nbId)) {
@@ -1349,7 +1501,7 @@ export function Workspace({
       controller.abort()
       window.removeEventListener(LEARNING_SETTINGS_CHANGED_EVENT, onLearningSettingsChanged)
     }
-  }, [selectedNotebook, settingsOpen, forgeSummaryNonce])
+  }, [selectedNotebook, settingsOpen, localForgeRevision])
 
   // Poll ALL notebooks that have active Forge background jobs (survives course switching)
   const activeForgeJobNotebookIds = useMemo(() => {
@@ -1453,7 +1605,7 @@ export function Workspace({
     const hasConvTabs = currentNotebookTabs.tabs.some(
       (t) => t.kind === "conversation",
     )
-    if (!hasConvTabs || conversationVerifiedByNotebook[nbId]) return
+    if (slots?.renderConversationsDrawer || !hasConvTabs || conversationVerifiedByNotebook[nbId]) return
 
     const controller = new AbortController()
     void listConversations(nbId, controller.signal)
@@ -1875,7 +2027,22 @@ export function Workspace({
     setSettingsOpen(true)
   }, [])
 
+  useEffect(() => {
+    if (remote || window !== window.top || !Reflect.get(window, "chrome")?.webview) return
+    const show = () => {
+      if (!Reflect.get(window, "__examOpenModelSettings")) return
+      Reflect.deleteProperty(window, "__examOpenModelSettings")
+      openSettingsDrawer()
+      setSectionList(false)
+      setSettingsSection("providers")
+    }
+    window.addEventListener("exam-local-settings", show)
+    show()
+    return () => window.removeEventListener("exam-local-settings", show)
+  }, [openSettingsDrawer])
+
   const closeSettingsDrawer = useCallback(() => {
+    setSearchEntry(false)
     setSettingsOpen(false)
     const trigger = settingsReturnFocusRef.current
     settingsReturnFocusRef.current = null
@@ -1884,6 +2051,7 @@ export function Workspace({
 
   useEffect(() => {
     const controller = new AbortController()
+    if (remote) return
     void fetchStorageSettings(controller.signal).then(settings => {
       if (!controller.signal.aborted && settings.switch_error) setStatusNotice(settings.switch_error)
     }).catch(() => { /* Startup errors remain visible in the storage panel. */ })
@@ -1891,27 +2059,26 @@ export function Workspace({
   }, [])
 
   useEffect(() => {
-    if (loadingNotebooks || loadError || activeNotebooks.length || archivedNotebooks.length) return
+    if (!supports("welcome") || loadingNotebooks || loadError || (!remote && (activeNotebooks.length || archivedNotebooks.length))) return
     const controller = new AbortController()
-    void getWelcomeInfo(controller.signal).then(info => {
-      if (!controller.signal.aborted) setFirstLaunch(info.status === "new")
-    }).catch(() => { /* Don't block an existing workspace if the status is unavailable. */ })
-    return () => controller.abort()
+    let revision = 0
+    const refresh = () => {
+      const request = ++revision
+      void getWelcomeInfo(controller.signal).then(info => {
+        if (controller.signal.aborted || request !== revision) return
+        setFirstLaunch(info.status === "new")
+        setWelcomeChat(info.chat_model)
+      }).catch(() => { /* Don't block an existing workspace if the status is unavailable. */ })
+    }
+    refresh()
+    window.addEventListener(PROVIDER_HUB_CHANGED_EVENT, refresh)
+    return () => {
+      controller.abort()
+      window.removeEventListener(PROVIDER_HUB_CHANGED_EVENT, refresh)
+    }
   }, [loadingNotebooks, loadError, activeNotebooks.length, archivedNotebooks.length])
 
-  useEffect(() => {
-    const help = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "F1") return
-      event.preventDefault()
-      if (document.querySelector("dialog[open]") || courseForm) return
-      if (!settingsOpen) openSettingsDrawer()
-      setSectionList(false)
-      setSettingsSection("help")
-      setSettingsQuery("")
-    }
-    window.addEventListener("keydown",help)
-    return () => window.removeEventListener("keydown",help)
-  }, [openSettingsDrawer,settingsOpen,courseForm])
+
 
   const handleCollapseSidePane = useCallback(
     (side: "left" | "right") => {
@@ -1970,37 +2137,13 @@ export function Workspace({
     return subscribeSourcesCache(nbId, sync)
   }, [selectedNotebook])
 
-  useEffect(() => {
-    const onSwitchLeftTab = (event: globalThis.KeyboardEvent) => {
-      if (
-        !event.altKey ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.shiftKey ||
-        event.isComposing
-      ) {
-        return
-      }
-      if (event.key === "1" || event.key === "2") {
-        event.preventDefault()
-        setLeftRailTab(event.key === "1" ? "sources" : "conversations")
-        if (compactLayout) setMobilePane("sources")
-        else if (prefs.leftCollapsed) handleExpandSidePane("left")
-      }
-    }
-    document.addEventListener("keydown", onSwitchLeftTab)
-    return () => document.removeEventListener("keydown", onSwitchLeftTab)
-  }, [compactLayout, handleExpandSidePane, prefs.leftCollapsed])
-
   const handleSelectNotebook = useCallback((notebook: Notebook) => {
     if (selectedIdRef.current !== notebook.id &&
       !confirmLeavingCourse(selectedIdRef.current, "切换课程")) {
       setSwitcherOpen(false)
       return false
     }
-    quickConvAbortRef.current?.abort()
-    quickConvAbortRef.current = null
-    setCreatingQuickConv(false)
+    if (selectedIdRef.current !== notebook.id) resetQuickRequests()
     setStudioDropActive(false)
     setTabMenu(null)
     setPaneMenu(null)
@@ -2011,7 +2154,7 @@ export function Workspace({
       setMobilePane("main")
     }
     return true
-  }, [confirmLeavingCourse])
+  }, [confirmLeavingCourse, resetQuickRequests])
 
   const clearSourceCitationNav = useCallback(
     (nbId: string, sourceId: string) => {
@@ -2051,8 +2194,8 @@ export function Workspace({
         } else {
           clearSourceCitationNav(nbId, sourceId)
         }
-        applyTabMutation(nbId, (current) =>
-          openSourceTabSafely(
+        applyTabMutation(nbId, (current) => {
+          const opened = openSourceTabSafely(
             current,
             {
               id: sourceTabId(sourceId),
@@ -2064,12 +2207,19 @@ export function Workspace({
               closable: true,
             },
             { pin: Boolean(options?.pin) },
-          ),
-        )
+          )
+          const chat = current.tabs.find(t => t.kind === "conversation" && t.id === current.activeTabId)
+            ?? current.tabs.find(t => t.kind === "conversation")
+          if (!tablet || !chat) return opened
+          return setSplitRatio(enterSplitMode(opened, {
+            anchorTabId: sourceTabId(sourceId), otherTabId: chat.id,
+            direction: "horizontal", activePane: 0,
+          }), current.split?.ratio ?? 0.6)
+        })
         setMobilePane("main")
       }
     },
-    [applyTabMutation, clearSourceCitationNav, selectedNotebook],
+    [applyTabMutation, clearSourceCitationNav, selectedNotebook, tablet],
   )
 
   const handlePinSource = useCallback(
@@ -2096,7 +2246,7 @@ export function Workspace({
       )
       setMobilePane("main")
     },
-    [applyTabMutation, clearSourceCitationNav, selectedNotebook],
+    [applyTabMutation, clearSourceCitationNav, selectedNotebook, tablet],
   )
 
   const handleSourceDeleted = useCallback(
@@ -2126,6 +2276,8 @@ export function Workspace({
     [applyTabMutation, clearSourceCitationNav],
   )
 
+  const [citationSheet,setCitationSheet]=useState<{course:string; snapshot:CitationSnapshot; terms?:readonly string[]; tabId:string}>()
+  useEffect(()=>setCitationSheet(undefined),[selectedNotebookId])
   const [returnToThread, setReturnToThread] = useState<{ course: string; source: string; tabId: string; label?: string }>()
   const handleOpenCitation = useCallback(
     (targetNotebookId: string, snapshot: CitationSnapshot, matchTerms?: readonly string[]) => {
@@ -2169,7 +2321,14 @@ export function Workspace({
         title: cached?.filename ?? snapshot.filename,
         closable: true as const,
       }
+      setExpanded(null)
       applyTabMutation(targetNotebookId, (current) => {
+        if (tablet) {
+          const chat = current.tabs.find(t=>t.kind==="conversation" && t.id===current.activeTabId)
+          if (chat) return setSplitRatio(enterSplitMode(openSourceTabSafely(current,tabInput,{pin:true}), {
+            anchorTabId:tabInput.id, otherTabId:chat.id, direction:"horizontal", activePane:0
+          }),current.split?.ratio ?? 0.6)
+        }
         if (current.split) {
           const [p0, p1] = current.split.paneTabIds
           if (p0 !== tabInput.id && p1 !== tabInput.id) {
@@ -2190,7 +2349,7 @@ export function Workspace({
       })
       setMobilePane("main")
     },
-    [applyTabMutation, selectedNotebook],
+    [applyTabMutation, selectedNotebook, tablet],
   )
 
   const handleCitationUnavailable = useCallback(
@@ -2253,6 +2412,9 @@ export function Workspace({
 
   const handleOpenNoteInEditor = useCallback(
     (targetNotebookId: string, noteId: string) => {
+      resetQuickRequests()
+      setEditingCourse(targetNotebookId)
+      if(!compactLayout)setLeftRailTab("notes")
       setActiveNoteIdByNotebook((prev) => ({
         ...prev,
         [targetNotebookId]: noteId,
@@ -2268,7 +2430,7 @@ export function Workspace({
         }),
       )
     },
-    [applyTabMutation],
+    [applyTabMutation,compactLayout,resetQuickRequests],
   )
 
   const handleOpenStartTab = useCallback(() => {
@@ -2365,19 +2527,30 @@ export function Workspace({
   const handleQuickOpenNotes = useCallback(() => {
     if (!selectedNotebook || selectedNotebook.archived) return
     const nbId = selectedNotebook.id
+    // A delayed automatic conversation must not replace an explicitly opened note.
+    resetQuickRequests()
+    if(!compactLayout){
+      setLeftRailTab("notes")
+      setFocusMode(false)
+      if(prefs.leftCollapsed)handleExpandSidePane("left")
+    }
     setMobilePane("main")
-    applyTabMutation(nbId, (current) =>
-      openEphemeralTab(current, {
+    applyTabMutation(nbId, (current) => {
+      const left = current.split?.paneTabIds[0] ?? current.activeTabId
+      const opened = (tablet ? openRegularTab : openEphemeralTab)(current, {
         id: "notes",
         kind: "notes",
         notebookId: nbId,
         title: "笔记",
         closable: true,
-      }),
-    )
-  }, [applyTabMutation, selectedNotebook])
+      })
+      if (!tablet || !left || !current.tabs.some(t=>t.id===left && (t.kind==="source" || t.kind==="studio"))) return opened
+      return setSplitRatio(enterSplitMode(opened,{anchorTabId:left,otherTabId:"notes",direction:"horizontal",activePane:1}), current.split?.ratio ?? .6)
+    })
+  }, [applyTabMutation, selectedNotebook,tablet,compactLayout,prefs.leftCollapsed,handleExpandSidePane,resetQuickRequests])
 
   const handleShowConversationDrawer = useCallback(() => {
+    sync.refresh()
     setFocusMode(false)
     setLeftRailTab("conversations")
     if (compactLayout) {
@@ -2385,7 +2558,7 @@ export function Workspace({
     } else if (prefs.leftCollapsed) {
       handleExpandSidePane("left")
     }
-  }, [compactLayout, handleExpandSidePane, prefs.leftCollapsed])
+  }, [compactLayout, handleExpandSidePane, prefs.leftCollapsed, sync.refresh])
 
   const handleOpenConversation = useCallback(
     (conversation: Conversation) => {
@@ -2397,6 +2570,8 @@ export function Workspace({
         return
       }
       const nbId = selectedNotebook.id
+      quickList.current?.abort()
+      setOpening(null)
       setConversationsByNotebook((prev) => ({
         ...prev,
         [nbId]: {
@@ -2565,15 +2740,17 @@ export function Workspace({
           if (tab.kind !== "conversation") continue
           const found = map[tab.conversationId]
           if (found) {
-            next = updateTabMeta(next, tab.id, { title: found.title })
-          } else {
+            if (found.title !== tab.title) next = updateTabMeta(next, tab.id, { title: found.title })
+          } else if (!conversationVerifiedByNotebook[notebookId] && !protectedTab.current(tab) &&
+              !conversationsByNotebook[notebookId]?.[tab.conversationId]) {
+            // Only prune unverified restored tabs. A refresh cannot close a live editor.
             next = closeTab(next, tab.id)
           }
         }
         return next
       })
     },
-    [applyTabMutation],
+    [applyTabMutation, conversationVerifiedByNotebook, conversationsByNotebook],
   )
 
   const handleConversationDeleted = useCallback(
@@ -2589,6 +2766,37 @@ export function Workspace({
     },
     [applyTabMutation],
   )
+
+  const visibleThreads=useMemo(()=>{
+    const ids=new Set<string>(Object.keys(streamingConvIdsByNotebook[selectedNotebook?.id??""]??{}))
+    for(const tab of currentNotebookTabs.tabs){
+      if(tab.kind==="conversation"&&(tab.pinned||tab.conversationId===activeConversationId||
+         currentNotebookTabs.split?.paneTabIds.includes(tab.id)))ids.add(tab.conversationId)
+    }
+    return ids
+  },[selectedNotebook?.id,activeConversationId,currentNotebookTabs,streamingConvIdsByNotebook])
+  useEffect(()=>{
+    const release=Array.from(visibleThreads,holdConversation)
+    return ()=>release.forEach(fn=>fn())
+  },[visibleThreads])
+  const previousCourse=useRef<string|undefined>(undefined)
+  useEffect(()=>{
+    if(loadingNotebooks || !selectedNotebook || selectedNotebook.archived)return
+    const nb=selectedNotebook.id
+    const controller=new AbortController()
+    const old=previousCourse.current
+    const timer=setTimeout(()=>{
+      previousCourse.current=nb
+      for(const course of old&&old!==nb?[old,nb]:[nb]){
+      void sweepEmpty(course,course===nb?visibleThreads:new Set(),controller.signal).then(ids=>{
+        if(controller.signal.aborted||!ids.length)return
+        ids.forEach(id=>handleConversationDeleted(course,id))
+        setConversationRefreshByNotebook(prev=>({...prev,[course]:(prev[course]??0)+1}))
+      }).catch(()=>{/* Best effort, retry on next navigation. */})
+      }
+    },650)
+    return ()=>{clearTimeout(timer);controller.abort()}
+  },[loadingNotebooks,selectedNotebook,visibleThreads,handleConversationDeleted])
 
   const handleConversationMetaChanged = useCallback(
     (notebookId: string, updated: Conversation) => {
@@ -2675,18 +2883,28 @@ export function Workspace({
     [applyTabMutation],
   )
 
-  const handleQuickCreateConversation = useCallback(async (fromStartTab = false) => {
-    if (!selectedNotebook || selectedNotebook.archived || creatingQuickConv) {
+  const currentPane = useRef(mobilePane)
+  currentPane.current = mobilePane
+  const handleQuickCreateConversation = useCallback(async (fromStartTab = false, automatic = false) => {
+    if (!selectedNotebook || selectedNotebook.archived || quickConvAbortRef.current ||
+        selectedIdRef.current !== selectedNotebook.id) {
       return
     }
     const targetNbId = selectedNotebook.id
-    quickConvAbortRef.current?.abort()
+    if (pendingCreates.current.has(targetNbId)) return
+    quickList.current?.abort()
+    quickList.current = null
+    setOpening({course:targetNbId, failed:false})
     const controller = new AbortController()
     quickConvAbortRef.current = controller
     setCreatingQuickConv(true)
 
     try {
-      const created = await createConversation(targetNbId, {}, controller.signal)
+      // A POST may already have committed when navigation cancels its UI.
+      // Keep its settlement barrier so a returning course can re-list first.
+      const pending = createConversation(targetNbId, {})
+      pendingCreates.current.set(targetNbId, pending)
+      const created = await pending.finally(() => pendingCreates.current.delete(targetNbId))
       if (
         controller.signal.aborted ||
         selectedIdRef.current !== targetNbId ||
@@ -2719,21 +2937,50 @@ export function Workspace({
         }
         return opened
       })
-      setLeftRailTab("conversations")
-      setMobilePane("main")
+      if (!automatic || currentPane.current==="main") {
+        setLeftRailTab("conversations")
+        setMobilePane("main")
+      }
       return created.id
     } catch (error: unknown) {
       if (controller.signal.aborted) return
+      setOpening({course:targetNbId, failed:true})
       setStatusNotice(formatErrorMessage(error, "新建会话失败，请重试。"))
     } finally {
       if (quickConvAbortRef.current === controller) {
         quickConvAbortRef.current = null
         setCreatingQuickConv(false)
+        setOpening(prev => prev?.failed ? prev : null)
       }
     }
-  }, [applyTabMutation, creatingQuickConv, selectedNotebook])
+  }, [applyTabMutation, selectedNotebook])
 
-  const handleQuickOpenConversations = useCallback(async () => {
+  const lookupQuickConversation = useCallback(async (nbId:string) => {
+    if (quickConvAbortRef.current || selectedIdRef.current !== nbId) return
+    quickList.current?.abort()
+    const request = new AbortController()
+    quickList.current = request
+    setOpening({course:nbId, failed:false})
+    try {
+      const prior = pendingCreates.current.get(nbId)
+      if (prior) await prior.catch(() => undefined)
+      if (request.signal.aborted) return
+      const list = await listConversations(nbId, request.signal)
+      if (request.signal.aborted || selectedIdRef.current !== nbId) return
+      // A lookup may predate a draft opened in this tab. Do not reconcile
+      // (and potentially close) open tabs from this snapshot.
+      const own = list.filter(item => item.notebook_id === nbId)
+      setOpening(null)
+      return {items:own, signal:request.signal}
+    } catch {
+      if (!request.signal.aborted && selectedIdRef.current === nbId) {
+        setOpening({course:nbId, failed:true})
+        setStatusNotice("读取对话失败，请重试。")
+      }
+    }
+  }, [])
+
+  const handleQuickOpenConversations = useCallback(async (automatic=false) => {
     if (!selectedNotebook || selectedNotebook.archived) return
     const nbId = selectedNotebook.id
     setMobilePane("main")
@@ -2742,24 +2989,27 @@ export function Workspace({
       (t) => t.kind === "conversation" && t.notebookId === nbId,
     )
     if (openConvTab) {
-      applyTabMutation(nbId, (current) => focusTab(current, openConvTab.id))
+      quickList.current?.abort()
+      setOpening(null)
+      setExpanded(null)
+      applyTabMutation(nbId, (current) => {
+        const left=current.split?.paneTabIds[0] ?? current.activeTabId
+        if(tablet && left && current.tabs.some(t=>t.id===left && (t.kind==="source" || t.kind==="studio")))
+          return setSplitRatio(enterSplitMode(current,{anchorTabId:left,otherTabId:openConvTab.id,
+            direction:"horizontal",activePane:1}),current.split?.ratio ?? .6)
+        return focusTab(current,openConvTab.id)
+      })
       return
     }
 
     let candidates = Object.values(conversationsByNotebook[nbId] ?? {})
-    if (candidates.length === 0 && !conversationVerifiedByNotebook[nbId]) {
-      try {
-        const fetched = await listConversations(nbId)
-        if (selectedIdRef.current !== nbId) return
-        if (fetched.length > 0) {
-          handleConversationsLoaded(nbId, fetched)
-          candidates = fetched
-        }
-      } catch {
-        // fall through to create
-      }
+    if (!candidates.length) {
+      const result = await lookupQuickConversation(nbId)
+      if (!result || result.signal.aborted) return
+      candidates = result.items
     }
 
+    if (automatic && currentPane.current!=="main") return
     if (candidates.length > 0) {
       const sorted = [...candidates].sort((a, b) => {
         if (Boolean(a.is_primary) !== Boolean(b.is_primary)) {
@@ -2771,13 +3021,13 @@ export function Workspace({
       return
     }
 
-    await handleQuickCreateConversation()
+    await handleQuickCreateConversation(false, automatic)
   }, [
     applyTabMutation,
-    conversationVerifiedByNotebook,
+    lookupQuickConversation,
     conversationsByNotebook,
+    tablet,
     currentNotebookTabs.tabs,
-    handleConversationsLoaded,
     handleOpenConversation,
     handleQuickCreateConversation,
     selectedNotebook,
@@ -2813,17 +3063,10 @@ export function Workspace({
 
       // 2. Otherwise pick the most recently active conversation in this notebook
       let candidates = Object.values(conversationsByNotebook[nbId] ?? {})
-      if (candidates.length === 0 && !conversationVerifiedByNotebook[nbId]) {
-        try {
-          const fetched = await listConversations(nbId)
-          if (selectedIdRef.current !== nbId) return
-          if (fetched.length > 0) {
-            handleConversationsLoaded(nbId, fetched)
-            candidates = fetched
-          }
-        } catch {
-          // fall through to creating a conversation
-        }
+      if (!candidates.length) {
+        const result = await lookupQuickConversation(nbId)
+        if (!result || result.signal.aborted) return
+        candidates = result.items
       }
 
       if (candidates.length > 0) {
@@ -2841,10 +3084,9 @@ export function Workspace({
     },
     [
       applyTabMutation,
-      conversationVerifiedByNotebook,
+      lookupQuickConversation,
       conversationsByNotebook,
       currentNotebookTabs.tabs,
-      handleConversationsLoaded,
       handleOpenConversation,
       handleQuickCreateConversation,
       selectedNotebook,
@@ -2864,7 +3106,7 @@ export function Workspace({
       setForgePreview((preview) => opts?.fromPreview && preview
         ? { ...preview, awayTo: studioTabId(item.id) } : undefined)
       applyTabMutation(nbId, (current) =>
-        openRegularTab(current, {
+        (fusion==="desktop" && !opts?.preferCreate ? openEphemeralTab : openRegularTab)(current, {
           id: studioTabId(item.id),
           kind: "studio",
           notebookId: nbId,
@@ -2877,7 +3119,7 @@ export function Workspace({
       )
       setMobilePane("main")
     },
-    [applyTabMutation, selectedNotebook],
+    [applyTabMutation, selectedNotebook, fusion],
   )
 
   const handlePinStudioItem = useCallback(
@@ -2914,6 +3156,24 @@ export function Workspace({
     },
     [applyTabMutation, selectedNotebook],
   )
+
+  function closeBatch(mode: Batch) {
+    const nbId = selectedNotebook?.id
+    if (!nbId || selectedNotebook.archived) return
+    const state = tabsByNotebook[nbId]
+    if (!state) return
+    const anchor = state.activeTabId
+    const approved = new Set(batchTargets(state, mode, anchor, protectedTab.current).map(t => t.id))
+    if (!approved.size) { setTabList(false); return }
+    if (!window.confirm("关闭 " + approved.size + " 个标签？已排除固定标签、草稿、作答和进行中的任务。")) return
+    setTabList(false)
+    // A modal confirmation can hold up delivery of pending job and editor updates.
+    window.requestAnimationFrame(() => {
+      if (selectedIdRef.current !== nbId) return
+      applyTabMutation(nbId, current => closeApproved(current, mode, anchor, approved, protectedTab.current),
+        { explicitCloseTabId: approved.has("notes") ? "notes" : undefined })
+    })
+  }
 
   const handleCloseCenterTab = useCallback(
     (tabId: string) => {
@@ -4029,9 +4289,16 @@ export function Workspace({
       })
     }
 
+    if (!supports("forge")) {
+      return <p className="sn-empty-inline">远程工作区暂不支持 Forge 生成和 Obsidian 同步。</p>
+    }
     const nbId = selectedNotebook?.id ?? null
     return (
       <StudioPanel
+        mobile={fusion!=="desktop" && supports("forge") && !!nbId}
+        historyOpen={!!nbId && historyCourse===nbId}
+        onHistory={()=>setHistoryCourse(historyCourse===nbId?undefined:nbId??undefined)}
+        onNew={()=>nbId && setNewForge({course:nbId,ids:[]})}
         notebookId={nbId}
         notebookTitle={selectedNotebook?.title}
         libraryRefreshNonce={forgeSummaryNonce}
@@ -4050,7 +4317,11 @@ export function Workspace({
         forgeFeed={nbId ? (forgeFeedByNotebook[nbId] ?? []) : []}
         forgeFeedTotal={nbId ? forgeSummaryByNotebook[nbId]?.generated_count : undefined}
         forgeJobs={nbId ? (forgeJobsByNotebook[nbId] ?? []) : []}
-        onOpenItem={handleOpenStudioItem}
+        onOpenItem={(item,options)=>{
+          if (options?.preferCreate && fusion !== "desktop")
+            setSeedByTool(prev=>({...prev,[item.id]:{course:item.notebookId,ids:[]}}))
+          handleOpenStudioItem(item,options)
+        }}
         onPinItem={handlePinStudioItem}
         onOpenFeedItem={(entry) => openForgeResultTarget(entry.kind, entry.id, nbId ?? undefined, !prefs.forgeNewTab, entry.title)}
         onOpenLibrary={prefs.forgeNewTab ? (mode) => {
@@ -4065,7 +4336,7 @@ export function Workspace({
         onDismissForgeJob={(jobId) => void handleDismissForgeJob(jobId)}
         onRetryForgeJob={(jobId) => void handleRetryForgeJob(jobId)}
         onOpenForgeJob={(job) => openForgeResultTarget(job.result_kind ?? job.kind, job.result_id, job.notebook_id)}
-        onOpenObsidianSync={nbId && !selectedNotebook?.archived ? () => setObsidianSyncOpen(true) : undefined}
+        onOpenObsidianSync={fusion==="desktop" && !remote && nbId && !selectedNotebook?.archived ? () => setObsidianSyncOpen(true) : undefined}
       />
     )
   }
@@ -4153,6 +4424,51 @@ export function Workspace({
         }}
       />
     )
+  }
+
+  useEffect(()=>{
+    function dispatch(e:globalThis.KeyboardEvent){
+      if(e.isComposing||e.keyCode===229||e.repeat||e.defaultPrevented||settingsOpen||courseForm||
+         document.querySelector('dialog[open], [aria-modal="true"]:not([hidden]):not([data-state="closed"]), :popover-open'))return
+      const action=actions.find(a=>(prefs.shortcuts[a]||commands[a][1])===chord(e))
+      if(!action||action==="exit"&&!focusMode)return
+      if((e.target as HTMLElement)?.closest?.('input,textarea,[contenteditable=true]')&&action!=="exit"&&action!=="help")return
+      e.preventDefault()
+      switch(action){
+        case "search": document.querySelector<HTMLButtonElement>(".sn-course-find")?.click();break
+        case "chat": void handleQuickCreateConversation();break
+        case "input": {
+          const input=Array.from(document.querySelectorAll<HTMLElement>(".sn-journal-composer-input")).find(x=>x.getClientRects().length)
+          if(input)input.focus()
+          else handleQuickOpenConversations()
+          break
+        }
+        case "help": case "settings": openSettingsDrawer()
+          if(action==="help"){setSectionList(false);setSettingsSection("help")}
+          break
+        case "theme": updatePrefs({themeMode:theme==="dark"?"light":"dark"});break
+        case "focus":setFocusMode(v=>!v);break
+        case "exit":setFocusMode(false);break
+        case "notes":handleQuickOpenNotes();break
+        case "book":openTextbook();break
+        case "forge":setFocusMode(false);if(compactLayout)setMobilePane("studio");else handleExpandSidePane("right");break
+        default:if(action!=="sources"){handleShowConversationDrawer();break}
+          setFocusMode(false);setLeftRailTab("sources")
+          if(compactLayout)setMobilePane("sources");else handleExpandSidePane("left")
+      }
+    }
+    document.addEventListener("keydown",dispatch)
+    return ()=>document.removeEventListener("keydown",dispatch)
+  })
+
+  function openTextbook(){
+    const book=studioItems.find(item=>item.id==="study-book")
+    if(!book||!selectedNotebook)return
+    let last:string|null=null
+    try{last=bookStorage("localStorage").getItem("exam.lastBook."+selectedNotebook.id)}catch{/* optional */}
+    const target=currentNotebookTabs.tabs.find(t=>t.kind==="studio"&&t.studioItemId===book.id&&t.studioTargetId===last)
+    if(target&&last)openForgeResultTarget("study_book",last,selectedNotebook.id,false,target.title)
+    else handleOpenStudioItem(book,{preferCreate:false})
   }
 
   const renderCenterTabPanel = (tab: WorkspaceCenterTab, forgeFocus?: NonNullable<typeof forgePreview>["focus"]) => {
@@ -4243,7 +4559,8 @@ export function Workspace({
           updatedAt: convMeta?.updated_at,
           onOpenHub: handleShowConversationDrawer,
           navigation: {
-            mobile: mobileChat,
+            mobile: fusion !== "desktop",
+            forge: supports("forge") && fusion !== "desktop" ? ids=>setNewForge({course:nbId,ids:[...ids]}) : undefined,
             referenceHost: !compactLayout && activeTab?.id === tab.id && !forgePreviewVisible ? referenceHost : null,
             openSource: id => {
               applyTabMutation(nbId, current => promoteEphemeralTab(current, tab.id))
@@ -4251,13 +4568,24 @@ export function Workspace({
             },
             creating: creatingQuickConv,
             create: () => void handleQuickCreateConversation(),
+            tabControl: fusion==="tablet" ? "omit" : showChatWorkspace ? "hide" : "show",
             showWorkspace: () => setShowChatWorkspace(shown => !shown),
+            manageSearch: remote ? undefined : () => {
+              openSettingsDrawer()
+              setSearchEntry(true)
+              setSectionList(false)
+              setSettingsSection("providers")
+            },
             manageModels: () => { setSectionList(false); setSettingsSection("providers"); setSettingsOpen(true) },
           },
           onConversationRenamed: (updated) =>
             handleConversationRenamed(nbId, updated),
           onOpenCitation: (snapshot, matchTerms) => {
             applyTabMutation(nbId, current => promoteEphemeralTab(current, tab.id))
+            if (fusion==="phone" || fusion==="portrait") {
+              setCitationSheet({course:nbId,snapshot,terms:matchTerms,tabId:tab.id})
+              return
+            }
             setReturnToThread({ course: nbId, source: snapshot.source_id, tabId: tab.id })
             handleOpenCitation(nbId, snapshot, matchTerms)
           },
@@ -4305,7 +4633,8 @@ export function Workspace({
         : tab.createRequest ? { mode: "create" as const, id: null, nonce: tab.createRequest } : null)
       const isViewingArtifactTab = Boolean(resolvedFocus?.id) || resolvedFocus?.mode === "view"
       return (
-        <div className="sn-studio-tab-scroll">
+        <div className="sn-studio-tab-scroll" data-reader-kind={item.id}>
+          <ReaderDeck kind={item.id} bar={reading && toolId===item.id && (forgePreviewVisible ? !!forgeFocus : tab.id===activeTab?.id) && (isViewingArtifactTab || item.id==="mistakes" || item.id==="flashcards") ? bar : null}>
           <ReadingActions.Provider value={{
             home: handleOpenStartTab,
             settings: () => { openSettingsDrawer(); setSectionList(false) },
@@ -4313,6 +4642,8 @@ export function Workspace({
             focused: focusMode,
           }}>
           <PlanHost.Provider value={!rightPaneHidden && !compactLayout && !focusMode && (forgePreviewVisible ? !!forgeFocus : tab.id === activeTab?.id) ? planHost : null}>
+          <ForgeSeed.Provider value={isViewingArtifactTab ? undefined : seedByTool[item.id]}>
+          <Suspense fallback={<div className={item.id==="mindmap"?"sn-forge-empty map-opening":"sn-forge-empty"} role="status" aria-busy="true">正在打开{item.title}…</div>}>
           <StudioItemView
             item={item}
             notebook={selectedNotebook}
@@ -4358,7 +4689,7 @@ export function Workspace({
               }
             }}
             onForgeDataChanged={() => setForgeSummaryNonce((n) => n + 1)}
-            onStartForgeJob={handleStartForgeJob}
+            onStartForgeJob={(kind, title, payload) => workFor(tab).submitting(() => handleStartForgeJob(kind, title, payload))}
             forgeJobs={forgeJobsByNotebook[nbId]}
             libraryOpen={forgeLibraryOpen}
             openItemsInNewTab={prefs.forgeNewTab}
@@ -4419,8 +4750,11 @@ export function Workspace({
               if (quizTarget) handleOpenStudioItem(quizTarget, { preferCreate: true })
             }}
           />
+          </Suspense>
+          </ForgeSeed.Provider>
           </PlanHost.Provider>
           </ReadingActions.Provider>
+          </ReaderDeck>
         </div>
       )
     }
@@ -4434,12 +4768,38 @@ export function Workspace({
   const isConversationsNavActive =
     activeTab?.kind === "conversations" || activeTab?.kind === "conversation"
 
-  const activeSplit = splitEnabled ? currentNotebookTabs.split : null
-  const mobileChat = compactLayout && !!activeConversationId && !activeSplit && !forgePreviewVisible
+  const activeSplit = splitEnabled && (fusion==="desktop" || tablet) ? currentNotebookTabs.split : null
+  useEffect(() => setExpanded(null), [selectedNotebook?.id, activeSplit?.paneTabIds[0], activeSplit?.paneTabIds[1]])
+  const initialCourse = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!selectedNotebook || selectedNotebook.archived || loadingNotebooks ||
+        initialCourse.current === selectedNotebook.id) return
+    initialCourse.current = selectedNotebook.id
+    if (fusion !== "desktop" && !currentNotebookTabs.tabs.length)
+      void handleQuickOpenConversations(true)
+  }, [selectedNotebook, loadingNotebooks, fusion, currentNotebookTabs.tabs.length, handleQuickOpenConversations])
+  const pairedCourse=useRef<string | undefined>(undefined)
+  useEffect(()=>{
+    if (!tablet || !selectedNotebook || selectedNotebook.archived || !activeConversationId ||
+        activeSplit || currentNotebookTabs.tabs.length!==1 || mobilePane!=="main") return
+    const course=selectedNotebook.id
+    const sources=startHubSourcesByNotebook[course]
+    if (!sources || pairedCourse.current===course) return
+    pairedCourse.current=course
+    const source=sources.find(item=>item.id===selectedSourceByNotebook[course]) ??
+      sources.find(item=>item.kind==="pdf") ?? sources[0]
+    if(source)handleSelectSource(source.id,{pin:true})
+  },[tablet,selectedNotebook,activeConversationId,activeSplit,currentNotebookTabs.tabs.length,
+    mobilePane,startHubSourcesByNotebook,selectedSourceByNotebook,handleSelectSource])
+  const mobileChat = fusion!=="desktop" && compactLayout && !!activeConversationId && !activeSplit && !forgePreviewVisible
   useEffect(() => setShowChatWorkspace(false), [activeConversationId, mobilePane])
-  useChatViewport(workspaceRef, mobileChat && mobilePane === "main" && !showChatWorkspace)
+  const compactChatHeader = useChatHeader(workspaceRef, fusion==="phone" && mobileChat && mobilePane==="main" && !showChatWorkspace && !switcherOpen ? activeConversationId : null)
+  useChatViewport(workspaceRef, (mobileChat || tablet) && mobilePane === "main" && !showChatWorkspace)
   const hasNotesTab = currentNotebookTabs.tabs.some((t) => t.kind === "notes")
 
+  useEffect(()=>{
+    if((!hasNotesTab||selectedNotebook?.archived)&&railChoice==="notes")setLeftRailTab("sources")
+  },[hasNotesTab,railChoice,selectedNotebook?.archived])
   const leftPaneHidden = compactLayout
     ? mobilePane !== "sources"
     : focusMode || prefs.leftCollapsed
@@ -4484,6 +4844,34 @@ export function Workspace({
     splitLayout !== null &&
     splitLayout.mode !== "single-fallback"
 
+  const toolId=forgePreviewVisible?forgePreview?.studioId:activeTab?.kind==="studio"?activeTab.studioItemId:null
+  const sourceReading=!forgePreviewVisible && activeTab?.kind==="source"
+  const reading=fusion!=="desktop" && mobilePane==="main" && (sourceReading || !!toolId)
+  const bar=useReaderBar(reading?[selectedNotebook?.id,activeTab?.id,forgePreview?.focus.id].join("/"):"")
+  const noteEditor=fusion==="phone" && activeTab?.kind==="notes" && editingCourse===selectedNotebook?.id
+  const studyLayer = settingsOpen ? (sectionList ? "settings" : "details") :
+    switcherOpen ? "switcher" : expanded!==null ? "expanded" : sourceTools ? "manage" : reading && bar.tools ? bar.modify?"reader-modify":"reader-tools" : reading && bar.hidden ? "immersive" : noteEditor ? "note-editor" : "page"
+  useStudyHistory(fusion!=="desktop",{
+    course:selectedNotebook?.id??"", pane:mobilePane,rail:leftRailTab,tab:activeTab?.id,layer:studyLayer
+  },target=>{
+    if (settingsOpen) {
+      if (!sectionList && fusion==="phone") setSectionList(true)
+      else closeSettingsDrawer()
+      return
+    }
+    if (switcherOpen) {setSwitcherOpen(false);return}
+    if(noteEditor&&target.layer!=="note-editor"){setEditingCourse(null);return}
+    if (reading && bar.tools){if(bar.modify)bar.setModify(false);else bar.setTools(false);return}
+    if (expanded!==null) {setExpanded(null);return}
+    if (sourceTools) {setSourceTools(false);return}
+    if(reading && bar.hidden){bar.setHidden(false);return}
+    if (forgePreviewVisible) setForgePreview(undefined)
+    const tab=currentNotebookTabs.tabs.find(t=>t.id===target.tab)
+    if (tab && tab.id!==activeTab?.id && selectedNotebook)
+      applyTabMutation(selectedNotebook.id,cur=>focusTab(cur,tab.id))
+    setLeftRailTab(target.rail==="conversations"?"conversations":"sources")
+    setMobilePane(target.pane==="studio"?"studio":target.pane==="sources"?"sources":"main")
+  })
   const splitPositionLabels =
     splitLayout?.mode === "vertical" ||
     (splitLayout?.mode === "single-fallback" && activeSplit?.direction === "vertical")
@@ -4501,6 +4889,13 @@ export function Workspace({
       ) ?? null
     : null
 
+  const [sideOutline,setSideOutline]=useState<HTMLElement[] | null>(null)
+  useEffect(()=>setSideOutline(null),[selectedNotebookId,pane0Tab?.id,tablet])
+  function showOutline(){
+    const left=workspaceRef.current?.querySelector<HTMLElement>('[data-workspace-tab-pane="0"]')
+    const entries=left?.querySelectorAll<HTMLElement>("article h1,article h2,article h3,.sn-streamdown-content :is(h1,h2,h3),[data-pdf-page]")
+    setSideOutline(Array.from(entries??[]).filter(el=>el.getClientRects().length>0))
+  }
   const getTabVisibility = (tabId: string): {
     isVisible: boolean
     paneIndex: 0 | 1 | null
@@ -4624,7 +5019,8 @@ export function Workspace({
       const currentPos =
         session.mode === "horizontal" ? event.clientX : event.clientY
       const delta = currentPos - session.startPos
-      const nextRatio = session.startRatio + delta / session.axisSpan
+      const rawRatio = session.startRatio + delta / session.axisSpan
+      const nextRatio = tablet ? [0.5,0.6].find(x=>Math.abs(rawRatio-x)<0.012) ?? rawRatio : rawRatio
       applyTabMutation(session.notebookId, (cur) =>
         setSplitRatio(cur, nextRatio, {
           minRatio: session.minRatio,
@@ -4632,7 +5028,7 @@ export function Workspace({
         }),
       )
     },
-    [applyTabMutation],
+    [applyTabMutation,tablet],
   )
 
   const endSplitDividerDrag = useCallback(() => {
@@ -4651,7 +5047,7 @@ export function Workspace({
       ) {
         return
       }
-      const step = event.shiftKey ? SPLIT_RESIZE_LARGE_STEP : SPLIT_RESIZE_STEP
+      const step = event.shiftKey ? SPLIT_RESIZE_LARGE_STEP : tablet ? 0.01 : SPLIT_RESIZE_STEP
       let nextRatio: number | null = null
       if (splitLayout.mode === "horizontal") {
         if (event.key === "ArrowLeft") nextRatio = splitLayout.clampedRatio - step
@@ -4665,7 +5061,7 @@ export function Workspace({
       if (event.key === "Home") nextRatio = splitLayout.minRatio
       else if (event.key === "End") nextRatio = splitLayout.maxRatio
       else if (event.key === "0" || event.key === "Enter") {
-        nextRatio = DEFAULT_SPLIT_RATIO
+        nextRatio = tablet ? 0.6 : DEFAULT_SPLIT_RATIO
       }
 
       if (nextRatio === null) return
@@ -4683,6 +5079,7 @@ export function Workspace({
       applyTabMutation,
       selectedNotebook,
       splitLayout,
+      tablet,
       triggerInstantResizeFlag,
     ],
   )
@@ -4692,7 +5089,7 @@ export function Workspace({
       <div className="sn-appearance-grid">
         <div className="sn-appearance-row">
           <span className="sn-appearance-label">显示模式</span>
-          <div className="sn-segmented" role="group" aria-label="主题模式">
+          <div className="sn-segmented sn-appearance-options" role="group" aria-label="主题模式">
             {THEME_MODES.map((mode) => {
               const active = prefs.themeMode === mode.id
               return (
@@ -4707,6 +5104,7 @@ export function Workspace({
                     <IconSun size={14} />
                   ) : mode.id === "dark" ? <IconMoon size={14} /> : null}
                   <span>{mode.label}</span>
+                  <span aria-hidden>{active?"✓":""}</span>
                 </button>
               )
             })}
@@ -4718,6 +5116,12 @@ export function Workspace({
           onChange={(uiScale) => updatePrefs({ uiScale })}
         />
         <StudyPreferences prefs={prefs} update={updatePrefs} />
+        {(fusion==="tablet" || fusion==="portrait") && <fieldset className="device-layout"><legend>本设备平板默认布局</legend>
+          <div className="sn-segmented">{[["auto","自动"],["dual","优先双栏"],["single","单内容全屏"]].map(([id,label])=>
+            <button type="button" key={id} aria-pressed={tabletMode===id} onClick={()=>{
+              setTabletMode(id);setExpanded(null);pairedCourse.current=undefined
+              try{localStorage.setItem("fusion-tablet-layout",id)}catch{/* session only */}
+            }}><span>{label}</span><span aria-hidden>{tabletMode===id?"✓":""}</span></button>)}</div></fieldset>}
 
         <div className="sn-appearance-row sn-appearance-row-stack">
           <div className="sn-appearance-row-head">
@@ -4726,7 +5130,7 @@ export function Workspace({
               {READING_WIDTH_OPTIONS.find((opt) => opt.id === prefs.readingWidth)?.hint}
             </span>
           </div>
-          <div className="sn-segmented" role="group" aria-label="内容阅读宽度" data-testid="reading-width-control">
+          <div className="sn-segmented sn-appearance-options" role="group" aria-label="内容阅读宽度" data-testid="reading-width-control">
             {READING_WIDTH_OPTIONS.map((opt) => {
               const active = prefs.readingWidth === opt.id
               return (
@@ -4739,6 +5143,7 @@ export function Workspace({
                   onClick={() => updatePrefs({ readingWidth: opt.id })}
                 >
                   <span>{opt.label}</span>
+                  <span aria-hidden>{active?"✓":""}</span>
                 </button>
               )
             })}
@@ -4931,20 +5336,23 @@ export function Workspace({
     keywords: string; render: () => ReactNode
   }[] = [
     { id: "appearance", label: "外观与阅读", name:"外观", group:"常用", icon:Palette, keywords:"主题 纸色 缩放 字体 颜色 强调色 阅读宽度 标签页", render:renderAppearanceSection },
+    { id: "connection", label:"工作区与账号", group:"常用", icon:Database, keywords:"本机 远程 登录 退出 网关 改密", render:() => <><ConnectionSettings/>{selectedNotebook&&!selectedNotebook.archived&&supports("learning")&&<SharingControl key={selectedNotebook.id} id={selectedNotebook.id}/>}</> },
     { id: "personalize", label: "学习偏好", name:"个性化", group:"常用", icon:GraduationCap, keywords:"个性化 记忆 上下文 题量 教学 练习 难度 生成", render:() => learningSettings() },
-    { id: "shortcuts", label:"快捷键", group:"常用", icon:Keyboard, keywords:"键盘 搜索 操作", render:() => <div className="sn-guide-copy">
-      {[["Ctrl + K","搜索课程内容或工具"],["Alt + 1","打开来源"],["Alt + 2","打开对话"],["Esc","退出专注或关闭当前弹窗"],["F1","打开使用指南"]].map(([key,text]) =>
-        <p key={key}><kbd>{key}</kbd> {text}</p>)}</div> },
-    { id: "providers", label:"模型与厂商", group:"AI 与资料", icon:Cpu, keywords:"API Key 密钥 订阅 Codex 本地 模型目录 联网 搜索 视觉 语音 图像 向量槽 推理 连接", render:() => <ProvidersSettingsPanel guided={guideStep !== null} initialTab={guideStep !== null && (guideTarget === "agents" || guideTarget === "slots") ? guideTarget : "api"}/> },
+    { id: "shortcuts", label:"快捷键", group:"常用", icon:Keyboard, keywords:"键盘 搜索 操作", render:()=> <Shortcuts saved={prefs.shortcuts} save={shortcuts=>updatePrefs({shortcuts})}/> },
+    { id: "providers", label:"模型与厂商", group:"AI 与资料", icon:Cpu, keywords:"API Key 密钥 订阅 Codex 本地 模型目录 联网 搜索 视觉 语音 图像 向量槽 推理 连接", render:() => <ProvidersSettingsPanel key={guideStep !== null ? guideTarget : "settings"} guided={guideStep !== null}
+      initialTab={guideStep !== null && (guideTarget === "agents" || guideTarget === "slots" || guideTarget === "search") ? guideTarget : searchEntry && !remote ? "search" : "api"}/> },
     { id: "parsers", label:"解析与检索", group:"AI 与资料", icon:ScanText, keywords:"OCR PDF MinerU Docling MarkItDown PageIndex 向量 BGE 索引 扫描", render:() => <ParserRetrievalSettingsPanel/> },
     { id: "skills", label:"技能库", group:"AI 与资料", icon:Blocks, keywords:"学科 Skill", render:() => <SkillsSettingsPanel/> },
     { id: "code", label:"代码与排版", group:"个性化", icon:Code2, keywords:"高亮 配色 Python SQL 主题 行内 语言", render:() => <CodePaletteSettingsCard/> },
     { id: "course", label:"课程规则", group:"个性化", icon:School, keywords:"当前课程 覆盖 指令 专属", render:() => isActiveCourseSelected ? learningSettings(true) : <p>请选择未归档的课程后设置专属规则。</p> },
     { id: "storage", label:"存储与数据", name:"存储", group:"数据与集成", icon:Database, keywords:"迁移 备份 数据目录 文件 打开已有工作区 复制 副本", render:renderStorageSection },
     { id: "obsidian", label:"Obsidian", group:"数据与集成", icon:BookMarked, keywords:"同步 笔记库 Vault 导出", render:() => <ObsidianSettingsPanel/> },
-    { id: "help", label:"帮助与版本", group:"支持", icon:CircleHelp, keywords:"指南 欢迎 入门 故障", render:() => <QuickStart onStart={() => { setGuideStep(0); closeSettingsDrawer() }}/> },
+    { id: "help", label:"帮助与版本", group:"支持", icon:CircleHelp, keywords:"指南 欢迎 入门 故障", render:() => <QuickStart onConnect={() => { setSettingsQuery(""); selectSection("connection") }} onStart={() => { setGuideStep(0); closeSettingsDrawer() }}/> },
   ]
-  const filteredSections = settingsSections.filter(s =>
+  const availableSections = settingsSections.filter(section =>
+    !(account()?.profile === "personal" && ["providers","parsers","storage","obsidian"].includes(section.id)) &&
+    (fusion==="desktop" || !["storage","obsidian","parsers"].includes(section.id)))
+  const filteredSections = availableSections.filter(s => !remote || (!["obsidian","storage","parsers"].includes(s.id) && (s.id !== "skills" || supports("skills")))).filter(s =>
     [s.label, s.group, s.keywords].join(" ").toLowerCase().includes(settingsQuery.trim().toLowerCase()))
   const selectSection = (id: SettingsSectionId) => {
     setSettingsSection(id)
@@ -4952,7 +5360,7 @@ export function Workspace({
   }
 
   const activeSettingsSection =
-    settingsSections.find((s) => s.id === settingsSection) ??
+    availableSections.find((s) => s.id === settingsSection && (!remote || !["obsidian","storage","parsers"].includes(s.id))) ??
     settingsSections[0]
 
   const handleSettingsTabKeyDown = (
@@ -4975,13 +5383,16 @@ export function Workspace({
       const el = document.getElementById(
         `${settingsIdPrefix}-tab-${filteredSections[nextIdx].id}`,
       )
-      el?.focus()
+      el?.focus({ preventScroll: true })
+      el?.scrollIntoView({ block: "nearest" })
     }
   }
 
   return (
+    <ConversationSync.Provider value={sync}>
     <GradingContext.Provider value={{ instant: prefs.instantGrade, setInstant: instantGrade => updatePrefs({ instantGrade }) }}>
     <WorkspaceScaleProvider value={prefs.uiScale}>
+      <TouchWorkspace.Provider value={fusion !== "desktop"}>
       <CodePaletteProvider
         activeNotebookId={selectedNotebook && !selectedNotebook.archived ? selectedNotebook.id : null}
         activeNotebookTitle={selectedNotebook && !selectedNotebook.archived ? selectedNotebook.title : null}
@@ -4990,12 +5401,38 @@ export function Workspace({
       <div
         ref={workspaceRef}
         className="sn-workspace"
-        style={workspaceStyle}
+        onClickCapture={event=>{
+          if(fusion==="desktop" || !(event.target instanceof Element))return
+          const footer=event.target.closest(".sn-plan-submit button")?.closest(".sn-plan-submit")
+          if (!footer?.querySelector("[data-needs-source]"))return
+          const form=footer.closest(".sn-plan-form")
+          const edit=form?.querySelector<HTMLButtonElement>("[data-edit-sources]")
+          event.preventDefault()
+          event.stopPropagation()
+          if(edit){
+            if(edit.getAttribute("aria-expanded")==="false")edit.click()
+            edit.focus()
+            edit.scrollIntoView({block:"center"})
+          }
+          else form?.querySelector(".sn-plan-empty")?.scrollIntoView({block:"center"})
+        }}
+        style={tablet && splitLayout?.mode==="horizontal" ? {...workspaceStyle,
+          "--fusion-ratio":splitLayout.clampedRatio} as CSSProperties : workspaceStyle}
         data-theme={theme}
         data-focus={focusMode && !compactLayout || undefined}
         data-accent={prefs.accentColor}
         data-scale={String(prefs.uiScale)}
         data-reading-width={prefs.readingWidth}
+        data-reading-pane={reading?(sourceReading?"source":toolId):undefined}
+        data-reader-tools={sourceReading && reading && bar.tools ? bar.modify?"modify":"actions" : undefined}
+        data-immersive={reading && !tablet && bar.hidden || undefined}
+        data-fusion={fusion}
+        data-source-tools={sourceTools || undefined}
+        data-rail-tab={leftRailTab}
+        data-study-layer={studyLayer}
+        data-active-study={activeTab?.id}
+        data-show-pages={showChatWorkspace || undefined}
+
         data-layout={compactLayout ? "compact" : "desktop"}
         data-left-collapsed={prefs.leftCollapsed ? "true" : "false"}
         data-right-collapsed={prefs.rightCollapsed ? "true" : "false"}
@@ -5010,8 +5447,17 @@ export function Workspace({
             : undefined)
         }
       >
-        <header className="sn-topbar">
+        {compactChatHeader && <button type="button" className="sn-show-header" aria-label="显示对话顶栏"><IconChevronDown size={16}/></button>}
+        <header className="sn-topbar" inert={compactChatHeader || undefined}>
+          {reading && <ReaderBar bar={bar} kind={toolId} filter={toolId==="mistakes"}
+            title={sourceReading?activeTab.title:studioItems.find(item=>item.id===toolId)?.title??"阅读"}
+            back={()=>{
+              setForgePreview(undefined)
+              if(sourceReading)setLeftRailTab("sources")
+              setMobilePane(sourceReading?"sources":"studio")
+            }}/>}
           <div className="sn-topbar-left">
+            {tablet && isDualSplitVisible && mobilePane==="main" && <button className="sn-icon-btn fusion-folder" aria-label="打开来源" onClick={()=>{setLeftRailTab("sources");setMobilePane("sources")}}><IconFolder size={19}/></button>}
             <a
               href="/"
               className="sn-brand"
@@ -5061,6 +5507,23 @@ export function Workspace({
                 aria-hidden={!switcherOpen || undefined}
                 inert={!switcherOpen || undefined}
               >
+                {switcherOpen && selectedNotebook && !selectedNotebook.archived &&
+                  <div className="sn-offline-actions" key={selectedNotebook.id}>
+                    <CourseCache course={selectedNotebook.id} title={selectedNotebook.title}/>
+                  </div>}
+                {switcherOpen && fusion!=="desktop" && selectedNotebook && <details className="fusion-open-tabs">
+                  <summary>课程搜索与已打开页面（{currentNotebookTabs.tabs.length}）</summary>
+                  <button onClick={()=>{setSwitcherOpen(false);document.querySelector<HTMLButtonElement>(".sn-course-find")?.click()}}>搜索课程内容</button>
+                  {currentNotebookTabs.tabs.map(tab=><div key={tab.id}>
+                    <button onClick={()=>{
+                      setSwitcherOpen(false)
+                      setForgePreview(undefined)
+                      setMobilePane("main")
+                      applyTabMutation(selectedNotebook.id,cur=>focusTab(cur,tab.id))
+                    }}>{tab.title}</button>
+                    {tab.closable && <button aria-label={"关闭页面 "+tab.title} onClick={()=>handleCloseCenterTab(tab.id)}>×</button>}
+                  </div>)}
+                </details>}
                 <div className="sn-switcher-tabs" role="tablist">
                   <button
                     type="button"
@@ -5138,6 +5601,16 @@ export function Workspace({
                 </div>
 
                 {selectedNotebook && <div className="sn-switcher-options">
+                  {fusion !== "desktop" && (
+                    <button
+                      type="button"
+                      className="sn-btn sn-btn-ghost sn-btn-sm"
+                      onClick={() => { setSwitcherOpen(false); handleQuickOpenNotes() }}
+                    >
+                      <IconNote size={14} />
+                      <span>笔记</span>
+                    </button>
+                  )}
                   {studioItems.filter(item => ["course-overview", "workspace-status"].includes(item.id)).map(item =>
                     <button key={item.id} data-studio-item-id={item.id} className="sn-btn sn-btn-ghost sn-btn-sm"
                       draggable onDragStart={e => e.dataTransfer.setData(STUDIO_DRAG_MIME, serializeStudioDragPayload(item))}
@@ -5248,11 +5721,12 @@ export function Workspace({
                   type="button"
                   className={`sn-quick-nav-btn${isConversationsNavActive ? " is-active" : ""}`}
                   aria-pressed={isConversationsNavActive}
-                  onClick={handleQuickOpenConversations}
+                  onClick={()=>void handleQuickOpenConversations()}
                 >
                   <IconChats size={14} />
                   <span>会话</span>
                 </button>
+                <button type="button" className="sn-quick-nav-btn" aria-pressed={activeTab?.kind==="studio" && activeTab.studioItemId==="study-book"} onClick={openTextbook}><BookMarked size={14}/><span>教材</span></button>
               </nav>
             )}
 
@@ -5260,6 +5734,13 @@ export function Workspace({
               <span className="sn-topbar-sep sn-hide-mobile" aria-hidden="true" />
             )}
 
+            {fusion!=="desktop" && mobilePane==="sources" && leftRailTab==="sources" &&
+              <button className="sn-icon-btn" aria-pressed={sourceTools} aria-label="管理来源" onClick={()=>setSourceTools(!sourceTools)}>{sourceTools?"完成":"整理"}</button>}
+            {mobileChat && mobilePane==="main" && !showChatWorkspace && <>
+              <button type="button" className="sn-icon-btn" aria-label="会话列表" onClick={handleShowConversationDrawer}><FusionHistory size={19}/></button>
+              <button type="button" className="sn-icon-btn" aria-label="新建对话" disabled={creatingQuickConv}
+                onClick={()=>void handleQuickCreateConversation()}><FusionWrite size={19}/></button>
+            </>}
             {!compactLayout && <button type="button" className="sn-icon-btn"
               title="切换明暗" aria-label="切换明暗" onClick={() => updatePrefs({ themeMode: theme === "dark" ? "light" : "dark" })}>
               {theme === "dark" ? <IconSun size={16}/> : <IconMoon size={16}/>}
@@ -5321,7 +5802,8 @@ export function Workspace({
                         sourcesCount={sourcesCount}
                         conversationsCount={conversationsCount}
                         hasStreamingConversation={hasStreamingConversation}
-                        onSelect={setLeftRailTab}
+                        showNotes={!compactLayout}
+                        onSelect={tab=>tab==="conversations"?handleShowConversationDrawer():tab==="notes"&&!isNotesVisible?handleQuickOpenNotes():setLeftRailTab(tab)}
                       />
                       <button
                         ref={collapseLeftBtnRef}
@@ -5376,9 +5858,11 @@ export function Workspace({
                                     window.confirm("选中的资料有未保存的改动，确定放弃改动并删除资料？"),
                                   onSourceDeleted: (sourceId) =>
                                     handleSourceDeleted(selectedNotebook.id, sourceId),
+                                  onNotes: handleQuickOpenNotes,
+                                  organizing: fusion!=="desktop" && sourceTools,
                                   onOpenNote: (noteId) =>
                                     handleOpenNoteInEditor(selectedNotebook.id, noteId),
-                                  onOpenObsidianMount: () => setObsidianMountOpen(true),
+                                  onOpenObsidianMount: remote || fusion!=="desktop" ? undefined : () => setObsidianMountOpen(true),
                                 })}
                               </div>
                             ) : (
@@ -5386,16 +5870,6 @@ export function Workspace({
                                 来源库将在资料模块接入后显示。
                               </div>
                             )}
-                            {homeBook && !!directory?.chapters.length && <details className="sn-home-index" open>
-                              <summary>教材目录 · {homeBook.title}</summary>
-                              {directory.chapters.map((ch, i) => <button key={ch.id} aria-current={ch.id === directory.last ? "location" : undefined}
-                                onClick={() => {
-                                  setChapterJump({course: selectedNotebook.id, book: homeBook.id, chapter: ch.id})
-                                  openForgeResultTarget(homeBook.kind, homeBook.id, selectedNotebook.id, !prefs.forgeNewTab, homeBook.title)
-                                }}>
-                                <span>{i+1}.</span>{ch.title}{ch.read && <span aria-label="已读">✓</span>}
-                              </button>)}
-                            </details>}
                           </div>
                           <div
                             className={`sn-left-panel-slot${leftRailTab === "conversations" ? "" : " is-hidden"}`}
@@ -5430,12 +5904,14 @@ export function Workspace({
                             )}
                             <div ref={setReferenceHost}/>
                           </div>
+                          {!compactLayout && <div ref={setNotesRail} className="sn-left-panel-slot sn-notes-rail"
+                            hidden={leftRailTab!=="notes"}/>}
                         </>
                       )}
                       {selectedNotebook && !selectedNotebook.archived && <div className="sn-home-collections">
-                        {studioItems.filter(item => item.kind === "mistakes" || item.kind === "bookmarks").map(item => {
+                        {studioItems.filter(item => ["mistakes","bookmarks","course-memories","analytics"].includes(item.id)).map(item => {
                           const counts = forgeSummaryByNotebook[selectedNotebook.id]
-                          const count = counts ? (item.kind === "mistakes" ? counts.active_mistakes : counts.bookmarks_count) : null
+                          const count = counts ? (item.kind === "mistakes" ? counts.active_mistakes : item.kind === "bookmarks" ? counts.bookmarks_count : null) : null
                           return <button key={item.id} type="button" data-studio-item-id={item.id}
                             title={count !== null ? `${item.title}（${count}）` : item.title}
                             draggable
@@ -5444,6 +5920,7 @@ export function Workspace({
                               event.dataTransfer.setData(STUDIO_DRAG_MIME, serializeStudioDragPayload(item))
                             }}
                             onClick={() => handleOpenStudioItem(item)}
+                            onAuxClick={e=>{if(e.button===1)handlePinStudioItem(item)}}
                             onDoubleClick={() => handlePinStudioItem(item)}
                           >
                             <StudioKindIcon kind={item.iconKind}/>{item.title}
@@ -5650,6 +6127,7 @@ export function Workspace({
                 <div className="sn-center-state">
                   {firstLaunch && <div className="sn-brand-mark sn-first-mark" />}
                   <h1 className="sn-state-title">{firstLaunch ? "欢迎使用 ExamNotebook" : "开始一门课程"}</h1>
+                  {welcomeChat && <p className="sn-state-desc">默认对话 · {welcomeChat}</p>}
                   <p className="sn-state-desc">
                     为每门课建一个专属空间，上传讲义或课件后即可随时问答、整理笔记、刷题与复习。
                   </p>
@@ -5770,7 +6248,7 @@ export function Workspace({
                       onClick={() => handleExpandSidePane("left")}
                     >
                       <IconPanelLeft size={14} />
-                      <span>{leftRailTab === "conversations" ? "对话" : "来源"}</span>
+                      <span>{leftRailTab === "conversations" ? "对话" : leftRailTab==="notes"?"笔记":"来源"}</span>
                     </button>
                   )}
 
@@ -5781,7 +6259,7 @@ export function Workspace({
                     data-workspace-tab-strip="true"
                   >
                     {!currentNotebookTabs.tabs.some(t => t.kind === "start") && (
-                      <button type="button" role="tab" className="sn-tab-home" aria-selected={!activeTab} onClick={handleOpenStartTab}>
+                      <button type="button" role="tab" className="sn-tab-home" id={tabsIdPrefix+"-home"} aria-controls={tabsIdPrefix+"-home-panel"} aria-selected={!activeTab} onClick={handleOpenStartTab}>
                         <House size={15}/>课程首页
                       </button>
                     )}
@@ -5860,7 +6338,7 @@ export function Workspace({
                             onAuxClick={(e) => {
                               if (e.button === 1) {
                                 e.preventDefault()
-                                handleCloseCenterTab(tab.id)
+                                handlePinCenterTab(tab.id)
                               }
                             }}
                             onKeyDown={(e) =>
@@ -5935,6 +6413,28 @@ export function Workspace({
                   </div>
 
                   <div className="sn-tabbar-actions">
+                    {fusion==="desktop" && <button className="sn-icon-btn" aria-label="已打开标签" onClick={()=>{setTabQuery("");setTabList(true)}}>⌄</button>}
+                    {tabList && <ChatSheet dismiss={()=>setTabList(false)} className="fusion-open-tabs" aria-label="已打开标签">
+                      <header><strong>已打开标签</strong>
+                        <button type="button" aria-label="关闭标签列表" onClick={()=>setTabList(false)}>×</button>
+                      </header>
+                      <input ref={node=>node?.setAttribute("autofocus","")} type="search" aria-label="搜索已打开标签" placeholder="搜索已打开标签"
+                        onKeyDown={e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();setTabList(false)}}}
+                        value={tabQuery} onChange={e=>setTabQuery(e.target.value)}/>
+                      <div className="tab-batch">
+                        {(["关闭其他","关闭右侧","关闭未固定"] as const).map(label =>
+                          <button key={label} type="button" onClick={()=>closeBatch(label)}>{label}</button>)}
+                      </div>
+                      <div className="tab-results">
+                        {currentNotebookTabs.tabs.filter(t=>t.title.toLowerCase().includes(tabQuery.trim().toLowerCase())).map(t=>
+                          <div className="tab-result" key={t.id}>
+                            <button type="button" title={t.title} aria-current={t.id===activeTab?.id || undefined}
+                              onClick={()=>{applyTabMutation(t.notebookId,s=>focusTab(s,t.id));setTabList(false)}}>{t.title}</button>
+                            {t.pinned ? <small>已固定</small> : t.closable && <button type="button" aria-label={"关闭 "+t.title}
+                              onClick={()=>handleCloseCenterTab(t.id)}>关闭</button>}
+                          </div>)}
+                      </div>
+                    </ChatSheet>}
                     {returnToThread && activeTab?.kind === "source" && returnToThread.course === selectedNotebook.id &&
                       activeTab.sourceId === returnToThread.source && currentNotebookTabs.tabs.some(t => t.id === returnToThread.tabId) &&
                       <button type="button" className="sn-return-thread" onClick={() => {
@@ -5958,6 +6458,7 @@ export function Workspace({
                     </button>
 
                     <div className="sn-mobile-quick-actions">
+                      {supports("forge") && activeTab?.kind==="source" && <button className="sn-btn" onClick={()=>setNewForge({course:activeTab.notebookId,ids:[activeTab.sourceId]})}>带入 Forge</button>}
                       <button
                         type="button"
                         className={`sn-icon-btn${isNotesNavActive ? " is-active" : ""}`}
@@ -6025,7 +6526,19 @@ export function Workspace({
                     </div>
                   )}
 
-                  {currentNotebookTabs.tabs.length === 0 && !forgePreviewVisible && renderCourseStartHub()}
+                  {!currentNotebookTabs.tabs.some(t=>t.kind==="start") &&
+                    <div role="tabpanel" id={tabsIdPrefix+"-home-panel"} aria-labelledby={tabsIdPrefix+"-home"}
+                      hidden={!!activeTab || forgePreviewVisible} style={{height:"100%",minHeight:0}}>
+                      {currentNotebookTabs.tabs.length === 0 && !forgePreviewVisible && (
+                        opening?.course === selectedNotebook.id
+                          ? <div className="sn-center-state" role="status">
+                              {opening.failed
+                                ? <button className="sn-btn" onClick={()=>void handleQuickOpenConversations()}>重试打开对话</button>
+                                : <span className="sn-opening-course">正在打开 {selectedNotebook.title} 的对话…</span>}
+                            </div>
+                          : renderCourseStartHub()
+                      )}
+                    </div>}
 
                   {forgePreview?.notebookId === selectedNotebook.id && (() => {
                     const item = studioItems.find((entry) => entry.id === forgePreview.studioId)
@@ -6041,14 +6554,17 @@ export function Workspace({
                         setForgePreview(undefined)
                         if (compactLayout) setMobilePane("studio")
                       }}>关闭成果预览</button>
+                      <PaneActive.Provider value={fusion === "desktop" || (!!forgePreviewVisible && !mainPaneHidden)}>
                       {TabZoomBoundary
                         ? <TabZoomBoundary tabId={`forge-preview:${item.id}`} enabled={Boolean(forgePreviewVisible && centerInteractive)}>{content}</TabZoomBoundary>
                         : content}
+                      </PaneActive.Provider>
                     </section>
                   })()}
 
                   {(currentNotebookTabs.tabs.length > 0 || showNotesHost) && (
                     <div
+                      data-expanded={tablet && isDualSplitVisible ? expanded : undefined}
                       className={`sn-split-host${splitResizing ? " is-split-resizing" : ""}`}
                       hidden={currentNotebookTabs.tabs.length === 0}
                       inert={Boolean(forgePreviewVisible) || undefined}
@@ -6183,6 +6699,16 @@ export function Workspace({
                                       if (!isFocused) handleFocusSplitPane(idx)
                                     }}
                                   >
+                                    {tablet && idx===1 && (pane0Tab?.kind==="source" || pane0Tab?.kind==="studio") &&
+                                      <div className="fusion-side-tabs">
+                                        <button onClick={()=>void handleQuickOpenConversations()} aria-pressed={paneTab.kind==="conversation"}>AI</button>
+                                        <button onClick={handleQuickOpenNotes} aria-pressed={paneTab.kind==="notes"}>笔记</button>
+                                        <button onClick={showOutline}>目录</button>
+                                      </div>}
+                                    {tablet && idx===1 && paneTab.kind==="conversation" && <div className="fusion-side-actions">
+                                      <button className="sn-icon-btn" aria-label="会话列表" onClick={handleShowConversationDrawer}><FusionHistory size={19}/></button>
+                                      <button className="sn-icon-btn" aria-label="新建对话" disabled={creatingQuickConv} onClick={()=>void handleQuickCreateConversation()}><FusionWrite size={19}/></button>
+                                    </div>}
                                     <button
                                       type="button"
                                       className="sn-split-pane-focus-btn"
@@ -6207,6 +6733,12 @@ export function Workspace({
                                       )}
                                     </button>
                                     <div className="sn-split-pane-actions">
+                                      {tablet && <button type="button" className="sn-icon-btn"
+                                        onPointerDown={event=>event.stopPropagation()}
+                                        aria-label={expanded === idx ? "还原分栏" : panePosLabel+"全屏"}
+                                        onClick={() => {handleFocusSplitPane(idx); setExpanded(expanded === idx ? null : idx)}}>
+                                        {expanded === idx ? <Minimize size={18}/> : <Maximize size={18}/>}
+                                      </button>}
                                       <button
                                         type="button"
                                         className="sn-icon-btn sn-split-pane-btn"
@@ -6287,7 +6819,7 @@ export function Workspace({
                               onDoubleClick={() => {
                                 triggerInstantResizeFlag()
                                 applyTabMutation(selectedNotebook.id, (cur) =>
-                                  setSplitRatio(cur, DEFAULT_SPLIT_RATIO, {
+                                  setSplitRatio(cur, tablet ? 0.6 : DEFAULT_SPLIT_RATIO, {
                                     minRatio: splitLayout.minRatio,
                                     maxRatio: splitLayout.maxRatio,
                                   }),
@@ -6345,6 +6877,18 @@ export function Workspace({
                               (notesPaneIdx === 1 && splitLayout.pane1Narrow))
                           const notesBody = slots?.renderNotes ? (
                             slots.renderNotes({
+                              railHost:compactLayout||leftPaneHidden?null:notesRail,
+                              phone:fusion==="phone",
+                              editing:editingCourse===selectedNotebook.id,
+                              onSelected:()=>setActiveNoteIdByNotebook(prev=>{
+                                const next={...prev}
+                                delete next[selectedNotebook.id]
+                                return next
+                              }),
+                              onEditing:value=>{
+                                setEditingCourse(value?selectedNotebook.id:null)
+                                if(value&&!isNotesVisible)handleQuickOpenNotes()
+                              },
                               notebookId: selectedNotebook.id,
                               selectedNoteId:
                                 activeNoteIdByNotebook[selectedNotebook.id] ?? null,
@@ -6460,13 +7004,40 @@ export function Workspace({
                           splitLayout &&
                           ((vis.paneIndex === 0 && splitLayout.pane0Narrow) ||
                             (vis.paneIndex === 1 && splitLayout.pane1Narrow))
-                        const panelContent = renderCenterTabPanel(tab)
+                        if (fusion!=="desktop" && !vis.isVisible && tab.kind==="source" &&
+                          !dirtySources.current.get(tab.notebookId)?.has(tab.sourceId) && /\.pdf$/i.test(tab.title)) return null
+                        const panelContent = (
+                          <PaneActive.Provider value={fusion === "desktop" || (vis.isVisible && !mainPaneHidden && !forgePreviewVisible && (expanded === null || vis.paneIndex === expanded))}>
+                            {renderCenterTabPanel(tab)}
+                          </PaneActive.Provider>
+                        )
                         return (
                           <div
                             key={`${tab.notebookId}:${tab.id}`}
                             id={domPanelId}
                             role="tabpanel"
                             aria-labelledby={domTabId}
+                            onChangeCapture={event => {
+                              const target = event.target as Element
+                              if (tab.kind === "studio" && !target.matches("input[type=search]") &&
+                                (target.closest(".sn-plan-form") || target.matches("textarea:not(.sn-study-body textarea)")))
+                                workFor(tab).draft = Symbol()
+                            }}
+                            onKeyDownCapture={event => {
+                              const target = event.target as Element
+                              if (tab.kind === "studio" && (event.key === "Enter" || event.key === " ") &&
+                                target.closest(".sn-plan-form [role=combobox][aria-expanded=true]"))
+                                workFor(tab).draft = Symbol()
+                            }}
+                            onClickCapture={event => {
+                              const target = event.target as Element
+                              if (tab.kind === "studio" && target.closest(".sn-plan-form") &&
+                                target.closest("button,[role=option]") &&
+                                !target.closest(".sn-plan-submit,[data-edit-sources],[aria-haspopup],[role=combobox],summary"))
+                                workFor(tab).draft = Symbol()
+                            }}
+                            onChange={e=>{if(tab.preview && (tab.kind!=="source" || (e.target as Element).matches("textarea,[contenteditable]")))applyTabMutation(tab.notebookId,s=>promoteEphemeralTab(s,tab.id))}}
+                            onClick={e=>{if(tab.preview && tab.kind==="studio" && (e.target as Element).closest("button,input,select,[role=button]"))applyTabMutation(tab.notebookId,s=>promoteEphemeralTab(s,tab.id))}}
                             aria-hidden={!vis.isVisible || undefined}
                             hidden={!vis.isVisible}
                             inert={!vis.isVisible || undefined}
@@ -6510,21 +7081,24 @@ export function Workspace({
                               }
                             }}
                           >
-                            {TabZoomBoundary ? (
-                              <TabZoomBoundary
-                                tabId={tab.id}
-                                enabled={vis.isVisible && centerInteractive}
-                                command={
-                                  activeZoomCommand?.tabId === tab.id
-                                    ? activeZoomCommand.command
-                                    : undefined
-                                }
-                              >
-                                {panelContent}
-                              </TabZoomBoundary>
-                            ) : (
-                              panelContent
-                            )}
+                            <WorkContext.Provider value={workFor(tab)}>
+                              {TabZoomBoundary ? (
+                                <TabZoomBoundary
+                                  tabId={tab.id}
+                                  enabled={vis.isVisible && centerInteractive}
+                                  messagesOnly={tab.kind === "conversation"}
+                                  command={
+                                    activeZoomCommand?.tabId === tab.id
+                                      ? activeZoomCommand.command
+                                      : undefined
+                                  }
+                                >
+                                  {panelContent}
+                                </TabZoomBoundary>
+                              ) : (
+                                panelContent
+                              )}
+                            </WorkContext.Provider>
                           </div>
                         )
                       })}
@@ -6547,6 +7121,7 @@ export function Workspace({
             <div className="sn-pane-inner sn-pane-inner-right" data-plan-tools={showPlanTools || undefined}>
               <div className="sn-pane-head">
                 <h2 className="sn-pane-title"><Shapes size={17}/> Forge</h2>
+                {fusion!=="desktop" && supports("forge") && selectedNotebook && !selectedNotebook.archived && <button className="sn-btn" onClick={()=>setNewForge({course:selectedNotebook.id,ids:[]})}>＋ 新建</button>}
                 <button type="button" className="sn-btn sn-btn-ghost sn-btn-sm sn-plan-switch"
                   onClick={() => {
                     setShowPlanTools(v => !v)
@@ -6574,41 +7149,106 @@ export function Workspace({
         </div>
 
         {/* Narrow / Compact Screen Bottom Navigation */}
+        {sideOutline && <ChatSheet className="fusion-create fusion-outline-list" dismiss={()=>setSideOutline(null)} aria-label="左侧目录">
+          <h3>{pane0Tab?.title}</h3>
+          {directory && pane0Tab?.kind==="studio" && pane0Tab.studioTargetId===directory.book &&
+            directory.chapters.map(chapter=><button key={chapter.id} onClick={()=>{
+              setChapterJump({course:directory.course,book:directory.book,chapter:chapter.id})
+              setExpanded(null)
+              setSideOutline(null)
+            }}>{chapter.title}</button>)}
+          {!sideOutline.length && !(directory && pane0Tab?.kind==="studio" && pane0Tab.studioTargetId===directory.book) && <p>当前内容没有可定位的标题或页码。</p>}
+          {sideOutline.map((el,index)=><button type="button" key={index} onClick={()=>{
+            setExpanded(null)
+            setSideOutline(null)
+            requestAnimationFrame(()=>el.scrollIntoView({block:"start"}))
+          }}>{el.dataset.pdfPage ? "第 "+el.dataset.pdfPage+" 页" : el.textContent}</button>)}
+          <button onClick={()=>setSideOutline(null)}>关闭</button>
+        </ChatSheet>}
+        {citationSheet && citationSheet.course===selectedNotebook?.id &&
+          <ChatSheet className="fusion-create fusion-citation" aria-label="引用原文" dismiss={()=>setCitationSheet(undefined)}>
+            <header><h3>来源引用</h3><button aria-label="关闭引用" onClick={()=>setCitationSheet(undefined)}>×</button></header>
+            <strong>{citationSheet.snapshot.filename}</strong>
+            <blockquote>{citationSheet.snapshot.excerpt}</blockquote>
+            <footer>
+              <button type="button" onClick={()=>{
+                const {course,snapshot,terms,tabId}=citationSheet
+                setCitationSheet(undefined)
+                setReturnToThread({course,source:snapshot.source_id,tabId})
+                handleOpenCitation(course,snapshot,terms)
+              }}>定位原件</button>
+              <button type="button" onClick={()=>setCitationSheet(undefined)}>返回对话</button>
+            </footer>
+          </ChatSheet>}
+        {newForge && newForge.course===selectedNotebook?.id && <ChatSheet className="fusion-create" dismiss={()=>setNewForge(undefined)} aria-label="新建 Forge">
+          <header><h3>新建成果</h3><span className={newForge.ids.length?"":"sn-sr-only"}>{newForge.ids.length} 份资料</span>
+            <button type="button" aria-label="取消" onClick={()=>setNewForge(undefined)}>×</button>
+          </header>
+          <div>{studioItems.filter(item=>mobileOrder.includes(item.id)).sort((a,b)=>mobileOrder.indexOf(a.id)-mobileOrder.indexOf(b.id)).map(item=>
+            <button type="button" key={item.id} onClick={()=>{
+              setSeedByTool(prev=>({...prev,[item.id]:newForge}))
+              handleOpenStudioItem(item,{preferCreate:true})
+              setNewForge(undefined)
+            }}><StudioKindIcon kind={item.iconKind} size={21}/>{COMPACT_TILE_LABELS[item.id]}</button>)}</div>
+
+        </ChatSheet>}
+        {fusion!=="desktop" && audioPlayer?.isConnected && !audioPlayer.paused &&
+          (mobilePane!=="main" || activeStudioItemId!=="audio") &&
+          <button className="fusion-mini" onClick={()=>{audioPlayer.pause();setAudioPlayer(undefined)}}>Ⅱ 暂停音频</button>}
+        {(() => {
+          const activeMobileNav = activeFusionNav({
+            mobilePane,
+            leftRailTab:leftRailTab==="notes"?"sources":leftRailTab,
+            activeTabKind: activeTab?.kind,
+            forgePreviewVisible,
+            dualSplitHasConversation:
+              isDualSplitVisible &&
+              (pane0Tab?.kind === "conversation" || pane1Tab?.kind === "conversation"),
+          })
+          return (
         <nav className="sn-mobile-nav" aria-label="主导航">
+          {tablet && <a href="/" className="sn-brand fusion-rail-brand" aria-label="课程首页" onClick={e=>{e.preventDefault();handleOpenStartTab()}}><span className="sn-brand-mark"/></a>}
           <button
             type="button"
             className={`sn-mobile-nav-btn ${
-              mobilePane === "sources" ? "is-active" : ""
+              activeMobileNav === "sources" ? "is-active" : ""
             }`}
-            aria-current={mobilePane === "sources" ? "page" : undefined}
-            onClick={() => setMobilePane("sources")}
+            aria-current={activeMobileNav === "sources" ? "page" : undefined}
+            onClick={() => {setForgePreview(undefined);setLeftRailTab("sources");setMobilePane("sources")}}
           >
-            <IconFolder size={18} />
-            <span>来源 / 对话</span>
+            <FusionBooks size={18} />
+            <span>来源</span>
           </button>
           <button
             type="button"
             className={`sn-mobile-nav-btn ${
-              mobilePane === "main" ? "is-active" : ""
+              activeMobileNav === "main" ? "is-active" : ""
             }`}
-            aria-current={mobilePane === "main" ? "page" : undefined}
-            onClick={() => setMobilePane("main")}
+            aria-current={activeMobileNav === "main" ? "page" : undefined}
+            onClick={() => {setForgePreview(undefined);if(activeConversationId || !selectedNotebook)setMobilePane("main");else void handleQuickOpenConversations()}}
           >
-            <IconWorkspace size={18} />
-            <span>工作区</span>
+            <MessageCircle size={18} />
+            <span>对话</span>
           </button>
           <button
             type="button"
             className={`sn-mobile-nav-btn ${
-              mobilePane === "studio" ? "is-active" : ""
+              activeMobileNav === "studio" ? "is-active" : ""
             }`}
-            aria-current={mobilePane === "studio" ? "page" : undefined}
-            onClick={() => setMobilePane("studio")}
+            aria-current={activeMobileNav === "studio" ? "page" : undefined}
+            onClick={() => {setForgePreview(undefined);setMobilePane("studio")}}
           >
-            <IconStudio size={18} />
+            <FusionStar size={20} />
             <span>Forge</span>
           </button>
+        {tablet && <>
+            <TabletTools items={studioItems} notes={handleQuickOpenNotes} enabled={supports("forge")} open={handleOpenStudioItem}/>
+            <button onClick={()=>document.querySelector<HTMLButtonElement>(".sn-course-find")?.click()}><Search/>搜索</button>
+            <button onClick={()=>openSettingsDrawer()}><Settings/>设置</button>
+          </>}
         </nav>
+          )
+        })()}
 
         {/* Viewport-Fixed Tab Context / Action Menu (not clipped by tabbar overflow) */}
         {tabMenu &&
@@ -7065,7 +7705,7 @@ export function Workspace({
             configure={target => {
               setGuideTarget(target)
               setSettingsQuery("")
-              selectSection(target === "api" || target === "slots" || target === "agents" ? "providers" : target)
+              selectSection(target === "api" || target === "slots" || target === "search" || target === "agents" ? "providers" : target)
               setSettingsOpen(true)
             }}
             finish={action => {
@@ -7112,7 +7752,7 @@ export function Workspace({
                   onKeyDown={e => {
                     if (e.key === "Enter" && !e.nativeEvent.isComposing && filteredSections.length) selectSection(filteredSections[0].id)
                   }}/></label>
-                <div role="tablist" aria-orientation="vertical" aria-label="设置分区">
+                <div className="sn-settings-tabs" role="tablist" aria-orientation="vertical" aria-label="设置分区">
                   {filteredSections.map((section, idx) => {
                     const selected = section.id === settingsSection
                     return <div key={section.id}>
@@ -7145,7 +7785,8 @@ export function Workspace({
                     local: "外观偏好保存在本机浏览器", loading: "正在读取工作区偏好…",
                     saving: "正在保存偏好…", saved: "偏好已保存到当前工作区",
                   }[preferenceStatus]}</span> :
-                  settingsSection === "course" ? selectedNotebook?.title : "ExamNotebook · C3.1"}
+                  settingsSection === "course" ? selectedNotebook?.title :
+                  settingsSection === "help" ? buildLabel : "ExamNotebook v"+version}
                 {guideStep !== null && <button className="sn-btn sn-btn-primary" onClick={closeSettingsDrawer}>返回向导</button>}
               </footer>
             </div>
@@ -7494,7 +8135,9 @@ export function Workspace({
         )}
       </div>
       </CodePaletteProvider>
+      </TouchWorkspace.Provider>
     </WorkspaceScaleProvider>
     </GradingContext.Provider>
+    </ConversationSync.Provider>
   )
 }

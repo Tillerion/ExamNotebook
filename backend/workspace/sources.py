@@ -485,6 +485,8 @@ def _write_managed_source_copy(
     raw: bytes,
 ) -> tuple[str, Path]:
     """Write bytes to a fresh path that cannot replace the current copy."""
+    from ..cloud import policy
+    policy.check_file(len(raw))
     key = f"{notebook_id}/{source_id}-{uuid.uuid4().hex}{suffix}"
     path = _validate_managed_original_path(store, key)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -676,7 +678,7 @@ def _resolve_storage_path(store: WorkspaceStore, storage_key: str) -> Path:
     originals_root = store.originals.resolve(strict=False)
     resolved = (originals_root / rel).resolve(strict=False)
     # Re-resolve originals_root after resolved so concurrent Windows directory creation
-    # cannot cause a short-8.3 vs long-path prefix mismatch (e.g. MECHRE~1 vs mechrevo).
+    # cannot cause a short-8.3 vs long-path prefix mismatch (e.g. USERNA~1 vs username).
     if not resolved.is_relative_to(originals_root):
         originals_root = store.originals.resolve(strict=False)
         resolved = (originals_root / rel).resolve(strict=False)
@@ -1078,6 +1080,8 @@ async def _parse_single_file_upload(
         if not chunk:
             return
         total_file_bytes += len(chunk)
+        from ..cloud.policy import check_file
+        check_file(total_file_bytes)
         if (
             store.max_upload_bytes is not None
             and total_file_bytes > store.max_upload_bytes
@@ -1479,7 +1483,8 @@ def list_sources(
                 "WHERE l.notebook_id = ?",
                 (nb_id,),
             ).fetchall()
-            if obs_rows:
+            from ..cloud.policy import CLOUD
+            if obs_rows and not CLOUD:
                 from .obsidian.vault_fs import build_obsidian_open_uri
 
                 for orow in obs_rows:
@@ -1874,6 +1879,16 @@ def delete_source(
     return Response(status_code=204)
 
 
+def canvas_unchanged(request: Request, path: Path, headers: dict[str, str]) -> bool:
+    scope = request.headers.get("x-exam-reader")
+    if not scope or request.method != "GET":
+        return False
+    stat = path.stat()
+    version = f"{scope}:{request.url.path}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+    headers["ETag"] = 'W/"' + hashlib.sha256(version.encode()).hexdigest() + '"'
+    return request.headers.get("if-none-match") == headers["ETag"]
+
+
 def is_canvas_preview_request(request: Request) -> bool:
     """Return True only when the in-app PDF canvas reader explicitly negotiates canvas stream mode."""
     return (
@@ -1919,6 +1934,8 @@ def _serve_source_file(
     if canvas_preview:
         media_type = PDF_CANVAS_PREVIEW_MIME
         headers["Cache-Control"] = "no-store"
+        if canvas_unchanged(request, file_path, headers):
+            return Response(status_code=304, headers=headers)
     else:
         media_type = _response_content_type(row["mime"])
         headers["Content-Disposition"] = _build_content_disposition(
@@ -2083,6 +2100,43 @@ def get_source_evidence_asset(
     if request.method == "HEAD":
         return Response(status_code=200, media_type=verified_mime, headers=headers)
     return Response(content=asset_bytes, media_type=verified_mime, headers=headers)
+
+
+class RenameWorkspaceSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_name: StrictStr
+    filename: StrictStr
+
+
+@router.patch(
+    "/notebooks/{notebook_id}/sources/{source_id}",
+    response_model=SourceResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+def rename_workspace_source(
+    notebook_id: UUID, source_id: UUID, payload: RenameWorkspaceSource,
+    store: WorkspaceStore = Depends(get_workspace),
+) -> SourceResponse:
+    """Rename display metadata only. Keep the content version and all citations valid."""
+    filename, _ = validate_windows_filename(payload.filename)
+    nb_id, src_id = str(notebook_id), str(source_id)
+    with store.transaction(write=True) as conn:
+        row = require_source(conn, nb_id, src_id)
+        if row["note_id"] or row["forge_provenance_json"] or conn.execute(
+            "SELECT 1 FROM obsidian_live_links WHERE notebook_id=? AND source_id=?", (nb_id, src_id)
+        ).fetchone():
+            raise WorkspaceError(409, "linked_source", "请在原始笔记或关联应用中改名。")
+        if row["filename"] != payload.expected_name:
+            raise WorkspaceError(409, "stale_name", "资料名已变化，请刷新后重试。")
+        if Path(filename).suffix.lower() != Path(row["filename"]).suffix.lower():
+            raise WorkspaceError(422, "invalid_input", "请保留原扩展名。")
+        if conn.execute(
+            "SELECT 1 FROM sources WHERE notebook_id=? AND id<>? AND folder_id IS ? AND filename=? COLLATE NOCASE",
+            (nb_id, src_id, row["folder_id"], filename),
+        ).fetchone():
+            raise WorkspaceError(409, "duplicate_name", "当前目录已有同名资料。")
+        conn.execute("UPDATE sources SET filename=? WHERE notebook_id=? AND id=?", (filename, nb_id, src_id))
+        return row_to_source_response(require_source(conn, nb_id, src_id))
 
 
 class SourceContentUpdateRequest(BaseModel):

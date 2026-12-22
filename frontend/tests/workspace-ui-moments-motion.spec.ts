@@ -64,7 +64,8 @@ test("UI Moments motion components work across light, dark, narrow viewports and
   await expect(diffSlider).toBeVisible()
   await diffSlider.getByRole("button", { name: "L3", exact: true }).click()
   await expect(diffSlider.getByRole("button", { name:"L3", exact:true })).toHaveAttribute("aria-pressed", "true")
-  await exam.locator(".sn-plan-model > summary").click()
+  await expect(exam.locator(".sn-plan-model > summary")).toHaveText("自定义高级选项")
+  await exam.locator(".sn-custom-options > summary").click()
 
   const creativitySlider = exam.getByTestId("exam-creativity-select")
   await creativitySlider.getByRole("button", { name: "拓展迁移", exact: true }).click()
@@ -80,6 +81,7 @@ test("UI Moments motion components work across light, dark, narrow viewports and
   await page.getByText("工具与成果",{exact:true}).click()
   // 3. FlashcardDeckView: NotchSlider + TagPicker focus tags
   await page.locator('[data-studio-item-id="flashcards"]').click()
+  await page.locator(".sn-custom-options > summary:visible").click()
   const fcPicker = page.getByRole("combobox", { name: "制卡侧重点" })
   await expect(fcPicker).toBeVisible()
   await fcPicker.click()
@@ -114,9 +116,9 @@ test("UI Moments motion components work across light, dark, narrow viewports and
   await page.waitForTimeout(260)
   await maybeShot(page, "04-settings-appearance-hue-orbit-light.png")
 
-  // Personalization panel: sliding scope bar + Forge difficulty NotchSlider
+  // Personalization panel: sliding scope bar + Forge difficulty selector
   await page.getByRole("tab", { name: /个性化/ }).click()
-  await expect(page.getByTestId("forge-difficulty-select")).toBeVisible()
+  await expect(page.getByRole("combobox", { name: "默认难度" })).toBeVisible()
   await page.waitForTimeout(240)
   await maybeShot(page, "05-settings-personalization-light.png")
 

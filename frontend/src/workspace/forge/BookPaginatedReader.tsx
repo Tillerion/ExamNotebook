@@ -1,3 +1,4 @@
+import { documentPinch } from "../documentPinch"
 import {
   useCallback,
   useEffect,
@@ -112,15 +113,48 @@ function canNestedElementScroll(target: EventTarget | null, boundary: HTMLElemen
   return false
 }
 
-function cloneFlowVisualNode(flowEl: HTMLElement): HTMLElement {
-  const clone = flowEl.cloneNode(true) as HTMLElement
-  // Strip IDs and testids so overlays never duplicate accessibility/test targets
-  clone.removeAttribute("id")
-  clone.removeAttribute("data-testid")
-  clone.querySelectorAll("[id], [data-testid]").forEach((node) => {
-    node.removeAttribute("id")
+let snapshotSerial = 0
+
+function scopeSnapshotSvg(svg: SVGSVGElement) {
+  const prefix = "sn-snap-" + ++snapshotSerial + "-"
+  const nodes = [svg, ...Array.from(svg.querySelectorAll("*")).filter(
+    node => node instanceof SVGElement && node.closest("svg") === svg)]
+  const ids = new Map<string,string>()
+  for (const node of nodes) {
+    if (!node.id) continue
+    ids.set(node.id, prefix + node.id)
+    node.id = prefix + node.id
+  }
+  const urls = (value: string) => value.replace(/url\(\s*(["']?)#([^"')\s]+)\1\s*\)/gi,
+    (all, _quote, id) => ids.has(id) ? all.replace("#"+id, "#"+ids.get(id)) : all)
+  for (const node of nodes) {
+    for (const attr of Array.from(node.attributes)) {
+      const value = attr.value
+      if (attr.localName === "href" || attr.name === "xlink:href") {
+        if (value.startsWith("#") && ids.has(value.slice(1))) attr.value = "#" + ids.get(value.slice(1))
+      } else if (["aria-labelledby","aria-describedby"].includes(attr.name)) {
+        attr.value = value.replace(/\S+/g, id => ids.get(id) ?? id)
+      } else if (value.includes("#")) attr.value = urls(value)
+    }
+    if (node.localName === "style") {
+      // Only selector lists before an opening brace can contain ID selectors.
+      node.textContent = urls(node.textContent ?? "").replace(/[^{}]+(?=\{)/g,
+        selectors => selectors.replace(/#[\w-]+/g, token =>
+          ids.has(token.slice(1)) ? "#" + ids.get(token.slice(1)) : token))
+    }
+  }
+}
+
+export function cloneFlowVisualNode<T extends HTMLElement | SVGSVGElement>(flowEl: T): T {
+  const clone = flowEl.cloneNode(true) as T
+  const nodes = [clone, ...Array.from(clone.querySelectorAll("*"))]
+  for (const node of nodes) {
     node.removeAttribute("data-testid")
-  })
+    if (!(node instanceof SVGElement)) node.removeAttribute("id")
+  }
+  for (const node of nodes) {
+    if (node instanceof SVGSVGElement) scopeSnapshotSvg(node)
+  }
   // Replace iframes with calm surface placeholders to avoid reloading sandboxes
   const origIframes = flowEl.querySelectorAll("iframe")
   const cloneIframes = clone.querySelectorAll("iframe")
@@ -594,7 +628,7 @@ export function BookPaginatedReader({
 
   // Touch horizontal swipe navigation (yields to text selection & interactive widgets)
   const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1) return
+    if (e.touches.length !== 1 || (e.target as Element).closest("[data-document-scale]:not([data-document-scale='1'])")) {touchStartRef.current=null;return}
     const target = e.target as HTMLElement | null
     const ignored = Boolean(
       target?.closest(
@@ -709,7 +743,7 @@ export function BookPaginatedReader({
           data-total-pages={indicator.totalPages}
         >
           {/* Live Interactive Layer (NEVER unmounts on turn so widgets/state stay alive!) */}
-          <div className="sn-book-live-surface" style={liveSurfaceStyle}>
+          <div ref={documentPinch} className="sn-book-live-surface" style={liveSurfaceStyle}>
             <div
               className="sn-book-col-viewport"
               style={{

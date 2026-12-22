@@ -1,3 +1,4 @@
+import { ChatSheet } from "../journal/ChatSheet"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Download, Maximize2, Minus, Network, Plus, GitBranch, Grid3X3 } from "lucide-react"
 import type {
@@ -207,6 +208,7 @@ export function ConceptGraphCanvas({
   mode,
   onModeChange,
 }: ConceptGraphCanvasProps) {
+  const [outlineOpen,setOutlineOpen]=useState(false)
   const [internalMode, setInternalMode] = useState<CanvasMode>("graph")
   const canvasMode = mode ?? internalMode
   const setCanvasMode = useCallback(
@@ -562,6 +564,12 @@ export function ConceptGraphCanvas({
   return (
     <div ref={shellRef} className="sn-kg-canvas-shell" data-testid="concept-graph-canvas">
       <div className="sn-kg-toolbar">
+        <button className="sn-btn fusion-outline" onClick={()=>setOutlineOpen(true)}>大纲</button>
+        {outlineOpen && <ChatSheet className="fusion-create" aria-label="图谱大纲" dismiss={()=>setOutlineOpen(false)}>
+          <h3>{notebookTitle}</h3>
+          <ol>{nodes.map(node=><li key={node.id}><button onClick={()=>{onSelectNode(node.id);setOutlineOpen(false)}}>{node.title}</button></li>)}</ol>
+          <button onClick={()=>setOutlineOpen(false)}>返回画布</button>
+        </ChatSheet>}
         <div className="sn-kg-mode-seg" role="group" aria-label="图谱展示形态">
           <button
             type="button"
@@ -664,6 +672,7 @@ export function ConceptGraphCanvas({
                   role="menuitem"
                   className="sn-kg-export-item"
                   onClick={() => void handleExportImage("png")}
+                  data-exam-export="png"
                   data-testid="kg-export-png"
                 >
                   导出高清 PNG（2×）
@@ -673,6 +682,7 @@ export function ConceptGraphCanvas({
                   role="menuitem"
                   className="sn-kg-export-item"
                   onClick={() => void handleExportImage("svg")}
+                  data-exam-export="svg"
                   data-testid="kg-export-svg"
                 >
                   导出矢量 SVG

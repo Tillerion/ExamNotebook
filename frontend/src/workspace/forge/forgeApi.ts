@@ -1,3 +1,4 @@
+import { remote, apiFetch as fetch } from "../../cloud/client"
 import type { ForgeCourseSummary } from "../CourseStartHub"
 import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import type { SourceItem } from "../sources/types"
@@ -391,7 +392,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export function fetchForgeModels(
   { refresh = false, signal }: { refresh?: boolean; signal?: AbortSignal } = {},
 ): Promise<ForgeModelsResponse> {
-  const url = refresh ? "/api/v1/forge/models?refresh=true" : "/api/v1/forge/models"
+  const url = refresh && !remote ? "/api/v1/forge/models?refresh=true" : "/api/v1/forge/models"
   return requestJson<ForgeModelsResponse>(url, { signal, cache: "no-store" })
 }
 
@@ -1038,10 +1039,12 @@ export function reviewFlashcard(
   notebookId: string,
   cardId: string,
   payload: { rating: 1 | 2 | 3 | 4; elapsed_ms?: number; base_updated_at?: string },
+  offline?: {signal:AbortSignal; workspace?:string},
 ): Promise<FlashcardItem> {
   return requestJson<FlashcardItem>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/flashcards/${encodeURIComponent(cardId)}/review`,
-    { method: "POST", body: JSON.stringify(payload) },
+    { method: "POST", body: JSON.stringify(payload), signal:offline?.signal,
+      headers:offline?.workspace ? {"x-exam-reader":offline.workspace} : undefined },
   )
 }
 
@@ -1122,9 +1125,9 @@ export function deleteReport(
   )
 }
 
-export function listMindMaps(notebookId: string): Promise<ForgeAsset[]> {
+export function listMindMaps(notebookId: string, assetId?: string | null, signal?: AbortSignal): Promise<ForgeAsset[]> {
   return requestJson<ForgeAsset[]>(
-    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/mindmaps`,
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/mindmaps` + (assetId ? "?asset_id="+encodeURIComponent(assetId) : ""), { signal },
   )
 }
 
@@ -1891,7 +1894,7 @@ export interface AudioOverviewItem {
 }
 
 export function listTtsOptions(refresh = false): Promise<TtsOptionsResponse> {
-  return requestJson<TtsOptionsResponse>(`/api/v1/forge/tts/options${refresh ? "?refresh=1" : ""}`)
+  return requestJson<TtsOptionsResponse>(`/api/v1/forge/tts/options${refresh && !remote ? "?refresh=1" : ""}`)
 }
 
 export async function previewTtsVoiceBlob(payload: {

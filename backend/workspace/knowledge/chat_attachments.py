@@ -59,7 +59,7 @@ _TEXT_EXTENSIONS = frozenset(
         ".yml",
     }
 )
-_DOC_EXTENSIONS = _TEXT_EXTENSIONS | {".pdf"}
+_DOC_EXTENSIONS = _TEXT_EXTENSIONS | {".pdf", ".docx", ".pptx"}
 
 
 class ChatAttachmentMeta(BaseModel):
@@ -150,6 +150,10 @@ def _encode_chat_image_bytes(raw_bytes: bytes) -> tuple[bytes, Literal["image/pn
 def _extract_temp_doc_text(filename: str, raw_bytes: bytes) -> tuple[str, bool]:
     """Quickly extract text from a temporary document without running MinerU/chunk indexing."""
     ext = Path(filename).suffix.lower()
+    if ext in {".docx", ".pptx"}:
+        from .ooxml import extract_ooxml_attachment
+
+        return extract_ooxml_attachment(raw_bytes, ext, MAX_CHAT_DOC_EXTRACTED_CHARS)
     if ext == ".pdf":
         parts: list[str] = []
         total_pages = 0
@@ -261,11 +265,17 @@ def prepare_chat_attachment(
     ext = Path(safe_name).suffix.lower()
     ctype = (content_type or "").split(";", 1)[0].strip().lower()
 
-    is_image = ext in _IMAGE_EXTENSIONS or ctype.startswith("image/")
+    is_heic = ext in {".heic", ".heif"} or ctype in {"image/heic", "image/heif"}
+    is_image = is_heic or ext in _IMAGE_EXTENSIONS or ctype.startswith("image/")
     if is_image:
         if len(raw_bytes) > MAX_CHAT_UPLOAD_IMAGE_RAW_BYTES:
             raise WorkspaceError(413, "file_too_large", "单张图片超过 20 MB 上限。")
-        stored_blob, mime, w, h = _encode_chat_image_bytes(raw_bytes)
+        try:
+            stored_blob, mime, w, h = _encode_chat_image_bytes(raw_bytes)
+        except WorkspaceError as exc:
+            if is_heic and exc.status != 413:
+                raise WorkspaceError(415, "unsupported_media_type", "无法读取 HEIC/HEIF 图片，请转为 JPG 或 PNG 再上传。") from None
+            raise
         kind: Literal["image", "document"] = "image"
         extracted_text = ""
         large_hint = False
@@ -281,7 +291,7 @@ def prepare_chat_attachment(
         raise WorkspaceError(
             415,
             "unsupported_media_type",
-            f"临时附件暂不支持该格式（{ext or ctype or '未知'}）。图片支持 PNG/JPG/WebP，文档支持 PDF/MD/TXT/代码；Office 课件请上传至「课程资料」。",
+            f"临时附件暂不支持该格式（{ext or ctype or '未知'}）。图片支持 PNG/JPG/WebP，文档支持 PDF/DOCX/PPTX/MD/TXT/代码；旧版 Office 请先另存为 DOCX 或 PPTX。",
         )
 
     meta = ChatAttachmentMeta(

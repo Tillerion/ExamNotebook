@@ -49,7 +49,22 @@ def _derive_key_from_env(raw: str) -> bytes:
     return hashlib.sha256(cleaned.encode("utf-8")).digest()
 
 
+_personal_key: bytes | None = None
+
+
+def pin_personal_key(key: bytes) -> None:
+    global _personal_key
+    _personal_key = key
+
+
 def _load_or_create_master_key() -> bytes:
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1" and os.environ.get("EXAM_CLOUD_PROFILE") == "personal":
+        try:
+            if _personal_key and _master_key_path().read_bytes().strip() == base64.urlsafe_b64encode(_personal_key):
+                return _personal_key
+        except OSError:
+            pass
+        raise WorkspaceError(503, "secret_key_unavailable", "个人工作区密钥缺失或已更换，请恢复原密钥。")
     env_secret = os.environ.get(SECRET_KEY_ENV, "").strip()
     if env_secret:
         return _derive_key_from_env(env_secret)

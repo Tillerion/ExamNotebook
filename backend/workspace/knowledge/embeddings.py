@@ -28,6 +28,26 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MODEL_LOCK = threading.Lock()
 _LOADED_MODELS: dict[str, Any] = {}
 _FAILED_MODELS: set[str] = set()
+_UNAVAILABLE_FINGERPRINTS: dict[str, tuple[str, int, int, bool]] = {}
+
+
+def _hf_hub_offline() -> bool:
+    return os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in _TRUTHY
+
+
+def _model_cache_fingerprint(cache_dir: Path | None = None) -> tuple[str, int, int, bool]:
+    """Cheap fingerprint of the local model cache directory for recovery detection."""
+    target = cache_dir if cache_dir is not None else default_model_cache_dir()
+    offline = _hf_hub_offline()
+    try:
+        st = target.stat()
+        count = 0
+        with os.scandir(target) as it:
+            for _ in it:
+                count += 1
+        return (str(target), st.st_mtime_ns, count, offline)
+    except OSError:
+        return (str(target), 0, 0, offline)
 
 
 def embeddings_disabled() -> bool:
@@ -51,6 +71,38 @@ def clear_embedding_model_cache() -> None:
     with _MODEL_LOCK:
         _LOADED_MODELS.clear()
         _FAILED_MODELS.clear()
+        _UNAVAILABLE_FINGERPRINTS.clear()
+
+
+def is_local_embedding_unavailable(model_name: str = DEFAULT_EMBEDDING_MODEL) -> bool:
+    """Return True without heavy I/O when the local embedding model is known unavailable.
+
+    Automatically clears the circuit-breaker if the model cache directory changes
+    (e.g. user installs weights later) or HF_HUB_OFFLINE is turned off.
+    """
+    if embeddings_disabled():
+        return True
+    fp = _model_cache_fingerprint()
+    with _MODEL_LOCK:
+        if model_name in _LOADED_MODELS:
+            return False
+        recorded = _UNAVAILABLE_FINGERPRINTS.get(model_name)
+        if recorded is not None:
+            if recorded == fp:
+                return True
+            # Cache directory or offline state changed: allow a fresh attempt.
+            _UNAVAILABLE_FINGERPRINTS.pop(model_name, None)
+            _FAILED_MODELS.discard(model_name)
+            return False
+        if model_name in _FAILED_MODELS:
+            _UNAVAILABLE_FINGERPRINTS[model_name] = fp
+            return True
+    from ...cloud.policy import CLOUD
+    if (CLOUD or fp[3]) and fp[2] == 0:
+        with _MODEL_LOCK:
+            _UNAVAILABLE_FINGERPRINTS[model_name] = fp
+        return True
+    return False
 
 
 def local_model_state() -> str:
@@ -59,7 +111,7 @@ def local_model_state() -> str:
         return "disabled"
     if DEFAULT_EMBEDDING_MODEL in _LOADED_MODELS:
         return "loaded"
-    if DEFAULT_EMBEDDING_MODEL in _FAILED_MODELS:
+    if DEFAULT_EMBEDDING_MODEL in _FAILED_MODELS or DEFAULT_EMBEDDING_MODEL in _UNAVAILABLE_FINGERPRINTS:
         return "failed"
     return "unverified"
 
@@ -67,22 +119,40 @@ def local_model_state() -> str:
 def _get_model(model_name: str = DEFAULT_EMBEDDING_MODEL) -> Any | None:
     if embeddings_disabled():
         return None
+    cache_dir = default_model_cache_dir()
+    fp = _model_cache_fingerprint(cache_dir)
     with _MODEL_LOCK:
         if model_name in _LOADED_MODELS:
             return _LOADED_MODELS[model_name]
-        if model_name in _FAILED_MODELS:
+        recorded = _UNAVAILABLE_FINGERPRINTS.get(model_name)
+        if recorded is not None:
+            if recorded == fp:
+                return None
+            _UNAVAILABLE_FINGERPRINTS.pop(model_name, None)
+            _FAILED_MODELS.discard(model_name)
+        elif model_name in _FAILED_MODELS:
+            _UNAVAILABLE_FINGERPRINTS[model_name] = fp
             return None
         try:
             from fastembed import TextEmbedding
 
-            cache_dir = default_model_cache_dir()
+            from ...cloud.policy import CLOUD
+            local_only = CLOUD or fp[3]
+            if local_only and fp[2] == 0:
+                # An unprovisioned offline/cloud cache has no weights. Keep lexical retrieval.
+                _UNAVAILABLE_FINGERPRINTS[model_name] = fp
+                return None
             cache_dir.mkdir(parents=True, exist_ok=True)
-            model = TextEmbedding(model_name=model_name, cache_dir=str(cache_dir))
+            options = {"local_files_only": True} if local_only else {}
+            model = TextEmbedding(model_name=model_name, cache_dir=str(cache_dir), **options)
             _LOADED_MODELS[model_name] = model
+            _UNAVAILABLE_FINGERPRINTS.pop(model_name, None)
+            _FAILED_MODELS.discard(model_name)
             return model
         except Exception as exc:  # pragma: no cover - depends on offline host state
             logger.warning("Failed to initialize local embedding model %s: %s", model_name, exc)
             _FAILED_MODELS.add(model_name)
+            _UNAVAILABLE_FINGERPRINTS[model_name] = _model_cache_fingerprint(cache_dir)
             return None
 
 

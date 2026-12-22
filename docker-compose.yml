@@ -1,0 +1,66 @@
+name: exam-private
+x-common: &common
+  image: exam-private:local
+  build: .
+  user: "10001:10001"
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  pids_limit: 128
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 30s
+  tmpfs: ["/tmp:size=512m,mode=1777,nosuid,nodev"]
+  logging: {driver: local, options: {max-size: "5m", max-file: "2"}}
+
+x-worker: &worker
+  <<: *common
+  command: ["python","-m","backend.cloud","worker","--container"]
+  cpus: 1.5
+  mem_limit: 2g
+  memswap_limit: 2g
+
+services:
+  gateway:
+    <<: *common
+    cpus: 1
+    mem_limit: 512m
+    memswap_limit: 512m
+    ports: ["127.0.0.1:8080:8000"]
+    environment:
+      EXAM_CLIENT_ORIGINS: ${EXAM_CLIENT_ORIGINS:-}
+      EXAM_ORIGIN: ${EXAM_ORIGIN:?set exact HTTPS origin}
+      EXAM_BACKENDS: '{"alice":"http://worker-alice:8000","bob":"http://worker-bob:8000"}'
+    networks: [edge, alice-private, bob-private]
+    volumes:
+      - ${STATE:?absolute state path}/auth:/state/auth
+      - ${STATE}/links:/state/links
+  worker-alice:
+    <<: *worker
+    networks: [alice-private, alice-out]
+    environment:
+      EXAM_ACCOUNT: alice
+      EXAM_MODEL_RULES: ${MODEL_RULES:-}
+      EXAM_MODEL_BASES: ${MODEL_BASES:-}
+      EXAM_SEARCH_ENDPOINTS: ${SEARCH_ENDPOINTS:-}
+    volumes:
+      - ${STATE}/links/alice:/state/links/alice:ro
+      - ${STATE}/users/alice:/state/users/alice
+  worker-bob:
+    <<: *worker
+    networks: [bob-private, bob-out]
+    environment:
+      EXAM_ACCOUNT: bob
+      EXAM_MODEL_RULES: ${MODEL_RULES:-}
+      EXAM_MODEL_BASES: ${MODEL_BASES:-}
+      EXAM_SEARCH_ENDPOINTS: ${SEARCH_ENDPOINTS:-}
+    volumes:
+      - ${STATE}/links/bob:/state/links/bob:ro
+      - ${STATE}/users/bob:/state/users/bob
+
+networks:
+  edge: {}
+  alice-private: {internal: true}
+  bob-private: {internal: true}
+  alice-out: {}
+  bob-out: {}

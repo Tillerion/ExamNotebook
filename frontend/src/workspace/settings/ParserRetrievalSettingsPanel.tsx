@@ -1,3 +1,4 @@
+import { Choice } from "./../Choice"
 import { useCallback, useEffect, useState } from "react"
 import { SecretPasswordInput } from "../motion"
 import {
@@ -165,7 +166,7 @@ export function ParserRetrievalSettingsPanel() {
         <div className="sn-v2-form">
           <label className="sn-v2-field">
             <span>PDF 首选解析引擎</span>
-            <select
+            <Choice
               value={pdfParser}
               onChange={(e) => {
                 const val = e.target.value as PdfParserChoice
@@ -178,12 +179,12 @@ export function ParserRetrievalSettingsPanel() {
               <option value="mineru">MinerU（复杂公式/双栏/表格专攻）</option>
               <option value="markitdown">MarkItDown（可选插件）</option>
               <option value="docling">Docling（结构化版面/表格）</option>
-            </select>
+            </Choice>
           </label>
 
           <label className="sn-v2-field">
             <span>Office（DOCX / PPTX）首选解析引擎</span>
-            <select
+            <Choice
               value={officeParser}
               onChange={(e) => {
                 const val = e.target.value as OfficeParserChoice
@@ -196,12 +197,12 @@ export function ParserRetrievalSettingsPanel() {
               <option value="mineru" disabled={mineruMode === "local_cli"}>MinerU（限云端）</option>
               <option value="markitdown">MarkItDown（可选插件）</option>
               <option value="docling">Docling（结构化版面）</option>
-            </select>
+            </Choice>
           </label>
 
           <label className="sn-v2-field">
             <span>独立图片（PNG / JPG / WEBP）首选解析引擎</span>
-            <select
+            <Choice
               value={imageParser}
               onChange={(e) => {
                 const val = e.target.value as ImageParserChoice
@@ -213,7 +214,7 @@ export function ParserRetrievalSettingsPanel() {
               <option value="vision_or_ocr">视觉模型槽位优先（降级本机 OCR）</option>
               <option value="mineru" disabled={mineruMode === "local_cli"}>MinerU（限云端）</option>
               <option value="local_ocr">本机 OCR（不可用时仅记录元数据）</option>
-            </select>
+            </Choice>
           </label>
 
           <label className="sn-v2-check">
@@ -236,7 +237,7 @@ export function ParserRetrievalSettingsPanel() {
         <div className="sn-v2-form">
           <label className="sn-v2-field">
             <span>MinerU 运行模式</span>
-            <select
+            <Choice
               value={mineruMode}
               onChange={(e) => {
                 const val = e.target.value as MinerUMode
@@ -246,7 +247,7 @@ export function ParserRetrievalSettingsPanel() {
             >
               <option value="cloud_api">云端 API（推荐，无需本机 GPU）</option>
               <option value="local_cli">本机 CLI（仅 PDF）</option>
-            </select>
+            </Choice>
           </label>
           {incompatibleMineru && <p role="alert">本机 MinerU 仅支持 PDF，请改选 Office 或图片引擎。</p>}
           {mineruSelected && mineruMode === "cloud_api" && (
@@ -311,7 +312,7 @@ export function ParserRetrievalSettingsPanel() {
         <div className="sn-v2-form">
           <label className="sn-v2-field">
             <span>默认资料检索策略</span>
-            <select
+            <Choice
               value={retrievalStrategy}
               onChange={(e) => {
                 const val = e.target.value as RetrievalStrategyChoice
@@ -323,12 +324,12 @@ export function ParserRetrievalSettingsPanel() {
               <option value="auto">自动</option>
               <option value="hybrid">混合检索</option>
               <option value="pageindex">PageIndex 目录树精读</option>
-            </select>
+            </Choice>
           </label>
 
           <label className="sn-v2-field">
             <span>用哪个向量模型（Embedding）</span>
-            <select
+            <Choice
               value={embeddingBackend}
               onChange={(e) => {
                 const val = e.target.value as EmbeddingBackendChoice
@@ -351,7 +352,7 @@ export function ParserRetrievalSettingsPanel() {
                   : "未绑定"}
                 ）
               </option>
-            </select>
+            </Choice>
           </label>
 
           <p id="embedding-provider-disclosure" className="sn-v2-desc">

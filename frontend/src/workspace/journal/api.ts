@@ -1,3 +1,4 @@
+import { supports, remote, apiFetch as fetch } from "../../cloud/client"
 import { formatLocatorLabel } from "../sources/formatters"
 import type {
   ChatAttachmentMeta,
@@ -10,9 +11,12 @@ import type {
   CreateNoteInput,
   HistoryMessage,
   KnowledgeProviderCapability,
+  MessageVersionStyle,
   ModelCatalogResponse,
   Note,
   ProviderName,
+  RegenerateStyle,
+  RegenerateTurnInput,
   TurnCancelResponse,
   TurnInput,
   TurnMode,
@@ -247,6 +251,52 @@ export function buildCitationLocatorKey(
   return `${snapshot.source_id}:v${snapshot.source_version}:${loc}`
 }
 
+export interface RegenerateStyleOption {
+  id: RegenerateStyle
+  label: string
+  description: string
+  shortTag: string
+}
+
+export const REGENERATE_STYLE_OPTIONS: readonly RegenerateStyleOption[] = [
+  {
+    id: "retry",
+    label: "直接重试",
+    description: "按原要求重新作答",
+    shortTag: "重试",
+  },
+  {
+    id: "shorter",
+    label: "更简短",
+    description: "提炼核心结论与关键步骤，减少冗余",
+    shortTag: "更简短",
+  },
+  {
+    id: "detailed",
+    label: "更详尽",
+    description: "补全完整推导、边界条件与典型例题",
+    shortTag: "更详尽",
+  },
+  {
+    id: "simpler",
+    label: "更直白",
+    description: "换用大白话与直观类比讲透抽象概念",
+    shortTag: "更直白",
+  },
+  {
+    id: "rigorous",
+    label: "更严谨",
+    description: "按教材与考试大题的标准规范学术表述",
+    shortTag: "更严谨",
+  },
+] as const
+
+export function formatVersionStyleTag(style: MessageVersionStyle | undefined): string | null {
+  if (!style || style === "original") return "原版"
+  const found = REGENERATE_STYLE_OPTIONS.find((item) => item.id === style)
+  return found?.shortTag ?? null
+}
+
 export function getTurnModeLabel(mode: TurnMode): string {
   switch (mode) {
     case "sources_only":
@@ -330,9 +380,12 @@ async function requestJson<T>(
     method: "GET" | "POST" | "PATCH" | "DELETE"
     body?: unknown
     signal?: AbortSignal
+    fresh?: boolean
+    workspace?: string
   },
 ): Promise<T> {
   const headers: Record<string, string> = {}
+  if(options.workspace) headers["x-exam-reader"]=options.workspace
   let serializedBody: string | undefined
 
   if (options.method !== "GET") {
@@ -348,7 +401,7 @@ async function requestJson<T>(
     headers,
     body: serializedBody,
     signal: options.signal,
-    cache: options.method === "GET" ? "no-store" : undefined,
+    cache: options.fresh ? "reload" : options.method === "GET" ? "no-store" : undefined,
   })
 
   if (!response.ok) {
@@ -551,6 +604,7 @@ export function updateNote(
   noteId: string,
   input: UpdateNoteInput,
   signal?: AbortSignal,
+  workspace?: string,
 ): Promise<Note> {
   const payload: UpdateNoteInput = {}
   if (input.title !== undefined) {
@@ -569,17 +623,18 @@ export function updateNote(
   }
   return requestJson<Note>(
     `/notebooks/${encodeSegment(notebookId)}/notes/${encodeSegment(noteId)}`,
-    { method: "PATCH", body: payload, signal },
+    { method: "PATCH", body: payload, signal, workspace },
   )
 }
 
 export function listConversations(
   notebookId: string,
   signal?: AbortSignal,
+  fresh = false,
 ): Promise<Conversation[]> {
   return requestJson<Conversation[]>(
     `/notebooks/${encodeSegment(notebookId)}/conversations`,
-    { method: "GET", signal },
+    { method: "GET", signal, fresh },
   )
 }
 
@@ -635,7 +690,11 @@ export function getKnowledgeModelCatalog(options?: {
   refresh?: boolean
   signal?: AbortSignal
 }): Promise<ModelCatalogResponse> {
-  const qs = options?.refresh ? "?refresh=true" : ""
+  if (!supports("models")) return Promise.resolve({
+    available: false, status: "disabled", models: [], default_model: null,
+    message: "远程工作区仅使用本人配置的模型。", fetched_at: null,
+  })
+  const qs = options?.refresh && !remote ? "?refresh=true" : ""
   return requestJson<ModelCatalogResponse>(`/knowledge/models${qs}`, {
     method: "GET",
     signal: options?.signal,
@@ -826,6 +885,46 @@ export function cancelConversationTurn(
   )
 }
 
+export function regenerateConversationMessage(params: {
+  notebookId: string
+  conversationId: string
+  messageId: string
+  input: RegenerateTurnInput
+  signal: AbortSignal
+  onEvent: (event: TurnStreamEvent) => void
+  onReconnecting?: () => void
+}): Promise<{ outcome: "terminal" | "still_running" }> {
+  const path = `${API_PREFIX}/notebooks/${encodeSegment(params.notebookId)}/conversations/${encodeSegment(params.conversationId)}/messages/${encodeSegment(params.messageId)}/regenerate`
+  return runTurnWithReconnect({
+    notebookId: params.notebookId,
+    conversationId: params.conversationId,
+    input: params.input,
+    turnIntent: params.input.turn_intent,
+    signal: params.signal,
+    parseHttpError: parseErrorResponse,
+    onEvent: params.onEvent,
+    onReconnecting: params.onReconnecting,
+    turnsPath: path,
+  })
+}
+
+export function switchMessageActiveVersion(
+  notebookId: string,
+  conversationId: string,
+  messageId: string,
+  versionIndex: number,
+  signal?: AbortSignal,
+): Promise<HistoryMessage> {
+  return requestJson<HistoryMessage>(
+    `/notebooks/${encodeSegment(notebookId)}/conversations/${encodeSegment(conversationId)}/messages/${encodeSegment(messageId)}/active-version`,
+    {
+      method: "PATCH",
+      body: { version_index: versionIndex },
+      signal,
+    },
+  )
+}
+
 export function listPendingAttachments(
   notebookId: string, conversationId: string, ids: string[], signal: AbortSignal,
 ): Promise<ChatAttachmentMeta[]> {
@@ -842,6 +941,7 @@ export async function uploadChatAttachments(
   notebookId: string,
   files: readonly File[],
   conversationId?: string | null,
+  uploadId: string = crypto.randomUUID(),
 ): Promise<ChatAttachmentMeta[]> {
   const form = new FormData()
   for (const file of files) {
@@ -851,7 +951,7 @@ export async function uploadChatAttachments(
     form.append("conversation_id", conversationId)
   }
   // One retry for a lost response. The local server recognizes the same batch.
-  form.append("upload_id", crypto.randomUUID())
+  form.append("upload_id", uploadId)
   const upload = async () => {
     const response = await fetch(
       API_PREFIX + "/notebooks/" + encodeSegment(notebookId) + "/chat-attachments",

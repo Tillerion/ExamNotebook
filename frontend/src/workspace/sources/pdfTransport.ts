@@ -1,3 +1,4 @@
+import { apiFetch as fetch } from "../../cloud/client"
 import * as pdfjsLib from "pdfjs-dist"
 
 export const PDF_PREVIEW_HEADER_NAME = "X-ExamNotebook-Preview"

@@ -56,6 +56,7 @@ export function NotchSlider<T extends string | number = string>({
 
   return (
     <div
+      data-segments={options.length <= 6 ? options.length : undefined}
       className={`sn-notch-slider${compact ? " is-compact" : ""}${disabled ? " is-disabled" : ""}${className ? ` ${className}` : ""}`}
       data-testid={testId}
       data-dragging={dragging ? "true" : undefined}

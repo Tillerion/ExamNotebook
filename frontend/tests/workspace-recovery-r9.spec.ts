@@ -45,6 +45,7 @@ for (const action of ["关标签", "切课", "切换资料", "归档", "删除�
     if (action === "关标签") await button("关闭 初稿.md").click()
     if (action === "切课") await choose(second)
     if (action === "归档") {
+      await button("切换课程").click()
       await button("归档").click()
       await button("确认归档").click()
     }
@@ -138,6 +139,7 @@ for (const action of ["归档", "新建"]) {
     const messages: string[] = []
     page.on("dialog", async d => { messages.push(d.message()); await d.dismiss() })
     if (action === "归档") {
+      await button("切换课程").click()
       await button("归档").click()
       await button("确认归档").click()
     } else {
@@ -284,11 +286,13 @@ test("笔记来源可与导入原件正文相同，改名和删除不影响原�
   const mirror = await saved.json()
   expect(mirror.id).not.toBe(original.id)
   await button("笔记").click()
+  await page.getByRole("tab",{name:/^来源/}).first().click()
   await button("编辑笔记 初稿.md").click()
   await expect(page.getByTestId("note-markdown-editor")).toContainText("同文草稿")
   await page.getByLabel("标题", {exact:true}).fill("整理版")
   await page.locator(".sn-notes-panel").getByRole("button", {name:"保存", exact:true}).click()
   await expect(page.getByText("已保存并同步至来源「笔记」文件夹")).toBeVisible()
+  await page.getByRole("tab",{name:/^来源/}).first().click()
   await button("删除 整理版.md").click()
   await button("确认删除").click()
   const file = (id: string) => page.request.get(path + "/sources/" + id + "/file")

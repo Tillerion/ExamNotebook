@@ -1,3 +1,5 @@
+import {useConversationRead,useConversationRefresh} from "./conversationSync"
+import { storage as scopedStorage } from "../../cloud/client"
 import {
   useCallback,
   useEffect,
@@ -39,8 +41,8 @@ interface LocalConvMetaOverride {
 
 function loadLocalOverrides(notebookId: string): LocalConvMetaOverride {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return {}
-    const raw = window.localStorage.getItem(META_FALLBACK_STORAGE_KEY)
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return {}
+    const raw = scopedStorage("localStorage").getItem(META_FALLBACK_STORAGE_KEY)
     if (!raw) return {}
     const parsed = JSON.parse(raw) as Record<string, LocalConvMetaOverride>
     return parsed?.[notebookId] ?? {}
@@ -51,11 +53,11 @@ function loadLocalOverrides(notebookId: string): LocalConvMetaOverride {
 
 function saveLocalOverrides(notebookId: string, next: LocalConvMetaOverride): void {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return
-    const raw = window.localStorage.getItem(META_FALLBACK_STORAGE_KEY)
+    if (typeof window === "undefined" || !scopedStorage("localStorage")) return
+    const raw = scopedStorage("localStorage").getItem(META_FALLBACK_STORAGE_KEY)
     const all = raw ? (JSON.parse(raw) as Record<string, LocalConvMetaOverride>) : {}
     all[notebookId] = next
-    window.localStorage.setItem(META_FALLBACK_STORAGE_KEY, JSON.stringify(all))
+    scopedStorage("localStorage").setItem(META_FALLBACK_STORAGE_KEY, JSON.stringify(all))
   } catch {
     // ignore storage limits
   }
@@ -198,39 +200,32 @@ export function LeftConversationsDrawer({
     setAttempt((n) => n + 1)
   }, [])
 
-  useEffect(() => {
-    if (!notebookId) {
-      setConversations([])
-      setLoading(false)
-      setError(null)
-      return
-    }
-    const controller = new AbortController()
-    setLoading((prev) => prev || conversations.length === 0)
-    setError(null)
-
-    void listConversations(notebookId, controller.signal)
-      .then((rows) => {
-        if (controller.signal.aborted) return
-        const scoped = sortByUpdatedDesc(
-          applyEffectiveMeta(
-            rows.filter((c) => c.notebook_id === notebookId),
-            notebookId,
-          ),
-        )
-        setConversations(scoped)
-        setLoading(false)
-        loadedCallbackRef.current?.(scoped)
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return
-        setLoading(false)
-        setError(formatErrorMessage(err, "加载课程对话列表失败。"))
-      })
-
-    return () => controller.abort()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [notebookId, refreshVersion, attempt])
+  const sync=useConversationRefresh()
+  const [metaWrites,setMetaWrites]=useState(0)
+  const loaded=useRef(false)
+  useConversationRead(notebookId, String(refreshVersion), sync.generation, attempt,
+    sync.listBusy || creating || renamingBusy || deletingBusy || metaWrites>0, (signal,current)=>{
+      if(!loaded.current){
+        setLoading(true)
+        setError(null)
+      }
+      void listConversations(notebookId,signal,loaded.current || sync.generation>0)
+        .then(rows=>{
+          if(!current())return
+          const scoped=sortByUpdatedDesc(applyEffectiveMeta(
+            rows.filter(c=>c.notebook_id===notebookId),notebookId))
+          loaded.current=true
+          setConversations(scoped)
+          setError(null)
+          setLoading(false)
+          loadedCallbackRef.current?.(scoped)
+        })
+        .catch(err=>{
+          if(!current())return
+          setLoading(false)
+          if(!loaded.current)setError(formatErrorMessage(err,"加载课程对话列表失败。"))
+        })
+    })
 
   useEffect(() => {
     if (!renamingId) return
@@ -310,6 +305,7 @@ export function LeftConversationsDrawer({
     async (conv: Conversation) => {
       setMenuState(null)
       setActionNotice(null)
+      setMetaWrites(n=>n+1)
       try {
         const updated = await setPrimaryConversation(notebookId, conv.id)
         setConversations((prev) =>
@@ -334,7 +330,7 @@ export function LeftConversationsDrawer({
           return
         }
         setActionNotice(formatErrorMessage(err, "设置课程主对话失败。"))
-      }
+      } finally { setMetaWrites(n=>n-1) }
     },
     [conversations, notebookId, onConversationMetaChanged],
   )
@@ -344,6 +340,7 @@ export function LeftConversationsDrawer({
       const nextPinned = !Boolean(conv.pinned)
       setMenuState(null)
       setActionNotice(null)
+      setMetaWrites(n=>n+1)
       try {
         const updated = await updateConversation(notebookId, conv.id, {
           pinned: nextPinned,
@@ -368,7 +365,7 @@ export function LeftConversationsDrawer({
           return
         }
         setActionNotice(formatErrorMessage(err, "置顶操作失败。"))
-      }
+      } finally { setMetaWrites(n=>n-1) }
     },
     [notebookId, onConversationMetaChanged],
   )
@@ -502,16 +499,18 @@ export function LeftConversationsDrawer({
   return (
     <div className="sn-conv-drawer" data-testid="left-conversations-drawer">
       <div className="sn-conv-drawer-tools">
-        <button
-          type="button"
-          className="sn-btn sn-btn-secondary sn-conv-drawer-new-btn"
-          disabled={!notebookId || creating}
-          onClick={() => void handleCreateTopicConversation()}
-        >
-          <SquarePen size={16} aria-hidden="true" />
-          <span>{creating ? "创建中…" : "新建专题会话"}</span>
-        </button>
-
+        <div className="sn-conv-create-row">
+          <button
+            type="button"
+            className="sn-btn sn-btn-secondary sn-conv-drawer-new-btn"
+            disabled={!notebookId || creating}
+            onClick={() => void handleCreateTopicConversation()}
+          >
+            <SquarePen size={16} aria-hidden="true" />
+            <span>{creating ? "创建中…" : "新建专题会话"}</span>
+          </button>
+          <button type="button" className="sn-btn sn-btn-secondary" onClick={sync.refresh}>刷新同步</button>
+        </div>
         <div className="sn-conv-drawer-search">
           <Search size={13} className="sn-conv-drawer-search-icon" aria-hidden="true" />
           <input
@@ -640,6 +639,7 @@ export function LeftConversationsDrawer({
                             aria-current={isActive ? "true" : undefined}
                             title={`${conv.title} · ${formatTimestamp(conv.updated_at || conv.created_at)}`}
                             onClick={() => onOpenConversation?.(conv)}
+                            onAuxClick={e=>{if(e.button===1)onOpenRegularConversation?.(conv)}}
                             onDoubleClick={() => onOpenRegularConversation?.(conv)}
                           >
                             <span className="sn-conv-drawer-row-main">
@@ -764,6 +764,7 @@ export function LeftConversationsDrawer({
             type="button"
             role="menuitem"
             className="sn-tab-menu-item"
+            data-exam-export="md"
             onClick={() => void handleExportMarkdown(menuState.conv)}
           >
             <span>导出 Markdown</span>

@@ -1,3 +1,4 @@
+import { documentPinch } from "../documentPinch"
 import { Fragment, useEffect, useMemo, useState, type CSSProperties } from "react"
 import { SafeMarkdownContent } from "../markdown"
 import { fetchExamStudentContent, type ExamSmartWhitespace, type ForgeAsset } from "./forgeApi"
@@ -117,10 +118,10 @@ export function ExamPaperWebSheet({
   return (
     <article
       className={`sn-forge-paper-sheet sn-forge-exam-sheet${paper.config.exam_style === "standard" ? " is-standard" : ""}`}
-      data-testid="exam-paper-sheet"
+      ref={documentPinch} data-testid="exam-paper-sheet"
       style={style}
     >
-      {fragments.map(({ question, blocks }, index) => question && controls
+      <div data-document-layer>{fragments.map(({ question, blocks }, index) => question && controls
         ? <div className="sn-exam-sheet-question" key={question.id} data-selected={controls.selected.includes(question.id)}>
           <label className="sn-exam-sheet-question-check">
             <input type="checkbox" aria-label={`卷面第 ${question.number} 题 ${question.section}`}
@@ -128,7 +129,7 @@ export function ExamPaperWebSheet({
           </label>
           <div>{blocks.map(renderBlock)}</div>
         </div>
-        : <Fragment key={`text-${index}`}>{blocks.map(renderBlock)}</Fragment>)}
+        : <Fragment key={`text-${index}`}>{blocks.map(renderBlock)}</Fragment>)}</div>
     </article>
   )
 }

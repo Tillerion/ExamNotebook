@@ -1,3 +1,9 @@
+import { attachDocumentPinch, documentPinch } from "../documentPinch"
+import { flushSync } from "react-dom"
+import { HotPreview } from "../HotPreview"
+import { HeaderFold } from "../HeaderFold"
+import { Choice } from "./../Choice"
+import { WorkspaceLink } from "../../cloud/Media"
 import {
   useCallback,
   useEffect,
@@ -95,7 +101,7 @@ export interface PdfCanvasViewerProps {
   sourceVersion?: number
   citationNavigation?: CitationNavigationTarget | null
   onCitationUnavailable?: (detail: CitationUnavailableDetail) => void
-  extraToolbarControls?: ReactNode
+  extraToolbarControls?: ReactNode | ((doc:PDFDocumentProxy|null)=>ReactNode)
   renderPageOverlay?: (pageNumber: number) => ReactNode
   initiallyFitWidth?: boolean
 }
@@ -141,6 +147,26 @@ function clearCanvasElement(canvas: HTMLCanvasElement): void {
   canvas.width = 0
   canvas.height = 0
   delete canvas.dataset.rasterScale
+}
+
+// Only mount text for pages inside the existing raster window.
+function SelectablePage({doc,page,scale}:{doc:PDFDocumentProxy,page:number,scale:number}){
+  const ref=useRef<HTMLDivElement>(null)
+  useEffect(()=>{
+    const host=ref.current
+    if(!host?.closest(".sn-workspace:not([data-fusion=desktop])"))return
+    let stopped=false
+    let layer:pdfjsLib.TextLayer|undefined
+    void doc.getPage(page).then(async pdf=>{
+      if(stopped)return
+      const viewport=pdf.getViewport({scale})
+      host.style.setProperty("--total-scale-factor",String(scale*pdf.userUnit))
+      layer=new pdfjsLib.TextLayer({container:host,viewport,textContentSource:pdf.streamTextContent()})
+      await layer.render()
+    }).catch(()=>{if(!stopped)host.replaceChildren()})
+    return ()=>{stopped=true;layer?.cancel();host.replaceChildren()}
+  },[doc,page,scale])
+  return <div ref={ref} className="pdf-selectable"/>
 }
 
 export default function PdfCanvasViewer({
@@ -213,7 +239,7 @@ export default function PdfCanvasViewer({
   const [numPages, setNumPages] = useState(0)
   const [page, setPage] = useState(1)
   const [pageInput, setPageInput] = useState("1")
-  const [zoomMode, setZoomMode] = useState<PdfZoomMode>(initiallyFitWidth ? "fit-width" : "manual")
+  const [zoomMode, setZoomMode] = useState<PdfZoomMode>(initiallyFitWidth || window.innerWidth<1280 ? "fit-width" : "manual")
   const [scale, setScale] = useState<number>(1)
   const [viewportSize, setViewportSize] = useState<{
     width: number
@@ -300,7 +326,10 @@ export default function PdfCanvasViewer({
   )
   pageLayoutsRef.current = pageLayouts
 
-  const renderWindowKey = computeRenderWindow(
+  const android = /Android/i.test(navigator.userAgent)
+  const renderWindowKey = android
+    ? pageLayouts.slice(Math.max(0,page-3),page+2).map(layout=>layout.page).join(",")
+    : computeRenderWindow(
     pageLayouts,
     scrollTop,
     viewportSize.height,
@@ -859,7 +888,7 @@ export default function PdfCanvasViewer({
 
   // Near-viewport prioritized rendering with strict eviction & cancellation
   useEffect(() => {
-    if (!pdfDoc || numPages <= 0 || renderWindow.length === 0) return
+    if (!pdfDoc || numPages <= 0 || renderWindow.length === 0 || rasterScale !== effectiveScale) return
 
     const docToken = docTokenRef.current
     const dpr = Math.min(
@@ -1098,6 +1127,7 @@ export default function PdfCanvasViewer({
     renderWindow,
     renderWindowSet,
     rasterScale,
+    effectiveScale,
     cancelAllPageRenders,
   ])
 
@@ -1465,6 +1495,118 @@ export default function PdfCanvasViewer({
   const isCompactTier = effectiveToolbarWidth < 660
   const isNarrowTier = effectiveToolbarWidth < 480
 
+  // Match the actual text layer only after the existing page and version checks.
+  // Retain the page-only marker for image scans, rotated text or missing excerpts.
+  const [citeBoxes,setCiteBoxes]=useState<{left:number;top:number;width:number;height:number}[]>([])
+  useEffect(()=>{
+    setCiteBoxes([])
+    if (!pdfDoc || !activeCitationPage || !citationNavigation?.excerpt ||
+        !stageRef.current?.closest("[data-fusion]:not([data-fusion=desktop])")) return
+    const clean=(s:string)=>s.normalize("NFKC").replace(/\s+/gu,"").toLowerCase()
+    const excerpt=clean(citationNavigation.excerpt)
+    const terms=(citationNavigation.matchTerms??[]).map(clean).filter(t=>t.length>=2)
+    let cancelled=false
+    void pdfDoc.getPage(activeCitationPage).then(async pdf=>{
+      const viewport=pdf.getViewport({scale:1})
+      if (viewport.rotation || cancelled) return
+      const text=await pdf.getTextContent()
+      if(cancelled)return
+      const matches=[]
+      for(const item of text.items){
+        if(!("str" in item) || item.transform[1] || item.transform[2])continue
+        const str=clean(item.str)
+        if(str.length<3 || !(excerpt.includes(str) || (excerpt.length>=6 && str.includes(excerpt))))continue
+        const [x,y]=viewport.convertToViewportPoint(item.transform[4],item.transform[5])
+        if(!Number.isFinite(x+y+item.width+item.height) || item.height<=0)continue
+        matches.push({left:x/viewport.width,top:(y-item.height*.85)/viewport.height,
+          width:item.width/viewport.width,height:item.height/viewport.height,
+          score:terms.filter(t=>str.includes(t)).length})
+      }
+      const best=Math.max(0,...matches.map(m=>m.score))
+      setCiteBoxes(matches.filter(m=>m.score===best).slice(0,8))
+    }).catch(()=>{ /* Page navigation remains available without a text layer. */ })
+    return ()=>{cancelled=true}
+  },[pdfDoc,activeCitationPage,citationNavigation])
+  useIsomorphicLayoutEffect(()=>{
+    const stage=stageRef.current
+    if(!stage || !pdfDoc)return
+    let pending:typeof zoomAnchorRef.current=null
+    return attachDocumentPinch(stage,{
+      begin(clientX,clientY){
+        rememberZoomAnchor({clientX,clientY})
+        // Page sizes can finish loading while fingers are down. Keep the
+        // gesture anchor private until the final layout consumes it.
+        pending=zoomAnchorRef.current
+        zoomAnchorRef.current=null
+        return {scale:effectiveScaleRef.current,min:Math.min(effectiveScaleRef.current,ZOOM_LEVELS[0]),max:ZOOM_LEVELS[ZOOM_LEVELS.length-1]}
+      },
+      commit(next,clientX,clientY){
+        const anchor=pending
+        pending=null
+        if(!anchor)return
+        anchor.point={clientX,clientY}
+        pendingJumpPageRef.current=null
+        if(next===effectiveScaleRef.current){
+          const slot=stage.querySelector<HTMLElement>('[data-pdf-page="'+anchor.page+'"]')
+          if(slot){
+            const r=slot.getBoundingClientRect()
+            stage.scrollLeft+=r.left+anchor.x*r.width-clientX
+            applyProgrammaticScroll(stage.scrollTop+r.top+anchor.y*r.height-clientY,anchor.page)
+          }
+          zoomAnchorRef.current=null
+          return
+        }
+        // One layout commit. The existing layout effect restores the page
+        // anchor before paint and the raster scheduler redraws the settled view.
+        zoomAnchorRef.current=anchor
+        flushSync(()=>{setZoomMode("manual");setScale(next)})
+      }
+    })
+  },[pdfDoc,rememberZoomAnchor,applyProgrammaticScroll])
+  const [flow,setFlow]=useState(false)
+  const [flowSize,setFlowSize]=useState(19)
+  const [pageText,setPageText]=useState("")
+  useEffect(()=>{
+    if (!flow || !pdfDoc) return
+    let cancelled=false
+    setPageText("正在读取文字…")
+    void pdfDoc.getPage(page).then(p=>p.getTextContent()).then(content=>{
+      if (cancelled) return
+      const text=content.items.map(item=>"str" in item ? item.str+(item.hasEOL?"\n":" ") : "").join("").trim()
+      setPageText(text || "本页没有可提取的文字，请返回原页。扫描件需要先做文字识别。")
+    }).catch(()=>{if(!cancelled)setPageText("无法提取本页文字，请返回原页。")})
+    return ()=>{cancelled=true}
+  },[pdfDoc,page,flow])
+  function cropMargins(){
+    const canvas=canvasMapRef.current.get(page)
+    if(!canvas || !renderedPages.has(page)) return
+    // Downsample just for measuring the nonwhite bounds. The original page
+    // is still rendered by PDF.js, so large text remains crisp.
+    const sample=document.createElement("canvas")
+    sample.width=256
+    sample.height=256
+    const ctx=sample.getContext("2d")
+    if(!ctx)return
+    ctx.fillStyle="white"
+    ctx.fillRect(0,0,256,256)
+    ctx.drawImage(canvas,0,0,256,256)
+    const data=ctx.getImageData(0,0,256,256).data
+    let left=255,right=0
+    for(let i=0;i<data.length;i+=4){
+      if(Math.min(data[i],data[i+1],data[i+2])>225)continue
+      left=Math.min(left,(i/4)%256)
+      right=Math.max(right,(i/4)%256)
+    }
+    const fraction=Math.min(1,Math.max(.4,(right-left+10)/256))
+    if(right<=left)return
+    const width=canvas.getBoundingClientRect().width
+    if(width<=0)return
+    applyManualZoom(effectiveScaleRef.current*viewportSize.width/(width*fraction))
+    requestAnimationFrame(()=>{
+      const stage=stageRef.current
+      if(stage)stage.scrollLeft=Math.max(0,stage.scrollWidth*((left+right)/512)-stage.clientWidth/2)
+    })
+  }
   const isDefaultZoom = zoomMode === "manual" && scale === 1
   const canZoomIn =
     !loadingDoc && effectiveScale < ZOOM_LEVELS[ZOOM_LEVELS.length - 1] - 0.001
@@ -1500,7 +1642,8 @@ export default function PdfCanvasViewer({
         </div>
 
         <div className="sn-reader-toolbar-group">
-          {extraToolbarControls}
+          <HeaderFold surface="pdf" />
+          {typeof extraToolbarControls==="function"?extraToolbarControls(pdfDoc):extraToolbarControls}
           <button
             type="button"
             className="sn-reader-btn"
@@ -1548,7 +1691,7 @@ export default function PdfCanvasViewer({
           </button>
 
           {!isCompactTier && (
-            <>
+            <div className="pdf-zoom-tools">
               <span className="sn-reader-sep" aria-hidden="true" />
               <button
                 type="button"
@@ -1559,7 +1702,7 @@ export default function PdfCanvasViewer({
               >
                 <Minus size={16} />
               </button>
-              <select
+              <Choice
                 className="sn-reader-select"
                 aria-label="缩放比例"
                 disabled={loadingDoc}
@@ -1581,7 +1724,7 @@ export default function PdfCanvasViewer({
                     {Math.round(level * 100)}%
                   </option>
                 ))}
-              </select>
+              </Choice>
               <button
                 type="button"
                 className="sn-reader-btn"
@@ -1602,15 +1745,15 @@ export default function PdfCanvasViewer({
                   100%
                 </button>
               )}
-              <a
+              <WorkspaceLink
                 className="sn-reader-btn sn-reader-link-btn"
                 href={downloadUrl}
                 download={filename}
               >
                 <IconDownload size={14} />
                 <span>下载原件</span>
-              </a>
-            </>
+              </WorkspaceLink>
+            </div>
           )}
 
           {isCompactTier && (
@@ -1680,7 +1823,7 @@ export default function PdfCanvasViewer({
                   >
                     <span>重置缩放 100%</span>
                   </button>
-                  <a
+                  <WorkspaceLink
                     role="menuitem"
                     className="sn-reader-menu-item"
                     href={downloadUrl}
@@ -1689,7 +1832,7 @@ export default function PdfCanvasViewer({
                   >
                     <IconDownload size={14} />
                     <span>下载原件</span>
-                  </a>
+                  </WorkspaceLink>
                 </div>
               )}
             </div>
@@ -1785,19 +1928,29 @@ export default function PdfCanvasViewer({
             >
               重试
             </button>
-            <a
+            <WorkspaceLink
               className="sn-reader-btn sn-reader-link-btn"
               href={downloadUrl}
               download={filename}
             >
               下载原件
-            </a>
+            </WorkspaceLink>
           </div>
         </div>
       ) : (
         <div className="sn-reader-stage-wrap">
+          <div className="fusion-pdf-actions">
+            <button type="button" disabled={!pdfDoc} onClick={()=>setFlow(v=>!v)}>{flow?"回到原页":"文字重排"}</button>
+            {flow ? <label>字号<input aria-label="重排字号" type="range" min={15} max={32} value={flowSize}
+              onChange={event=>setFlowSize(Number(event.target.value))}/></label> :
+              <button type="button" disabled={isActivePageRendering} onClick={cropMargins}>裁白边</button>}
+          </div>
+          {flow && <article key={page} ref={documentPinch} className="fusion-pdf-text" style={{fontSize:flowSize}}>
+            <button type="button" onClick={()=>{setFlow(false);goToPage(page)}}>原件第 {page} 页 ↗</button>
+            <p data-document-layer>{pageText}</p>
+          </article>}
           {(loadingDoc || isActivePageRendering) && (
-            <div
+            <HotPreview path={url}><div
               className={`sn-reader-inline-status${numPages > 0 ? " is-overlay" : ""}`}
               role="status"
               data-testid="pdf-loading-status"
@@ -1820,7 +1973,7 @@ export default function PdfCanvasViewer({
                     return base
                   })()
                 : "正在渲染页面…"}
-            </div>
+            </div></HotPreview>
           )}
           <div
             ref={stageRef}
@@ -1831,6 +1984,16 @@ export default function PdfCanvasViewer({
             aria-label={`${filename} PDF 预览画布，可连续滚动或用方向键翻页`}
             onScroll={handleStageScroll}
             onWheel={handleUserScrollIntent}
+            onDoubleClick={e=>{
+              if(e.currentTarget.closest("[data-fusion=desktop]") || (e.target as Element).closest("button,textarea,input,[data-testid^=pdf-annotation-layer]"))return
+              window.getSelection()?.removeAllRanges()
+              const current=pageRef.current
+              zoomAnchorRef.current=null
+              if(zoomMode==="fit-width")goToPage(current)
+              else pendingJumpPageRef.current=current
+              e.currentTarget.scrollLeft=0
+              setZoomMode("fit-width")
+            }}
             onTouchMove={handleUserScrollIntent}
             onPointerDown={handleUserScrollIntent}
           >
@@ -1864,6 +2027,12 @@ export default function PdfCanvasViewer({
                           }}
                         />
                       )}
+                      {inWindow && isRendered && layout.page===activeCitationPage && citeBoxes.map((box,index)=>
+                        <span aria-hidden="true" key={index} className="fusion-pdf-match" style={{
+                          left:box.left*100+"%",top:box.top*100+"%",height:box.height*100+"%",width:box.width*100+"%"
+                        }}/>
+                      )}
+                      {inWindow && isRendered && pdfDoc && <SelectablePage doc={pdfDoc} page={layout.page} scale={effectiveScale}/>}
                       {inWindow && isRendered && renderPageOverlay?.(layout.page)}
                     </div>
                   )

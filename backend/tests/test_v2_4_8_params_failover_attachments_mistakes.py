@@ -75,7 +75,7 @@ def test_reasoning_tiers_native_vs_unified_and_siliconflow_detection():
         preset_id="openrouter",
     )
     assert or_entry.supports_reasoning is True
-    assert or_entry.reasoning_efforts == ["off", "low", "medium", "high", "xhigh"]
+    assert or_entry.reasoning_efforts == ["off", "minimal", "low", "medium", "high"]
 
     # 2. SiliconFlow recognizes modern thinking models even without supported_parameters
     for mid in ("Qwen/Qwen3-32B", "deepseek-ai/DeepSeek-V3.2", "deepseek-ai/DeepSeek-R1", "THUDM/GLM-4.5"):
@@ -1034,8 +1034,8 @@ def test_save_multi_turn_notes_obsidian_export_and_shape_annotations(v248_client
     ("deepseek", "openai_compat", "deepseek-flash", "off", "max_tokens"),
 ])
 def test_chat_cap_survives_thinking_and_400_retry(preset, protocol, model, effort, field):
-    from backend.workspace.knowledge.provider import generate_answer
     from backend.workspace.common import WorkspaceError
+    from backend.workspace.knowledge.provider import generate_answer
 
     cfg = ProviderRuntimeConfig(
         id="synthetic", preset_id=preset, name="synthetic", protocol=protocol,
@@ -1073,7 +1073,7 @@ def test_chat_cap_survives_thinking_and_400_retry(preset, protocol, model, effor
         assert b.get("thinkingConfig", {}).get("thinkingBudget", 0) < 256
 
 
-@pytest.mark.parametrize("effort", ["off", "none", "auto", "medium"])
+@pytest.mark.parametrize("effort", ["off", "none", "auto", "medium", "default", "", None, "minimal"])
 def test_openrouter_flash_lite_requires_reasoning(effort):
     from backend.workspace.knowledge.provider import generate_answer
     from backend.workspace.providers.registry import infer_reasoning_efforts
@@ -1102,7 +1102,10 @@ def test_openrouter_flash_lite_requires_reasoning(effort):
         transport=httpx.MockTransport(reply),
     ))
     assert len(bodies) == 1 and bodies[0]["model"] == model
-    assert bodies[0].get("reasoning") == ({"effort": effort if effort == "medium" else "low"})
+    if effort in ("auto", "default", "", None):
+        assert not {"reasoning", "reasoning_effort", "thinking", "enable_thinking", "thinking_budget"} & bodies[0].keys()
+    else:
+        assert bodies[0]["reasoning"] == {"effort": effort if effort in ("medium", "minimal") else "low"}
     assert "off" not in infer_reasoning_efforts(entry, "openrouter")[0]
     assert "off" in infer_reasoning_efforts(entry.model_copy(update={"id": "other/model"}), "openrouter")[0]
 
@@ -1200,6 +1203,30 @@ def _attachment_course(client):
     path = f"/api/v1/notebooks/{nb['id']}"
     conv = client.post(path + "/conversations", headers=WRITE, json={"title": "实验"}).json()
     return path, conv["id"]
+
+
+def test_temp_office_attachments_read_text_and_reject_damaged_batch(v248_client):
+    from backend.tests.test_workspace_office_preview import (
+        _make_minimal_docx_bytes,
+        _make_minimal_pptx_bytes,
+    )
+
+    client, manager = v248_client
+    path, conv_id = _attachment_course(client)
+    word = ("files", ("lecture.docx", _make_minimal_docx_bytes("课堂讲义"), "application/octet-stream"))
+    slides = ("files", ("lesson.pptx", _make_minimal_pptx_bytes("第一讲"), "application/octet-stream"))
+    url = path + "/chat-attachments"
+    data = {"conversation_id": conv_id}
+    bad = ("files", ("broken.pptx", b"broken", "application/octet-stream"))
+    assert client.post(url, headers=WRITE, data=data, files=[word, bad]).status_code == 422
+    result = client.post(url, headers=WRITE, data=data, files=[word, slides])
+    assert result.is_success, result.text
+    assert all(a["kind"] == "document" for a in result.json())
+    with manager.lease() as store, store.transaction() as conn:
+        rows = conn.execute("SELECT filename, extracted_text FROM chat_attachments").fetchall()
+        assert len(rows) == 2
+        texts = {r["filename"]: r["extracted_text"] for r in rows}
+        assert "课堂讲义" in texts["lecture.docx"] and "第一讲" in texts["lesson.pptx"]
 
 
 def test_attachment_batch_rejects_partial_and_deleted_conversation(v248_client):
@@ -1316,3 +1343,21 @@ def test_interrupted_chat_archive_retry(v248_client, monkeypatch, multi):
     assert client.post(url, headers=WRITE, json=payload).json() == retry.json()
     assert len(client.get(path + "/sources").json()) == 2
     assert len(client.get(path + "/notes").json()) == 1
+
+
+def test_cleanup_protects_pending_upload_and_active_turn(v248_client, monkeypatch):
+    client, _ = v248_client
+    path, conv_id = _attachment_course(client)
+    uploaded = client.post(path + "/chat-attachments", headers=WRITE, data={"conversation_id": conv_id},
+                           files=[("files", ("one.txt", b"draft", "text/plain"))])
+    assert uploaded.is_success
+    running = client.post(path + "/conversations", headers=WRITE, json={}).json()
+    stale = client.post(path + "/conversations", headers=WRITE, json={}).json()
+    candidates = {row["id"]: row["updated_at"] for row in client.get(path + "/conversations").json()}
+    candidates[stale["id"]] = "old-version"
+    monkeypatch.setattr(client.app.state.turn_service, "has_active_turn", lambda _, cid: cid == running["id"])
+    result = client.post("/api/v1/conversations/cleanup-empty", headers=WRITE, json={
+        "notebook_id": path.rsplit("/", 1)[-1], "candidates": candidates,
+    })
+    assert result.json()["deleted_count"] == 0
+    assert {row["id"] for row in client.get(path + "/conversations").json()} == set(candidates)

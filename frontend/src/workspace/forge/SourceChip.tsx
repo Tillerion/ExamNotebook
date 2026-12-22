@@ -1,3 +1,4 @@
+import { storage as scopedStorage } from "../../cloud/client"
 import { useEffect, useState } from "react"
 import { BookOpen, FileText } from "lucide-react"
 import { SourceKindIcon } from "../icons"
@@ -10,7 +11,7 @@ const FORGE_SHOW_SOURCES_EVENT = "examnotebook:forge-show-sources-changed"
 
 export function getForgeShowSources(): boolean {
   try {
-    return window.localStorage.getItem(FORGE_SHOW_SOURCES_KEY) === "1"
+    return scopedStorage("localStorage").getItem(FORGE_SHOW_SOURCES_KEY) === "1"
   } catch {
     return false
   }
@@ -18,7 +19,7 @@ export function getForgeShowSources(): boolean {
 
 export function setForgeShowSources(next: boolean): void {
   try {
-    window.localStorage.setItem(FORGE_SHOW_SOURCES_KEY, next ? "1" : "0")
+    scopedStorage("localStorage").setItem(FORGE_SHOW_SOURCES_KEY, next ? "1" : "0")
     window.dispatchEvent(new CustomEvent(FORGE_SHOW_SOURCES_EVENT, { detail: next }))
   } catch {
     // ignore storage errors

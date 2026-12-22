@@ -1,6 +1,10 @@
 declare module "simple-mind-map" {
   export interface SimpleMindMapInstance {
+    addPlugin: (plugin: unknown) => void
     view: {
+      x:number
+      y:number
+      transform:()=>void
       scale?: number
       enlarge: () => void
       narrow: () => void
@@ -51,4 +55,14 @@ declare module "simple-mind-map/src/plugins/ExportXMind.js" {
 declare module "simple-mind-map/src/plugins/RainbowLines.js" {
   const RainbowLines: unknown
   export default RainbowLines
+}
+
+declare module "simple-mind-map/src/plugins/TouchEvent.js" {
+  export default class TouchPlugin {
+    mindMap:{el:HTMLElement}
+    onTouchstart:(e:TouchEvent)=>void
+    onTouchmove:(e:TouchEvent)=>void
+    onTouchend:(e:TouchEvent)=>void
+    onTouchcancel:(e:TouchEvent)=>void
+  }
 }

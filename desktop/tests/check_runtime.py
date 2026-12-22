@@ -16,6 +16,8 @@ with tempfile.TemporaryDirectory(prefix="exam-desktop-runtime-") as temp, contex
     sys.path.insert(0, str(root / "desktop"))
     import sidecar
     sidecar.configure_runtime()
+    import personal_host, argon2, jwt, cryptography
+    from backend.cloud import gateway
     import onnxruntime
     import pypdfium2
     import pythoncom

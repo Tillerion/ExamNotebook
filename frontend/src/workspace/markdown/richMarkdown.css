@@ -170,7 +170,7 @@
 }
 
 .sn-markdown-table-scroll > table {
-  inline-size: max-content;
+  inline-size: 100%;
   min-inline-size: 100%;
   border-spacing: 0;
   font-size: 0.94em;
@@ -185,6 +185,26 @@
   vertical-align: top;
 }
 
+/* Constrain ordinary tables to their own column, including zoomed split panes.
+   Wider schemas retain a readable minimum and a local horizontal viewport. */
+.sn-table-block { container-type: inline-size }
+.sn-markdown-table-scroll:not([data-rows]) > table:has(tr > :nth-child(4)) {
+  inline-size: max-content;
+}
+.sn-markdown-table-scroll:not([data-rows]) > table:has(tr > :nth-child(4)) :is(th,td) {
+  min-inline-size: 6em;
+}
+.sn-workspace .sn-table-block .sn-markdown-table-scroll :is(th,td,.sn-v4-sort-btn,.sn-rich-sort-btn) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sn-table-block :is(.sn-v4-sort-btn,.sn-rich-sort-btn) { max-width: 100%; text-align: inherit }
+.sn-table-block .sn-rich-sort-btn > span { min-width: 0 }
+@container (max-width: 560px) {
+  .sn-workspace .sn-table-block .sn-markdown-table-scroll table :is(th,td) {
+    padding: .36em .32em;
+  }
+}
 .sn-markdown-table-scroll th {
   background: var(--sn-surface-rail, #f1f3f2);
   font-weight: 600;
@@ -230,9 +250,8 @@
 }
 
 .sn-math-copy-btn {
-  position: absolute;
-  top: 4px;
-  right: 4px;
+  display: block;
+  margin-inline-start: auto;
   appearance: none;
   border: 1px solid var(--sn-border, #d7ddd9);
   border-radius: 4px;
@@ -241,15 +260,9 @@
   font-size: calc(11px * var(--sn-scale, 1));
   padding: 2px 7px;
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 120ms ease-out, background-color 120ms ease-out;
+  transition: background-color 120ms ease-out;
 }
 
-.sn-math-block-wrap:hover .sn-math-copy-btn,
-.sn-math-block-wrap:focus-within .sn-math-copy-btn,
-.sn-math-copy-btn:focus-visible {
-  opacity: 1;
-}
 
 .sn-math-copy-btn:hover {
   background: var(--sn-surface-hover, #e6eae8);

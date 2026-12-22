@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from ..common import WorkspaceError
 from ..web_citations import MAX_SNIPPET, WebCitation, domain
 from .crypto import decrypt_secret, encrypt_secret
-from .public_network import PublicAsyncTransport, public_egress_enabled
+from .public_network import PublicAsyncTransport, public_egress_enabled, service_options
 
 MAX_BYTES = 512 * 1024
 MAX_QUERY = 160
@@ -82,6 +82,9 @@ def configure(conn: sqlite3.Connection, payload: SearchUpdate) -> dict:
     old = load_search(conn)
     if payload.revision != (old.revision if old else ""):
         raise changed()
+    from ...cloud import policy
+    policy.search()
+    policy.endpoint(payload.endpoint, web=True)
     endpoint = check_endpoint(payload.endpoint)
     key = (payload.api_key or "").strip()
     if key and (not key.isascii() or not key.isprintable() or key in endpoint):
@@ -160,6 +163,9 @@ def snapshots(rows: list, key: str, *, count: int = 8, allow=(), deny=()) -> lis
 
 
 async def search(config: SearchRuntime, question: str, *, probe: bool = False) -> list[WebCitation]:
+    from ...cloud import policy
+    policy.search()
+    policy.endpoint(config.endpoint, web=True)
     query = query_words(question)
     endpoint = check_endpoint(config.endpoint)
     try:
@@ -179,9 +185,9 @@ async def search(config: SearchRuntime, question: str, *, probe: bool = False) -
             method, params = "GET", {"params": {"q": query, "count": count}}
         else:
             method, params = "GET", {"params": {"q": query, "format": "json"}}
-        transport = PublicAsyncTransport() if public_egress_enabled() else None
+        options = service_options(PublicAsyncTransport) if public_egress_enabled() else {"trust_env": False}
         async with asyncio.timeout(12), httpx.AsyncClient(
-            timeout=10, follow_redirects=False, trust_env=False, transport=transport,
+            timeout=10, follow_redirects=False, **options,
         ) as client:
             async with client.stream(method, endpoint, headers=headers, **params) as response:
                 status = response.status_code

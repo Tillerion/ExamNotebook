@@ -1,0 +1,13 @@
+#!/usr/bin/python3
+"""Linux conversion child. Keep local IPC only; fail closed if filtering is unavailable."""
+import errno
+import os
+import socket
+import sys
+
+import seccomp
+
+policy = seccomp.SyscallFilter(defaction=seccomp.ALLOW)
+policy.add_rule(seccomp.ERRNO(errno.EPERM), "socket", seccomp.Arg(0, seccomp.NE, socket.AF_UNIX))
+policy.load()
+os.execv("/usr/bin/soffice", ["soffice", *sys.argv[1:]])

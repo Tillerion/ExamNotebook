@@ -467,7 +467,7 @@ test("列表拉取与上传竞态不丢行、切换课程中止队列不串课�
   await page.getByRole("button", { name: "关闭设置" }).click()
 
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole("button", { name: "来源 / 对话", exact: true }).click()
+  await page.locator(".sn-mobile-nav").getByRole("button", { name: "来源", exact: true }).click()
   await page.getByRole("tab", { name: /^来源/ }).click()
   await expect(
     page.getByRole("searchbox", { name: "按文件名筛选来源" }),

@@ -1,3 +1,4 @@
+import { storage as scopedStorage } from "../../cloud/client"
 import type { SourceKind } from "../sources/types"
 import type { StudioItem, StudioItemKind } from "../studio/studioModel"
 
@@ -822,7 +823,7 @@ export function loadPersistedPinnedTabs(
       storage !== undefined
         ? storage
         : typeof window !== "undefined"
-          ? window.localStorage
+          ? scopedStorage("localStorage")
           : null
     if (!store) return {}
     const raw = store.getItem(PINNED_TABS_STORAGE_KEY)
@@ -842,7 +843,7 @@ export function savePersistedPinnedTabs(
       storage !== undefined
         ? storage
         : typeof window !== "undefined"
-          ? window.localStorage
+          ? scopedStorage("localStorage")
           : null
     if (!store) return
     store.setItem(

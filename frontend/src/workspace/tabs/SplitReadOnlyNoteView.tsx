@@ -1,3 +1,4 @@
+import { HotPreview } from "../HotPreview"
 import { useEffect, useRef, useState } from "react"
 import { IconRefresh } from "../icons"
 import {
@@ -166,9 +167,9 @@ export function SplitReadOnlyNoteView({
 
       <div className="sn-split-readonly-scroll">
         {effective.loading && !effective.note ? (
-          <div className="sn-journal-empty" role="status">
+          <HotPreview course={notebookId} resource={"notes/"+noteId}><div className="sn-journal-empty" role="status">
             <p>正在读取笔记内容…</p>
-          </div>
+          </div></HotPreview>
         ) : effective.error && !effective.note ? (
           <div className="sn-journal-empty">
             <div className="sn-journal-alert" role="alert">

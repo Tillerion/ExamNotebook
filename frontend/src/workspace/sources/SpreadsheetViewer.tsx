@@ -1,3 +1,6 @@
+import { documentPinch } from "../documentPinch"
+import { Choice } from "./../Choice"
+import { WorkspaceLink } from "../../cloud/Media"
 import { useEffect, useRef, useState } from "react"
 import { IconDownload, IconMore, SourceKindIcon } from "../icons"
 import { useWorkspaceScale } from "../workspaceScaleContext"
@@ -238,7 +241,7 @@ export function SpreadsheetViewer({
             <>
               <label className="sn-reader-sheet-label">
                 {!isNarrowTier && <span>工作表</span>}
-                <select
+                <Choice
                   className="sn-reader-select"
                   aria-label="选择工作表"
                   value={String(sheetIndex)}
@@ -253,7 +256,7 @@ export function SpreadsheetViewer({
                       {sheet.name}
                     </option>
                   ))}
-                </select>
+                </Choice>
               </label>
 
               <button
@@ -341,14 +344,14 @@ export function SpreadsheetViewer({
           )}
 
           {!isCompactTier && (
-            <a
+            <WorkspaceLink
               className="sn-reader-btn sn-reader-link-btn"
               href={downloadUrl}
               download={filename}
             >
               <IconDownload size={14} />
               <span>下载原件</span>
-            </a>
+            </WorkspaceLink>
           )}
 
           {isCompactTier && (
@@ -422,7 +425,7 @@ export function SpreadsheetViewer({
                       )}
                     </>
                   )}
-                  <a
+                  <WorkspaceLink
                     role="menuitem"
                     className="sn-reader-menu-item"
                     href={downloadUrl}
@@ -431,7 +434,7 @@ export function SpreadsheetViewer({
                   >
                     <IconDownload size={14} />
                     <span>下载原件</span>
-                  </a>
+                  </WorkspaceLink>
                 </div>
               )}
             </div>
@@ -454,13 +457,13 @@ export function SpreadsheetViewer({
             >
               重试
             </button>
-            <a
+            <WorkspaceLink
               className="sn-reader-btn sn-reader-link-btn"
               href={downloadUrl}
               download={filename}
             >
               下载原件
-            </a>
+            </WorkspaceLink>
           </div>
         </div>
       ) : sheets.length === 0 ? (
@@ -478,13 +481,13 @@ export function SpreadsheetViewer({
             >
               重试
             </button>
-            <a
+            <WorkspaceLink
               className="sn-reader-btn sn-reader-link-btn"
               href={downloadUrl}
               download={filename}
             >
               下载原件
-            </a>
+            </WorkspaceLink>
           </div>
         </div>
       ) : loadingCells ? (
@@ -497,7 +500,7 @@ export function SpreadsheetViewer({
         </div>
       ) : (
         <div
-          className="sn-reader-table-wrap"
+          ref={documentPinch} className="sn-reader-table-wrap"
           role="region"
           aria-label={`${sheets[sheetIndex]?.name ?? "表格"} 数据预览`}
           tabIndex={0}

@@ -241,6 +241,7 @@ def test_sqlite_v1_to_v2_upgrade_constraints_and_legacy_preservation(tmp_path: P
                 "request_hash",
                 "user_message_id",
                 "assistant_message_id",
+                "request_meta_json",
             ]
 
         # Enforce composite FK on source_chunks (cannot associate chunk with wrong notebook_id).

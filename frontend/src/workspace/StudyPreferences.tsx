@@ -33,11 +33,11 @@ export function StudyPreferences({ prefs, update }: {
     </div>
     <div className="sn-appearance-row">
       <span className="sn-appearance-label">阅读背景</span>
-      <div className="sn-segmented" role="group" aria-label="阅读背景">
+      <div className="sn-segmented sn-appearance-options" role="group" aria-label="阅读背景">
         {(Object.keys(READING_PAPERS) as ReadingPaper[]).map(key => (
           <button type="button" key={key} aria-pressed={prefs.readingPaper === key}
             className={`sn-segmented-btn${prefs.readingPaper === key ? " is-active" : ""}`}
-            onClick={() => update({ readingPaper: key })}>{READING_PAPERS[key][0]}</button>
+            onClick={() => update({ readingPaper: key })}><span>{READING_PAPERS[key][0]}</span><span aria-hidden>{prefs.readingPaper===key?"✓":""}</span></button>
         ))}
       </div>
     </div>
@@ -46,9 +46,9 @@ export function StudyPreferences({ prefs, update }: {
       const label = size ? "内容字号" : "正文行距"
       return <label key={key} className="sn-appearance-row sn-study-slider">
         <span className="sn-appearance-label">{label}</span>
-        <input type="range" aria-label={label} min={size ? 15 : 1.5} max={size ? 23 : 2.2} step={size ? .5 : .1}
+        <input type="range" aria-label={label} min={size ? 15 : 1.5} max={size ? 23 : 2.2} step={size ? .1 : .01}
           value={prefs[key]} onChange={event => update({ [key]: event.currentTarget.valueAsNumber })} />
-        <output>{prefs[key]}{size ? " px" : " 倍"}</output>
+        <output>{prefs[key].toFixed(size ? 1 : 2)}{size ? " px" : " 倍"}</output>
       </label>
     })}
     <div className="sn-appearance-row">
@@ -57,7 +57,7 @@ export function StudyPreferences({ prefs, update }: {
         {[true, false].map(instant => <button type="button" key={String(instant)}
           aria-pressed={prefs.instantGrade === instant}
           className={`sn-segmented-btn${prefs.instantGrade === instant ? " is-active" : ""}`}
-          onClick={() => update({ instantGrade: instant })}>{instant ? "点选即判" : "确认后判题"}</button>)}
+          onClick={() => update({ instantGrade: instant })}><span>{instant ? "点选即判" : "确认后判题"}</span><span aria-hidden>{prefs.instantGrade===instant?"✓":""}</span></button>)}
       </div>
     </div>
   </>

@@ -35,17 +35,6 @@ export function CourseSearch({ notebookId, links, openNote, openResult }: {
   }
 
   useEffect(() => {
-    function shortcut(e: KeyboardEvent) {
-      if (e.defaultPrevented || e.isComposing || e.altKey || e.shiftKey || !(e.ctrlKey || e.metaKey)
-        || e.key.toLowerCase() !== "k" || document.querySelector('dialog[open], [aria-modal="true"]:not([hidden])')) return
-      e.preventDefault()
-      show()
-    }
-    document.addEventListener("keydown", shortcut)
-    return () => document.removeEventListener("keydown", shortcut)
-  }, [])
-
-  useEffect(() => {
     if (!opened) return
     const controller = new AbortController()
     const { signal } = controller
@@ -83,8 +72,8 @@ export function CourseSearch({ notebookId, links, openNote, openResult }: {
   }
 
   return <>
-    <button className="sn-course-find" type="button" aria-label="搜索课程内容" aria-keyshortcuts="Control+K Meta+K"
-      onClick={show}><Search size={16}/><span>搜索课程内容</span><kbd>Ctrl K</kbd></button>
+    <button className="sn-course-find" type="button" aria-label="搜索课程内容"
+      onClick={show}><Search size={16}/><span>搜索课程内容</span></button>
     <dialog className="sn-course-search" ref={dialog} aria-label="搜索课程内容"
       onClose={() => { setOpened(false); setQuery(""); setResults([]); setNotes([]); setError("") }}
       onClick={e => { if (e.target === e.currentTarget) dialog.current?.close() }}

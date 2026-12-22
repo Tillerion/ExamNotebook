@@ -1,3 +1,10 @@
+import { DIRECTORY_READY } from "./forgeModelCatalog"
+import {ActionPanel} from "../TouchOptions"
+import { modelLabel } from "../modelLabel"
+import {ModelOption} from "../settings/ModelOption"
+import {effortTitle,formatReasoningEffortLabel} from "../efforts"
+import { FORGE_MODEL_PREF_KEY } from "../modelPreferences"
+import { storage as scopedStorage } from "../../cloud/client"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { Check, ChevronDown, Search } from "lucide-react"
 import { IconRefresh } from "../icons"
@@ -20,21 +27,11 @@ import {
   getSharedForgeModels,
 } from "./forgeModelCatalog"
 
-const FORGE_MODEL_PREF_KEY = "examnotebook.forge.modelPref.v1"
 
 interface SavedForgeModelPref {
   key?: string
   reasoning_effort?: string
   fast_reasoning_effort?: string
-}
-
-function pickFastestEffort(opt: ForgeModelOption): string {
-  const effs = opt.reasoning_efforts ?? []
-  if (effs.length === 0) return ""
-  for (const candidate of ["off", "minimal", "low"]) {
-    if (effs.includes(candidate)) return candidate
-  }
-  return opt.default_reasoning_effort ?? effs[0] ?? ""
 }
 
 function resolveOptionEffort(
@@ -48,17 +45,17 @@ function resolveOptionEffort(
     if (saved.fast_reasoning_effort && effs.includes(saved.fast_reasoning_effort)) {
       return saved.fast_reasoning_effort
     }
-    return pickFastestEffort(opt)
+    return "auto"
   }
   if (saved.reasoning_effort && effs.includes(saved.reasoning_effort)) {
     return saved.reasoning_effort
   }
-  return opt.default_reasoning_effort ?? effs[0] ?? ""
+  return "auto"
 }
 
 function loadSavedPref(): SavedForgeModelPref {
   try {
-    const raw = window.localStorage.getItem(FORGE_MODEL_PREF_KEY)
+    const raw = scopedStorage("localStorage").getItem(FORGE_MODEL_PREF_KEY)
     if (!raw) return {}
     const parsed = JSON.parse(raw) as SavedForgeModelPref
     return parsed && typeof parsed === "object" ? parsed : {}
@@ -69,20 +66,11 @@ function loadSavedPref(): SavedForgeModelPref {
 
 function savePref(pref: SavedForgeModelPref): void {
   try {
-    window.localStorage.setItem(FORGE_MODEL_PREF_KEY, JSON.stringify(pref))
+    scopedStorage("localStorage").setItem(FORGE_MODEL_PREF_KEY, JSON.stringify(pref))
+    window.dispatchEvent(new CustomEvent("exam:model-choice", {detail:"forgeModel"}))
   } catch {
     // ignore storage errors
   }
-}
-
-const EFFORT_LABELS: Record<string, string> = {
-  off: "关闭",
-  on: "开启",
-  minimal: "极简",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "极高",
 }
 
 function optionToBadgeModel(opt: ForgeModelOption) {
@@ -244,9 +232,11 @@ export function ForgeModelPicker({
       void loadModels({ cancelled: () => isCancelled })
     }
     window.addEventListener(PROVIDER_HUB_CHANGED_EVENT, onHubChanged)
+    window.addEventListener(DIRECTORY_READY, onHubChanged)
     return () => {
       isCancelled = true
       window.removeEventListener(PROVIDER_HUB_CHANGED_EVENT, onHubChanged)
+      window.removeEventListener(DIRECTORY_READY, onHubChanged)
     }
   }, [loadModels])
 
@@ -373,7 +363,7 @@ export function ForgeModelPicker({
       activeOption.reasoning_efforts.length > 0
         ? activeOption.reasoning_efforts.includes(selectedEffort)
           ? selectedEffort
-          : (activeOption.default_reasoning_effort ?? activeOption.reasoning_efforts[0] ?? undefined)
+          : undefined
         : undefined
 
     onChange(
@@ -385,20 +375,28 @@ export function ForgeModelPicker({
       },
       {
         available: true,
-        label: `${activeOption.provider_name} · ${activeOption.display_name}`,
+        label: `${activeOption.provider_name} · ${modelLabel(activeOption.display_name || activeOption.model_id)}`,
       },
     )
   }, [activeOption, catalog, loading, onChange, selectedEffort])
+
+  useEffect(() => {
+    const restored = (event: Event) => {
+      if ((event as CustomEvent).detail !== "forgeModel" || !catalog || preferredSelectionRef.current) return
+      const saved = loadSavedPref()
+      const match = resolveInitialModel(catalog, null, saved)
+      setSelectedKey(match?.key ?? saved.key ?? "")
+      setSelectedEffort(match ? resolveOptionEffort(match, saved, preferFastEffort) : "")
+    }
+    window.addEventListener("exam:model-restored", restored)
+    return () => window.removeEventListener("exam:model-restored", restored)
+  }, [catalog, preferFastEffort])
 
   function handleSelectModel(nextKey: string) {
     setSelectedKey(nextKey)
     const opt = catalog?.models.find((m) => m.key === nextKey)
     const saved = loadSavedPref()
-    const nextEffort = opt
-      ? preferFastEffort
-        ? pickFastestEffort(opt)
-        : (opt.default_reasoning_effort ?? opt.reasoning_efforts[0] ?? "")
-      : ""
+    const nextEffort = opt?.reasoning_efforts.length ? "auto" : ""
     setSelectedEffort(nextEffort)
     savePref({
       ...saved,
@@ -451,7 +449,7 @@ export function ForgeModelPicker({
     )
   }
 
-  const efforts = activeOption?.reasoning_efforts ?? []
+  const efforts = activeOption?.reasoning_efforts.length ? ["auto",...activeOption.reasoning_efforts.filter(e=>e!=="default"&&e!=="auto")] : []
 
   const renderGroupList = (groups: ProviderSubgroup[]) =>
     groups.map((grp) => (
@@ -477,23 +475,19 @@ export function ForgeModelPicker({
               className={`sn-forge-model-option${isSelected ? " is-selected" : ""}`}
               onClick={() => handleSelectModel(opt.key)}
             >
-              <ProviderBrandIcon
+              <ModelOption model={optionToBadgeModel(opt)}
                 presetId={opt.preset_id ?? (opt.provider_kind === "codex_siwc" ? "codex_siwc" : undefined)}
                 vendor={opt.vendor}
                 modelId={opt.model_id}
                 size={16}
-              />
+              >
               <span className="sn-forge-model-option-main">
-                <span className="sn-forge-model-option-name">{opt.display_name}</span>
+                <span className="sn-forge-model-option-name">{modelLabel(opt.display_name || opt.model_id)}</span>
                 {showVendorHint && (
                   <span className="sn-forge-model-option-vendor">{vendorLabel}</span>
                 )}
               </span>
-              <ModelCapabilityBadges
-                model={optionToBadgeModel(opt)}
-                compact
-                showOutputTag={false}
-              />
+              </ModelOption>
               {isSelected && <Check size={14} className="sn-forge-model-option-check" />}
             </button>
           )
@@ -515,6 +509,7 @@ export function ForgeModelPicker({
             className={`sn-forge-model-trigger${popoverOpen ? " is-open" : ""}`}
             disabled={disabled}
             aria-label="选择 Forge 生成模型"
+            title={activeOption ? [activeOption.provider_name, activeOption.model_id].join(" · ") : undefined}
             aria-haspopup="listbox"
             aria-expanded={popoverOpen}
             data-testid="forge-model-trigger"
@@ -534,7 +529,7 @@ export function ForgeModelPicker({
             <span className="sn-forge-model-trigger-text">
               {activeOption ? (
                 <>
-                  <span className="sn-forge-model-trigger-name">{activeOption.display_name}</span>
+                  <span className="sn-forge-model-trigger-name">{modelLabel(activeOption.display_name || activeOption.model_id)}</span>
                   <span className="sn-forge-model-trigger-provider">{activeOption.provider_name}</span>
                 </>
               ) : (
@@ -555,6 +550,7 @@ export function ForgeModelPicker({
           </button>
 
           {popoverOpen && (
+            <ActionPanel label="选择模型" dismiss={()=>setPopoverOpen(false)}>
             <div
               ref={menuRef}
               className="sn-forge-model-popover"
@@ -612,13 +608,14 @@ export function ForgeModelPicker({
                 API 列表仅显示已启用的文本生成模型。订阅模型由各订阅目录提供。
               </div>
             </div>
+            </ActionPanel>
           )}
         </div>
       </div>
 
       {efforts.length > 0 && (
         <div className="sn-forge-model-field sn-forge-model-effort">
-          <span className="sn-forge-model-label">推理档位</span>
+          <span className="sn-forge-model-label">{effortTitle(activeOption?.preset_id,activeOption?.model_id,efforts)}</span>
           <NotchSlider
             compact
             ariaLabel="选择推理强度"
@@ -626,8 +623,8 @@ export function ForgeModelPicker({
             value={efforts.includes(selectedEffort) ? selectedEffort : (efforts[0] ?? "")}
             options={efforts.map((eff) => ({
               value: eff,
-              label: EFFORT_LABELS[eff] ?? eff,
-              shortLabel: EFFORT_LABELS[eff] ?? eff,
+              label: formatReasoningEffortLabel(eff),
+              shortLabel: formatReasoningEffortLabel(eff),
             }))}
             onChange={(eff) => handleSelectEffort(eff)}
           />

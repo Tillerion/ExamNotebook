@@ -108,6 +108,9 @@ def put_parsers_settings(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ParserHubOverviewResponse:
     """Persist parser plugin selection, MinerU/Docling config, and retrieval strategy."""
+    from ....cloud import policy
+    if policy.CLOUD and payload.model_fields_set - {"embedding_backend", "retrieval_strategy"}:
+        policy.forbidden()
     with store.transaction(write=True) as conn:
         cloud_emb = resolve_slot_runtime(conn, "embedding")
         if (payload.embedding_backend == "provider_slot" and cloud_emb is None
@@ -116,7 +119,7 @@ def put_parsers_settings(
         cfg = save_parser_retrieval_settings(conn, payload)
     return ParserHubOverviewResponse(
         settings=to_public_parser_settings(cfg),
-        parsers=list_parser_availabilities(cfg),
+        parsers=[] if policy.CLOUD else list_parser_availabilities(cfg),
         embedding=EmbeddingStatusSummary(
             active_backend=cfg.embedding_backend,
             local_model=DEFAULT_EMBEDDING_MODEL,

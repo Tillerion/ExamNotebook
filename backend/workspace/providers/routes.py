@@ -8,10 +8,10 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ... import subscription
+from ... import subscription, siwc
 from ..common import WorkspaceError, get_workspace, verify_workspace_action
 from ..db import WorkspaceStore
 from ..knowledge.provider import is_responses_available
@@ -40,6 +40,17 @@ from .registry import (
 )
 
 router = APIRouter(tags=["providers"])
+
+
+@router.post("/providers/codex/{action}", dependencies=[Depends(verify_workspace_action)])
+def codex_login(action: str, confirm: bool = Body(False, embed=True, strict=True)):
+    if action == "logout" and not confirm:
+        raise WorkspaceError(400, "confirmation_required", "请确认退出本机订阅。")
+    commands = {"start": siwc.login.start, "status": siwc.login.status,
+                "cancel": siwc.login.cancel, "logout": siwc.login.logout}
+    if action not in commands:
+        raise WorkspaceError(404, "not_found", "未知的授权操作。")
+    return JSONResponse(commands[action](), headers={"Cache-Control": "no-store"})
 
 
 class CodexStatusSummary(BaseModel):
@@ -142,6 +153,7 @@ def get_providers(store: WorkspaceStore = Depends(get_workspace)) -> ProviderLis
 
     from ..knowledge.provider import is_workspace_responses_enabled
 
+    from ...cloud.policy import CLOUD
     codex_enabled = is_workspace_responses_enabled()
     codex_auth = subscription.has_usable_grant(subscription.grant())
     configured_cli_map = {
@@ -154,7 +166,7 @@ def get_providers(store: WorkspaceStore = Depends(get_workspace)) -> ProviderLis
             authorized=codex_auth,
             available=is_responses_available(),
         ),
-        local_clis=detect_local_clis(configured_cli_map),
+        local_clis=[] if CLOUD else detect_local_clis(configured_cli_map),
         slots=slots,
         slot_metadata=SLOT_METADATA,
     )
@@ -289,6 +301,8 @@ async def get_provider_models(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ProviderModelsResponse:
     """Return saved or freshly fetched model list for a configured provider."""
+    from ...cloud.policy import catalog_read
+    catalog_read(refresh)
     with store.transaction(write=False) as conn:
         runtime = get_provider_runtime(conn, provider_id, require_enabled=False)
     if not refresh and runtime.models:

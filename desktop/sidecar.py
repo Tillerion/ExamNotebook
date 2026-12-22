@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import sys
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,7 +46,7 @@ def desktop_app(app, secret: bytes, port: int):
             return await app(scope, receive, send)
         nonce = dict(scope["headers"]).get(b"x-exam-challenge", b"")
         ok = (scope["method"] == "GET" and len(nonce) == 64
-              and all(b in b"0123456789ABCDEF" for b in nonce) and app.state.workspace is not None)
+              and all(b in b"0123456789ABCDEF" for b in nonce) and (getattr(app.state, "frontend_only", False) or app.state.workspace is not None))
         proof = hmac.new(secret, str(port).encode() + b":" + nonce, hashlib.sha256).hexdigest() if ok else ""
         await send({"type": "http.response.start", "status": 200 if ok else 503,
                     "headers": [(b"cache-control", b"no-store")]})
@@ -70,6 +71,96 @@ def configure_runtime() -> None:
     os.environ["NODE_OPTIONS"] = f'--require="{preload}"'
 
 
+def desktop_consent() -> int:
+    """Private desktop child, no workspace, gateway, or HTTP control routes."""
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1" or "EXAM_DESKTOP_GATEWAY" in os.environ:
+        return 2
+    from backend.siwc import login
+
+    try:
+        state = login.start()
+        if state["status"] != "pending":
+            return 1
+        # The inherited pipe terminates at the native shell. Never forward
+        # this URL, callback parameters or the registration to the page.
+        print(state["authorize_url"], flush=True)
+        while state["status"] == "pending":
+            time.sleep(0.25)
+            state = login.status()
+        return 0 if state["status"] == "succeeded" and state["authorized"] else 1
+    finally:
+        login.cancel()
+
+
+def maintain_subscription(stop: threading.Event) -> None:
+    """Only the native child owns the timer. No input from web requests."""
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1" or "EXAM_DESKTOP_GATEWAY" in os.environ:
+        return
+    from backend import subscription
+
+    attempted = None
+    cached_sig: tuple[int, int, int] | None = None
+    # Non-secret scheduling metadata only: (has_gen, can_refresh, identity, expires_at, earliest_refresh_at)
+    cached_meta: tuple[bool, bool, object, float | None, float | None] | None = None
+    while not stop.is_set():
+        profile_path = subscription.DIRECTORY / "registration.dpapi"
+        try:
+            st = profile_path.stat()
+            sig: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            sig = None
+
+        if sig is None:
+            cached_sig = None
+            cached_meta = None
+            attempted = None
+            stop.wait(1)
+            continue
+
+        now = time.time()
+        needs_decrypt = sig != cached_sig
+        if not needs_decrypt and cached_meta is not None:
+            has_gen, can_refresh, identity, expires_at, earliest_refresh_at = cached_meta
+            if (
+                has_gen
+                and can_refresh
+                and identity != attempted
+                and (expires_at is None or expires_at <= now + 30)
+                and (earliest_refresh_at is None or earliest_refresh_at <= now)
+            ):
+                needs_decrypt = True
+
+        if needs_decrypt:
+            account = subscription.grant()
+            cached_sig = sig
+            if account:
+                has_gen = bool(account.get("login_generation"))
+                can_refresh = bool(subscription._has_refresh_grant(account))
+                raw_exp = account.get("expires_at")
+                expires_at = float(raw_exp) if isinstance(raw_exp, (int, float)) else None
+                raw_earliest = account.get("earliest_refresh_at")
+                earliest = float(raw_earliest) if isinstance(raw_earliest, (int, float)) else None
+                identity = (subscription.login_key(account), raw_exp)
+                cached_meta = (has_gen, can_refresh, identity, expires_at, earliest)
+                if (
+                    has_gen
+                    and not subscription.has_valid_grant(account)
+                    and identity != attempted
+                    and can_refresh
+                    and not stop.is_set()
+                    and (earliest is None or earliest <= time.time())
+                ):
+                    attempted = identity
+                    try:
+                        subscription.renew_local_grant(account)
+                    except subscription.Unavailable:
+                        pass  # Leave the read-only consumer pointing to native re-login.
+            else:
+                cached_meta = (False, False, None, None, None)
+            account = None
+        stop.wait(1)
+
+
 def main() -> int:
     init = sys.stdin.buffer.readline(256).decode("ascii").strip().split()
     if len(init) != 2:
@@ -78,15 +169,42 @@ def main() -> int:
     join_job(job)
     secret = bytes.fromhex(key)
     configure_runtime()
+    if sys.argv[1:] == ["consent"]:
+        return desktop_consent()
+    if sys.argv[1:] == ["maintain-subscription"]:
+        stop = threading.Event()
+
+        def watch_desktop():
+            try:
+                os.read(sys.stdin.fileno(), 1)
+            finally:
+                stop.set()
+
+        threading.Thread(target=watch_desktop, daemon=True).start()
+        maintain_subscription(stop)
+        return 0
+    if len(sys.argv) > 1:
+        sys.path.insert(0, str(ROOT / "desktop"))
+        import personal_host
+        if sys.argv[1:] == ["reset-password"]:
+            return personal_host.reset_password()
+        if sys.argv[1] in ("prepare", "reconfigure"):
+            return personal_host.prepare(reconfigure=sys.argv[1] == "reconfigure")
+        return personal_host.serve(*sys.argv[1:])
     import uvicorn
-    from backend.app import app
+    if "EXAM_DESKTOP_GATEWAY" in os.environ:
+        from backend.cloud.desktop import frontend
+        app = frontend(os.environ["EXAM_DESKTOP_GATEWAY"])
+    else:
+        from backend.app import app
     from backend.workspace.office_preview import _shutdown_warm_com_workers
 
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
+        sock.bind(("127.0.0.1", int(os.getenv("EXAM_DESKTOP_PORT", "0"))))
         port = sock.getsockname()[1]
         server = uvicorn.Server(uvicorn.Config(
             desktop_app(app, secret, port), host="127.0.0.1", port=port, lifespan="on",
+            loop="backend.cloud.event_loop:safe_loop_factory",
             log_level="error", access_log=False, timeout_graceful_shutdown=4,
         ))
 

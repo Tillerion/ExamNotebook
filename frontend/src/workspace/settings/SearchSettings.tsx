@@ -1,4 +1,6 @@
-import { useState } from "react"
+import { Choice } from "./../Choice"
+import { canSearch, remote, subscribe } from "../../cloud/client"
+import { useState, useSyncExternalStore } from "react"
 import { updateSearch, type SearchConfig } from "./providerHubApi"
 
 const presets = {
@@ -26,6 +28,7 @@ export function SearchSettings({ saved, onSaved }: {
   onSaved: (config?: SearchConfig) => void
 }) {
   // 空闲时直接显示服务端回执。只有未保存的编辑才保留本地副本及其原始版本。
+  const allowed = useSyncExternalStore(subscribe, canSearch, canSearch)
   const current = savedForm(saved)
   const [draft, setDraft] = useState<SearchForm | null>(null)
   const form = draft ?? current
@@ -44,6 +47,7 @@ export function SearchSettings({ saved, onSaved }: {
   }
 
   async function act(action: "save" | "test" | "clear") {
+    if (!canSearch()) return
     if (conflict) return
     setBusy(true)
     setStatus(undefined)
@@ -72,21 +76,26 @@ export function SearchSettings({ saved, onSaved }: {
     }
   }
 
+  if (!allowed) return <div className="sn-v2-slot-group" data-slot="web_search">
+    <h4>联网搜索</h4>
+    <span role="status">管理员已关闭联网检索和连接测试。</span>
+    <button type="button" className="sn-v2-btn" disabled>测试连接</button>
+  </div>
   return <div className="sn-v2-slot-group" data-slot="web_search">
     <div className="sn-v2-slot-group-head">
       <h4>联网搜索</h4>
-      <p>每轮手动开启。独立服务优先，只接收从当前问题提取的查询词。名单在本机过滤返回结果，黑名单优先。</p>
+      <p>{remote ? "每轮从对话底栏授权。配置外部搜索后优先使用该服务。" : "从对话底栏「联网」选择仅本轮或常驻，默认优先模型自带。"}外部服务只接收查询词，黑名单优先。</p>
     </div>
     {saved?.invalid && !draft ? <p>配置已失效，请先移除再重新配置。</p> :
       <div className="sn-v2-form">
         <label className="sn-v2-field"><span>搜索服务</span>
-          <select disabled={busy} value={preset ?? ""} onChange={e => {
+          <Choice disabled={busy} value={preset ?? ""} onChange={e => {
             const next = e.target.value as keyof typeof presets
-            edit({ preset: next, endpoint: presets[next][1], key: "" })
+            edit({ preset: next, endpoint: remote && next === "searxng" ? "" : presets[next][1], key: "" })
           }}>
             <option value="" disabled>请选择搜索服务</option>
             {Object.entries(presets).map(([id, [name]]) => <option key={id} value={id}>{name}</option>)}
-          </select>
+          </Choice>
         </label>
         <label className="sn-v2-field"><span>搜索端点（完整 URL）</span>
           <input disabled={busy} value={endpoint} onChange={e => edit({ endpoint: e.target.value, key: "" })} />
@@ -108,7 +117,7 @@ export function SearchSettings({ saved, onSaved }: {
     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
       <button type="button" className="sn-v2-btn is-primary" disabled={busy || !draft || !preset || conflict || saved?.invalid || !Number.isInteger(count) || count < 1 || count > 8}
         onClick={() => void act("save")}>保存搜索配置</button>
-      <button type="button" className="sn-v2-btn" disabled={busy || !!draft || !saved?.revision || saved.invalid}
+      <button type="button" className="sn-v2-btn" disabled={!allowed || busy || !!draft || !saved?.revision || saved.invalid}
         onClick={() => void act("test")}>测试连接</button>
       {(saved?.revision || saved?.invalid) && <button type="button" className="sn-v2-btn is-danger" disabled={busy || conflict}
         onClick={() => void act("clear")}>移除搜索配置</button>}
