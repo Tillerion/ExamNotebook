@@ -240,5 +240,5 @@ Pop-Location
 
 ## 开源许可与致谢
 
-- 本项目基于 **[MIT License](LICENSE)** 开源（`Copyright (c) 2026 Skrch`）。
+- 本项目基于 **Apache 2.0** 开源（`Copyright (c) 2026 Skrch`）。
 - 本项目使用了 React、FastAPI、KaTeX、Mermaid、Typst、PDF.js、Noto Sans/Serif SC（OFL-1.1）等优秀开源组件与字体，完整清单与许可说明详见 **[第三方组件与致谢（docs/THIRD_PARTY.md）](docs/THIRD_PARTY.md)**。
