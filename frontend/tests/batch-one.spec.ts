@@ -416,13 +416,13 @@ test("版本与脱敏诊断同源",async({page},info)=>{
  expect(await page.locator("body").getAttribute("data-clip")).toBe(body)
  console.log("VERSION",body)
  await page.screenshot({path:info.outputPath("version.png")})
- let tag="v1.0.1"
+ let tag="v1.0.2"
  await page.route("**/api/v1/system/check-update",route=>route.fulfill({json:{tag}}))
  await btn(page,"检查更新").click()
- await expect(page.getByText("当前已是最新版本（v1.0.1）")).toBeVisible()
- tag="v1.0.2"
+ await expect(page.getByText("当前已是最新版本（v1.0.2）")).toBeVisible()
+ tag="v1.0.3"
  await btn(page,"检查更新").click()
- await expect(page.getByText("发现新版本 v1.0.2")).toBeVisible()
+ await expect(page.getByText("发现新版本 v1.0.3")).toBeVisible()
 })
 
 const stream=testWithMockChat("批一流式替身", Array(260).fill("号段数据与区间分析。\n\n"))

@@ -112,6 +112,7 @@ POST /notebooks/:id/forge/books/:id/blocks/:id/save-mistake
 POST /notebooks/:id/forge/books/:id/chapters/:id/ask
 DELETE,PATCH /notebooks/:id/forge/books/:id/chapters/:id/blocks/:id
 POST /notebooks/:id/forge/books/:id/chapters/:id/blocks/:id/rewrite
+POST /notebooks/:id/forge/books/:id/chapters/:id/blocks/:id/widgets/:id/generate
 POST /notebooks/:id/forge/books/:id/chapters/:id/compile
 POST /notebooks/:id/forge/books/:id/chapters/:id/looseleaf
 POST /notebooks/:id/forge/books/:id/chapters/:id/style-version
@@ -170,6 +171,7 @@ POST /notebooks/:id/forge/presentations/:id/convert
 GET /notebooks/:id/forge/presentations/:id/export
 PATCH /notebooks/:id/forge/presentations/:id/outline
 POST /notebooks/:id/forge/presentations/:id/refine
+POST /notebooks/:id/forge/presentations/:id/slides/:id/visual/generate
 PATCH /notebooks/:id/forge/presentations/:id/theme
 POST /notebooks/:id/forge/presentations/outline
 GET,POST /notebooks/:id/forge/quizzes

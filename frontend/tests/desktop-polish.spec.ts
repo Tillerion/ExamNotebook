@@ -40,7 +40,7 @@ test("工作台导航、设置、偏好和用户主动更新",async ({page,reque
  const close=()=>page.getByLabel("关闭设置").click()
  const settings=()=>page.locator(".sn-settings-trigger").click()
  await page.setViewportSize({width:1550,height:1020})
- await page.route("**/api/v1/system/check-update",r=>r.fulfill({json:{tag:"v1.0.2",name:"新版",body:"模拟更新说明"}}))
+ await page.route("**/api/v1/system/check-update",r=>r.fulfill({json:{tag:"v1.0.3",name:"新版",body:"模拟更新说明"}}))
  page.on("pageerror",e=>console.log(e.message))
  // Exercise the desktop preferences transport without exposing a native host bridge.
  await page.addInitScript(()=>Object.defineProperty(window,"__examNotebookDesktop",{value:true}))
@@ -110,7 +110,7 @@ test("工作台导航、设置、偏好和用户主动更新",async ({page,reque
  await shot("4b")
  await click("检查更新")
  await expect(page.getByText("模拟更新说明")).toBeVisible()
- await expect(page.getByText("前往 GitHub 下载")).toHaveAttribute("href","https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.2")
+ await expect(page.getByText("前往 GitHub 下载")).toHaveAttribute("href","https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.3")
  await nav("学习偏好")
  await page.locator(".sn-learning .sn-choice").first().click()
  await click("直觉精讲")

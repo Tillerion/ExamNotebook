@@ -27,6 +27,7 @@ from .grounding import (
     EXAM_CRAFT_RUBRIC,
     collect_course_evidence,
 )
+from . import llm_bridge
 from .llm_bridge import (
     call_forge_llm_with_runtime,
     resolve_critic_provider_runtime,
@@ -51,12 +52,14 @@ from .models import (
 
 QUIZ_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
+    "additionalProperties": False,
     "properties": {
         "title": {"type": "string"},
         "questions": {
             "type": "array",
             "items": {
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "type": {
                         "type": "string",
@@ -76,11 +79,20 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
                     "source_citation": {"type": "string"},
                     "hint": {"type": "string"},
                 },
-                "required": ["type", "stem", "answer", "explanation"],
+                "required": [
+                    "type",
+                    "stem",
+                    "options",
+                    "answer",
+                    "explanation",
+                    "knowledge_point",
+                    "source_citation",
+                    "hint",
+                ],
             },
         },
     },
-    "required": ["questions"],
+    "required": ["title", "questions"],
 }
 
 _QUIZ_BATCH_SIZE = 20
@@ -808,12 +820,24 @@ async def _create_quiz_session(
         if req.mode == "instant":
             recent = "\n".join(f"- {q.stem[:120]}" for q in existing[-24:])
             avoid = f"本套已收录 {len(existing)} 题。题干与考查场景须有所区别，不要复述这些题目：\n{recent}\n"
-        return await call_forge_llm_with_runtime(
-            runtime_target, system_instructions=sys_prompt,
-            user_prompt=f"题型与数量：{counts_text}\n{avoid}{user_prompt}",
-            json_schema=QUIZ_JSON_SCHEMA, schema_name="forge_interactive_quiz",
+        full_user_prompt = f"题型与数量：{counts_text}\n{avoid}{user_prompt}"
+        batch_q_count = max(1, sum(counts.values()))
+        quiz_plan = llm_bridge.plan_forge_execution(
+            runtime_target,
+            task_profile="batched_list",
+            system_instructions=sys_prompt,
+            user_prompt=full_user_prompt,
+            estimated_content_tokens=max(1800, min(9000, batch_q_count * 260)),
             timeout_seconds=timeout,
         )
+        with llm_bridge.bind_forge_execution_plan(quiz_plan):
+            return await call_forge_llm_with_runtime(
+                runtime_target, system_instructions=sys_prompt,
+                user_prompt=full_user_prompt,
+                json_schema=QUIZ_JSON_SCHEMA, schema_name="forge_interactive_quiz",
+                timeout_seconds=quiz_plan.timeout_seconds,
+                generation_params=quiz_plan.to_generation_params(),
+            )
 
     checkpoint_key = None
     parsed_title = ""

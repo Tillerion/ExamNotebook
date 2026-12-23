@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
 from ..preferences import ForgeDifficulty
+from .execution_plan import assemble_forge_prompt
 from .grounding import (
     CONDENSED_TYPESETTING_RULES,
     DIFFICULTY_DESCRIPTIONS,
@@ -28,6 +29,7 @@ from .llm_bridge import (
     try_parse_json_object,
 )
 from .models import ForgeModelSelectionMixin
+from .visual_rasterizer import sanitize_svg_markup
 
 _LOGGER = logging.getLogger(__name__)
 _PPT_SKILL_PATH = Path(__file__).resolve().parent / "skills" / "ppt_master" / "SKILL.md"
@@ -37,6 +39,8 @@ PptOutputMode = Literal["full_deck", "outline_only"]
 PptPurpose = Literal["lecture", "exam_sprint", "defense", "self_study"]
 PptDensity = Literal["concise", "balanced", "detailed"]
 PptLengthPreset = Literal["auto", "brief", "standard", "custom"]
+PptSvgVisualMode = Literal["placeholder", "auto"]
+SlideVisualStatus = Literal["none", "placeholder", "ready", "failed"]
 SlideLayout = Literal[
     "cover",
     "agenda",
@@ -195,6 +199,9 @@ class SlideItem(BaseModel):
     visual_kind: SlideVisualKind = "none"
     visual_code: str = Field(default="", max_length=16_000)
     visual_brief: str = Field(default="", max_length=360)
+    visual_id: str = Field(default="", max_length=64)
+    visual_status: SlideVisualStatus = "none"
+    visual_error: str = Field(default="", max_length=240)
     source_refs: list[str] = Field(default_factory=list)
     takeaway: str = Field(default="", max_length=180)
     speaker_notes: str = Field(default="", max_length=1600)
@@ -234,6 +241,7 @@ class PresentationCreateRequest(ForgeModelSelectionMixin):
     extra_prompt: str = Field(default="", max_length=2000)
     allow_free_generation: bool = False
     focus_weak_points: bool = False
+    svg_visual_mode: PptSvgVisualMode = "placeholder"
     outline: list[PresentationOutlineItem] | None = Field(default=None, min_length=4, max_length=40)
 
     @model_validator(mode="after")
@@ -273,6 +281,10 @@ class PresentationThemeUpdateRequest(BaseModel):
     theme: PptTheme
 
 
+class PresentationVisualGenerateRequest(ForgeModelSelectionMixin):
+    extra_instruction: str = Field(default="", max_length=1000)
+
+
 class PresentationResponse(BaseModel):
     id: str
     notebook_id: str
@@ -292,108 +304,202 @@ class PresentationResponse(BaseModel):
     updated_at: str
 
 
-_SLIDE_ITEM_SCHEMA: dict[str, Any] = {
+_CARD_OBJ_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "index": {"type": "integer"},
-        "layout": {"type": "string", "enum": list(_VALID_SLIDE_LAYOUTS)},
-        "section_tag": {"type": "string"},
+        "tag": {"type": "string"},
         "title": {"type": "string"},
-        "subtitle": {"type": "string"},
-        "bullets": {"type": "array", "items": {"type": "string"}},
-        "cards": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "tag": {"type": "string"},
-                    "title": {"type": "string"},
-                    "body": {"type": "string"},
-                    "points": {"type": "array", "items": {"type": "string"}},
-                    "highlight": {"type": "string"},
-                },
-                "required": ["tag", "title", "body", "points", "highlight"],
-                "additionalProperties": False,
-            },
-        },
-        "steps": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "step_no": {"type": "string"},
-                    "title": {"type": "string"},
-                    "detail": {"type": "string"},
-                    "tag": {"type": "string"},
-                },
-                "required": ["step_no", "title", "detail", "tag"],
-                "additionalProperties": False,
-            },
-        },
-        "left_heading": {"type": "string"},
-        "left_points": {"type": "array", "items": {"type": "string"}},
-        "right_heading": {"type": "string"},
-        "right_points": {"type": "array", "items": {"type": "string"}},
-        "metrics": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "label": {"type": "string"},
-                    "value": {"type": "string"},
-                    "detail": {"type": "string"},
-                },
-                "required": ["label", "value", "detail"],
-                "additionalProperties": False,
-            },
-        },
-        "table_headers": {"type": "array", "items": {"type": "string"}},
-        "table_rows": {
-            "type": "array",
-            "items": {"type": "array", "items": {"type": "string"}},
-        },
-        "quiz_question": {"type": "string"},
-        "quiz_options": {"type": "array", "items": {"type": "string"}},
-        "quiz_answer": {"type": "string"},
-        "quiz_explanation": {"type": "string"},
-        "formula_latex": {"type": "string"},
-        "visual_kind": {"type": "string", "enum": ["none", "mermaid", "chart", "svg"]},
-        "visual_code": {"type": "string"},
-        "visual_brief": {"type": "string"},
-        "source_refs": {"type": "array", "items": {"type": "string"}},
-        "takeaway": {"type": "string"},
-        "speaker_notes": {"type": "string"},
+        "body": {"type": "string"},
+        "points": {"type": "array", "items": {"type": "string"}},
+        "highlight": {"type": "string"},
     },
-    "required": [
-        "index",
-        "layout",
-        "section_tag",
-        "title",
-        "subtitle",
-        "bullets",
-        "cards",
-        "steps",
-        "left_heading",
-        "left_points",
-        "right_heading",
-        "right_points",
-        "metrics",
-        "table_headers",
-        "table_rows",
-        "quiz_question",
-        "quiz_options",
-        "quiz_answer",
-        "quiz_explanation",
-        "formula_latex",
-        "visual_kind",
-        "visual_code",
-        "visual_brief",
-        "source_refs",
-        "takeaway",
-        "speaker_notes",
-    ],
+    "required": ["tag", "title", "body", "points", "highlight"],
     "additionalProperties": False,
 }
+
+_STEP_OBJ_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "step_no": {"type": "string"},
+        "title": {"type": "string"},
+        "detail": {"type": "string"},
+        "tag": {"type": "string"},
+    },
+    "required": ["step_no", "title", "detail", "tag"],
+    "additionalProperties": False,
+}
+
+_COLUMN_OBJ_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "heading": {"type": "string"},
+        "points": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["heading", "points"],
+    "additionalProperties": False,
+}
+
+_METRIC_OBJ_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "label": {"type": "string"},
+        "value": {"type": "string"},
+        "detail": {"type": "string"},
+    },
+    "required": ["label", "value", "detail"],
+    "additionalProperties": False,
+}
+
+_TABLE_OBJ_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "headers": {"type": "array", "items": {"type": "string"}},
+        "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+    },
+    "required": ["headers", "rows"],
+    "additionalProperties": False,
+}
+
+_QUIZ_OBJ_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "question": {"type": "string"},
+        "options": {"type": "array", "items": {"type": "string"}},
+        "answer": {"type": "string"},
+        "explanation": {"type": "string"},
+    },
+    "required": ["question", "options", "answer", "explanation"],
+    "additionalProperties": False,
+}
+
+
+def _slide_variant_schema(layouts: list[str], extra_props: dict[str, Any]) -> dict[str, Any]:
+    props: dict[str, Any] = {
+        "index": {"type": "integer"},
+        "layout": {"type": "string", "enum": layouts},
+        "section_tag": {"type": "string"},
+        "title": {"type": "string"},
+        **extra_props,
+        "speaker_notes": {"type": "string"},
+    }
+    return {
+        "type": "object",
+        "properties": props,
+        "required": list(props.keys()),
+        "additionalProperties": False,
+    }
+
+
+# Compact discriminated-by-layout slide variants (replaces legacy 26-required-field flat wall).
+_SLIDE_VARIANT_SCHEMAS: list[dict[str, Any]] = [
+    _slide_variant_schema(["cover", "section_divider"], {"subtitle": {"type": "string"}}),
+    _slide_variant_schema(
+        ["agenda", "concept_cards", "summary"],
+        {
+            "subtitle": {"type": "string"},
+            "cards": {"type": "array", "items": _CARD_OBJ_SCHEMA},
+            "takeaway": {"type": "string"},
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    ),
+    _slide_variant_schema(
+        ["process_steps"],
+        {
+            "subtitle": {"type": "string"},
+            "steps": {"type": "array", "items": _STEP_OBJ_SCHEMA},
+            "takeaway": {"type": "string"},
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    ),
+    _slide_variant_schema(
+        ["content_bullets"],
+        {
+            "subtitle": {"type": "string"},
+            "bullets": {"type": "array", "items": {"type": "string"}},
+            "takeaway": {"type": "string"},
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    ),
+    _slide_variant_schema(
+        ["two_column"],
+        {
+            "subtitle": {"type": "string"},
+            "left_column": _COLUMN_OBJ_SCHEMA,
+            "right_column": _COLUMN_OBJ_SCHEMA,
+            "takeaway": {"type": "string"},
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    ),
+    _slide_variant_schema(
+        ["metric_cards"],
+        {
+            "subtitle": {"type": "string"},
+            "metrics": {"type": "array", "items": _METRIC_OBJ_SCHEMA},
+            "bullets": {"type": "array", "items": {"type": "string"}},
+            "takeaway": {"type": "string"},
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    ),
+    _slide_variant_schema(
+        ["table_compare"],
+        {
+            "subtitle": {"type": "string"},
+            "table": _TABLE_OBJ_SCHEMA,
+            "takeaway": {"type": "string"},
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    ),
+    _slide_variant_schema(
+        ["formula_spotlight"],
+        {
+            "subtitle": {"type": "string"},
+            "formula_latex": {"type": "string"},
+            "cards": {"type": "array", "items": _CARD_OBJ_SCHEMA},
+            "takeaway": {"type": "string"},
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    ),
+    _slide_variant_schema(
+        ["quiz_check"],
+        {
+            "quiz": _QUIZ_OBJ_SCHEMA,
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    ),
+    _slide_variant_schema(
+        ["diagram_focus"],
+        {
+            "subtitle": {"type": "string"},
+            "bullets": {"type": "array", "items": {"type": "string"}},
+            "visual_kind": {"type": "string", "enum": ["none", "mermaid", "chart", "svg"]},
+            "visual_code": {"type": "string"},
+            "visual_id": {"type": "string"},
+            "visual_brief": {"type": "string"},
+            "takeaway": {"type": "string"},
+            "source_refs": {"type": "array", "items": {"type": "string"}},
+        },
+    ),
+]
+
+_SLIDE_ITEM_SCHEMA: dict[str, Any] = {
+    "anyOf": _SLIDE_VARIANT_SCHEMAS,
+}
+
+_PPT_COMPACT_JSON_CONTRACT = (
+    '输出单个 JSON 对象 `{"title":"演示标题","slides":[...]}`，每页按 `layout` 仅输出该版式所需字段（禁止堆叠无关空字段）：\n'
+    '- 共用必填：`index`(从1递增整数)、`layout`、`section_tag`、`title`、`speaker_notes`；非封面/过渡页附 `source_refs`。\n'
+    '- `cover` / `section_divider`: 加 `subtitle`。\n'
+    '- `agenda` / `concept_cards` / `summary`: 加 `subtitle`、`cards:[{tag,title,body,points,highlight}]`、`takeaway`。\n'
+    '- `process_steps`: 加 `subtitle`、`steps:[{step_no,title,detail,tag}]`、`takeaway`。\n'
+    '- `content_bullets`: 加 `subtitle`、`bullets`、`takeaway`。\n'
+    '- `two_column`: 加 `subtitle`、`left_column:{heading,points}`、`right_column:{heading,points}`、`takeaway`。\n'
+    '- `metric_cards`: 加 `subtitle`、`metrics:[{label,value,detail}]`、`bullets`、`takeaway`。\n'
+    '- `table_compare`: 加 `subtitle`、`table:{headers,rows}`、`takeaway`。\n'
+    '- `formula_spotlight`: 加 `subtitle`、`formula_latex`、`cards`、`takeaway`。\n'
+    '- `quiz_check`: 加 `quiz:{question,options,answer,explanation}`。\n'
+    '- `diagram_focus`: 加 `subtitle`、`bullets`、`visual_kind`("chart"|"mermaid"|"svg"|"none")、`visual_code`、`visual_id`、`visual_brief`、`takeaway`。\n'
+    '  【重型 SVG 解耦红线】当 `visual_kind` 为 `"svg"` 时，严禁在 JSON 内手写完整 `<svg>` 代码！必须将 `visual_code` 留空 `""`，填写稳定 `visual_id`（如 `"vis-s5"`）和清晰 `visual_brief`，由独立步骤绘制并安全挂回。'
+)
 
 _OUTLINE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -573,10 +679,42 @@ def _normalize_one_slide(raw: dict[str, Any], index: int) -> SlideItem:
 
     vkind = str(raw.get("visual_kind") or "none").strip().lower()
     vcode = str(raw.get("visual_code") or "").strip()
-    if vkind not in valid_visuals or not vcode:
+    vbrief = str(raw.get("visual_brief") or "").strip()[:360]
+    raw_vid = re.sub(r"[^a-zA-Z0-9_-]", "", str(raw.get("visual_id") or "").strip())[:48]
+    raw_vstatus = str(raw.get("visual_status") or "").strip().lower()
+    verror = str(raw.get("visual_error") or "").strip()[:240]
+
+    vstatus: SlideVisualStatus = "none"
+    vid = ""
+    if vkind not in valid_visuals:
         vkind = "none"
         vcode = ""
-    vbrief = str(raw.get("visual_brief") or "").strip()[:360]
+    elif vkind == "svg":
+        if vcode:
+            cleaned_svg = sanitize_svg_markup(vcode)
+            if cleaned_svg:
+                vcode = cleaned_svg
+                vid = raw_vid or f"vis-s{index}"
+                vstatus = "ready"
+            elif vbrief or raw_vid:
+                vcode = ""
+                vid = raw_vid or f"vis-s{index}"
+                vstatus = "placeholder"
+            else:
+                vkind = "none"
+                vcode = ""
+        elif vbrief or raw_vid or layout == "diagram_focus":
+            vid = raw_vid or f"vis-s{index}"
+            vstatus = "failed" if raw_vstatus == "failed" else "placeholder"
+        else:
+            vkind = "none"
+    elif vkind in ("mermaid", "chart"):
+        if vcode:
+            vid = raw_vid or f"vis-s{index}"
+            vstatus = "ready"
+        else:
+            vkind = "none"
+            vcode = ""
     source_refs = [str(r).strip()[:140] for r in (raw.get("source_refs") or []) if str(r).strip()][:5]
 
     return SlideItem(
@@ -597,6 +735,9 @@ def _normalize_one_slide(raw: dict[str, Any], index: int) -> SlideItem:
         visual_kind=vkind,  # type: ignore[arg-type]
         visual_code=vcode[:16_000],
         visual_brief=vbrief,
+        visual_id=vid,
+        visual_status=vstatus,
+        visual_error=verror if vstatus == "failed" else "",
         source_refs=source_refs,
         takeaway=takeaway,
         speaker_notes=str(raw.get("speaker_notes") or "").strip()[:1600],
@@ -1027,23 +1168,39 @@ async def convert_outline_to_deck(
 
     if need_llm and target is not None:
         skill_block = load_ppt_master_skill_prompt()
-        sys_prompt = (
-            f"{skill_block}\n\n"
-            "用户已经审核并定稿了下面的 PPT Markdown 大纲。请**100% 尊重用户修订后的大纲内容、页序、标题、要点、公式与随堂题**，"
-            "将其精准转译为严格符合 JSON Schema 的完整 16:9 结构化幻灯片数组（不使用的可选字段填 `\"\"` 或 `[]`）。"
+        use_strict_conv = llm_bridge.target_supports_strict_json_schema(target)
+        sys_prompt = assemble_forge_prompt(
+            goal="将用户审核定稿的 PPT Markdown 大纲精准转译为 16:9 结构化幻灯片数组。",
+            grounding="100% 尊重用户修订后的页序、标题、要点、公式与随堂题。",
+            output_contract=(
+                "每页仅按对应 `layout` 输出所需字段；若需 `svg` 图示请保持 `visual_code` 为空并填写 `visual_id` 与 `visual_brief`。"
+                + ("" if use_strict_conv else f"\n{_PPT_COMPACT_JSON_CONTRACT}")
+            ),
+            done_criteria="页数与用户定稿大纲逐页一致，每页标题与结构完整。",
+            extras=(skill_block,),
         )
         user_prompt = (
             f"【用户定稿的 Markdown 大纲】\n{custom_md or current.outline_markdown}"
         )
-        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+        conv_plan = llm_bridge.plan_forge_execution(
             target,
+            task_profile="long_document",
             system_instructions=sys_prompt,
             user_prompt=user_prompt,
-            json_schema=_DECK_JSON_SCHEMA,
-            schema_name="forge_presentation_convert",
+            estimated_content_tokens=max(4000, min(14000, max(len(current.slides), 8) * 650)),
             timeout_seconds=600.0,
-            generation_params={"max_tokens": 14000},
+            compact_schema_contract=not use_strict_conv,
         )
+        with llm_bridge.bind_forge_execution_plan(conv_plan):
+            llm_res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=sys_prompt,
+                user_prompt=user_prompt,
+                json_schema=_DECK_JSON_SCHEMA,
+                schema_name="forge_presentation_convert",
+                timeout_seconds=conv_plan.timeout_seconds,
+                generation_params=conv_plan.to_generation_params(),
+            )
         parsed = try_parse_json_object(llm_res.text) or {}
         # A manually edited outline may intentionally add or remove pages.
         headings = re.findall(r"^##\s+第\s*\d+\s*页", custom_md, flags=re.MULTILINE)
@@ -1139,15 +1296,25 @@ async def preview_presentation_outline(
         + "\n"
         + bundle.render_prompt_context(max_chars=6500)
     )
-    res = await llm_bridge.call_forge_llm_with_runtime(
+    ol_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="short_structured",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
-        json_schema=_OUTLINE_JSON_SCHEMA,
-        schema_name="forge_ppt_outline",
+        estimated_content_tokens=2400,
+        step_max_tokens=10240,
         timeout_seconds=180.0,
-        generation_params={"max_tokens": 4096},
     )
+    with llm_bridge.bind_forge_execution_plan(ol_plan):
+        res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            json_schema=_OUTLINE_JSON_SCHEMA,
+            schema_name="forge_ppt_outline",
+            timeout_seconds=ol_plan.timeout_seconds,
+            generation_params=ol_plan.to_generation_params(),
+        )
     parsed = try_parse_json_object(res.text) or {}
     items = _parse_outline_items(_checked_pages(res, parsed.get("slides"), min_n, max_n))
     return PresentationOutlineResponse(
@@ -1265,15 +1432,22 @@ async def create_presentation(
         else f"请根据本次课程资料的实际知识体量自主决定最恰当的页数，严格控制在 {min_n}–{max_n} 页之间（小专题约 8–15 页，整章多资料可充分展开至 18–{max_n} 页，宁精勿水、严禁凑空页）。"
     )
     skill_block = load_ppt_master_skill_prompt()
-    sys_prompt = (
-        f"{skill_block}\n\n"
-        f"{grounding_rule}\n\n"
-        f"{CONDENSED_TYPESETTING_RULES}\n\n"
-        f"【演示场景】{purpose_meta['label']}：{purpose_meta['prompt']}\n"
-        f"【信息密度】{density_meta['label']}：{density_meta['prompt']}\n"
-        f"【篇幅规划】{page_instruction}"
-        f"{outline_mode_boost}\n\n"
-        "请严格按照 JSON Schema 输出整套结构化演示文稿（不使用的可选字段请填为空字符串 `\"\"` 或空数组 `[]`）。"
+    use_strict_deck = llm_bridge.target_supports_strict_json_schema(target)
+    svg_decouple_rule = (
+        "纯内容大纲模式不生成 SVG 图示。"
+        if is_outline_only
+        else "重型 SVG 解耦：若某页为 `diagram_focus` 且 `visual_kind=\"svg\"`，严禁在整套 JSON 内手写完整 `<svg>` 源码；请将 `visual_code` 留空 `\"\"`，填写稳定 `visual_id`（如 `vis-s5`）与详细 `visual_brief`，由独立步骤绘制并挂回。"
+    )
+    sys_prompt = assemble_forge_prompt(
+        goal="你是 ExamNotebook Forge 教学课件设计师，负责编写结构清晰、多版式轮换的 16:9 演示文稿。",
+        grounding=grounding_rule,
+        depth=f"演示场景：{purpose_meta['label']}（{purpose_meta['prompt']}）\n信息密度：{density_meta['label']}（{density_meta['prompt']}）\n篇幅规划：{page_instruction}{outline_mode_boost}",
+        output_contract=(
+            f"{svg_decouple_rule}\n"
+            + ("严格按紧凑 JSON Schema 输出每页对应版式字段。" if use_strict_deck else _PPT_COMPACT_JSON_CONTRACT)
+        ),
+        done_criteria="页码从 1 连续递增、第 1 页为 cover、每页包含非空标题与对应版式主体内容。",
+        extras=(skill_block, CONDENSED_TYPESETTING_RULES),
     )
     if weakness_prompt:
         sys_prompt = f"{sys_prompt}\n\n{weakness_prompt}"
@@ -1320,15 +1494,25 @@ async def create_presentation(
             + "\n"
             + evidence_text[:10000]
         )
-        plan_res = await llm_bridge.call_forge_llm_with_runtime(
+        bp_plan = llm_bridge.plan_forge_execution(
             target,
+            task_profile="short_structured",
             system_instructions=plan_sys,
             user_prompt=plan_user,
-            json_schema=_OUTLINE_JSON_SCHEMA,
-            schema_name="forge_ppt_batch_plan",
+            estimated_content_tokens=2600,
+            step_max_tokens=10240,
             timeout_seconds=180.0,
-            generation_params={"max_tokens": 4096},
         )
+        with llm_bridge.bind_forge_execution_plan(bp_plan):
+            plan_res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=plan_sys,
+                user_prompt=plan_user,
+                json_schema=_OUTLINE_JSON_SCHEMA,
+                schema_name="forge_ppt_batch_plan",
+                timeout_seconds=bp_plan.timeout_seconds,
+                generation_params=bp_plan.to_generation_params(),
+            )
         plan_parsed = try_parse_json_object(plan_res.text) or {}
         master_plan = _parse_outline_items(_checked_pages(plan_res, plan_parsed.get("slides"), min_n, max_n))
         planned_title = req.title.strip() or str(plan_parsed.get("title") or "").strip()[:120] or title
@@ -1383,15 +1567,25 @@ async def create_presentation(
                 + f"【本批必须生成的 {len(batch_items)} 页（第 {start_no}–{end_no} 页）】\n{slice_ctx}\n\n"
                 + evidence_text
             )
-            llm_res = await llm_bridge.call_forge_llm_with_runtime(
+            batch_plan = llm_bridge.plan_forge_execution(
                 target,
+                task_profile="long_document",
                 system_instructions=batch_sys,
                 user_prompt=batch_user,
-                json_schema=_DECK_JSON_SCHEMA,
-                schema_name=f"forge_presentation_deck_batch_{b_idx}",
+                estimated_content_tokens=max(4500, min(14000, len(batch_items) * 650)),
                 timeout_seconds=600.0,
-                generation_params={"max_tokens": 14000},
+                compact_schema_contract=not use_strict_deck,
             )
+            with llm_bridge.bind_forge_execution_plan(batch_plan):
+                llm_res = await llm_bridge.call_forge_llm_with_runtime(
+                    target,
+                    system_instructions=batch_sys,
+                    user_prompt=batch_user,
+                    json_schema=_DECK_JSON_SCHEMA,
+                    schema_name=f"forge_presentation_deck_batch_{b_idx}",
+                    timeout_seconds=batch_plan.timeout_seconds,
+                    generation_params=batch_plan.to_generation_params(),
+                )
             parsed_batch = try_parse_json_object(llm_res.text) or {}
             if b_idx == 1 and not req.title.strip():
                 cand_t = str(parsed_batch.get("title") or "").strip()[:120]
@@ -1432,15 +1626,25 @@ async def create_presentation(
             )
             on_stage("generating", stage_msg, 44, target.display_label)
 
-        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+        deck_plan = llm_bridge.plan_forge_execution(
             target,
+            task_profile="long_document",
             system_instructions=sys_prompt,
             user_prompt=user_prompt,
-            json_schema=_DECK_JSON_SCHEMA,
-            schema_name="forge_presentation_deck",
+            estimated_content_tokens=max(4500, min(14000, max_n * 600)),
             timeout_seconds=600.0,
-            generation_params={"max_tokens": 14000},
+            compact_schema_contract=not use_strict_deck,
         )
+        with llm_bridge.bind_forge_execution_plan(deck_plan):
+            llm_res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=sys_prompt,
+                user_prompt=user_prompt,
+                json_schema=_DECK_JSON_SCHEMA,
+                schema_name="forge_presentation_deck",
+                timeout_seconds=deck_plan.timeout_seconds,
+                generation_params=deck_plan.to_generation_params(),
+            )
         parsed = try_parse_json_object(llm_res.text)
         lo, hi = (len(master_plan), len(master_plan)) if master_plan else (min_n, max_n)
         slides = _normalize_slides(_checked_pages(llm_res, (parsed or {}).get("slides"), lo, hi), planned_title)
@@ -1471,6 +1675,7 @@ async def create_presentation(
         "audience": audience,
         "extra_prompt": req.extra_prompt,
         "allow_free_generation": req.allow_free_generation,
+        "svg_visual_mode": "placeholder" if is_outline_only else req.svg_visual_mode,
         "provider_kind": req.provider_kind,
         "provider_id": req.provider_id,
         "model": llm_res.model,
@@ -1508,6 +1713,167 @@ async def create_presentation(
                 json.dumps(bundle.conversation_ids, ensure_ascii=False),
                 now,
                 now,
+            ),
+        )
+        created = get_presentation(conn, notebook_id, pres_id)
+
+    # Optional decoupled SVG generation: ONLY when full_deck + svg_visual_mode == "auto";
+    # missing/failed optional SVGs NEVER fail the presentation!
+    if not is_outline_only and req.svg_visual_mode == "auto":
+        pending_svg_indices = [
+            s.index
+            for s in created.slides
+            if s.visual_kind == "svg" and not s.visual_code.strip() and s.visual_status == "placeholder"
+        ]
+        for v_idx, slide_no in enumerate(pending_svg_indices[:4], 1):
+            if on_stage:
+                on_stage(
+                    "generating",
+                    f"正在独立绘制第 {slide_no} 页 SVG 矢量图示（{v_idx}/{min(4, len(pending_svg_indices))}）…",
+                    94,
+                    target.display_label,
+                )
+            try:
+                created = await generate_presentation_slide_visual(
+                    store,
+                    notebook_id,
+                    pres_id,
+                    slide_no,
+                    PresentationVisualGenerateRequest(
+                        provider_kind=req.provider_kind,
+                        provider_id=req.provider_id,
+                        model=req.model,
+                        reasoning_effort=req.reasoning_effort,
+                    ),
+                    fail_soft=True,
+                )
+            except Exception as svg_exc:
+                _LOGGER.warning("Optional PPT SVG for slide %s skipped: %s", slide_no, svg_exc)
+
+    return created
+
+
+async def generate_presentation_slide_visual(
+    store: WorkspaceStore,
+    notebook_id: str,
+    pres_id: str,
+    slide_index: int,
+    req: PresentationVisualGenerateRequest | None = None,
+    *,
+    fail_soft: bool = False,
+) -> PresentationResponse:
+    """Independently generate, sanitize, and attach a decoupled SVG diagram for one slide."""
+    req = req or PresentationVisualGenerateRequest()
+    with store.transaction(write=False) as conn:
+        current = get_presentation(conn, notebook_id, pres_id)
+        if slide_index < 1 or slide_index > len(current.slides):
+            raise WorkspaceError(404, "forge_slide_not_found", "未找到对应的幻灯片页面。")
+        slide = current.slides[slide_index - 1]
+        target = resolve_forge_provider_runtime(
+            conn,
+            provider_kind=req.provider_kind or current.config.get("provider_kind"),
+            provider_id=req.provider_id or current.config.get("provider_id"),
+            model=req.model or current.config.get("model"),
+            reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
+        )
+
+    theme_meta = PPT_THEME_META.get(current.theme, PPT_THEME_META["academic_blue"])
+    sys_prompt = assemble_forge_prompt(
+        goal="你是教学演示文稿矢量图示设计师，请为单页 16:9 教学 PPT 绘制一张清晰、无遮挡、无文字截断的纯 SVG 原理图/架构图。",
+        depth=f"配色协调当前主题「{theme_meta['label']}」（背景参考 {theme_meta['bg']}，主强调色 {theme_meta['accent']}）。",
+        output_contract=(
+            '直接输出单个合法 `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 340">...</svg>` 代码；'
+            "严禁 `<script>`、`<foreignObject>`、`<iframe>`、事件属性或外链资源；所有标签字体清晰居中、不重叠。"
+        ),
+        done_criteria="返回完整可渲染的 `<svg>...</svg>` 源码。",
+    )
+    user_prompt = (
+        f"演示文稿：《{current.title}》 · 第 {slide.index} 页《{slide.title}》\n"
+        f"副标题：{slide.subtitle}\n"
+        f"图示说明（visual_brief）：{slide.visual_brief or slide.title}\n"
+        + (f"页面要点：{'；'.join(slide.bullets[:5])}\n" if slide.bullets else "")
+        + (f"补充要求：{req.extra_instruction.strip()}\n" if req.extra_instruction.strip() else "")
+    )
+    svg_plan = llm_bridge.plan_forge_execution(
+        target,
+        task_profile="code_artifact",
+        system_instructions=sys_prompt,
+        user_prompt=user_prompt,
+        estimated_content_tokens=4500,
+        step_max_tokens=24576,
+        timeout_seconds=360.0,
+    )
+    try:
+        with llm_bridge.bind_forge_execution_plan(svg_plan):
+            llm_res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=sys_prompt,
+                user_prompt=user_prompt,
+                schema_name="forge_presentation_visual_svg",
+                timeout_seconds=svg_plan.timeout_seconds,
+                generation_params=svg_plan.to_generation_params(),
+            )
+        cleaned_svg = sanitize_svg_markup(llm_res.text)
+        if not cleaned_svg:
+            raise WorkspaceError(502, "forge_invalid_model_output", "模型未返回合法的 SVG 矢量图示，请重试。")
+    except Exception as exc:
+        err_msg = getattr(exc, "message", None) or str(exc) or "SVG 图示生成失败"
+        now_fail = utc_now()
+        with store.transaction(write=True) as conn:
+            latest = get_presentation(conn, notebook_id, pres_id)
+            if 1 <= slide_index <= len(latest.slides):
+                updated_slides = list(latest.slides)
+                cur_s = updated_slides[slide_index - 1]
+                updated_slides[slide_index - 1] = cur_s.model_copy(
+                    update={
+                        "visual_kind": "svg",
+                        "visual_id": cur_s.visual_id or f"vis-s{slide_index}",
+                        "visual_status": "failed",
+                        "visual_error": str(err_msg)[:240],
+                    }
+                )
+                conn.execute(
+                    "UPDATE forge_presentations SET slides_json = ?, updated_at = ? WHERE id = ? AND notebook_id = ?",
+                    (
+                        json.dumps([s.model_dump() for s in updated_slides], ensure_ascii=False),
+                        now_fail,
+                        pres_id,
+                        notebook_id,
+                    ),
+                )
+            if fail_soft:
+                return get_presentation(conn, notebook_id, pres_id)
+        raise
+
+    now = utc_now()
+    with store.transaction(write=True) as conn:
+        latest = get_presentation(conn, notebook_id, pres_id)
+        if slide_index < 1 or slide_index > len(latest.slides):
+            raise WorkspaceError(404, "forge_slide_not_found", "未找到对应的幻灯片页面。")
+        updated_slides = list(latest.slides)
+        cur_s = updated_slides[slide_index - 1]
+        updated_slides[slide_index - 1] = cur_s.model_copy(
+            update={
+                "visual_kind": "svg",
+                "visual_code": cleaned_svg[:16_000],
+                "visual_id": cur_s.visual_id or f"vis-s{slide_index}",
+                "visual_status": "ready",
+                "visual_error": "",
+            }
+        )
+        next_rev = latest.revision if fail_soft else latest.revision + 1
+        conn.execute(
+            """
+            UPDATE forge_presentations
+            SET slides_json = ?, revision = ?, updated_at = ?
+            WHERE id = ? AND notebook_id = ?
+            """,
+            (
+                json.dumps([s.model_dump() for s in updated_slides], ensure_ascii=False),
+                next_rev,
+                now,
+                pres_id,
+                notebook_id,
             ),
         )
         return get_presentation(conn, notebook_id, pres_id)
@@ -1554,12 +1920,18 @@ async def refine_presentation(
             evidence_excerpt = ""
 
     skill_block = load_ppt_master_skill_prompt()
+    use_strict_ref = llm_bridge.target_supports_strict_json_schema(target)
     if target_idx is not None:
         target_slide = current.slides[target_idx - 1]
         outline_ctx = "\n".join(f"  {s.index}. [{s.layout}] {s.title}" for s in current.slides)
-        sys_prompt = (
-            f"{skill_block}\n\n"
-            f"请根据用户指令**仅修订第 {target_idx} 页**幻灯片，输出严格符合 JSON Schema 的单页 `slide` 对象。"
+        sys_prompt = assemble_forge_prompt(
+            goal=f"根据用户指令仅修订第 {target_idx} 页幻灯片。",
+            output_contract=(
+                '输出单个 JSON 对象 `{"slide":{...}}`，仅填写该页版式所需字段；若需 `svg` 图示请保持 `visual_code` 为空并填写 `visual_id` 与 `visual_brief`。'
+                + ("" if use_strict_ref else f"\n{_PPT_COMPACT_JSON_CONTRACT}")
+            ),
+            done_criteria=f"返回 `index == {target_idx}` 的完整单页结构。",
+            extras=(skill_block,),
         )
         user_prompt = (
             f"【单页修订指令（仅改第 {target_idx} 页）】\n{req.instruction.strip()}\n\n"
@@ -1569,15 +1941,26 @@ async def refine_presentation(
         )
         if on_stage:
             on_stage("generating", f"正在由 {target.display_label} 局部修订第 {target_idx} 页…", 52, target.display_label)
-        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+        single_plan = llm_bridge.plan_forge_execution(
             target,
+            task_profile="medium_content",
             system_instructions=sys_prompt,
             user_prompt=user_prompt,
-            json_schema=_SINGLE_SLIDE_JSON_SCHEMA,
-            schema_name="forge_presentation_refine",
+            estimated_content_tokens=2400,
+            step_max_tokens=12288,
             timeout_seconds=300.0,
-            generation_params={"max_tokens": 4096},
+            compact_schema_contract=not use_strict_ref,
         )
+        with llm_bridge.bind_forge_execution_plan(single_plan):
+            llm_res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=sys_prompt,
+                user_prompt=user_prompt,
+                json_schema=_SINGLE_SLIDE_JSON_SCHEMA,
+                schema_name="forge_presentation_refine",
+                timeout_seconds=single_plan.timeout_seconds,
+                generation_params=single_plan.to_generation_params(),
+            )
         parsed = try_parse_json_object(llm_res.text) or {}
         candidates = [parsed["slide"]] if "slide" in parsed else parsed.get("slides")
         if isinstance(candidates, list):
@@ -1595,6 +1978,7 @@ async def refine_presentation(
                 if current.output_mode == "outline_only"
                 else ""
             )
+            + ("" if use_strict_ref else f"\n\n{_PPT_COMPACT_JSON_CONTRACT}")
         )
         base_doc = (
             f"【用户最近手动修改过的 Markdown 大纲（以此为最新权威底稿）】\n{custom_md}"
@@ -1611,15 +1995,25 @@ async def refine_presentation(
         if on_stage:
             on_stage("generating", f"正在由 {target.display_label} 修订演示大纲与内容…", 52, target.display_label)
 
-        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+        full_ref_plan = llm_bridge.plan_forge_execution(
             target,
+            task_profile="long_document",
             system_instructions=sys_prompt,
             user_prompt=user_prompt,
-            json_schema=_DECK_JSON_SCHEMA,
-            schema_name="forge_presentation_refine",
+            estimated_content_tokens=max(4500, min(14000, max(len(current.slides), 6) * 650)),
             timeout_seconds=600.0,
-            generation_params={"max_tokens": 14000},
+            compact_schema_contract=not use_strict_ref,
         )
+        with llm_bridge.bind_forge_execution_plan(full_ref_plan):
+            llm_res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=sys_prompt,
+                user_prompt=user_prompt,
+                json_schema=_DECK_JSON_SCHEMA,
+                schema_name="forge_presentation_refine",
+                timeout_seconds=full_ref_plan.timeout_seconds,
+                generation_params=full_ref_plan.to_generation_params(),
+            )
         parsed = try_parse_json_object(llm_res.text)
         pages = _checked_pages(llm_res, (parsed or {}).get("slides"), min(4, len(current.slides)) or 1, 40)
         slides = _normalize_slides(pages, current.title)

@@ -81,6 +81,7 @@ import {
   createStudyBookOutline,
   deleteStudyBook,
   downloadForgeFileBlob,
+  generateStudyBookWidget,
   getStudyBook,
   listStudyBooks,
   patchStudyBookReaderState,
@@ -98,11 +99,13 @@ import {
   type BlockRewritePreset,
   type BookBlockItem,
   type BookBlockNote,
+  type BookBlockWidget,
   type BookChapterItem,
   type BookChapterStyleVariantSummary,
   type BookDepthPreset,
   type BookDetailItem,
   type BookSummaryItem,
+  type BookWidgetMode,
   type BookWritingStyle,
   type ChapterPriority,
   type ForgeFeedItem,
@@ -361,6 +364,9 @@ export function StudyBookView({
   // Create Form State
   const [titleDraft, setTitleDraft] = useState("")
   const [depthPreset, setDepthPreset] = useState<BookDepthPreset>("standard")
+  const [widgetModeDraft, setWidgetModeDraft] = useState<BookWidgetMode>("placeholder")
+  const [widgetModeTouched, setWidgetModeTouched] = useState(false)
+  const [generatingWidgetKey, setGeneratingWidgetKey] = useState<string | null>(null)
   const [writingStyleDraft, setWritingStyleDraft] = useState<BookWritingStyle>("follow_personalization")
   const [customStyleNoteDraft, setCustomStyleNoteDraft] = useState("")
   const [chapterCountMode, setChapterCountMode] = useState<"auto" | "fixed">("auto")
@@ -959,6 +965,7 @@ export function StudyBookView({
       depth_preset: depthPreset,
       writing_style: writingStyleDraft,
       custom_style_note: customStyleNoteDraft.trim() || undefined,
+      ...(widgetModeTouched ? { widget_mode: widgetModeDraft } : {}),
       chapter_count_hint: chapterCountMode === "fixed" ? chapterCountFixed : null,
       source_ids: allowFreeGen ? [] : selectedSourceIds,
       extra_prompt: extraPrompt.trim(),
@@ -1957,7 +1964,29 @@ export function StudyBookView({
         /* ==================== 1. CREATE FORM ==================== */
         <div className="sn-forge-body">
           <div className="sn-plan-form sn-forge-form-card">
-            <CreationPlan kind="book" title={titleDraft || notebookTitle} summary={chapterCountMode === "auto" ? "自动规划章节" : chapterCountFixed + " 章"}>
+            <CreationPlan
+              kind="book"
+              title={titleDraft || notebookTitle}
+              summary={chapterCountMode === "auto" ? "自动规划章节" : chapterCountFixed + " 章"}
+              parameters={{
+                "单章篇幅": BOOK_DEPTH_OPTIONS.find((p) => p.value === depthPreset)?.badge ?? "约 3–5.5 千字",
+                "互动微件":
+                  widgetModeDraft === "off"
+                    ? "关闭（最快）"
+                    : widgetModeDraft === "auto"
+                      ? "独立自动挂回"
+                      : "按需一键生成",
+                "思考档位": modelSelection.reasoning_effort
+                  ? modelSelection.reasoning_effort === "off"
+                    ? "已关闭"
+                    : modelSelection.reasoning_effort
+                  : "跟随模型默认",
+                "预计步骤":
+                  widgetModeDraft === "auto"
+                    ? "规划目录 → 逐章正文 → 独立微件"
+                    : "规划目录 → 确认 → 逐章正文",
+              }}
+            >
               <p>{BOOK_DEPTH_OPTIONS.find(p => p.value === depthPreset)?.label} · {BOOK_WRITING_STYLE_OPTIONS.find(p => p.value === writingStyleDraft)?.label}</p>
               <ol>{Array.from({length: chapterCountMode === "auto" ? 1 : chapterCountFixed}, (_,i) =>
                 <li key={i}>{outlineRows[i]?.title || (chapterCountMode === "auto" ? "按来源规划目录" : "第 " + (i+1) + " 章")}</li>)}</ol>
@@ -1983,7 +2012,12 @@ export function StudyBookView({
                       role="radio"
                       aria-checked={depthPreset === opt.value}
                       className={`sn-book-depth-card${depthPreset === opt.value ? " is-active" : ""}`}
-                      onClick={() => setDepthPreset(opt.value)}
+                      onClick={() => {
+                        setDepthPreset(opt.value)
+                        if (!widgetModeTouched) {
+                          setWidgetModeDraft(opt.defaultWidgetMode)
+                        }
+                      }}
                       data-testid={`book-depth-${opt.value}`}
                     >
                       <div className="sn-book-depth-head">
@@ -2029,6 +2063,33 @@ export function StudyBookView({
                     />
                   </div>
                 )}
+              </div>
+              <div className="sn-forge-field" style={{ marginTop: 10 }}>
+                <span>互动微件（与篇幅独立，独立步骤安全生成）</span>
+                <div className="sn-forge-seg" role="radiogroup" aria-label="互动微件策略" data-testid="book-widget-mode-selector">
+                  {(
+                    [
+                      ["off", "关闭（最快）"],
+                      ["placeholder", "按需一键生成"],
+                      ["auto", "自动独立挂回"],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      role="radio"
+                      aria-checked={widgetModeDraft === val}
+                      className={widgetModeDraft === val ? "is-active" : ""}
+                      onClick={() => {
+                        setWidgetModeDraft(val)
+                        setWidgetModeTouched(true)
+                      }}
+                      data-testid={`book-widget-mode-${val}`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
               </div>
             </section>
             <CustomOptions error={error} tags={[!!titleDraft && "名称",writingStyleDraft!=="follow_personalization" && "风格",!!customStyleNoteDraft && "微调",allowFreeGen && "自由规划",!!extraPrompt && "补充要求",focusWeakPoints && "薄弱点"]}>
@@ -3639,6 +3700,81 @@ export function StudyBookView({
                                         />
                                       </div>
                                     )}
+                                  {/* Decoupled interactive widgets: render ready widget or calm 1-click completion card */}
+                                  {Array.isArray(c.widgets) &&
+                                    (c.widgets as BookBlockWidget[]).map((w) => {
+                                      const wKey = `${block.id}:${w.widget_id}`
+                                      const isGen = generatingWidgetKey === wKey
+                                      if (w.status === "ready" && w.html?.trim()) {
+                                        return (
+                                          <div
+                                            key={w.widget_id}
+                                            className="sn-book-figure sn-book-decoupled-widget"
+                                            data-testid={`book-widget-ready-${w.widget_id}`}
+                                          >
+                                            <RichMarkdownDocument
+                                              content={`\`\`\`widget\n${w.html.trim()}\n\`\`\``}
+                                              documentKey={`book-w-${block.id}-${w.widget_id}-r${w.revision ?? 1}`}
+                                            />
+                                          </div>
+                                        )
+                                      }
+                                      return (
+                                        <div
+                                          key={w.widget_id}
+                                          className={`sn-book-widget-placeholder${w.status === "failed" ? " is-failed" : ""}`}
+                                          data-testid={`book-widget-placeholder-${w.widget_id}`}
+                                        >
+                                          <div className="sn-book-widget-placeholder-copy">
+                                            <span className="sn-book-widget-badge">
+                                              {w.status === "failed" ? "可选微件生成未完成" : "可选互动微件"}
+                                            </span>
+                                            <strong>{w.title || "知识点互动演示"}</strong>
+                                            {w.goal && <p>{w.goal}</p>}
+                                            {w.status === "failed" && w.error && (
+                                              <small className="sn-book-widget-error">{w.error}</small>
+                                            )}
+                                          </div>
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="secondary"
+                                            disabled={Boolean(generatingWidgetKey) || !activeBook || !activeChapter}
+                                            data-testid={`book-widget-generate-${w.widget_id}`}
+                                            onClick={async () => {
+                                              if (!activeBook || !activeChapter) return
+                                              setGeneratingWidgetKey(wKey)
+                                              setError(null)
+                                              try {
+                                                const updated = await generateStudyBookWidget(
+                                                  notebookId,
+                                                  activeBook.id,
+                                                  activeChapter.id,
+                                                  block.id,
+                                                  w.widget_id,
+                                                  modelSelection,
+                                                )
+                                                applyBookDetail(updated)
+                                                setNotice(`互动微件「${w.title || w.widget_id}」已独立生成并挂回当前小节。`)
+                                              } catch (err) {
+                                                setError(err instanceof Error ? err.message : "生成互动微件失败")
+                                              } finally {
+                                                setGeneratingWidgetKey(null)
+                                              }
+                                            }}
+                                          >
+                                            {isGen ? <Loader2 size={13} className="sn-spin" /> : <Sparkles size={13} />}
+                                            <span>
+                                              {isGen
+                                                ? "正在生成微件…"
+                                                : w.status === "failed"
+                                                  ? "重新生成微件"
+                                                  : "一键补全微件"}
+                                            </span>
+                                          </Button>
+                                        </div>
+                                      )
+                                    })}
                                   {Boolean(c.key_takeaway) && (
                                     <div className="sn-book-callout">
                                       <span className="sn-book-callout-tag">核心辨析提要</span>

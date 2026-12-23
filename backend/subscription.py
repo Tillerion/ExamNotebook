@@ -56,6 +56,9 @@ MAX_SSE_BYTES = 2_000_000
 MAX_OUTPUT_TEXT_BYTES = 24_000
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 35.0
 DEFAULT_OVERALL_TIMEOUT_SECONDS = 90.0
+GRANT_EXPIRY_BUFFER_SECONDS = 30.0
+PROACTIVE_RENEW_WINDOW_SECONDS = 300.0
+DESKTOP_WAIT_TIMEOUT_SECONDS = 18.0
 ALLOWED_OUTPUT_ITEM_TYPES = frozenset({"message", "reasoning"})
 PLAN_SCOPES = {"resource.invoke", "chatgpt.tokens.use.direct"}
 TERMINAL_REFRESH_ERRORS = {
@@ -79,6 +82,10 @@ class Unavailable(Exception):
 
 class ProtocolViolation(Unavailable):
     """Raised when an upstream response violates strict output or tool-free rules."""
+
+
+class OutputTruncated(Unavailable):
+    """Raised when upstream explicitly reports output truncation (e.g. max_output_tokens)."""
 
 
 class AuthorizationRequired(Unavailable):
@@ -158,7 +165,42 @@ def has_valid_grant(account: Any, *, now: float | None = None) -> bool:
     if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
         return False
     current_time = time.time() if now is None else now
-    return float(expires_at) > current_time + 30
+    return float(expires_at) > current_time + GRANT_EXPIRY_BUFFER_SECONDS
+
+
+def proactive_renew_window(account: Any) -> float:
+    """Return adaptive proactive renewal lead time in seconds.
+
+    Uses PROACTIVE_RENEW_WINDOW_SECONDS (300s) for standard 1-hour tokens and
+    scales down to 25% of expires_in (clamped to [30s, 300s]) for short-lived
+    grants so a freshly issued short grant never immediately re-triggers renewal.
+    """
+    if isinstance(account, Mapping):
+        raw_lifetime = account.get("expires_in")
+        if (
+            isinstance(raw_lifetime, (int, float))
+            and not isinstance(raw_lifetime, bool)
+            and float(raw_lifetime) > 0.0
+        ):
+            return min(
+                PROACTIVE_RENEW_WINDOW_SECONDS,
+                max(GRANT_EXPIRY_BUFFER_SECONDS, float(raw_lifetime) * 0.25),
+            )
+    return PROACTIVE_RENEW_WINDOW_SECONDS
+
+
+def needs_proactive_renewal(account: Any, *, now: float | None = None) -> bool:
+    """Return True when a grant is expired or inside its proactive renewal window."""
+    if not isinstance(account, Mapping):
+        return False
+    token = account.get("access_token")
+    if not isinstance(token, str) or not token.strip():
+        return True
+    expires_at = account.get("expires_at")
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return True
+    current_time = time.time() if now is None else now
+    return float(expires_at) <= current_time + proactive_renew_window(account)
 
 
 def _has_refresh_grant(account: Any) -> bool:
@@ -272,6 +314,53 @@ def _require_login(account, expected):
         raise AuthorizationRequired(STALE_MESSAGE)
 
 
+def _registration_stat_sig() -> tuple[str, int, int, int] | None:
+    """Return a lightweight non-secret filesystem signature for registration.dpapi."""
+    profile_path = DIRECTORY / "registration.dpapi"
+    try:
+        st = profile_path.stat()
+    except OSError:
+        return None
+    return (str(profile_path), st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _policy_allows_subscription() -> bool:
+    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
+        from .cloud.policy import local_codex
+
+        return bool(local_codex()) and os.name == "nt"
+    from .siwc import disabled_reason
+
+    return not disabled_reason()
+
+
+def _token_digest(token: Any) -> str:
+    if not isinstance(token, str) or not token.strip():
+        return ""
+    return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+
+
+def _extract_non_secret_stream_meta(
+    account: Mapping[str, Any] | None,
+) -> tuple[Any, str, bool, float | None] | None:
+    """Extract non-secret identity/expiry metadata for stream-time auth checks."""
+    if not isinstance(account, Mapping):
+        return None
+    key = login_key(account)
+    if key is None:
+        return None
+    raw_token = account.get("access_token")
+    has_token = isinstance(raw_token, str) and bool(raw_token.strip())
+    token_hash = _token_digest(raw_token) if has_token else ""
+    raw_exp = account.get("expires_at")
+    expires_at = (
+        float(raw_exp)
+        if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool)
+        else None
+    )
+    return (key, token_hash, has_token, expires_at)
+
+
 def _check_current(account):
     # The registration is atomically replaced. Never open a writable lock
     # file in a read-only consumer, or hold it over a network operation.
@@ -279,6 +368,124 @@ def _check_current(account):
     _require_login(current, login_key(account))
     if current.get("access_token") != account.get("access_token") or not has_valid_grant(current):
         raise AuthorizationRequired(STALE_MESSAGE)
+
+
+def _seed_stream_auth_cache(
+    account: Mapping[str, Any],
+    cache: dict[str, Any],
+    *,
+    sig_before: tuple[str, int, int, int] | None,
+) -> None:
+    """Seed per-stream stat cache only when the file did not change during pre-check."""
+    if grant is not _DEFAULT_GRANT or _profile is not _DEFAULT_PROFILE:
+        return
+    if sig_before is None:
+        return
+    sig_after = _registration_stat_sig()
+    if sig_after != sig_before:
+        return
+    meta = _extract_non_secret_stream_meta(account)
+    if meta is not None:
+        cache["sig"] = sig_after
+        cache["meta"] = meta
+
+
+def _verify_stream_meta(
+    meta: tuple[Any, str, bool, float | None] | None,
+    *,
+    expected_key: Any,
+    initial_token_hash: str,
+) -> None:
+    bound = _request_login.get()
+    if bound is not _UNBOUND and bound != expected_key:
+        raise AuthorizationRequired(STALE_MESSAGE)
+    if meta is None:
+        raise AuthorizationRequired(STALE_MESSAGE)
+    current_key, current_token_hash, has_token, expires_at = meta
+    if current_key != expected_key or not has_token:
+        raise AuthorizationRequired(STALE_MESSAGE)
+    # Allow the exact token that opened this healthy stream to finish across
+    # expires_at - 30s, OR a freshly rotated valid token of the SAME account &
+    # login_generation. Any logout, account switch, same-account re-login,
+    # revocation (stripped bearer token), or invalid replacement fails closed.
+    if current_token_hash == initial_token_hash:
+        if expires_at is None:
+            raise AuthorizationRequired(STALE_MESSAGE)
+        return
+    if expires_at is None or expires_at <= time.time() + GRANT_EXPIRY_BUFFER_SECONDS:
+        raise AuthorizationRequired(STALE_MESSAGE)
+
+
+def _check_stream_current(
+    account: Mapping[str, Any],
+    cache: dict[str, Any] | None = None,
+) -> None:
+    """Verify active stream / pre-publish identity without per-token DPAPI decrypts.
+
+    Tolerates same-account, same-login_generation background token rotation and
+    healthy open streams crossing expires_at - 30s. Immediately fails closed on
+    logout, account switch, same-account re-login, explicit revocation, policy
+    disable, or unreadable/corrupted authorization state.
+    """
+    if _check_current is not _DEFAULT_CHECK_CURRENT:
+        _check_current(account)
+        return
+
+    expected_key = login_key(account)
+    initial_token_hash = _token_digest(account.get("access_token"))
+    bound = _request_login.get()
+    if expected_key is None or (bound is not _UNBOUND and bound != expected_key):
+        raise AuthorizationRequired(STALE_MESSAGE)
+
+    # Fallback path when unit tests monkeypatch subscription.grant or _profile directly.
+    if grant is not _DEFAULT_GRANT or _profile is not _DEFAULT_PROFILE:
+        current = _profile() if _profile is not _DEFAULT_PROFILE else grant()
+        if isinstance(current, _WaitingForDesktop):
+            _require_login(current, expected_key)
+            return
+        _verify_stream_meta(
+            _extract_non_secret_stream_meta(current),
+            expected_key=expected_key,
+            initial_token_hash=initial_token_hash,
+        )
+        return
+
+    if not _policy_allows_subscription():
+        raise AuthorizationRequired(STALE_MESSAGE)
+
+    sig = _registration_stat_sig()
+    if sig is None:
+        if cache is not None:
+            cache.clear()
+        raise AuthorizationRequired(STALE_MESSAGE)
+
+    if cache is not None and cache.get("sig") == sig and cache.get("meta") is not None:
+        _verify_stream_meta(
+            cache["meta"],
+            expected_key=expected_key,
+            initial_token_hash=initial_token_hash,
+        )
+        return
+
+    profile = _profile()
+    meta = _extract_non_secret_stream_meta(profile)
+    _verify_stream_meta(
+        meta,
+        expected_key=expected_key,
+        initial_token_hash=initial_token_hash,
+    )
+    if cache is not None:
+        sig_after = _registration_stat_sig()
+        if sig_after == sig:
+            cache["sig"] = sig
+            cache["meta"] = meta
+        else:
+            cache.clear()
+
+
+_DEFAULT_PROFILE = _profile
+_DEFAULT_GRANT = grant
+_DEFAULT_CHECK_CURRENT = _check_current
 
 
 def _guard_dispatch(options, account):
@@ -299,9 +506,39 @@ def _guard_dispatch(options, account):
 
 async def _wait_for_desktop(expected):
     """Observe only. No request, message or writable lock reaches the owner."""
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + DESKTOP_WAIT_TIMEOUT_SECONDS
+    use_stat_cache = grant is _DEFAULT_GRANT and _profile is _DEFAULT_PROFILE
+    last_waiting_sig = None
+    if use_stat_cache:
+        if not _policy_allows_subscription():
+            raise AuthorizationRequired(STALE_MESSAGE)
+        sig_before = _registration_stat_sig()
+        if sig_before is None:
+            raise AuthorizationRequired(STALE_MESSAGE)
+        current = grant()
+        _require_login(current, expected)
+        if has_valid_grant(current):
+            return current
+        sig_after = _registration_stat_sig()
+        last_waiting_sig = sig_before if sig_after == sig_before else None
     while time.monotonic() < deadline:
         await asyncio.sleep(0.1)
+        if use_stat_cache:
+            if not _policy_allows_subscription():
+                raise AuthorizationRequired(STALE_MESSAGE)
+            current_sig = _registration_stat_sig()
+            if current_sig is None:
+                raise AuthorizationRequired(STALE_MESSAGE)
+            if last_waiting_sig is not None and current_sig == last_waiting_sig:
+                continue
+            sig_before = current_sig
+            current = grant()
+            _require_login(current, expected)
+            if has_valid_grant(current):
+                return current
+            sig_after = _registration_stat_sig()
+            last_waiting_sig = sig_before if sig_after == sig_before else None
+            continue
         current = grant()
         _require_login(current, expected)
         if has_valid_grant(current):
@@ -352,8 +589,14 @@ def _reject_local_grant(rejected):
         return
     try:
         with registration_lock():
-            if registration() == rejected:
-                protected_write(_without_bearer_tokens(rejected))
+            current = registration()
+            if (
+                current
+                and current == rejected
+                and login_key(current) == login_key(rejected)
+                and current.get("access_token") == rejected.get("access_token")
+            ):
+                protected_write(_without_bearer_tokens(current))
                 clear_model_catalog_cache()
     except Exception:
         # Preserve the original sanitized error if the local file is unavailable.
@@ -406,7 +649,13 @@ def renew_local_grant(expected=None) -> Mapping[str, Any]:
             with registration_lock():
                 account = grant()
                 _require_login(account, key)
-            if has_valid_grant(account):
+            if has_valid_grant(account) and (
+                not needs_proactive_renewal(account)
+                or (
+                    isinstance(expected, Mapping)
+                    and account.get("access_token") != expected.get("access_token")
+                )
+            ):
                 return account
             if not _has_refresh_grant(account):
                 raise AuthorizationRequired()
@@ -714,7 +963,7 @@ async def fetch_model_catalog(
                 _check_current(resolved_account)
             catalog = await client.get(api_base + "/models")
             if managed:
-                _check_current(resolved_account)
+                _check_stream_current(resolved_account)
             check_http(catalog)
             if len(catalog.content) > MAX_CATALOG_BYTES:
                 raise Unavailable(502, "模型目录响应超出大小上限。")
@@ -734,13 +983,13 @@ async def fetch_model_catalog(
 
     fetched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     if managed:
-        _check_current(resolved_account)
+        _check_stream_current(resolved_account)
     if transport is None:
         with _CATALOG_CACHE_LOCK:
             if generation != _CATALOG_GENERATION:
                 raise AuthorizationRequired()
             if managed:
-                _check_current(resolved_account)
+                _check_stream_current(resolved_account)
             if force_refresh:
                 # Ordinary requests started while the forced read was in flight
                 # may never replace the just-verified result.
@@ -868,7 +1117,21 @@ def extract_completed_output(
     """Validate a completed Responses payload and extract bounded assistant output text."""
     if not isinstance(response, Mapping):
         raise ProtocolViolation(502, "模型返回格式异常。")
-    if response.get("status") != "completed":
+    status = response.get("status")
+    if status != "completed":
+        if status == "incomplete":
+            details = response.get("incomplete_details")
+            reason = (
+                str(details.get("reason") or "").strip().lower()
+                if isinstance(details, Mapping)
+                else ""
+            )
+            if reason == "max_output_tokens":
+                raise OutputTruncated(
+                    502,
+                    "订阅模型输出达到长度上限被截断，建议精简任务范围、拆批或调低思考档位后重试。",
+                )
+            raise Unavailable(502, "订阅服务返回未完成状态，本次生成未完整结束，请重试。")
         raise Unavailable(502, "模型未完成回答。")
     output_items = response.get("output")
     if not isinstance(output_items, list):
@@ -994,6 +1257,37 @@ def _invoke_sse_callback(
         )
 
 
+def _incomplete_reason(event: Mapping[str, Any]) -> str:
+    """Return the normalized upstream incomplete_details.reason when explicitly provided."""
+    candidates: list[Any] = []
+    response = event.get("response")
+    if isinstance(response, Mapping):
+        candidates.append(response.get("incomplete_details"))
+    candidates.append(event.get("incomplete_details"))
+    for details in candidates:
+        if isinstance(details, Mapping):
+            reason = details.get("reason")
+            if isinstance(reason, str) and reason.strip():
+                return reason.strip().lower()
+    return ""
+
+
+def _format_progress_summary(stats_out: Mapping[str, Any] | None) -> str:
+    """Format sanitized observable progress counts only (never raw reasoning text)."""
+    if not isinstance(stats_out, Mapping):
+        return ""
+    text_chars = int(stats_out.get("text_chars", 0) or 0)
+    thinking_chars = int(stats_out.get("thinking_chars", 0) or 0)
+    sse_events = int(stats_out.get("sse_events", 0) or 0)
+    if text_chars > 0:
+        return f"（正文阶段，已接收 {text_chars:,} 字）"
+    if thinking_chars > 0:
+        return f"（深度思考阶段，已思考 {thinking_chars:,} 字）"
+    if sse_events > 0:
+        return f"（流式传输阶段，已接收 {sse_events} 条事件）"
+    return ""
+
+
 def _handle_sse_data(
     raw_data: str,
     *,
@@ -1001,6 +1295,7 @@ def _handle_sse_data(
     start_monotonic: float,
     max_output_bytes: int,
     disallowed_item_message: str,
+    on_before_event: Callable[[], None] | None = None,
     on_text_delta: Callable[[str], None] | None = None,
     on_reasoning_delta: Callable[[str], None] | None = None,
     on_activity: Callable[[str], None] | None = None,
@@ -1019,16 +1314,34 @@ def _handle_sse_data(
     if isinstance(event_type, str) and stats_out is not None:
         stats_out["sse_events"] = int(stats_out.get("sse_events", 0)) + 1
         stats_out["last_event_type"] = event_type.replace("\r", "").replace("\n", "")[:64]
-    if event_type in ("error", "response.failed", "response.incomplete"):
+    if event_type == "response.incomplete":
         if _is_rate_limit_event(event):
             raise Unavailable(429, "已达到用量限制，请在 ChatGPT 用量设置中查看。")
-        raise Unavailable(502, "订阅服务未完成本次生成。")
+        summary = _format_progress_summary(stats_out)
+        if _incomplete_reason(event) == "max_output_tokens":
+            raise OutputTruncated(
+                502,
+                f"订阅模型输出达到长度上限被截断{summary}，建议精简任务范围、拆批或调低思考档位后重试。",
+            )
+        raise Unavailable(
+            502,
+            f"订阅服务返回未完成状态{summary}，本次生成未完整结束，请重试。",
+        )
+    if event_type in ("error", "response.failed"):
+        if _is_rate_limit_event(event):
+            raise Unavailable(429, "已达到用量限制，请在 ChatGPT 用量设置中查看。")
+        summary = _format_progress_summary(stats_out)
+        raise Unavailable(502, f"订阅服务未完成本次生成{summary}。")
     if isinstance(event_type, str) and event_type in _ACTIVITY_EVENT_TYPES:
+        if on_before_event is not None:
+            on_before_event()
         _invoke_sse_callback(on_activity, event_type, label="activity")
         return None
     if isinstance(event_type, str) and event_type in _REASONING_DELTA_EVENT_TYPES:
         delta_text = event.get("delta")
         if isinstance(delta_text, str) and delta_text:
+            if on_before_event is not None:
+                on_before_event()
             if stats_out is not None:
                 stats_out["thinking_chars"] = int(stats_out.get("thinking_chars", 0)) + len(delta_text)
             if timing_out is not None and "t_upstream_first_thinking" not in timing_out:
@@ -1039,6 +1352,8 @@ def _handle_sse_data(
     if event_type == "response.output_text.delta":
         delta_text = event.get("delta")
         if isinstance(delta_text, str) and delta_text:
+            if on_before_event is not None:
+                on_before_event()
             if stats_out is not None:
                 stats_out["text_chars"] = int(stats_out.get("text_chars", 0)) + len(delta_text)
             if timing_out is not None and "t_upstream_first_text" not in timing_out:
@@ -1047,6 +1362,8 @@ def _handle_sse_data(
             _invoke_sse_callback(on_activity, event_type, label="activity")
         return None
     if event_type == "response.completed":
+        if on_before_event is not None:
+            on_before_event()
         return extract_completed_output(
             event.get("response"),
             selected_model,
@@ -1065,6 +1382,7 @@ async def _consume_bounded_responses_sse(
     max_sse_bytes: int,
     max_output_bytes: int,
     disallowed_item_message: str,
+    on_before_event: Callable[[], None] | None = None,
     on_text_delta: Callable[[str], None] | None = None,
     on_reasoning_delta: Callable[[str], None] | None = None,
     on_activity: Callable[[str], None] | None = None,
@@ -1089,6 +1407,7 @@ async def _consume_bounded_responses_sse(
             start_monotonic=start_monotonic,
             max_output_bytes=max_output_bytes,
             disallowed_item_message=disallowed_item_message,
+            on_before_event=on_before_event,
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta,
             on_activity=on_activity,
@@ -1150,7 +1469,8 @@ async def _consume_bounded_responses_sse(
             if isinstance(outcome, ResponsesResult):
                 return outcome
             if outcome == "done":
-                raise Unavailable(502, "回复流提前结束。")
+                summary = _format_progress_summary(stats_out)
+                raise Unavailable(502, f"回复流中途断开，未收到完成事件{summary}，请重试。")
 
     tail = decoder.decode(b"", final=True)
     if pending_cr:
@@ -1162,11 +1482,13 @@ async def _consume_bounded_responses_sse(
             if isinstance(outcome, ResponsesResult):
                 return outcome
             if outcome == "done":
-                raise Unavailable(502, "回复流提前结束。")
+                summary = _format_progress_summary(stats_out)
+                raise Unavailable(502, f"回复流中途断开，未收到完成事件{summary}，请重试。")
     outcome = flush_event()
     if isinstance(outcome, ResponsesResult):
         return outcome
-    raise Unavailable(502, "回复流提前结束。")
+    summary = _format_progress_summary(stats_out)
+    raise Unavailable(502, f"回复流中途断开，未收到完成事件{summary}，请重试。")
 
 
 async def run_structured_response(
@@ -1201,22 +1523,15 @@ async def run_structured_response(
         if api_base != API:
             policy.forbidden()
     resolved_account = await _resolve_grant(account)
+    stream_auth_cache: dict[str, Any] = {}
 
     def check_current():
         if account is None:
             _check_current(resolved_account)
 
-    def guarded_delta(delta: str) -> None:
-        check_current()
-        _invoke_sse_callback(on_text_delta, delta, label="text_delta")
-
-    def guarded_reasoning_delta(delta: str) -> None:
-        check_current()
-        _invoke_sse_callback(on_reasoning_delta, delta, label="reasoning_delta")
-
-    def guarded_activity(event_type: str) -> None:
-        check_current()
-        _invoke_sse_callback(on_activity, event_type, label="activity")
+    def check_stream_current():
+        if account is None:
+            _check_stream_current(resolved_account, stream_auth_cache)
 
     token = str(resolved_account["access_token"]).strip()
     start = time.monotonic()
@@ -1276,7 +1591,7 @@ async def run_structured_response(
             else:
                 check_current()
                 catalog = await client.get(api_base + "/models")
-                check_current()
+                check_stream_current()
                 check_http(catalog)
                 if len(catalog.content) > MAX_CATALOG_BYTES:
                     raise Unavailable(502, "模型目录响应超出大小上限。")
@@ -1314,11 +1629,18 @@ async def run_structured_response(
                 payload["reasoning"] = {"effort": resolved_effort}
             if timing_out is not None:
                 timing_out["t_upstream_request_sent"] = time.perf_counter()
+            sig_before_stream = _registration_stat_sig() if account is None else None
             check_current()
+            if account is None:
+                _seed_stream_auth_cache(
+                    resolved_account,
+                    stream_auth_cache,
+                    sig_before=sig_before_stream,
+                )
             async with client.stream(
                 "POST", api_base + "/responses", json=payload
             ) as stream:
-                check_current()
+                check_stream_current()
                 check_http(stream)
                 response_connected = True
                 if timing_out is not None:
@@ -1330,15 +1652,18 @@ async def run_structured_response(
                     max_sse_bytes=max_sse_bytes,
                     max_output_bytes=max_output_bytes,
                     disallowed_item_message=disallowed_item_message,
-                    on_text_delta=guarded_delta if on_text_delta else None,
-                    on_reasoning_delta=(
-                        guarded_reasoning_delta if on_reasoning_delta else None
-                    ),
-                    on_activity=guarded_activity if on_activity else None,
+                    on_before_event=check_stream_current if account is None else None,
+                    on_text_delta=on_text_delta,
+                    on_reasoning_delta=on_reasoning_delta,
+                    on_activity=on_activity,
                     timing_out=timing_out,
                     stats_out=stream_stats,
                 )
-                check_current()
+                # Final identity/generation re-check before returning/persisting output.
+                # Bypass stream_auth_cache to perform one real DPAPI check so even
+                # a same-tick, same-size in-place corruption cannot slip through.
+                if account is None:
+                    _check_stream_current(resolved_account, None)
                 _sync_stream_stats()
                 return ResponsesResult(
                     model=result.model,

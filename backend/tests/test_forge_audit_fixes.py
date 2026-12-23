@@ -575,12 +575,13 @@ def test_book_and_slides_keep_unlinked_material_out_of_followups(scoped_course, 
     client, base, _, _ = scoped_course
     prompts = {}
     chapter = {"title": "集合", "goal": "理解集合", "estimated_minutes": 10}
+    intro = {"block_type": "intro", "title": "导学", "summary_markdown": "理解集合基本概念。", "learning_goals": ["集合定义"]}
     concept = {"block_type": "concept", "title": "定义", "markdown": "集合是元素的全体。"}
     slide = {"index": 1, "layout": "cover", "title": "集合"}
     responses = {
         "forge_book_outline": {"title": "集合入门", "chapters": [chapter, {**chapter, "title": "运算"}]},
         "forge_book_chapter_goal_suggest": {"items": [{**chapter, "index": 1}]},
-        "forge_book_chapter_compile": {"blocks": [concept]},
+        "forge_book_chapter_compile": {"blocks": [intro, concept]},
         "forge_book_block_rewrite": concept,
         "forge_presentation_deck": {"title": "集合", "slides": [{**slide, "index": i} for i in range(1, 5)]},
         "forge_presentation_refine": {"slide": slide},

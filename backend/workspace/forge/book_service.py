@@ -19,8 +19,10 @@ from ..preferences import (
     build_tutor_and_personalization_instructions,
     resolve_effective_learning_profile,
 )
+from .execution_plan import assemble_forge_prompt
 from .flashcard_service import create_flashcard
 from .grounding import CONDENSED_TYPESETTING_RULES, collect_course_evidence
+from .html_bundler import sanitize_source_html
 from . import llm_bridge
 from .llm_bridge import (
     ForgeRuntimeTarget,
@@ -33,6 +35,7 @@ from .report_pdf import HandoutStyle, compile_report_pdf
 _LOGGER = logging.getLogger(__name__)
 
 BookDepthPreset = Literal["exam_sprint", "standard", "deep"]
+BookWidgetMode = Literal["off", "placeholder", "auto"]
 BookWritingStyle = Literal[
     "follow_personalization",
     "beginner_vivid",
@@ -150,34 +153,56 @@ BOOK_WRITING_STYLE_META: dict[BookWritingStyle, dict[str, str]] = {
 BOOK_DEPTH_META: dict[BookDepthPreset, dict[str, Any]] = {
     "exam_sprint": {
         "label": "考前速通版",
-        "hint": "提纲挈领、直击高频考点与易错辨析，按本章信息密度自然分节，不设硬性字数限制",
-        "block_range": "按需自然分节",
-        "section_range": "按知识点密度自然划分（不设硬上限）",
-        "word_range": "不限字数，讲清考点即止",
+        "hint": "约 1,500–2,500 字，提纲挈领直击高频考点与易错辨析，默认关闭互动微件",
+        "block_range": "4–7 块",
+        "section_range": "2–4 个紧凑正文小节",
+        "word_range": "约 1,500–2,500 字",
+        "default_widget_mode": "off",
+        "estimated_content_tokens": 4500,
         "minutes": 6,
-        "prompt": "考前速通版：提纲挈领、省去冗余铺垫，直击高频考点、拿分公式与考场易错辨析；不限定字数与小节数，按本章实际考点密度自然划分正文小节（concept，例题按需自然融入），配 1 块导语定锚（intro）、1 块章末轻测（checkpoint_quiz）与 1 块按需记忆卡（flashcards），信息密度拉满、拒绝空话。",
+        "prompt": "考前速通版（约 1,500–2,500 字，2–4 个 concept 小节）：省去冗余铺垫，直击高频考点、拿分公式与易错辨析；例题精炼融入对应小节；配 1 块导语（intro）、1 块章末轻测（checkpoint_quiz）与 1 块记忆卡（flashcards）。",
     },
     "standard": {
         "label": "标准精讲版",
-        "hint": "系统讲透、图文与例题均衡；内容少则凝练、内容多则充分展开，不因字数上限压缩干货",
-        "block_range": "按需自然分节",
-        "section_range": "按本章主题自然划分（不设硬上限）",
-        "word_range": "不限字数，按内容复杂度充分展开",
+        "hint": "约 3,000–5,500 字，概念、图文与典型例题均衡，互动微件按需一键补全",
+        "block_range": "6–9 块",
+        "section_range": "3–6 个连续正文小节",
+        "word_range": "约 3,000–5,500 字",
+        "default_widget_mode": "placeholder",
+        "estimated_content_tokens": 9000,
         "minutes": 12,
-        "prompt": "标准精讲版（推荐）：以流畅连续的实体教材正文为主体，不限定字数上限与死板小节数——若本章内容精简则凝练收束，若本章知识点密集则充分展开绝不强行压缩；按逻辑自然划分正文小节（concept，自然穿插必要配图、对比表、典型例题与至多 1–2 个难点交互组件），配 1 块导语定锚（intro）、1 块章末轻测（checkpoint_quiz）与 1 块按需记忆卡（flashcards）。",
+        "prompt": "标准精讲版（推荐，约 3,000–5,500 字，3–6 个 concept 小节）：脉络流畅、图文与典型例题均衡；每小节讲清原理、关键步骤与易错点；配 1 块导语（intro）、1 块章末轻测（checkpoint_quiz）与 1 块记忆卡（flashcards）。",
     },
     "deep": {
         "label": "深度研读版",
-        "hint": "全面深挖、公式推导与边界辨析拉满，不设字数上限，对标经典精装教材深度",
-        "block_range": "按需自然分节",
-        "section_range": "按深度专题充分划分（不设硬上限）",
-        "word_range": "不限字数，对标精装专著深度",
+        "hint": "按推导分节充分展开（约 5,000–8,500 字），含公式推导、边界辨析与独立互动微件",
+        "block_range": "7–11 块",
+        "section_range": "4–8 个专题正文小节",
+        "word_range": "按推导分节展开（约 5,000–8,500 字）",
+        "default_widget_mode": "auto",
+        "estimated_content_tokens": 14000,
         "minutes": 18,
-        "prompt": "深度研读版：系统深入、推导严密，彻底不设字数上限与小节数枷锁；充分呈现完整公式推导、定理前提、边界特例、反例辨析、多维对比表、清晰配图、综合例题剖析与至多 2 个难点交互组件，配 1 块导语定锚（intro）、1 块章末轻测（checkpoint_quiz）与 1 块按需记忆卡（flashcards）。",
+        "prompt": "深度研读版（按推导分节充分展开，约 5,000–8,500 字，4–8 个 concept 小节）：系统深入呈现公式推导、定理前提、边界特例、反例辨析与综合例题；配 1 块导语（intro）、1 块章末轻测（checkpoint_quiz）与 1 块记忆卡（flashcards）。",
     },
 }
 
 MAX_CONSECUTIVE_COMPILE_FAILURES = 2
+MAX_CHAPTER_BLOCKS = 36
+
+
+def _resolve_book_widget_mode(
+    depth_preset: BookDepthPreset,
+    requested_mode: Any,
+    *,
+    allow_interactive: bool,
+) -> BookWidgetMode:
+    if not allow_interactive:
+        return "off"
+    raw = str(requested_mode or "").strip().lower()
+    if raw in ("off", "placeholder", "auto"):
+        return raw  # type: ignore[return-value]
+    meta = BOOK_DEPTH_META.get(depth_preset, BOOK_DEPTH_META["standard"])
+    return meta.get("default_widget_mode", "placeholder")  # type: ignore[return-value]
 
 
 def _normalize_writing_style(raw: Any) -> BookWritingStyle:
@@ -250,6 +275,7 @@ class BookOutlineCreateRequest(ForgeModelSelectionMixin):
     depth_preset: BookDepthPreset = "standard"
     writing_style: BookWritingStyle = "follow_personalization"
     custom_style_note: str = Field(default="", max_length=160)
+    widget_mode: BookWidgetMode | None = None
     chapter_count_hint: int | None = Field(default=None, ge=2, le=20)
     source_ids: list[str] | None = None
     conversation_ids: list[str] | None = None
@@ -262,6 +288,7 @@ class BookConfigUpdateRequest(BaseModel):
     writing_style: BookWritingStyle | None = None
     custom_style_note: str | None = Field(default=None, max_length=160)
     depth_preset: BookDepthPreset | None = None
+    widget_mode: BookWidgetMode | None = None
 
 
 class BookChapterStyleSwitchRequest(BaseModel):
@@ -328,7 +355,12 @@ class BookChapterCompileRequest(ForgeModelSelectionMixin):
     extra_instruction: str = Field(default="", max_length=1000)
     writing_style: BookWritingStyle | None = None
     custom_style_note: str | None = Field(default=None, max_length=160)
+    widget_mode: BookWidgetMode | None = None
     save_as_book_default: bool = False
+
+
+class BookWidgetGenerateRequest(ForgeModelSelectionMixin):
+    extra_instruction: str = Field(default="", max_length=1000)
 
 
 class BookCompileAllRequest(ForgeModelSelectionMixin):
@@ -536,81 +568,149 @@ _CHAPTER_GOAL_SUGGEST_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-_BLOCK_ITEM_PROPERTIES: dict[str, Any] = {
-    "block_type": {
-        "type": "string",
-        "enum": ["intro", "concept", "worked_example", "checkpoint_quiz", "flashcards"],
+_WIDGET_PLACEHOLDER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "widget_id": {"type": "string"},
+        "title": {"type": "string"},
+        "goal": {"type": "string"},
     },
-    "title": {"type": "string"},
-    "source_refs": {"type": "array", "items": {"type": "string"}},
-    "summary_markdown": {"type": "string"},
-    "learning_goals": {"type": "array", "items": {"type": "string"}},
-    "prerequisite_hint": {"type": "string"},
-    "markdown": {"type": "string"},
-    "key_takeaway": {"type": "string"},
-    "visual_kind": {"type": "string", "enum": ["none", "mermaid", "chart"]},
-    "visual_code": {"type": "string"},
-    "problem_markdown": {"type": "string"},
-    "hint": {"type": "string"},
-    "steps": {
-        "type": "array",
-        "items": {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string"},
-                "body_markdown": {"type": "string"},
-            },
-            "required": ["title", "body_markdown"],
-            "additionalProperties": False,
-        },
-    },
-    "final_answer_markdown": {"type": "string"},
-    "intro": {"type": "string"},
-    "questions": {
-        "type": "array",
-        "items": {
-            "type": "object",
-            "properties": {
-                "question_type": {
-                    "type": "string",
-                    "enum": ["single_choice", "true_false", "short_answer"],
-                },
-                "stem": {"type": "string"},
-                "options": {"type": "array", "items": {"type": "string"}},
-                "answer": {"type": "string"},
-                "explanation": {"type": "string"},
-                "knowledge_point": {"type": "string"},
-            },
-            "required": ["question_type", "stem", "options", "answer", "explanation", "knowledge_point"],
-            "additionalProperties": False,
-        },
-    },
-    "cards": {
-        "type": "array",
-        "items": {
-            "type": "object",
-            "properties": {
-                "card_type": {"type": "string", "enum": ["qa", "cloze"]},
-                "front": {"type": "string"},
-                "back": {"type": "string"},
-                "hint": {"type": "string"},
-            },
-            "required": ["card_type", "front", "back", "hint"],
-            "additionalProperties": False,
-        },
-    },
+    "required": ["widget_id", "title", "goal"],
+    "additionalProperties": False,
 }
 
+_INTRO_BLOCK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "block_type": {"type": "string", "enum": ["intro"]},
+        "title": {"type": "string"},
+        "summary_markdown": {"type": "string"},
+        "learning_goals": {"type": "array", "items": {"type": "string"}},
+        "prerequisite_hint": {"type": "string"},
+        "source_refs": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["block_type", "title", "summary_markdown", "learning_goals", "prerequisite_hint", "source_refs"],
+    "additionalProperties": False,
+}
+
+_CONCEPT_BLOCK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "block_type": {"type": "string", "enum": ["concept"]},
+        "title": {"type": "string"},
+        "markdown": {"type": "string"},
+        "key_takeaway": {"type": "string"},
+        "source_refs": {"type": "array", "items": {"type": "string"}},
+        "widget_placeholders": {"type": "array", "items": _WIDGET_PLACEHOLDER_SCHEMA},
+    },
+    "required": ["block_type", "title", "markdown", "key_takeaway", "source_refs", "widget_placeholders"],
+    "additionalProperties": False,
+}
+
+_WORKED_EXAMPLE_BLOCK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "block_type": {"type": "string", "enum": ["worked_example"]},
+        "title": {"type": "string"},
+        "problem_markdown": {"type": "string"},
+        "hint": {"type": "string"},
+        "steps": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "body_markdown": {"type": "string"},
+                },
+                "required": ["title", "body_markdown"],
+                "additionalProperties": False,
+            },
+        },
+        "final_answer_markdown": {"type": "string"},
+        "source_refs": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["block_type", "title", "problem_markdown", "hint", "steps", "final_answer_markdown", "source_refs"],
+    "additionalProperties": False,
+}
+
+_CHECKPOINT_QUIZ_BLOCK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "block_type": {"type": "string", "enum": ["checkpoint_quiz"]},
+        "title": {"type": "string"},
+        "intro": {"type": "string"},
+        "questions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "question_type": {
+                        "type": "string",
+                        "enum": ["single_choice", "true_false", "short_answer"],
+                    },
+                    "stem": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}},
+                    "answer": {"type": "string"},
+                    "explanation": {"type": "string"},
+                    "knowledge_point": {"type": "string"},
+                },
+                "required": ["question_type", "stem", "options", "answer", "explanation", "knowledge_point"],
+                "additionalProperties": False,
+            },
+        },
+        "source_refs": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["block_type", "title", "intro", "questions", "source_refs"],
+    "additionalProperties": False,
+}
+
+_FLASHCARDS_BLOCK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "block_type": {"type": "string", "enum": ["flashcards"]},
+        "title": {"type": "string"},
+        "intro": {"type": "string"},
+        "cards": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "card_type": {"type": "string", "enum": ["qa", "cloze"]},
+                    "front": {"type": "string"},
+                    "back": {"type": "string"},
+                    "hint": {"type": "string"},
+                },
+                "required": ["card_type", "front", "back", "hint"],
+                "additionalProperties": False,
+            },
+        },
+        "source_refs": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["block_type", "title", "intro", "cards", "source_refs"],
+    "additionalProperties": False,
+}
+
+_COMPACT_BLOCK_SCHEMA_BY_TYPE: dict[str, dict[str, Any]] = {
+    "intro": _INTRO_BLOCK_SCHEMA,
+    "concept": _CONCEPT_BLOCK_SCHEMA,
+    "worked_example": _WORKED_EXAMPLE_BLOCK_SCHEMA,
+    "checkpoint_quiz": _CHECKPOINT_QUIZ_BLOCK_SCHEMA,
+    "flashcards": _FLASHCARDS_BLOCK_SCHEMA,
+}
+
+# Compact discriminated-by-block_type schema (replaces legacy 17-field flat wall).
 _CHAPTER_BLOCKS_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "blocks": {
             "type": "array",
             "items": {
-                "type": "object",
-                "properties": _BLOCK_ITEM_PROPERTIES,
-                "required": list(_BLOCK_ITEM_PROPERTIES.keys()),
-                "additionalProperties": False,
+                "anyOf": [
+                    _INTRO_BLOCK_SCHEMA,
+                    _CONCEPT_BLOCK_SCHEMA,
+                    _CHECKPOINT_QUIZ_BLOCK_SCHEMA,
+                    _FLASHCARDS_BLOCK_SCHEMA,
+                ],
             },
         },
     },
@@ -618,34 +718,120 @@ _CHAPTER_BLOCKS_JSON_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-_REWRITE_BLOCK_PROPERTIES: dict[str, Any] = {
-    k: v for k, v in _BLOCK_ITEM_PROPERTIES.items() if k != "block_type"
+
+def _strip_block_type_for_rewrite(schema: dict[str, Any]) -> dict[str, Any]:
+    props = {k: v for k, v in schema["properties"].items() if k != "block_type"}
+    return {
+        "type": "object",
+        "properties": props,
+        "required": list(props.keys()),
+        "additionalProperties": False,
+    }
+
+
+_REWRITE_SCHEMA_BY_TYPE: dict[str, dict[str, Any]] = {
+    btype: _strip_block_type_for_rewrite(sch)
+    for btype, sch in _COMPACT_BLOCK_SCHEMA_BY_TYPE.items()
 }
 
-_SINGLE_BLOCK_REWRITE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": _REWRITE_BLOCK_PROPERTIES,
-    "required": list(_REWRITE_BLOCK_PROPERTIES.keys()),
-    "additionalProperties": False,
-}
+# Default strict schema for single-block rewrite (concept is the primary rewrite target;
+# runtime selects _REWRITE_SCHEMA_BY_TYPE[block.block_type] for exact minimal fields).
+_SINGLE_BLOCK_REWRITE_SCHEMA: dict[str, Any] = _REWRITE_SCHEMA_BY_TYPE["concept"]
+
+_BOOK_COMPACT_JSON_CONTRACT = (
+    '输出单个 JSON 对象 `{"blocks":[...]}`，每块仅填自身类型字段（禁止输出无关空字段）：\n'
+    '- `intro`: `{"block_type":"intro","title":"...","summary_markdown":"...","learning_goals":["要点1","要点2","要点3"],"prerequisite_hint":"","source_refs":["..."]}`\n'
+    '- `concept`: `{"block_type":"concept","title":"1.1 ...","markdown":"纯净Markdown正文","key_takeaway":"","source_refs":["..."],"widget_placeholders":[]}`\n'
+    '  （若本章允许微件占位，可在最难 0–1 处填 `widget_placeholders:[{"widget_id":"w-1","title":"标题","goal":"互动目标"}]`，严禁在 markdown 内手写 HTML/JS `widget` 代码块！）\n'
+    '- `checkpoint_quiz`: `{"block_type":"checkpoint_quiz","title":"随堂快检","intro":"...","questions":[{"question_type":"single_choice","stem":"...","options":["A. ...","B. ..."],"answer":"A","explanation":"...","knowledge_point":"..."}],"source_refs":["..."]}`\n'
+    '- `flashcards`: `{"block_type":"flashcards","title":"重点记忆卡","intro":"...","cards":[{"card_type":"qa","front":"...","back":"...","hint":""}],"source_refs":["..."]}`'
+)
+
+
+def _compact_rewrite_contract_for_type(block_type: str) -> str:
+    examples = {
+        "intro": '{"title":"...","summary_markdown":"...","learning_goals":["要点1","要点2","要点3"],"prerequisite_hint":"","source_refs":["..."]}',
+        "concept": '{"title":"...","markdown":"纯净Markdown正文","key_takeaway":"","source_refs":["..."],"widget_placeholders":[]}',
+        "worked_example": '{"title":"...","problem_markdown":"...","hint":"","steps":[{"title":"第1步","body_markdown":"..."}],"final_answer_markdown":"...","source_refs":["..."]}',
+        "checkpoint_quiz": '{"title":"...","intro":"...","questions":[{"question_type":"single_choice","stem":"...","options":["A. ..."],"answer":"A","explanation":"...","knowledge_point":"..."}],"source_refs":["..."]}',
+        "flashcards": '{"title":"...","intro":"...","cards":[{"card_type":"qa","front":"...","back":"...","hint":""}],"source_refs":["..."]}',
+    }
+    ex = examples.get(block_type, examples["concept"])
+    return f"只输出单个 JSON 对象，仅包含 `{block_type}` 块所需字段，格式示例：\n{ex}"
 
 
 # ---------- Normalization Helpers ----------
 
 
-def _normalize_raw_block(raw: dict[str, Any], *, fallback_type: BookBlockType | None = None) -> tuple[BookBlockType, str, dict[str, Any], list[str]] | None:
+def _normalize_widget_placeholders(
+    raw_items: Any, *, allow_widgets: bool = True
+) -> list[dict[str, Any]]:
+    if not allow_widgets or not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_items[:2], 1):
+        if not isinstance(item, dict):
+            continue
+        wtitle = str(item.get("title") or "").strip()[:100]
+        wgoal = str(item.get("goal") or "").strip()[:320]
+        if not wtitle and not wgoal:
+            continue
+        raw_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("widget_id") or "").strip())[:32]
+        wid = raw_id or f"w-{idx}"
+        while wid in seen_ids:
+            wid = f"{wid}-{idx}"
+        seen_ids.add(wid)
+        status = str(item.get("status") or "placeholder").strip().lower()
+        if status not in ("placeholder", "ready", "failed"):
+            status = "placeholder"
+        raw_html = str(item.get("html") or "").strip()
+        if raw_html:
+            clean_html, _ = sanitize_source_html(raw_html)
+            raw_html = clean_html[:40_000]
+            if status == "placeholder":
+                status = "ready"
+        elif status == "ready":
+            status = "placeholder"
+        out.append(
+            {
+                "widget_id": wid,
+                "title": wtitle or f"互动演示 {idx}",
+                "goal": wgoal or wtitle,
+                "status": status,
+                "html": raw_html,
+                "revision": max(1, int(item.get("revision") or 1)),
+                "model": str(item.get("model") or "").strip()[:120],
+                "error": str(item.get("error") or "").strip()[:240],
+            }
+        )
+    return out
+
+
+def _normalize_raw_block(
+    raw: dict[str, Any],
+    *,
+    fallback_type: BookBlockType | None = None,
+    allow_widget_placeholders: bool = True,
+) -> tuple[BookBlockType, str, dict[str, Any], list[str]] | None:
     if isinstance(raw.get("content"), dict):
         raw = {**raw["content"], **raw}
-    btype = str(raw.get("block_type") or fallback_type or "concept").strip().lower()
+    btype = str(raw.get("block_type") or fallback_type or "").strip().lower()
     if btype not in ("intro", "concept", "worked_example", "checkpoint_quiz", "flashcards"):
-        btype = fallback_type or "concept"
+        if fallback_type in ("intro", "concept", "worked_example", "checkpoint_quiz", "flashcards"):
+            btype = fallback_type
+        else:
+            return None
     title = str(raw.get("title") or "").strip()[:120]
     refs = [str(r).strip()[:160] for r in (raw.get("source_refs") or []) if str(r).strip()][:6]
 
     if btype == "intro":
         goals = [str(g).strip()[:200] for g in (raw.get("learning_goals") or []) if str(g).strip()][:6]
+        summary = str(raw.get("summary_markdown") or raw.get("markdown") or "").strip()[:3000]
+        if not summary and not goals:
+            return None
         content = {
-            "summary_markdown": str(raw.get("summary_markdown") or raw.get("markdown") or "").strip()[:3000],
+            "summary_markdown": summary,
             "learning_goals": goals,
             "prerequisite_hint": str(raw.get("prerequisite_hint") or "").strip()[:400],
         }
@@ -660,12 +846,18 @@ def _normalize_raw_block(raw: dict[str, Any], *, fallback_type: BookBlockType | 
         if vkind not in ("mermaid", "chart") or not vcode:
             vkind = "none"
             vcode = ""
-        content = {
+        widgets = _normalize_widget_placeholders(
+            raw.get("widget_placeholders") or raw.get("widgets"),
+            allow_widgets=allow_widget_placeholders,
+        )
+        content: dict[str, Any] = {
             "markdown": md,
             "key_takeaway": str(raw.get("key_takeaway") or "").strip()[:320],
             "visual_kind": vkind,
             "visual_code": vcode,
         }
+        if widgets:
+            content["widgets"] = widgets
         return "concept", title or "核心概念精讲", content, refs
 
     if btype == "worked_example":
@@ -697,7 +889,8 @@ def _normalize_raw_block(raw: dict[str, Any], *, fallback_type: BookBlockType | 
             if not isinstance(q, dict):
                 continue
             stem = str(q.get("stem") or "").strip()[:2000]
-            if not stem:
+            ans = str(q["answer"] if q.get("answer") is not None else "").strip()[:600]
+            if not stem or not ans:
                 continue
             qt = str(q.get("question_type") or "single_choice").strip().lower()
             if qt not in ("single_choice", "true_false", "short_answer"):
@@ -705,12 +898,14 @@ def _normalize_raw_block(raw: dict[str, Any], *, fallback_type: BookBlockType | 
             opts = [str(o).strip()[:300] for o in (q.get("options") or []) if str(o).strip()][:6]
             if qt == "true_false" and not opts:
                 opts = ["正确", "错误"]
+            if qt == "single_choice" and len(opts) < 2:
+                continue
             questions.append({
                 "id": str(q.get("id") or f"q-{qi}-{uuid.uuid4().hex[:6]}"),
                 "question_type": qt,
                 "stem": stem,
                 "options": opts,
-                "answer": str(q["answer"] if q.get("answer") is not None else "").strip()[:600],
+                "answer": ans,
                 "explanation": str(q.get("explanation") or "").strip()[:2000],
                 "knowledge_point": str(q.get("knowledge_point") or title or "").strip()[:40],
             })
@@ -748,6 +943,82 @@ def _normalize_raw_block(raw: dict[str, Any], *, fallback_type: BookBlockType | 
         return "flashcards", title or "重点记忆卡", content, refs
 
     return None
+
+
+def validate_and_normalize_book_blocks(
+    parsed: Any,
+    *,
+    model_name: str = "",
+    allow_widget_placeholders: bool = True,
+    truncated: bool = False,
+) -> list[tuple[BookBlockType, str, dict[str, Any], list[str]]]:
+    """Shared strict local validator for both strict-schema and non-strict StudyBook chapter outputs.
+
+    Prevents silent truncation (>MAX_CHAPTER_BLOCKS), residual single-block successes,
+    missing concept prose, invalid block order, or malformed blocks slipping through.
+    """
+    if truncated:
+        raise WorkspaceError(502, "forge_output_truncated", f"模型「{model_name}」章节输出被截断，未保存不完整内容。")
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("blocks"), list):
+        raise WorkspaceError(502, "forge_invalid_model_output", f"模型「{model_name}」未返回有效的章节 blocks 结构。")
+    raw_blocks = parsed["blocks"]
+    if not raw_blocks:
+        raise WorkspaceError(502, "forge_invalid_model_output", f"模型「{model_name}」未返回任何章节学习块。")
+    if len(raw_blocks) > MAX_CHAPTER_BLOCKS:
+        raise WorkspaceError(
+            502,
+            "forge_invalid_model_output",
+            f"模型返回了 {len(raw_blocks)} 个块，超出单章合理上限（{MAX_CHAPTER_BLOCKS}），已拒绝静默截断，请重试或拆章。",
+        )
+
+    normalized: list[tuple[BookBlockType, str, dict[str, Any], list[str]]] = []
+    invalid_indices: list[int] = []
+    for idx, raw in enumerate(raw_blocks, 1):
+        if not isinstance(raw, dict):
+            invalid_indices.append(idx)
+            continue
+        item = _normalize_raw_block(raw, allow_widget_placeholders=allow_widget_placeholders)
+        if item is None:
+            invalid_indices.append(idx)
+            continue
+        normalized.append(item)
+
+    if invalid_indices:
+        raise WorkspaceError(
+            502,
+            "forge_invalid_model_output",
+            f"模型返回的第 {invalid_indices[0]} 块内容残缺或缺少必填字段，已中止保存（共 {len(invalid_indices)} 块无效），请重试。",
+        )
+
+    types = [b[0] for b in normalized]
+    concept_count = sum(1 for t in types if t == "concept")
+    if concept_count < 1:
+        raise WorkspaceError(
+            502,
+            "forge_invalid_model_output",
+            f"模型「{model_name}」缺少核心正文小节（concept），仅返回残缺块，请重试。",
+        )
+    if len(normalized) < 2:
+        raise WorkspaceError(
+            502,
+            "forge_invalid_model_output",
+            f"模型「{model_name}」仅返回 {len(normalized)} 个残余学习块，章节结构不完整，请重试。",
+        )
+    # Enforce clean section ordering: intro (if present) must come first, never after concept
+    seen_concept = False
+    intro_count = 0
+    for t in types:
+        if t == "intro":
+            intro_count += 1
+            if seen_concept or intro_count > 1:
+                raise WorkspaceError(
+                    502,
+                    "forge_invalid_model_output",
+                    "章节学习块顺序异常（导语块重复或出现在正文之后），请重试。",
+                )
+        elif t == "concept":
+            seen_concept = True
+    return normalized
 
 
 def _recompute_book_status(conn: sqlite3.Connection, book_id: str, *, paused_error: bool = False) -> BookStatus:
@@ -1273,15 +1544,25 @@ async def create_book_outline(
     if on_stage:
         on_stage("generating", f"正在由 {target.display_label} 规划章节目录…", 52, _format_target_label(target))
 
-    llm_res = await llm_bridge.call_forge_llm_with_runtime(
+    outline_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="short_structured",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
-        json_schema=_OUTLINE_JSON_SCHEMA,
-        schema_name="forge_book_outline",
+        estimated_content_tokens=3000,
+        step_max_tokens=12288,
         timeout_seconds=180.0,
-        generation_params={"max_tokens": 6144},
     )
+    with llm_bridge.bind_forge_execution_plan(outline_plan):
+        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            json_schema=_OUTLINE_JSON_SCHEMA,
+            schema_name="forge_book_outline",
+            timeout_seconds=outline_plan.timeout_seconds,
+            generation_params=outline_plan.to_generation_params(),
+        )
     parsed = try_parse_json_object(llm_res.text) or {}
     raw_chapters = parsed.get("chapters") if isinstance(parsed.get("chapters"), list) else []
     clean_chapters: list[dict[str, Any]] = []
@@ -1313,6 +1594,7 @@ async def create_book_outline(
         "depth_preset": req.depth_preset,
         "writing_style": writing_style,
         "custom_style_note": req.custom_style_note.strip()[:160],
+        "widget_mode": req.widget_mode or depth_meta["default_widget_mode"],
         "extra_prompt": req.extra_prompt,
         "allow_free_generation": req.allow_free_generation,
         "focus_weak_points": req.focus_weak_points,
@@ -1576,15 +1858,25 @@ async def suggest_book_chapter_goals(
         f"需要补全学习目标与核心概念的章节：\n{requested_lines}\n\n"
         + bundle.render_prompt_context(max_chars=6000)
     )
-    llm_res = await llm_bridge.call_forge_llm_with_runtime(
+    goal_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="short_structured",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
-        json_schema=_CHAPTER_GOAL_SUGGEST_SCHEMA,
-        schema_name="forge_book_chapter_goal_suggest",
+        estimated_content_tokens=2000,
+        step_max_tokens=10240,
         timeout_seconds=120.0,
-        generation_params={"max_tokens": 3072},
     )
+    with llm_bridge.bind_forge_execution_plan(goal_plan):
+        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            json_schema=_CHAPTER_GOAL_SUGGEST_SCHEMA,
+            schema_name="forge_book_chapter_goal_suggest",
+            timeout_seconds=goal_plan.timeout_seconds,
+            generation_params=goal_plan.to_generation_params(),
+        )
     parsed = try_parse_json_object(llm_res.text) or {}
     raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
     by_idx: dict[int, dict[str, Any]] = {}
@@ -1646,6 +1938,8 @@ def update_book_config(
     if req.depth_preset is not None:
         next_depth = req.depth_preset
         cfg["depth_preset"] = next_depth
+    if req.widget_mode is not None:
+        cfg["widget_mode"] = req.widget_mode
     now = utc_now()
     conn.execute(
         """
@@ -1847,54 +2141,59 @@ async def compile_book_chapter(
         )
 
     depth_meta = BOOK_DEPTH_META.get(book.depth_preset, BOOK_DEPTH_META["standard"])
+    effective_widget_mode = _resolve_book_widget_mode(
+        book.depth_preset,
+        req.widget_mode or book.config.get("widget_mode"),
+        allow_interactive=allow_interactive,
+    )
     toc_lines = "\n".join(
         f"  第 {c.chapter_index} 章：{c.title}（{'重点深讲' if c.priority_flag == 'focus' else '常规'}｜{'跳过' if c.status == 'skipped' else '正文'}）"
         for c in book.chapters
     )
     focus_note = (
-        "\n【本章标记为「重点深讲」】请适度增加易错点对比、推导步骤与典型例题的扎实程度。"
+        "\n本章标记为「重点深讲」：适度加强易错点对比、关键推导与典型例题。"
         if chapter.priority_flag == "focus"
         else ""
     )
     grounding_rule = (
         "自由创作模式：围绕本章主题写出系统清晰的大学精讲内容。"
         if book.config.get("allow_free_generation")
-        else "严格依据下方课程原件编写内容，公式、定义与例题条件忠于课件，每块认真填写 `source_refs` 标注出处。"
+        else "严格依据下方课程原件编写，公式、定义与例题条件忠于课件，每块填写 `source_refs` 标注出处。"
     )
 
     visual_rule = (
-        "仅当结构/流程/状态机/对比趋势确实用图比纯文字更直观时，直接在 `markdown` 内自然插入简洁合法的 ```` ```mermaid ````、```` ```svg ```` 或 ```` ```chart ```` 代码块，做到自然图文混排；同时将 `visual_kind` 填 `none`、`visual_code` 填 `\"\"`。注意：书页为竖向阅读布局，Mermaid 流程图请优先使用 `flowchart TD`（纵向自上而下展开）并保持节点文字简洁清晰（每节点尽量不超过 14 字，多细节用 `<br/>` 换行），避免超宽横向长蛇图导致缩放难读。"
+        "仅在流程/状态机/对比趋势确需配图时，在 `markdown` 内自然插入简洁合法的 ```` ```mermaid ````（优先纵向 `flowchart TD`，节点≤14字）或 ```` ```chart ```` 代码块。"
         if allow_visuals
-        else "学习者偏好纯文本优先：尽量通过清晰段落与精炼表格讲解，将 `visual_kind` 填 `none`、`visual_code` 填 `\"\"`。"
+        else "学习者偏好纯文本优先：以清晰段落与精炼表格讲解，减少额外配图。"
     )
-    widget_rule = (
-        "【克制交互小组件（0–2 个/章）】全章只在**纯文字实在难以让人体会直觉**的 0–2 处核心难点（如动态变化、参数敏感度、状态流转、并发边界），直接在 `concept.markdown` 对应位置嵌入一个轻量自包含的 ```` ```widget ````（纯原生 HTML+CSS+JS，零外网 CDN 依赖，浅色中性纸白风配合松青强调色 `#145c52`，控件清晰无冗余外框，自动适配高度），让读者亲手拨弄感受；其余普通概念绝不硬塞交互组件！"
-        if allow_interactive
-        else "【交互组件】本章保持纯正文与静态图示，不要输出 ```` ```widget ```` 或 ```` ```spec ```` 代码块。"
+    if effective_widget_mode == "off":
+        widget_rule = "交互微件：本章关闭交互微件，`widget_placeholders` 一律填 `[]`，严禁在 `markdown` 内输出 `widget` 或 HTML/JS 代码块。"
+    else:
+        widget_rule = (
+            "交互微件（解耦占位，全章最多 0–1 处，深度版最多 2 处）：正文 `markdown` 保持纯净，严禁在 JSON 字符串内手写 HTML/JS `widget` 代码！"
+            "仅在纯文字难以建立直觉的核心难点小节，于该 `concept` 块的 `widget_placeholders` 填入轻量占位 "
+            '`{"widget_id":"w-1","title":"标题","goal":"互动目标与可调参数"}`，系统将由独立步骤生成并安全挂回。'
+        )
+
+    use_strict_schema = llm_bridge.target_supports_strict_json_schema(target)
+    contract_body = (
+        "按以下顺序输出 `blocks` 数组（不再单独拆 `worked_example` 块，例题融入对应 `concept` 小节）：\n"
+        "1. `intro`（第 1 块，必选）：2–3 句开篇导语 + 严格 3 条凝练核心定锚（禁空话）+ 可选前置衔接。\n"
+        f"2. `concept`（{depth_meta['section_range']}）：流畅完整正文（公式 `$...$`/`$$...$$`、对比表、`>` 易错引文、自然融入 `### 典型例题`，每小节用 `==重点==` 标亮 1–3 处短结论，勿在公式或代码内用 `==`）。\n"
+        "3. `checkpoint_quiz`（1 块）：2–4 道紧扣本章的单选/判断检测题（含答案与精炼解析）。\n"
+        "4. `flashcards`（1 块）：由你根据本章核心记忆点自主决定张数（约 3–8 张高价值记忆卡，`qa` 或 `cloze` 用 `{{c1::关键词}}`）。\n"
+        f"- {visual_rule}\n- {widget_rule}\n"
+        + ("" if use_strict_schema else f"\n{_BOOK_COMPACT_JSON_CONTRACT}")
     )
 
-    sys_prompt = (
-        "你是大学精装精讲教材作者，正在逐章撰写一本像实体好书与高质量长文一样顺滑、图文自然混排、重点一眼突出的课程教材。\n"
-        "核心原则：**首先是一本读起来舒服、脉络连贯的好书**，把来源资料提炼重构为完整知识体系，绝不写成零散问答或僵硬组件堆叠。\n\n"
-        f"{grounding_rule}\n\n"
-        f"{style_directive}\n\n"
-        f"{CONDENSED_TYPESETTING_RULES}\n\n"
-        f"【教材档位】{depth_meta['label']}：{depth_meta['prompt']}{focus_note}\n"
-        f"【视觉与交互规范】\n- {visual_rule}\n- {widget_rule}\n\n"
-        "【章节内容结构（严格按以下顺序输出 `blocks` 数组，不再单独拆 `worked_example` 卡片）】\n"
-        "1. `intro`（第 1 块，必选）：\n"
-        "   - `summary_markdown`：2–3 句自然有画面感的开篇导语（契合本节写作口吻）；\n"
-        "   - `learning_goals`：严格写 **3 条**凝练的「本章 30 秒核心定锚」硬结论（直给本章最该记住的 3 个要点，禁止写“了解/熟悉/掌握……”这类空话）；\n"
-        "   - `prerequisite_hint`：一句话前置衔接（若无需前置则填 `\"\"`）。\n"
-        f"2. `concept`（连续正文小节，{depth_meta['section_range']}）：\n"
-        "   - **不设硬性字数上限**：篇幅完全由本章实际知识点复杂度决定，绝不要为了凑短或压字数而省略关键原理、推导步骤或典型例题；\n"
-        "   - `title`：简洁的小节标题（如 `1.1 为什么并发读写会互相踩脚？`）；\n"
-        "   - `markdown`：流畅完整的教材正文（善用清晰段落、**加粗术语**、LaTeX 公式 `$...$`/`$$...$$`、对比表格、`>` 易错辨析引文，以及自然融入的 `### 典型例题` 与分步思路）；\n"
-        "   - **荧光重点标记**：每小节在最核心的 **1–3 句短结论或关键概念**上使用 `==重点内容==` 标记（严禁整段标亮、严禁在公式或代码内使用 `==`）；\n"
-        "   - `key_takeaway`：可留 `\"\"`（重点已自然写在正文引文与高亮中），或写一句极短的核心辨析锚点。\n"
-        "3. `checkpoint_quiz`（章末轻测，1 块）：紧扣本章内容出 **2–4 道**简洁检测题（单选 `single_choice` / 判断 `true_false`），题干干净、解析直指关键，供读完顺手检测掌握度。\n"
-        "4. `flashcards`（折叠记忆卡，1 块）：**由你根据本章真正值得背诵的核心概念、公式、对比与易错点数量自主决定卡片张数**（轻量章 2–3 张即可，硬核大章可出 6–12 张，宁缺毋滥、不凑数也不强行删减；支持 `qa` 问答卡或 `cloze` 挖空卡用 `{{c1::关键词}}`）。\n"
-        "严格输出符合 JSON Schema 的 `blocks` 数组；其余未用字段按类型填 `\"\"` 或 `[]`。"
+    sys_prompt = assemble_forge_prompt(
+        goal="你是大学精装精讲教材作者，正在逐章撰写结构连贯、图文自然混排、重点突出的高质量课程教材。",
+        grounding=grounding_rule,
+        style=style_directive,
+        depth=f"{depth_meta['label']}（目标篇幅：{depth_meta['word_range']}）：{depth_meta['prompt']}{focus_note}",
+        output_contract=contract_body,
+        done_criteria="至少包含 1 块 `intro` 与 1 块完整 `concept` 正文，每块必填字段完整无残缺；正文不塞原始 HTML/JS 交互微件源码。",
+        extras=(CONDENSED_TYPESETTING_RULES,),
     )
 
     user_prompt = (
@@ -1914,27 +2213,33 @@ async def compile_book_chapter(
         if llm_bridge.is_high_reasoning_effort(target.reasoning_effort)
         else 900.0
     )
+    chapter_plan = llm_bridge.plan_forge_execution(
+        target,
+        task_profile="long_document",
+        system_instructions=sys_prompt,
+        user_prompt=user_prompt,
+        estimated_content_tokens=int(depth_meta.get("estimated_content_tokens") or 9000),
+        timeout_seconds=chapter_timeout,
+        compact_schema_contract=not use_strict_schema,
+    )
     try:
-        llm_res = await llm_bridge.call_forge_llm_with_runtime(
-            target,
-            system_instructions=sys_prompt,
-            user_prompt=user_prompt,
-            json_schema=_CHAPTER_BLOCKS_JSON_SCHEMA,
-            schema_name="forge_book_chapter_compile",
-            timeout_seconds=chapter_timeout,
-            generation_params={"max_tokens": 16384},
+        with llm_bridge.bind_forge_execution_plan(chapter_plan):
+            llm_res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=sys_prompt,
+                user_prompt=user_prompt,
+                json_schema=_CHAPTER_BLOCKS_JSON_SCHEMA,
+                schema_name="forge_book_chapter_compile",
+                timeout_seconds=chapter_plan.timeout_seconds,
+                generation_params=chapter_plan.to_generation_params(),
+            )
+        parsed = try_parse_json_object(llm_res.text)
+        normalized = validate_and_normalize_book_blocks(
+            parsed,
+            model_name=llm_res.model,
+            allow_widget_placeholders=(effective_widget_mode != "off"),
+            truncated=llm_res.truncated,
         )
-        parsed = try_parse_json_object(llm_res.text) or {}
-        raw_blocks = parsed.get("blocks") if isinstance(parsed.get("blocks"), list) else []
-        normalized: list[tuple[BookBlockType, str, dict[str, Any], list[str]]] = []
-        for raw in raw_blocks[:20]:
-            if not isinstance(raw, dict):
-                continue
-            item = _normalize_raw_block(raw)
-            if item is not None:
-                normalized.append(item)
-        if not normalized:
-            raise WorkspaceError(502, "forge_invalid_model_output", f"模型「{llm_res.model}」未返回有效的章节学习块。")
     except asyncio.CancelledError:
         restored_status: ChapterStatus = (
             "ready" if (prev_status == "ready" and had_blocks) else ("pending" if prev_status == "compiling" else prev_status)
@@ -2089,6 +2394,207 @@ async def compile_book_chapter(
                 (chapter_id, now, book_id),
             )
         _recompute_book_status(conn, book_id)
+        compiled_book = get_book_detail(conn, notebook_id, book_id)
+
+    # Optional decoupled widget step: ONLY when widget_mode == "auto"; failures NEVER fail the chapter!
+    if effective_widget_mode == "auto":
+        compiled_ch = next((c for c in compiled_book.chapters if c.id == chapter_id), None)
+        pending_widgets: list[tuple[str, str]] = []
+        if compiled_ch is not None:
+            for blk in compiled_ch.blocks:
+                if blk.block_type != "concept":
+                    continue
+                for w in (blk.content.get("widgets") or []):
+                    if isinstance(w, dict) and w.get("status") == "placeholder" and w.get("widget_id"):
+                        pending_widgets.append((blk.id, str(w["widget_id"])))
+        for idx_w, (blk_id, wid) in enumerate(pending_widgets[:2], 1):
+            if on_stage:
+                on_stage(
+                    "generating",
+                    f"正在独立生成第 {chapter.chapter_index} 章互动微件（{idx_w}/{min(2, len(pending_widgets))}）…",
+                    88,
+                    _format_target_label(target),
+                )
+            try:
+                compiled_book = await generate_book_block_widget(
+                    store,
+                    notebook_id,
+                    book_id,
+                    chapter_id,
+                    blk_id,
+                    wid,
+                    BookWidgetGenerateRequest(
+                        provider_kind=req.provider_kind,
+                        provider_id=req.provider_id,
+                        model=req.model,
+                        reasoning_effort=req.reasoning_effort,
+                    ),
+                    fail_soft=True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as w_exc:
+                _LOGGER.warning("Optional StudyBook widget %s skipped after error: %s", wid, w_exc)
+
+    return compiled_book
+
+
+def _extract_widget_html_fragment(raw_text: str) -> str:
+    text = str(raw_text or "").strip()
+    if not text:
+        return ""
+    fence = re.search(r"```(?:widget|html|htm)?\s*\n([\s\S]*?)```", text, flags=re.IGNORECASE)
+    if fence and fence.group(1).strip():
+        text = fence.group(1).strip()
+    return text.strip()
+
+
+async def _generate_sanitized_widget_html(
+    target: ForgeRuntimeTarget,
+    *,
+    book_title: str,
+    chapter_title: str,
+    section_title: str,
+    section_markdown: str,
+    widget_title: str,
+    widget_goal: str,
+    extra_instruction: str = "",
+) -> tuple[str, str]:
+    """Generate and deterministically sanitize a standalone interactive widget via code_artifact profile."""
+    sys_prompt = assemble_forge_prompt(
+        goal="你是教学交互微件工程师，请为精讲教材的单个知识点编写一个轻量、自包含、零外网依赖的纯原生 HTML+CSS+JS 互动演示组件。",
+        depth="保持精炼专注（约 60–180 行），浅色纸白背景配合松青强调色 `#145c52`，控件清晰、响应式自适应高度。",
+        output_contract=(
+            "直接输出纯 HTML+CSS+JS 代码片段（可含 `<style>`、`<div>`、`<script>`），严禁任何外链 CDN、`<iframe>`、`<base>` 或外链图片；"
+            "脚本不要依赖 `document.currentScript`，使用明确容器 ID 绑定事件。"
+        ),
+        done_criteria="用户打开即可交互操作并实时反馈计算/状态结果。",
+    )
+    user_prompt = (
+        f"教材：《{book_title}》 · 章节：《{chapter_title}》 · 小节：《{section_title}》\n"
+        f"微件标题：{widget_title}\n"
+        f"互动目标：{widget_goal}\n"
+        + (f"补充要求：{extra_instruction.strip()}\n" if extra_instruction.strip() else "")
+        + f"\n【对应小节正文参考】\n{section_markdown[:2600]}"
+    )
+    widget_plan = llm_bridge.plan_forge_execution(
+        target,
+        task_profile="code_artifact",
+        system_instructions=sys_prompt,
+        user_prompt=user_prompt,
+        estimated_content_tokens=6000,
+        step_max_tokens=32768,
+        timeout_seconds=420.0,
+    )
+    with llm_bridge.bind_forge_execution_plan(widget_plan):
+        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            schema_name="forge_book_widget",
+            timeout_seconds=widget_plan.timeout_seconds,
+            generation_params=widget_plan.to_generation_params(),
+        )
+    raw_frag = _extract_widget_html_fragment(llm_res.text)
+    clean_html, _warnings = sanitize_source_html(raw_frag)
+    if not clean_html or len(clean_html.strip()) < 24 or "<" not in clean_html:
+        raise WorkspaceError(502, "forge_invalid_model_output", "互动微件未返回有效的 HTML/JS 代码，请重试。")
+    return clean_html.strip()[:40_000], f"{llm_res.provider_name} · {llm_res.model}"
+
+
+async def generate_book_block_widget(
+    store: WorkspaceStore,
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    block_id: str,
+    widget_id: str,
+    req: BookWidgetGenerateRequest | None = None,
+    *,
+    fail_soft: bool = False,
+) -> BookDetailResponse:
+    """Independently generate, sanitize, and attach a decoupled interactive widget to a concept block."""
+    req = req or BookWidgetGenerateRequest()
+    with store.transaction(write=False) as conn:
+        book = get_book_detail(conn, notebook_id, book_id)
+        chapter = next((c for c in book.chapters if c.id == chapter_id), None)
+        if chapter is None:
+            raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
+        block = next((b for b in chapter.blocks if b.id == block_id), None)
+        if block is None or block.block_type != "concept":
+            raise WorkspaceError(404, "forge_block_not_found", "未找到支持互动微件的正文小节。")
+        widgets_list = [dict(w) for w in (block.content.get("widgets") or []) if isinstance(w, dict)]
+        target_widget = next((w for w in widgets_list if str(w.get("widget_id")) == widget_id), None)
+        if target_widget is None:
+            raise WorkspaceError(404, "forge_widget_not_found", "未找到对应的互动微件占位。")
+        target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=False)
+
+    try:
+        clean_html, model_label = await _generate_sanitized_widget_html(
+            target,
+            book_title=book.title,
+            chapter_title=chapter.title,
+            section_title=block.title,
+            section_markdown=str(block.content.get("markdown") or ""),
+            widget_title=str(target_widget.get("title") or block.title),
+            widget_goal=str(target_widget.get("goal") or ""),
+            extra_instruction=req.extra_instruction,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        err_msg = getattr(exc, "message", None) or str(exc) or "互动微件生成失败"
+        now_fail = utc_now()
+        with store.transaction(write=True) as conn:
+            row = conn.execute(
+                "SELECT content_json FROM forge_book_blocks WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?",
+                (block_id, chapter_id, book_id, notebook_id),
+            ).fetchone()
+            if row is not None:
+                cdict = json.loads(row["content_json"] or "{}")
+                wlist = [dict(w) for w in (cdict.get("widgets") or []) if isinstance(w, dict)]
+                for w in wlist:
+                    if str(w.get("widget_id")) == widget_id:
+                        w["status"] = "failed"
+                        w["error"] = str(err_msg)[:240]
+                cdict["widgets"] = wlist
+                conn.execute(
+                    "UPDATE forge_book_blocks SET content_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(cdict, ensure_ascii=False), now_fail, block_id),
+                )
+                _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now_fail)
+            if fail_soft:
+                return get_book_detail(conn, notebook_id, book_id)
+        raise
+
+    now = utc_now()
+    with store.transaction(write=True) as conn:
+        row = conn.execute(
+            "SELECT content_json, revision FROM forge_book_blocks WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?",
+            (block_id, chapter_id, book_id, notebook_id),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceError(404, "forge_block_not_found", "未找到对应的教材学习块。")
+        cdict = json.loads(row["content_json"] or "{}")
+        wlist = [dict(w) for w in (cdict.get("widgets") or []) if isinstance(w, dict)]
+        for w in wlist:
+            if str(w.get("widget_id")) == widget_id:
+                w["status"] = "ready"
+                w["html"] = clean_html
+                w["model"] = model_label
+                w["error"] = ""
+                w["revision"] = int(w.get("revision") or 0) + 1
+        cdict["widgets"] = wlist
+        conn.execute(
+            """
+            UPDATE forge_book_blocks
+            SET content_json = ?, revision = revision + 1, updated_at = ?
+            WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?
+            """,
+            (json.dumps(cdict, ensure_ascii=False), now, block_id, chapter_id, book_id, notebook_id),
+        )
+        conn.execute("UPDATE forge_books SET updated_at = ? WHERE id = ?", (now, book_id))
+        _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now)
         return get_book_detail(conn, notebook_id, book_id)
 
 
@@ -2284,6 +2790,45 @@ async def compile_all_remaining_chapters(
             _LOGGER.warning("Book %s chapter %s compile failed: %s", book_id, ch.id, exc)
             if on_chapter_failed:
                 on_chapter_failed(ch.id)
+            if llm_bridge.is_fatal_auth_error(exc):
+                base_msg = (
+                    exc.message
+                    if isinstance(exc, WorkspaceError) and exc.message
+                    else str(exc) or "Codex 订阅授权已失效，请重新登录 Codex。"
+                )
+                pause_msg = (
+                    base_msg
+                    if "重新登录" in base_msg
+                    else f"{base_msg} 请在电脑端重新登录 Codex 后重试。"
+                )
+                with store.transaction(write=True) as conn:
+                    row = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+                    meta = json.loads((row["meta_json"] if row else None) or "{}")
+                    meta["consecutive_failures"] = consecutive_failures + 1
+                    meta["pause_reason"] = pause_msg
+                    conn.execute(
+                        "UPDATE forge_books SET meta_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(meta, ensure_ascii=False), utc_now(), book_id),
+                    )
+                    _recompute_book_status(conn, book_id, paused_error=True)
+                raise WorkspaceError(401, "provider_authorization_required", pause_msg) from exc
+            if llm_bridge.is_fatal_access_or_model_error(exc):
+                pause_msg = (
+                    exc.message
+                    if isinstance(exc, WorkspaceError) and exc.message
+                    else str(exc) or "当前模型或账号受限，无法继续编排。"
+                )
+                with store.transaction(write=True) as conn:
+                    row = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+                    meta = json.loads((row["meta_json"] if row else None) or "{}")
+                    meta["consecutive_failures"] = consecutive_failures + 1
+                    meta["pause_reason"] = pause_msg
+                    conn.execute(
+                        "UPDATE forge_books SET meta_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(meta, ensure_ascii=False), utc_now(), book_id),
+                    )
+                    _recompute_book_status(conn, book_id, paused_error=True)
+                raise
             consecutive_failures += 1
             if consecutive_failures >= MAX_CONSECUTIVE_COMPILE_FAILURES:
                 with store.transaction(write=True) as conn:
@@ -2362,12 +2907,18 @@ async def rewrite_book_block(
         )
 
     preset_desc = _REWRITE_PRESET_PROMPTS.get(req.preset, _REWRITE_PRESET_PROMPTS["simplify"])
-    sys_prompt = (
-        f"你是大学精讲教材编辑。请重写下面这整一个 `{block.block_type}` 小节，保持块类型不变、忠于课程原件，严格按 JSON Schema 输出更新后的字段。\n"
-        "重要约束：若原小节正文里包含有效的配图（```` ```mermaid ```` / ```` ```svg ```` / ```` ```chart ````）或交互组件（```` ```widget ```` / ```` ```spec ````），除非用户明确要求删减，请尽量完整保留并确保代码合法；可适度使用 `==核心结论==` 标亮 1–3 处重点。\n"
-        f"{style_directive}\n"
-        f"{CONDENSED_TYPESETTING_RULES}\n"
-        f"【改写方向】{preset_desc}"
+    rewrite_schema = _REWRITE_SCHEMA_BY_TYPE.get(block.block_type, _SINGLE_BLOCK_REWRITE_SCHEMA)
+    use_strict_rw = llm_bridge.target_supports_strict_json_schema(target)
+    sys_prompt = assemble_forge_prompt(
+        goal=f"你是大学精讲教材编辑，请重写这个 `{block.block_type}` 小节，保持块类型不变、忠于课程原件。",
+        style=style_directive,
+        depth=f"改写方向：{preset_desc}",
+        output_contract=(
+            "若原小节包含有效配图（`mermaid`/`chart`），除非要求删减请保留；可适度用 `==重点==` 标亮 1–3 处核心结论；正文不嵌入原始 HTML/JS 交互微件代码。"
+            + ("" if use_strict_rw else f"\n{_compact_rewrite_contract_for_type(block.block_type)}")
+        ),
+        done_criteria="返回完整有效的单块 JSON 对象，必填字段不留空。",
+        extras=(CONDENSED_TYPESETTING_RULES,),
     )
     user_prompt = (
         f"教材：《{book.title}》 · 第 {chapter.chapter_index} 章《{chapter.title}》\n"
@@ -2376,21 +2927,34 @@ async def rewrite_book_block(
         + (f"用户补充改写要求：{req.instruction.strip()}\n\n" if req.instruction.strip() else "")
         + bundle.render_prompt_context(max_chars=5500)
     )
-    llm_res = await llm_bridge.call_forge_llm_with_runtime(
+    rewrite_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="medium_content",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
-        json_schema=_SINGLE_BLOCK_REWRITE_SCHEMA,
-        schema_name="forge_book_block_rewrite",
+        estimated_content_tokens=4500,
         timeout_seconds=420.0,
-        generation_params={"max_tokens": 5000},
+        compact_schema_contract=not use_strict_rw,
     )
+    with llm_bridge.bind_forge_execution_plan(rewrite_plan):
+        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            json_schema=rewrite_schema,
+            schema_name="forge_book_block_rewrite",
+            timeout_seconds=rewrite_plan.timeout_seconds,
+            generation_params=rewrite_plan.to_generation_params(),
+        )
     parsed = try_parse_json_object(llm_res.text) or {}
     parsed["block_type"] = block.block_type
     norm = _normalize_raw_block(parsed, fallback_type=block.block_type)
     if norm is None:
         raise WorkspaceError(502, "forge_invalid_model_output", "单块改写结果格式无效，请重试。")
     _, next_title, next_content, next_refs = norm
+    # Preserve previously generated/attached decoupled widgets if rewrite didn't replace them
+    if block.block_type == "concept" and not next_content.get("widgets") and block.content.get("widgets"):
+        next_content["widgets"] = block.content["widgets"]
 
     now = utc_now()
     with store.transaction(write=True) as conn:
@@ -2638,13 +3202,24 @@ async def ask_book_companion(
     if ev_ctx.strip():
         user_parts.append(ev_ctx)
 
-    llm_res = await llm_bridge.call_forge_llm_with_runtime(
+    companion_user = "\n\n".join(user_parts)
+    companion_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="medium_content",
         system_instructions=sys_prompt,
-        user_prompt="\n\n".join(user_parts),
+        user_prompt=companion_user,
+        estimated_content_tokens=1800,
+        step_max_tokens=8192,
         timeout_seconds=180.0,
-        generation_params={"max_tokens": 2200},
     )
+    with llm_bridge.bind_forge_execution_plan(companion_plan):
+        llm_res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=companion_user,
+            timeout_seconds=companion_plan.timeout_seconds,
+            generation_params=companion_plan.to_generation_params(),
+        )
     answer_text = (llm_res.text or "").strip()
     if not answer_text:
         raise WorkspaceError(502, "forge_invalid_model_output", "伴读模型未返回有效回答，请重试。")
@@ -3011,6 +3586,13 @@ def render_book_markdown(book: BookDetailResponse, *, chapter_id: str | None = N
                 if c.get("visual_kind") in ("mermaid", "chart") and c.get("visual_code"):
                     lang = "chart" if c["visual_kind"] == "chart" else "mermaid"
                     lines.extend([f"```{lang}", str(c["visual_code"]).strip(), "```", ""])
+                for w in (c.get("widgets") or []):
+                    if isinstance(w, dict) and (w.get("title") or w.get("goal")):
+                        wtitle = str(w.get("title") or "互动演示").strip()
+                        lines.extend([
+                            f"> *【交互演示组件：{wtitle}】请在 ExamNotebook 交互式精讲教材中在线交互体验。*",
+                            "",
+                        ])
                 if c.get("key_takeaway"):
                     lines.extend([f"> **核心提示**：{c['key_takeaway']}", ""])
             elif blk.block_type == "worked_example":

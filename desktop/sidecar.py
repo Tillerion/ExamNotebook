@@ -1,6 +1,7 @@
 """Private WinExe child. No shutdown route or desktop imports in the web app."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import hmac
 import os
@@ -11,6 +12,9 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+_MAINTAIN_POLL_INTERVAL_SECONDS = 1.0
+_RENEW_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
+_RENEW_MAX_TRANSIENT_RETRIES = 6
 
 
 def join_job(name: str) -> None:
@@ -92,73 +96,221 @@ def desktop_consent() -> int:
         login.cancel()
 
 
+def _profile_stat_sig(profile_path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = profile_path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _extract_maintain_meta(
+    subscription_mod,
+    account: Mapping[str, object] | None,
+) -> tuple[bool, bool, object, float | None, float | None, float | None]:
+    if not account:
+        return (False, False, None, None, None, None)
+    has_gen = bool(account.get("login_generation"))
+    can_refresh = bool(subscription_mod._has_refresh_grant(account))
+    raw_exp = account.get("expires_at")
+    expires_at = (
+        float(raw_exp)
+        if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool)
+        else None
+    )
+    renew_at = (
+        expires_at - float(subscription_mod.proactive_renew_window(account))
+        if expires_at is not None
+        else None
+    )
+    raw_earliest = account.get("earliest_refresh_at")
+    earliest = (
+        float(raw_earliest)
+        if isinstance(raw_earliest, (int, float)) and not isinstance(raw_earliest, bool)
+        else None
+    )
+    identity = (subscription_mod.login_key(account), raw_exp)
+    return (has_gen, can_refresh, identity, expires_at, renew_at, earliest)
+
+
 def maintain_subscription(stop: threading.Event) -> None:
     """Only the native child owns the timer. No input from web requests."""
     if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1" or "EXAM_DESKTOP_GATEWAY" in os.environ:
         return
     from backend import subscription
 
-    attempted = None
+    terminal_identity: object = None
+    completed_unchanged_identity: object = None
+    retry_identity: object = None
+    retry_count = 0
+    next_retry_at = 0.0
+    cooldown_login_key: object = None
+    cooldown_until = 0.0
     cached_sig: tuple[int, int, int] | None = None
-    # Non-secret scheduling metadata only: (has_gen, can_refresh, identity, expires_at, earliest_refresh_at)
-    cached_meta: tuple[bool, bool, object, float | None, float | None] | None = None
+    # Non-secret scheduling metadata only: (has_gen, can_refresh, identity, expires_at, renew_at, earliest_refresh_at)
+    cached_meta: tuple[bool, bool, object, float | None, float | None, float | None] | None = None
+
     while not stop.is_set():
         profile_path = subscription.DIRECTORY / "registration.dpapi"
-        try:
-            st = profile_path.stat()
-            sig: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
-        except OSError:
-            sig = None
-
+        sig = _profile_stat_sig(profile_path)
         if sig is None:
             cached_sig = None
             cached_meta = None
-            attempted = None
-            stop.wait(1)
+            terminal_identity = None
+            completed_unchanged_identity = None
+            retry_identity = None
+            retry_count = 0
+            next_retry_at = 0.0
+            cooldown_login_key = None
+            cooldown_until = 0.0
+            stop.wait(_MAINTAIN_POLL_INTERVAL_SECONDS)
             continue
 
         now = time.time()
-        needs_decrypt = sig != cached_sig
-        if not needs_decrypt and cached_meta is not None:
-            has_gen, can_refresh, identity, expires_at, earliest_refresh_at = cached_meta
-            if (
-                has_gen
-                and can_refresh
-                and identity != attempted
-                and (expires_at is None or expires_at <= now + 30)
-                and (earliest_refresh_at is None or earliest_refresh_at <= now)
-            ):
-                needs_decrypt = True
+        mono = time.monotonic()
+        account = None
 
-        if needs_decrypt:
+        if sig != cached_sig:
+            completed_unchanged_identity = None
             account = subscription.grant()
             cached_sig = sig
-            if account:
-                has_gen = bool(account.get("login_generation"))
-                can_refresh = bool(subscription._has_refresh_grant(account))
-                raw_exp = account.get("expires_at")
-                expires_at = float(raw_exp) if isinstance(raw_exp, (int, float)) else None
-                raw_earliest = account.get("earliest_refresh_at")
-                earliest = float(raw_earliest) if isinstance(raw_earliest, (int, float)) else None
-                identity = (subscription.login_key(account), raw_exp)
-                cached_meta = (has_gen, can_refresh, identity, expires_at, earliest)
+            cached_meta = _extract_maintain_meta(subscription, account)
+            _has_gen, _can_refresh, new_identity, _exp, _renew_at, _earliest = cached_meta
+            new_login = new_identity[0] if isinstance(new_identity, tuple) and new_identity else None
+            if new_login != cooldown_login_key:
+                cooldown_login_key = None
+                cooldown_until = 0.0
+            if new_identity != retry_identity or (
+                account is not None and not subscription.needs_proactive_renewal(account, now=now)
+            ):
+                retry_identity = None
+                retry_count = 0
+                next_retry_at = 0.0
+            if new_identity != terminal_identity:
+                terminal_identity = None
+
+        if cached_meta is not None:
+            has_gen, can_refresh, identity, expires_at, renew_at, earliest_refresh_at = cached_meta
+            login_part = identity[0] if isinstance(identity, tuple) and identity else None
+            in_window = renew_at is None or now >= renew_at
+            earliest_ok = earliest_refresh_at is None or earliest_refresh_at <= now
+            retries_exhausted = (
+                retry_identity == identity and retry_count > _RENEW_MAX_TRANSIENT_RETRIES
+            )
+            waiting_backoff = (
+                retry_identity == identity
+                and retry_count > 0
+                and mono < next_retry_at
+            )
+            waiting_cooldown = (
+                cooldown_login_key is not None
+                and login_part == cooldown_login_key
+                and mono < cooldown_until
+            )
+            should_attempt = (
+                has_gen
+                and can_refresh
+                and in_window
+                and earliest_ok
+                and identity != terminal_identity
+                and identity != completed_unchanged_identity
+                and not retries_exhausted
+                and not waiting_backoff
+                and not waiting_cooldown
+                and not stop.is_set()
+            )
+            if should_attempt:
+                # Re-verify file stat right before renewal so an already-updated
+                # registration is inspected rather than blindly rotated.
+                pre_sig = _profile_stat_sig(profile_path)
+                if pre_sig != cached_sig:
+                    cached_sig = None
+                    account = None
+                    continue
+                if account is None:
+                    account = subscription.grant()
+                    cached_meta = _extract_maintain_meta(subscription, account)
+                    has_gen, can_refresh, identity, expires_at, renew_at, earliest_refresh_at = cached_meta
                 if (
-                    has_gen
-                    and not subscription.has_valid_grant(account)
-                    and identity != attempted
+                    account
+                    and has_gen
                     and can_refresh
+                    and identity != terminal_identity
+                    and subscription.needs_proactive_renewal(account, now=time.time())
                     and not stop.is_set()
-                    and (earliest is None or earliest <= time.time())
+                    and (earliest_refresh_at is None or earliest_refresh_at <= time.time())
                 ):
-                    attempted = identity
                     try:
-                        subscription.renew_local_grant(account)
+                        updated = subscription.renew_local_grant(account)
+                    except subscription.AuthorizationRequired:
+                        terminal_identity = identity
+                        retry_identity = None
+                        retry_count = 0
+                        next_retry_at = 0.0
+                        cooldown_login_key = None
+                        cooldown_until = 0.0
+                        if _profile_stat_sig(profile_path) != sig:
+                            cached_sig = None
                     except subscription.Unavailable:
-                        pass  # Leave the read-only consumer pointing to native re-login.
-            else:
-                cached_meta = (False, False, None, None, None)
-            account = None
-        stop.wait(1)
+                        post_sig = _profile_stat_sig(profile_path)
+                        if post_sig != sig:
+                            # Disk state changed while renewal outcome was uncertain;
+                            # re-inspect on next tick instead of blindly retrying.
+                            cached_sig = None
+                            retry_identity = None
+                            retry_count = 0
+                            next_retry_at = 0.0
+                        else:
+                            if retry_identity != identity:
+                                retry_identity = identity
+                                retry_count = 1
+                            else:
+                                retry_count += 1
+                            if retry_count <= _RENEW_MAX_TRANSIENT_RETRIES and _RENEW_BACKOFF_SECONDS:
+                                delay = _RENEW_BACKOFF_SECONDS[
+                                    min(retry_count - 1, len(_RENEW_BACKOFF_SECONDS) - 1)
+                                ]
+                                next_retry_at = time.monotonic() + float(delay)
+                    else:
+                        retry_identity = None
+                        retry_count = 0
+                        next_retry_at = 0.0
+                        terminal_identity = None
+                        if isinstance(updated, Mapping) and subscription.needs_proactive_renewal(updated):
+                            raw_life = updated.get("expires_in")
+                            life = (
+                                float(raw_life)
+                                if isinstance(raw_life, (int, float))
+                                and not isinstance(raw_life, bool)
+                                and float(raw_life) > 0.0
+                                else 30.0
+                            )
+                            cooldown_login_key = subscription.login_key(updated)
+                            cooldown_until = time.monotonic() + max(15.0, min(60.0, life * 0.5))
+                        else:
+                            cooldown_login_key = None
+                            cooldown_until = 0.0
+                        post_sig = _profile_stat_sig(profile_path)
+                        if post_sig is not None and post_sig != sig:
+                            cached_sig = post_sig
+                            if isinstance(updated, Mapping):
+                                cached_meta = _extract_maintain_meta(subscription, updated)
+                            else:
+                                cached_sig = None
+                        elif isinstance(updated, Mapping) and not subscription.needs_proactive_renewal(updated):
+                            cached_meta = _extract_maintain_meta(subscription, updated)
+                        else:
+                            completed_unchanged_identity = identity
+        account = None
+        wait_seconds = _MAINTAIN_POLL_INTERVAL_SECONDS
+        if (
+            retry_identity is not None
+            and 0 < retry_count <= _RENEW_MAX_TRANSIENT_RETRIES
+        ):
+            remaining = next_retry_at - time.monotonic()
+            if 0 < remaining < wait_seconds:
+                wait_seconds = remaining
+        stop.wait(wait_seconds)
 
 
 def main() -> int:

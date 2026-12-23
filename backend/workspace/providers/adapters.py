@@ -241,11 +241,81 @@ def _map_http_error(status: int, provider_name: str) -> WorkspaceError:
     )
 
 
+_STRICT_SCHEMA_UNSUPPORTED_KEYS: frozenset[str] = frozenset(
+    {
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minProperties",
+        "maxProperties",
+        "default",
+        "examples",
+        "propertyNames",
+        "patternProperties",
+    }
+)
+
+
+def strictify_json_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize any JSON Schema for OpenAI Responses / Chat Completions strict mode."""
+    cloned = json.loads(json.dumps(dict(schema)))
+
+    def _walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        for unsupported in _STRICT_SCHEMA_UNSUPPORTED_KEYS:
+            node.pop(unsupported, None)
+        if "oneOf" in node:
+            one_of = node.pop("oneOf")
+            if isinstance(one_of, list) and "anyOf" not in node:
+                node["anyOf"] = one_of
+        if node.get("type") == "object" or "properties" in node:
+            node["additionalProperties"] = False
+            props = node.get("properties")
+            if isinstance(props, dict):
+                node["required"] = list(props.keys())
+                for prop_schema in props.values():
+                    _walk(prop_schema)
+        if "items" in node:
+            _walk(node["items"])
+        for union_key in ("anyOf", "allOf"):
+            branches = node.get(union_key)
+            if isinstance(branches, list):
+                for br in branches:
+                    _walk(br)
+        for defs_key in ("$defs", "definitions"):
+            defs = node.get(defs_key)
+            if isinstance(defs, dict):
+                for def_schema in defs.values():
+                    _walk(def_schema)
+
+    _walk(cloned)
+    return cloned
+
+
 def _build_schema_reinforced_instructions(
-    instructions: str, json_schema: Mapping[str, Any] | None
+    instructions: str,
+    json_schema: Mapping[str, Any] | None,
+    *,
+    compact_contract_present: bool = False,
 ) -> str:
     if json_schema is None:
         return instructions
+    if compact_contract_present:
+        return (
+            f"{instructions}\n\n"
+            "【严格输出要求】\n"
+            "你必须只输出一个合法的 JSON 对象，不要包含 Markdown 代码块围栏（如 ```json）或任何 JSON 之外的解释性前后缀，并严格遵守上述紧凑结构契约。"
+        )
     schema_text = json.dumps(json_schema, ensure_ascii=False, separators=(",", ":"))
     if len(schema_text) > 12_000:
         schema_text = schema_text[:12_000]
@@ -378,7 +448,10 @@ async def _run_openai_compat(
     generation_params: Mapping[str, Any] | None = None,
     enforce_token_cap: bool = False,
     optional_search: bool = False,
+    execution_plan: Any = None,
 ) -> HubCompletionResult:
+    from ..forge.execution_plan import resolve_unplanned_hub_token_budget
+
     started = time.monotonic()
     references = _ModelReferences(cfg, model, optional_search)
     url = f"{cfg.base_url.rstrip('/')}/chat/completions"
@@ -388,11 +461,20 @@ async def _run_openai_compat(
     if cfg.preset_id == "openrouter":
         headers["X-Title"] = "ExamNotebook"
 
-    use_strict = json_schema is not None and _supports_openai_strict_json_schema(cfg)
+    use_strict = json_schema is not None and (
+        bool(execution_plan.supports_strict_json_schema)
+        if execution_plan is not None
+        else _supports_openai_strict_json_schema(cfg)
+    )
+    compact_contract = bool(getattr(execution_plan, "compact_schema_contract", False))
     effective_instructions = (
         instructions
         if use_strict
-        else _build_schema_reinforced_instructions(instructions, json_schema)
+        else _build_schema_reinforced_instructions(
+            instructions,
+            json_schema,
+            compact_contract_present=compact_contract,
+        )
     )
     messages = _build_openai_messages(
         instructions=effective_instructions,
@@ -480,7 +562,14 @@ async def _run_openai_compat(
         return None
 
     clean_gen = _sanitize_generation_params(generation_params)
-    token_cap = clean_gen.get("max_tokens") if enforce_token_cap else None
+    plan_hard_cap: int | None = None
+    if execution_plan is not None and getattr(execution_plan, "can_enforce_max_output_tokens", True):
+        raw_plan_cap = getattr(execution_plan, "max_output_tokens", None)
+        if isinstance(raw_plan_cap, int) and raw_plan_cap >= 256:
+            plan_hard_cap = raw_plan_cap
+    token_cap = plan_hard_cap if plan_hard_cap is not None else (
+        clean_gen.get("max_tokens") if enforce_token_cap else None
+    )
 
     def _apply_sampling_params(body: dict[str, Any], include_sampling: bool) -> bool:
         pid = (cfg.preset_id or "").strip().lower()
@@ -488,13 +577,46 @@ async def _run_openai_compat(
         forbids_temp = pid in ("openai", "openrouter") and any(
             tok in model_l for tok in ("o1", "o3", "o4", "gpt-5", "gpt-6")
         )
-        # Chat limits are not optional sampling controls. Preserve them on every retry.
+        limit_field = (
+            getattr(execution_plan, "output_limit_field", None)
+            if execution_plan is not None
+            else None
+        ) or ("max_completion_tokens" if forbids_temp else "max_tokens")
+        if limit_field == "maxOutputTokens":
+            limit_field = "max_tokens"
+        # Planned & chat hard limits are not optional sampling controls; preserve them on every retry.
         if token_cap is not None:
-            body["max_completion_tokens" if forbids_temp else "max_tokens"] = token_cap
-            if body.get("thinking_budget", 0) >= token_cap:
+            body[limit_field] = token_cap
+            plan_think_budget = getattr(execution_plan, "thinking_budget_tokens", None) if execution_plan is not None else None
+            if body.get("enable_thinking") is True and isinstance(plan_think_budget, int) and plan_think_budget > 0:
+                body["thinking_budget"] = min(plan_think_budget, max(1024, token_cap - 1024))
+            elif body.get("thinking_budget", 0) >= token_cap:
                 body["thinking_budget"] = token_cap // 2
         if not include_sampling:
             return False
+        if execution_plan is not None:
+            # Adapter only translates ExecutionPlan: apply optional sampling knobs without altering budget.
+            applied = False
+            if not forbids_temp:
+                if "temperature" in clean_gen:
+                    body["temperature"] = clean_gen["temperature"]
+                    applied = True
+                if "top_p" in clean_gen:
+                    body["top_p"] = clean_gen["top_p"]
+                    applied = True
+            if "top_k" in clean_gen and pid in (
+                "openrouter",
+                "qwen",
+                "qwen_coding",
+                "siliconflow",
+                "ollama",
+                "lmstudio",
+                "vllm",
+                "custom",
+            ):
+                body["top_k"] = clean_gen["top_k"]
+                applied = True
+            return applied
         thinking_shared_budget = (
             (isinstance(body.get("thinking"), dict) and body["thinking"].get("type") == "enabled")
             or (
@@ -505,51 +627,40 @@ async def _run_openai_compat(
             or any(tok in model_l for tok in ("deepseek-reasoner", "deepseek-r1"))
         )
         qwen_thinking_active = body.get("enable_thinking") is True
-        if not clean_gen:
-            # DeepSeek defaults thinking mode to 32K when max_tokens is omitted, which can starve
-            # long HTML/exam generations whose reasoning exceeds 32K; unlock full 64K headroom.
-            if thinking_shared_budget and pid == "deepseek":
-                body["max_tokens"] = 65536
-                return True
-            return False
         applied = False
-        if not forbids_temp:
-            if "temperature" in clean_gen:
-                body["temperature"] = clean_gen["temperature"]
+        if clean_gen:
+            if not forbids_temp:
+                if "temperature" in clean_gen:
+                    body["temperature"] = clean_gen["temperature"]
+                    applied = True
+                if "top_p" in clean_gen:
+                    body["top_p"] = clean_gen["top_p"]
+                    applied = True
+            if "top_k" in clean_gen and pid in (
+                "openrouter",
+                "qwen",
+                "qwen_coding",
+                "siliconflow",
+                "ollama",
+                "lmstudio",
+                "vllm",
+                "custom",
+            ):
+                body["top_k"] = clean_gen["top_k"]
                 applied = True
-            if "top_p" in clean_gen:
-                body["top_p"] = clean_gen["top_p"]
-                applied = True
-        if "top_k" in clean_gen and pid in (
-            "openrouter",
-            "qwen",
-            "qwen_coding",
-            "siliconflow",
-            "ollama",
-            "lmstudio",
-            "vllm",
-            "custom",
-        ):
-            body["top_k"] = clean_gen["top_k"]
-            applied = True
         if token_cap is not None:
             return applied
-        if "max_tokens" in clean_gen:
-            req_max = int(clean_gen["max_tokens"])
-            # DeepSeek/Zhipu/Volcengine thinking:enabled shares max_tokens with reasoning_content;
-            # bump undersized caps to 65536 so reasoning cannot starve content (respect explicit OpenAI caps).
-            if thinking_shared_budget and req_max < 65536:
-                req_max = 65536
-            elif qwen_thinking_active:
-                t_budget = int(body.get("thinking_budget") or 8192)
-                req_max = max(req_max, t_budget + 16384)
-            if forbids_temp:
-                body["max_completion_tokens"] = req_max
-            else:
-                body["max_tokens"] = req_max
-            applied = True
-        elif thinking_shared_budget and pid == "deepseek":
-            body["max_tokens"] = 65536
+        fallback_max = resolve_unplanned_hub_token_budget(
+            preset_id=pid,
+            protocol="openai_compat",
+            model=model,
+            req_max_tokens=clean_gen.get("max_tokens") if clean_gen else None,
+            thinking_shared_budget=thinking_shared_budget,
+            qwen_thinking_active=qwen_thinking_active,
+            qwen_thinking_budget=body.get("thinking_budget"),
+        )
+        if fallback_max is not None:
+            body[limit_field] = fallback_max
             applied = True
         return applied
 
@@ -575,7 +686,7 @@ async def _run_openai_compat(
                     "json_schema": {
                         "name": schema_name,
                         "strict": True,
-                        "schema": dict(json_schema),
+                        "schema": strictify_json_schema(json_schema),
                     },
                 }
             elif use_json_object:
@@ -734,7 +845,9 @@ async def _run_openai_compat(
         status, raw_text, in_tok, out_tok = await _execute_once(req_body)
         # First downgrade strict json_schema -> json_object while preserving user reasoning & sampling
         if status == 400 and json_schema is not None and use_strict:
-            messages[0]["content"] = _build_schema_reinforced_instructions(instructions, json_schema)
+            messages[0]["content"] = _build_schema_reinforced_instructions(
+                instructions, json_schema, compact_contract_present=compact_contract
+            )
             req_body, sent_effort, sent_sampling = _build_body(False, True, True, True)
             effective_reasoning_effort = sent_effort
             status, raw_text, in_tok, out_tok = await _execute_once(req_body)
@@ -771,7 +884,9 @@ async def _run_openai_compat(
                 status, raw_text, in_tok, out_tok = await _execute_once(req_body)
         # Final downgrade: drop response_format entirely when schema is rejected
         if status == 400 and json_schema is not None:
-            messages[0]["content"] = _build_schema_reinforced_instructions(instructions, json_schema)
+            messages[0]["content"] = _build_schema_reinforced_instructions(
+                instructions, json_schema, compact_contract_present=compact_contract
+            )
             effective_reasoning_effort = None
             req_body, _, _ = _build_body(False, False, False, False)
             status, raw_text, in_tok, out_tok = await _execute_once(req_body)
@@ -836,7 +951,10 @@ async def _run_anthropic(
     generation_params: Mapping[str, Any] | None = None,
     enforce_token_cap: bool = False,
     optional_search: bool = False,
+    execution_plan: Any = None,
 ) -> HubCompletionResult:
+    from ..forge.execution_plan import resolve_unplanned_hub_token_budget
+
     started = time.monotonic()
     references = _ModelReferences(cfg, model, optional_search)
     url = f"{cfg.base_url.rstrip('/')}/messages"
@@ -845,7 +963,10 @@ async def _run_anthropic(
         "x-api-key": cfg.api_key,
         "anthropic-version": _ANTHROPIC_VERSION,
     }
-    system_text = _build_schema_reinforced_instructions(instructions, json_schema)
+    compact_contract = bool(getattr(execution_plan, "compact_schema_contract", False))
+    system_text = _build_schema_reinforced_instructions(
+        instructions, json_schema, compact_contract_present=compact_contract
+    )
     messages: list[dict[str, Any]] = []
     for item in history_messages:
         role = item.get("role", "user")
@@ -869,14 +990,21 @@ async def _run_anthropic(
         messages.append({"role": "user", "content": user_prompt})
 
     clean_gen = _sanitize_generation_params(generation_params)
-    token_cap = clean_gen.get("max_tokens") if enforce_token_cap else None
+    plan_hard_cap: int | None = None
+    if execution_plan is not None and getattr(execution_plan, "can_enforce_max_output_tokens", True):
+        raw_plan_cap = getattr(execution_plan, "max_output_tokens", None)
+        if isinstance(raw_plan_cap, int) and raw_plan_cap >= 256:
+            plan_hard_cap = raw_plan_cap
+    token_cap = plan_hard_cap if plan_hard_cap is not None else (
+        clean_gen.get("max_tokens") if enforce_token_cap else None
+    )
 
     def _build_anthropic_body(
         include_thinking: bool, include_sampling: bool = True
     ) -> tuple[dict[str, Any], str | None, bool]:
         b: dict[str, Any] = {
             "model": model,
-            "max_tokens": int(clean_gen.get("max_tokens") or 8192),
+            "max_tokens": int(token_cap if token_cap is not None else (clean_gen.get("max_tokens") or 8192)),
             "system": system_text,
             "messages": messages,
             "stream": True,
@@ -896,13 +1024,38 @@ async def _run_anthropic(
                 b["thinking"] = {"type": "adaptive"}
                 b["output_config"] = {"effort": mapped_eff}
                 if token_cap is None:
-                    b["max_tokens"] = max(b["max_tokens"], 32768)
+                    b["max_tokens"] = int(
+                        resolve_unplanned_hub_token_budget(
+                            preset_id=cfg.preset_id,
+                            protocol="anthropic",
+                            model=model,
+                            req_max_tokens=b["max_tokens"],
+                            thinking_shared_budget=True,
+                            anthropic_adaptive=True,
+                        )
+                        or b["max_tokens"]
+                    )
                 sent_effort = eff_l
                 thinking_active = True
             else:
-                anth_budget = {"low": 2048, "medium": 6144, "high": 12288, "xhigh": 16384}[eff_l]
+                plan_tb = getattr(execution_plan, "thinking_budget_tokens", None) if execution_plan is not None else None
+                anth_budget = (
+                    int(plan_tb)
+                    if isinstance(plan_tb, int) and plan_tb >= 1024
+                    else {"low": 2048, "medium": 6144, "high": 12288, "xhigh": 16384}[eff_l]
+                )
                 if token_cap is None:
-                    b["max_tokens"] = max(b["max_tokens"], anth_budget + 16384)
+                    b["max_tokens"] = int(
+                        resolve_unplanned_hub_token_budget(
+                            preset_id=cfg.preset_id,
+                            protocol="anthropic",
+                            model=model,
+                            req_max_tokens=b["max_tokens"],
+                            thinking_shared_budget=True,
+                            anthropic_thinking_budget=anth_budget,
+                        )
+                        or b["max_tokens"]
+                    )
                 else:
                     anth_budget = min(anth_budget, token_cap - 1)
                     if anth_budget < 1024:
@@ -1089,7 +1242,10 @@ async def _run_gemini(
     generation_params: Mapping[str, Any] | None = None,
     enforce_token_cap: bool = False,
     optional_search: bool = False,
+    execution_plan: Any = None,
 ) -> HubCompletionResult:
+    from ..forge.execution_plan import resolve_unplanned_hub_token_budget
+
     started = time.monotonic()
     references = _ModelReferences(cfg, model, optional_search)
     model_path = model if model.startswith("models/") else f"models/{model}"
@@ -1098,7 +1254,10 @@ async def _run_gemini(
         "Content-Type": "application/json",
         "x-goog-api-key": cfg.api_key,
     }
-    system_text = _build_schema_reinforced_instructions(instructions, json_schema)
+    compact_contract = bool(getattr(execution_plan, "compact_schema_contract", False))
+    system_text = _build_schema_reinforced_instructions(
+        instructions, json_schema, compact_contract_present=compact_contract
+    )
     contents: list[dict[str, Any]] = []
     for item in history_messages:
         role = "model" if item.get("role") == "assistant" else "user"
@@ -1114,7 +1273,14 @@ async def _run_gemini(
     contents.append({"role": "user", "parts": user_parts})
 
     clean_gen = _sanitize_generation_params(generation_params)
-    token_cap = clean_gen.get("max_tokens") if enforce_token_cap else None
+    plan_hard_cap: int | None = None
+    if execution_plan is not None and getattr(execution_plan, "can_enforce_max_output_tokens", True):
+        raw_plan_cap = getattr(execution_plan, "max_output_tokens", None)
+        if isinstance(raw_plan_cap, int) and raw_plan_cap >= 256:
+            plan_hard_cap = raw_plan_cap
+    token_cap = plan_hard_cap if plan_hard_cap is not None else (
+        clean_gen.get("max_tokens") if enforce_token_cap else None
+    )
 
     def _build_gemini_body(
         include_thinking: bool, include_sampling: bool = True
@@ -1178,11 +1344,22 @@ async def _run_gemini(
         if token_cap is not None:
             gen_config["maxOutputTokens"] = token_cap
             thinking = gen_config.get("thinkingConfig", {})
-            if thinking.get("thinkingBudget", 0) >= token_cap:
+            plan_tb = getattr(execution_plan, "thinking_budget_tokens", None) if execution_plan is not None else None
+            if isinstance(plan_tb, int) and plan_tb > 0 and "thinkingBudget" in thinking:
+                thinking["thinkingBudget"] = min(plan_tb, max(512, token_cap - 512))
+            elif thinking.get("thinkingBudget", 0) >= token_cap:
                 thinking["thinkingBudget"] = token_cap // 2
         elif sent_effort not in (None, "off") and "maxOutputTokens" in gen_config:
-            if int(gen_config["maxOutputTokens"]) < 65536:
-                gen_config["maxOutputTokens"] = 65536
+            fb = resolve_unplanned_hub_token_budget(
+                preset_id=cfg.preset_id,
+                protocol="gemini",
+                model=model,
+                req_max_tokens=int(gen_config["maxOutputTokens"]),
+                thinking_shared_budget=True,
+                gemini_thinking_active=True,
+            )
+            if fb is not None:
+                gen_config["maxOutputTokens"] = fb
         b: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_text}]},
             "contents": contents,
@@ -1358,6 +1535,7 @@ async def run_hub_completion(
     generation_params: Mapping[str, Any] | None = None,
     enforce_token_cap: bool = False,
     optional_search: bool = False,
+    execution_plan: Any = None,
 ) -> HubCompletionResult:
     """Execute a streaming or structured completion against any Provider Hub protocol."""
     from ...cloud import policy
@@ -1413,6 +1591,7 @@ async def run_hub_completion(
             generation_params=generation_params,
             enforce_token_cap=enforce_token_cap,
             optional_search=optional_search,
+            execution_plan=execution_plan,
         )
     if cfg.protocol == "anthropic":
         return await _run_anthropic(
@@ -1431,6 +1610,7 @@ async def run_hub_completion(
             generation_params=generation_params,
             enforce_token_cap=enforce_token_cap,
             optional_search=optional_search,
+            execution_plan=execution_plan,
         )
     if cfg.protocol == "gemini":
         return await _run_gemini(
@@ -1449,6 +1629,7 @@ async def run_hub_completion(
             generation_params=generation_params,
             enforce_token_cap=enforce_token_cap,
             optional_search=optional_search,
+            execution_plan=execution_plan,
         )
     if cfg.protocol == "local_cli":
         from .local_cli import run_local_cli_completion

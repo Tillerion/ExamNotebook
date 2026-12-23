@@ -421,16 +421,21 @@ def test_forge_services_apply_updated_timeout_budgets(tmp_path, monkeypatch):
                 {
                     "blocks": [
                         {
+                            "block_type": "intro",
+                            "title": "本章导学",
+                            "summary_markdown": "理解渐近复杂度分析的核心方法。",
+                            "learning_goals": ["大O记号定义", "时间复杂度分析", "空间复杂度权衡"],
+                            "prerequisite_hint": "",
+                            "source_refs": [],
+                        },
+                        {
                             "block_type": "concept",
                             "title": "时间复杂度",
-                            "markdown": "渐近上界定义。",
-                            "summary": "",
-                            "key_points": [],
-                            "estimated_minutes": 5,
+                            "markdown": "渐近上界定义与增长率比较。",
+                            "key_takeaway": "",
                             "source_refs": [],
-                            "questions": [],
-                            "cards": [],
-                        }
+                            "widget_placeholders": [],
+                        },
                     ]
                 },
                 ensure_ascii=False,

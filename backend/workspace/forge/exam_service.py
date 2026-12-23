@@ -26,6 +26,7 @@ from .grounding import (
     CourseEvidenceBundle,
     collect_course_evidence,
 )
+from . import llm_bridge
 from .llm_bridge import (
     call_forge_llm_with_runtime,
     resolve_critic_provider_runtime,
@@ -611,12 +612,22 @@ async def create_exam_paper(
 
     _stage("generating", f"正在由 {runtime_target.display_label} 命制试卷…", 42, runtime_target.display_label)
 
-    llm_res = await call_forge_llm_with_runtime(
+    exam_plan = llm_bridge.plan_forge_execution(
         runtime_target,
+        task_profile="long_document",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
+        estimated_content_tokens=14000,
         timeout_seconds=1200.0,
     )
+    with llm_bridge.bind_forge_execution_plan(exam_plan):
+        llm_res = await call_forge_llm_with_runtime(
+            runtime_target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=exam_plan.timeout_seconds,
+            generation_params=exam_plan.to_generation_params(),
+        )
 
     if llm_res.truncated:
         raise WorkspaceError(502, "forge_invalid_model_output", "试卷内容被截断，未保存此次生成结果。")
@@ -819,12 +830,22 @@ async def refine_exam_paper(
 
     if on_stage:
         on_stage("generating", "正在等待模型修订试卷…", 48, runtime_target.display_label)
-    llm_res = await call_forge_llm_with_runtime(
+    exam_refine_plan = llm_bridge.plan_forge_execution(
         runtime_target,
+        task_profile="medium_content" if scoped else "long_document",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
+        estimated_content_tokens=5000 if scoped else 14000,
         timeout_seconds=600.0 if scoped else 1200.0,
     )
+    with llm_bridge.bind_forge_execution_plan(exam_refine_plan):
+        llm_res = await call_forge_llm_with_runtime(
+            runtime_target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=exam_refine_plan.timeout_seconds,
+            generation_params=exam_refine_plan.to_generation_params(),
+        )
     if on_stage:
         on_stage("saving", "正在校验题目和答案并保存新版…", 88)
     if llm_res.truncated:

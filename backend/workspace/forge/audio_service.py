@@ -328,15 +328,25 @@ async def _generate_podcast_script(
     if on_stage:
         on_stage("generating", f"正在由 {target.display_label} 撰写口语播客稿…", 34, target.display_label)
 
-    res = await llm_bridge.call_forge_llm_with_runtime(
+    audio_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="batched_list",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
-        json_schema=_SCRIPT_JSON_SCHEMA,
-        schema_name="forge_audio_script",
+        estimated_content_tokens=max(1600, min(5000, target_turns * 240)),
+        step_max_tokens=12288,
         timeout_seconds=360.0,
-        generation_params={"max_tokens": 5000},
     )
+    with llm_bridge.bind_forge_execution_plan(audio_plan):
+        res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            json_schema=_SCRIPT_JSON_SCHEMA,
+            schema_name="forge_audio_script",
+            timeout_seconds=audio_plan.timeout_seconds,
+            generation_params=audio_plan.to_generation_params(),
+        )
     parsed = try_parse_json_object(res.text) or {}
     turns: list[AudioScriptTurn] = []
     raw_turns = parsed.get("turns")

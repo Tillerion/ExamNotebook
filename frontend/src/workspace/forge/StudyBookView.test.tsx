@@ -17,6 +17,7 @@ vi.mock("./forgeApi", async (importOriginal) => {
     updateStudyBookOutline: vi.fn(),
     suggestStudyBookChapterGoals: vi.fn(),
     rewriteStudyBookBlock: vi.fn(),
+    generateStudyBookWidget: vi.fn(),
     askStudyBookCompanion: vi.fn(),
     createBookmark: vi.fn(),
   }
@@ -1204,5 +1205,106 @@ describe("StudyBookView editorial redesign & entry-bug regressions", () => {
     expect(container.textContent).toContain("右侧重试后已成功编排")
     expect(container.querySelector('[role="alert"]')).toBeNull()
     expect(container.querySelector('[data-testid="book-chapter-failed-alert"]')).toBeNull()
+  })
+
+  it("renders decoupled widget placeholder with one-click generation and independent widget_mode control", async () => {
+    const placeholderBook: BookDetailItem = {
+      ...mockDetail,
+      id: "book-p1-widget",
+      chapters: [
+        {
+          ...mockDetail.chapters[0],
+          blocks: [
+            mockDetail.chapters[0].blocks[0],
+            {
+              ...mockDetail.chapters[0].blocks[1],
+              id: "blk-p1-concept",
+              content: {
+                markdown: "归并排序时间复杂度为 $O(n \\log n)$。",
+                key_takeaway: "稳定排序",
+                visual_kind: "none",
+                visual_code: "",
+                widgets: [
+                  {
+                    widget_id: "w-merge",
+                    title: "归并排序分治步进器",
+                    goal: "点击观察分治合并过程",
+                    status: "placeholder",
+                    html: "",
+                    revision: 1,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    }
+    const readyBook: BookDetailItem = {
+      ...placeholderBook,
+      chapters: [
+        {
+          ...placeholderBook.chapters[0],
+          blocks: [
+            placeholderBook.chapters[0].blocks[0],
+            {
+              ...placeholderBook.chapters[0].blocks[1],
+              revision: 2,
+              content: {
+                ...placeholderBook.chapters[0].blocks[1].content,
+                widgets: [
+                  {
+                    widget_id: "w-merge",
+                    title: "归并排序分治步进器",
+                    goal: "点击观察分治合并过程",
+                    status: "ready",
+                    html: "<div id=\"ok\">merge-ready</div>",
+                    revision: 2,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    }
+
+    vi.mocked(forgeApi.listStudyBooks).mockResolvedValueOnce([
+      { ...mockSummary, id: "book-p1-widget" },
+    ])
+    vi.mocked(forgeApi.getStudyBook).mockResolvedValueOnce(placeholderBook)
+    vi.mocked(forgeApi.generateStudyBookWidget).mockResolvedValueOnce(readyBook)
+
+    await act(async () => {
+      root.render(
+        <StudyBookView
+          notebookId="nb-1"
+          notebookTitle="算法分析"
+          focusMode="view"
+          focusAssetId="book-p1-widget"
+          focusNonce={1}
+        />,
+      )
+    })
+
+    const placeholder = container.querySelector('[data-testid="book-widget-placeholder-w-merge"]')
+    expect(placeholder).not.toBeNull()
+    expect(placeholder?.textContent).toContain("归并排序分治步进器")
+
+    const genBtn = container.querySelector('[data-testid="book-widget-generate-w-merge"]') as HTMLButtonElement | null
+    expect(genBtn).not.toBeNull()
+    await act(async () => {
+      genBtn?.click()
+    })
+
+    expect(forgeApi.generateStudyBookWidget).toHaveBeenCalledWith(
+      "nb-1",
+      "book-p1-widget",
+      "ch-1",
+      "blk-p1-concept",
+      "w-merge",
+      expect.any(Object),
+    )
+    expect(container.querySelector('[data-testid="book-widget-ready-w-merge"]')).not.toBeNull()
   })
 })

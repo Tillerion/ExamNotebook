@@ -24,7 +24,7 @@ from ..knowledge.provider import (
     is_responses_available,
     is_workspace_responses_enabled,
 )
-from ..providers.adapters import _extract_json_payload, run_hub_completion
+from ..providers.adapters import _extract_json_payload, run_hub_completion, strictify_json_schema
 from ..providers.registry import (
     PRESET_BY_ID,
     ProviderRuntimeConfig,
@@ -36,6 +36,14 @@ from ..providers.registry import (
     list_providers,
     resolve_slot_runtime,
 )
+from .execution_plan import (
+    ExecutionPlan,
+    ModelCapabilitySpec,
+    TaskProfile,
+    build_execution_plan,
+    infer_task_profile_from_schema,
+    resolve_model_capability,
+)
 from .models import ForgeCodexStatus, ForgeModelOption, ForgeModelsResponse, ForgeProviderKind
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,6 +54,19 @@ _CODEX_CATALOG_SNAPSHOT_TTL_SECONDS = 7 * 24 * 60 * 60
 _ACTIVE_STAGE_CALLBACK: ContextVar[Callable[[str, str, int, str], None] | None] = ContextVar(
     "forge_active_stage_callback", default=None
 )
+_ACTIVE_EXECUTION_PLAN: ContextVar[ExecutionPlan | None] = ContextVar(
+    "forge_active_execution_plan", default=None
+)
+
+
+@contextmanager
+def bind_forge_execution_plan(plan: ExecutionPlan | None) -> Iterator[None]:
+    """Bind a precomputed ExecutionPlan to the current async task without altering mockable signatures."""
+    token = _ACTIVE_EXECUTION_PLAN.set(plan)
+    try:
+        yield
+    finally:
+        _ACTIVE_EXECUTION_PLAN.reset(token)
 
 
 @contextmanager
@@ -245,6 +266,7 @@ class ForgeLLMResult:
     model: str
     truncated: bool = False
     finish_reason: str | None = None
+    execution_plan: ExecutionPlan | None = None
 
 
 def _is_agent_or_plan(protocol: str, preset_id: str) -> bool:
@@ -707,25 +729,77 @@ def resolve_critic_provider_runtime(
     return primary_target
 
 
+def is_fatal_auth_error(exc: BaseException) -> bool:
+    """Return True when the error represents confirmed 401/expired authorization."""
+    if isinstance(exc, subscription.AuthorizationRequired):
+        return True
+    if isinstance(exc, WorkspaceError):
+        return exc.status == 401 or exc.code == "provider_authorization_required"
+    return False
+
+
+def is_fatal_access_or_model_error(exc: BaseException) -> bool:
+    """Return True when the error is a non-recoverable 403/model-restriction failure."""
+    if isinstance(exc, WorkspaceError):
+        return exc.status in (403, 422) or exc.code in (
+            "provider_forbidden",
+            "cloud_forbidden",
+            "model_selection_invalid",
+            "forge_model_required",
+        )
+    return False
+
+
+def is_fatal_batch_error(exc: BaseException) -> bool:
+    """Return True when a batch loop must immediately stop instead of continuing."""
+    return is_fatal_auth_error(exc) or is_fatal_access_or_model_error(exc)
+
+
 def _strictify_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Ensure OpenAI Responses strict JSON schema compatibility (additionalProperties: false)."""
-    cloned = json.loads(json.dumps(schema))
+    """Ensure OpenAI Responses / Provider Hub strict JSON schema compatibility."""
+    return strictify_json_schema(schema)
 
-    def _walk(node: Any) -> None:
-        if not isinstance(node, dict):
-            return
-        if node.get("type") == "object" or "properties" in node:
-            node.setdefault("additionalProperties", False)
-            props = node.get("properties")
-            if isinstance(props, dict):
-                node["required"] = list(props.keys())
-                for v in props.values():
-                    _walk(v)
-        if "items" in node:
-            _walk(node["items"])
 
-    _walk(cloned)
-    return cloned
+def plan_forge_execution(
+    target: ForgeRuntimeTarget,
+    *,
+    task_profile: TaskProfile,
+    system_instructions: str = "",
+    user_prompt: str = "",
+    estimated_content_tokens: int | None = None,
+    step_max_tokens: int | None = None,
+    user_max_tokens: int | None = None,
+    timeout_seconds: float | None = None,
+    compact_schema_contract: bool = False,
+    enforce_fit: bool = True,
+) -> ExecutionPlan:
+    """Compute a unified ExecutionPlan for any ForgeRuntimeTarget."""
+    return build_execution_plan(
+        task_profile=task_profile,
+        provider_kind=target.kind,
+        cfg=target.cfg,
+        model_id=target.model_id,
+        reasoning_effort=target.reasoning_effort,
+        system_instructions=system_instructions,
+        user_prompt=user_prompt,
+        estimated_content_tokens=estimated_content_tokens,
+        step_max_tokens=step_max_tokens,
+        user_max_tokens=user_max_tokens,
+        timeout_seconds=timeout_seconds,
+        compact_schema_contract=compact_schema_contract,
+        enforce_fit=enforce_fit,
+    )
+
+
+def target_supports_strict_json_schema(target: ForgeRuntimeTarget) -> bool:
+    """Return True when the target route natively enforces strict JSON Schema."""
+    cap: ModelCapabilitySpec = resolve_model_capability(
+        provider_kind=target.kind,
+        cfg=target.cfg,
+        model_id=target.model_id,
+        reasoning_effort=target.reasoning_effort,
+    )
+    return cap.supports_strict_json_schema
 
 
 async def call_forge_llm_with_runtime(
@@ -737,6 +811,9 @@ async def call_forge_llm_with_runtime(
     schema_name: str = "forge_output",
     timeout_seconds: float = 900.0,
     generation_params: dict[str, Any] | None = None,
+    task_profile: TaskProfile | None = None,
+    execution_plan: ExecutionPlan | None = None,
+    compact_schema_contract: bool = False,
 ) -> ForgeLLMResult:
     """Execute real AI generation via Codex SIWC or Provider Hub (never falls back to offline)."""
     from ...cloud import policy
@@ -744,6 +821,29 @@ async def call_forge_llm_with_runtime(
         policy.enabled()
         if target.kind == "codex_siwc":
             policy.require_inference()
+
+    active_plan = execution_plan or _ACTIVE_EXECUTION_PLAN.get()
+    if active_plan is None:
+        resolved_profile = task_profile or infer_task_profile_from_schema(schema_name)
+        req_max = None
+        if isinstance(generation_params, dict):
+            raw_m = generation_params.get("max_tokens")
+            if isinstance(raw_m, (int, float)) and not isinstance(raw_m, bool) and raw_m >= 256:
+                req_max = int(raw_m)
+        active_plan = plan_forge_execution(
+            target,
+            task_profile=resolved_profile,
+            system_instructions=system_instructions,
+            user_prompt=user_prompt,
+            estimated_content_tokens=req_max if (req_max and resolved_profile != "code_artifact") else None,
+            step_max_tokens=max(req_max, 12288) if req_max else None,
+            timeout_seconds=timeout_seconds,
+            compact_schema_contract=compact_schema_contract,
+        )
+
+    effective_timeout = float(active_plan.timeout_seconds or timeout_seconds)
+    effective_gen_params = active_plan.to_generation_params(generation_params)
+
     on_text_delta, on_thinking_delta, on_activity = _build_stage_stream_callbacks(
         target.display_label
     )
@@ -753,7 +853,7 @@ async def call_forge_llm_with_runtime(
         )
         effective_schema_name = schema_name if wire_schema is not None else None
         # Allow deep reasoning models up to 5 min silent thinking per chunk and up to 20 min total
-        effective_request_timeout = min(300.0, max(90.0, timeout_seconds))
+        effective_request_timeout = min(300.0, max(90.0, effective_timeout))
         try:
             res = await subscription.run_structured_response(
                 input_items=[{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
@@ -762,7 +862,7 @@ async def call_forge_llm_with_runtime(
                 json_schema=wire_schema,
                 selected_model=target.model_id or None,
                 reasoning_effort=target.reasoning_effort,
-                overall_timeout=timeout_seconds,
+                overall_timeout=effective_timeout,
                 request_timeout=effective_request_timeout,
                 max_sse_bytes=32_000_000,
                 max_output_bytes=512_000,
@@ -772,8 +872,16 @@ async def call_forge_llm_with_runtime(
             )
         except subscription.AuthorizationRequired as exc:
             raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
+        except subscription.OutputTruncated as exc:
+            raise WorkspaceError(502, "forge_output_truncated", str(exc)) from exc
         except subscription.Unavailable as exc:
-            status = exc.status if exc.status in (401, 403, 422, 429, 503, 504) else 503
+            if exc.status == 401:
+                raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
+            if exc.status == 403:
+                raise WorkspaceError(403, "provider_forbidden", str(exc)) from exc
+            if exc.status == 422:
+                raise WorkspaceError(422, "model_selection_invalid", str(exc)) from exc
+            status = exc.status if exc.status in (429, 502, 503, 504) else 503
             raise WorkspaceError(status, "provider_unavailable", str(exc)) from exc
         except Exception as exc:
             raise WorkspaceError(
@@ -790,22 +898,30 @@ async def call_forge_llm_with_runtime(
             generation_mode="llm",
             provider_name="Codex 官方订阅",
             model=res.model,
+            execution_plan=active_plan,
         )
 
     cfg, model_id = target.cfg, target.model_id
+    hub_schema = (
+        _strictify_schema(json_schema)
+        if (json_schema is not None and active_plan.supports_strict_json_schema)
+        else json_schema
+    )
 
     res = await run_hub_completion(
         cfg,
         model=model_id,
         instructions=system_instructions,
         user_prompt=user_prompt,
-        json_schema=json_schema,
+        json_schema=hub_schema,
         schema_name=schema_name,
         reasoning_effort=target.reasoning_effort,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=effective_timeout,
         on_text_delta=on_text_delta,
         on_thinking_delta=on_thinking_delta,
-        generation_params=generation_params,
+        generation_params=effective_gen_params,
+        enforce_token_cap=active_plan.enforce_hard_limit,
+        execution_plan=active_plan,
     )
     output_text = (res.output_text or "").strip()
     if not output_text:
@@ -823,6 +939,7 @@ async def call_forge_llm_with_runtime(
         model=res.model,
         truncated=res.truncated,
         finish_reason=res.finish_reason,
+        execution_plan=active_plan,
     )
 
 

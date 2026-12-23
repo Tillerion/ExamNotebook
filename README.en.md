@@ -8,14 +8,14 @@
 <p>Organize course handouts, notes, grounded Q&A, interactive study books, verified mock exams,<br />mistake logs, and FSRS flashcards — with built-in Pandas learning analytics and plugin-free Obsidian sync.</p>
 
 <p>
-  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.1">
-    <img src="https://img.shields.io/badge/Release-v1.0.1-0f5f53?style=flat-square" alt="Release v1.0.1" />
+  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.2">
+    <img src="https://img.shields.io/badge/Release-v1.0.2-0f5f53?style=flat-square" alt="Release v1.0.2" />
   </a>
   <a href="https://github.com/Tillerion/ExamNotebook/releases">
     <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%2B%20Android%20APK-1d7a6c?style=flat-square" alt="Windows x64 + Android APK" />
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-2b6cb0?style=flat-square" alt="License MIT" />
+    <img src="https://img.shields.io/badge/License-Apache%202.0-2b6cb0?style=flat-square" alt="License Apache 2.0" />
   </a>
   <img src="https://img.shields.io/badge/Python-3.12%2B-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
   <img src="https://img.shields.io/badge/UI-React%20%2B%20.NET%2010-18322f?style=flat-square" alt="React + .NET 10" />
@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ Download v1.0.1 (Windows Portable + Android APK)</a></strong>
+  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ Download v1.0.2 (Windows Portable + Android APK)</a></strong>
   &nbsp;·&nbsp;
   <a href="#feature-highlights">Feature Highlights</a>
   &nbsp;·&nbsp;
@@ -236,5 +236,5 @@ Pop-Location
 
 ## License & Acknowledgments
 
-- Released under the **[MIT License](LICENSE)** (`Copyright (c) 2026 Skrch`).
+- Released under the **[Apache 2.0 License](LICENSE)** (`Copyright (c) 2026 Skrch`).
 - Built on top of React, FastAPI, KaTeX, Mermaid, Typst, PDF.js, Noto Sans/Serif SC (OFL-1.1), and other open-source projects listed in **[Third-Party Licenses & Credits (docs/THIRD_PARTY.md)](docs/THIRD_PARTY.md)**.

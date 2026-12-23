@@ -22,6 +22,7 @@ from .html_bundler import (
     sanitize_source_html,
 )
 from .html_verifier import HtmlVerificationReport, verify_bundled_html_async
+from . import llm_bridge
 from .llm_bridge import (
     call_forge_llm_with_runtime,
     is_high_reasoning_effort,
@@ -365,18 +366,24 @@ async def _verify_and_auto_repair_html(
             f"## 主题：{context_hint[:240]}\n"
             f"## 当前源码\n```html\n{clean_html[:120_000]}\n```"
         )
-        repair_max_tokens = (
-            8192
-            if (target.reasoning_effort or "").lower() in ("off", "none")
-            else 65536
-        )
-        res = await call_forge_llm_with_runtime(
+        repair_sys = "你是前端排错专家，请只输出最小精确的 SEARCH/REPLACE 局部补丁修复脚本或渲染故障，切勿重复输出未改动的整页代码。"
+        repair_plan = llm_bridge.plan_forge_execution(
             target,
-            system_instructions="你是前端排错专家，请只输出最小精确的 SEARCH/REPLACE 局部补丁修复脚本或渲染故障，切勿重复输出未改动的整页代码。",
+            task_profile="medium_content",
+            system_instructions=repair_sys,
             user_prompt=repair_prompt,
+            estimated_content_tokens=4500,
+            step_max_tokens=24576,
             timeout_seconds=300.0,
-            generation_params={"max_tokens": repair_max_tokens},
         )
+        with llm_bridge.bind_forge_execution_plan(repair_plan):
+            res = await call_forge_llm_with_runtime(
+                target,
+                system_instructions=repair_sys,
+                user_prompt=repair_prompt,
+                timeout_seconds=repair_plan.timeout_seconds,
+                generation_params=repair_plan.to_generation_params(),
+            )
         patched_html, patch_count = apply_search_replace_patches(clean_html, res.text)
         if patch_count > 0:
             clean_html, _ = sanitize_source_html(patched_html)
@@ -484,19 +491,23 @@ async def create_interactive_html_artifact(
     if on_stage:
         on_stage("generating", "正在编写交互式网页…", 28, target.display_label)
 
-    # Non-thinking mode needs explicit max_tokens (8192 for deepseek-chat legacy cap, 16384 elsewhere)
-    # to avoid 4096 default truncation; thinking mode shares max_tokens with reasoning_content -> 65536!
-    is_fast_mode = (target.reasoning_effort or "").lower() in ("off", "none")
-    non_think_cap = 8192 if "deepseek-chat" in (target.model_id or "").lower() else 16384
-    html_max_tokens = non_think_cap if is_fast_mode else 65536
     html_timeout = 1200.0 if is_high_reasoning_effort(target.reasoning_effort) else 900.0
-    llm_res = await call_forge_llm_with_runtime(
+    html_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="code_artifact",
         system_instructions=system_instructions,
         user_prompt=user_prompt,
+        estimated_content_tokens=28000,
         timeout_seconds=html_timeout,
-        generation_params={"max_tokens": html_max_tokens},
     )
+    with llm_bridge.bind_forge_execution_plan(html_plan):
+        llm_res = await call_forge_llm_with_runtime(
+            target,
+            system_instructions=system_instructions,
+            user_prompt=user_prompt,
+            timeout_seconds=html_plan.timeout_seconds,
+            generation_params=html_plan.to_generation_params(),
+        )
     raw_html = extract_html_document(llm_res.text)
     if not raw_html or len(raw_html) < 120:
         raise WorkspaceError(502, "html_generation_empty", "模型未返回有效的 HTML 网页源码，请重试或更换模型。")
@@ -641,17 +652,23 @@ async def refine_interactive_html_artifact(
     if on_stage:
         on_stage("generating", "正在极速迭代修改网页…", 35, target.display_label)
 
-    is_fast_refine = (target.reasoning_effort or "").lower() in ("off", "none")
-    non_think_refine_cap = 8192 if "deepseek-chat" in (target.model_id or "").lower() else 16384
-    refine_max_tokens = non_think_refine_cap if is_fast_refine else 65536
     refine_timeout = 1200.0 if is_high_reasoning_effort(target.reasoning_effort) else 900.0
-    llm_res = await call_forge_llm_with_runtime(
+    refine_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="code_artifact",
         system_instructions=system_instructions,
         user_prompt=user_prompt,
+        estimated_content_tokens=24000,
         timeout_seconds=refine_timeout,
-        generation_params={"max_tokens": refine_max_tokens},
     )
+    with llm_bridge.bind_forge_execution_plan(refine_plan):
+        llm_res = await call_forge_llm_with_runtime(
+            target,
+            system_instructions=system_instructions,
+            user_prompt=user_prompt,
+            timeout_seconds=refine_plan.timeout_seconds,
+            generation_params=refine_plan.to_generation_params(),
+        )
     patched_html, patch_count = apply_search_replace_patches(art.current_html, llm_res.text)
     if patch_count > 0:
         raw_html = patched_html

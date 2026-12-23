@@ -474,17 +474,31 @@ async def _run_l2_sandbox_verification(
     )
 
     try:
-        res = await llm_bridge.call_forge_llm_with_runtime(
+        l2_plan = llm_bridge.plan_forge_execution(
             target,
+            task_profile="short_structured",
             system_instructions=sys_prompt,
             user_prompt=user_prompt,
-            json_schema=_L2_CHECKS_JSON_SCHEMA,
-            schema_name="forge_l2_sandbox_scripts",
+            estimated_content_tokens=2600,
+            step_max_tokens=12288,
             timeout_seconds=240.0,
-            generation_params={"max_tokens": 4096},
         )
+        with llm_bridge.bind_forge_execution_plan(l2_plan):
+            res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=sys_prompt,
+                user_prompt=user_prompt,
+                json_schema=_L2_CHECKS_JSON_SCHEMA,
+                schema_name="forge_l2_sandbox_scripts",
+                timeout_seconds=l2_plan.timeout_seconds,
+                generation_params=l2_plan.to_generation_params(),
+            )
         parsed = None if res.truncated else _parse_verification_object(res.text)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
+        if llm_bridge.is_fatal_batch_error(exc):
+            raise
         _LOGGER.warning("L2 verification script synthesis failed: %s", type(exc).__name__)
         return []
 
@@ -647,16 +661,31 @@ async def _run_l3_blind_critic_exam(
         '{"solved":[{"question_number":1,"blind_answer":"你的独立简明答案","stem_flaw":"若题干无缺陷留空字符串，否则写清缺陷"}]}'
     )
     try:
-        blind_res = await llm_bridge.call_forge_llm_with_runtime(
+        blind_user = stems_only[:20_000]
+        blind_plan = llm_bridge.plan_forge_execution(
             critic_target,
+            task_profile="medium_content",
             system_instructions=blind_sys,
-            user_prompt=stems_only[:20_000],
-            schema_name="forge_l3_blind_solve",
+            user_prompt=blind_user,
+            estimated_content_tokens=3600,
+            step_max_tokens=16384,
             timeout_seconds=300.0,
-            generation_params={"max_tokens": 4096},
         )
+        with llm_bridge.bind_forge_execution_plan(blind_plan):
+            blind_res = await llm_bridge.call_forge_llm_with_runtime(
+                critic_target,
+                system_instructions=blind_sys,
+                user_prompt=blind_user,
+                schema_name="forge_l3_blind_solve",
+                timeout_seconds=blind_plan.timeout_seconds,
+                generation_params=blind_plan.to_generation_params(),
+            )
         blind_parsed = None if blind_res.truncated else _parse_verification_object(blind_res.text)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
+        if llm_bridge.is_fatal_batch_error(exc):
+            raise
         _LOGGER.warning("L3 blind critic solve failed: %s", exc)
         return []
 
@@ -692,15 +721,25 @@ async def _run_l3_blind_critic_exam(
             f"## 原卷参考答案\n{comparison_text}"
         )
         try:
-            cmp_res = await llm_bridge.call_forge_llm_with_runtime(
+            cmp_plan = llm_bridge.plan_forge_execution(
                 critic_target,
+                task_profile="short_structured",
                 system_instructions=cmp_sys,
                 user_prompt=cmp_user,
-                schema_name="forge_l3_reconcile",
-                json_schema=_REVIEW_SCHEMA,
+                estimated_content_tokens=2600,
+                step_max_tokens=12288,
                 timeout_seconds=240.0,
-                generation_params={"max_tokens": 4096},
             )
+            with llm_bridge.bind_forge_execution_plan(cmp_plan):
+                cmp_res = await llm_bridge.call_forge_llm_with_runtime(
+                    critic_target,
+                    system_instructions=cmp_sys,
+                    user_prompt=cmp_user,
+                    schema_name="forge_l3_reconcile",
+                    json_schema=_REVIEW_SCHEMA,
+                    timeout_seconds=cmp_plan.timeout_seconds,
+                    generation_params=cmp_plan.to_generation_params(),
+                )
             cmp_parsed = None if cmp_res.truncated else _parse_verification_object(cmp_res.text)
             reviews = _critic_rows(cmp_parsed, "reviews")
             if reviews and reviews.keys() <= question_numbers:
@@ -722,7 +761,11 @@ async def _run_l3_blind_critic_exam(
                     ))
                 if complete:
                     outcome.l3_status = "completed"
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
+            if llm_bridge.is_fatal_batch_error(exc):
+                raise
             _LOGGER.warning("L3 exam reconciliation failed: %s", exc)
     outcome.l3_conflicts += len(issues)
     return issues
@@ -758,16 +801,31 @@ async def _run_l3_blind_critic_quiz(
         '{"solved":[{"question_number":1,"blind_answer":true,"has_stem_flaw":false,"stem_flaw":""}]}'
     )
     try:
-        res = await llm_bridge.call_forge_llm_with_runtime(
+        qblind_user = json.dumps(stems_payload, ensure_ascii=False)
+        qblind_plan = llm_bridge.plan_forge_execution(
             critic_target,
+            task_profile="medium_content",
             system_instructions=blind_sys,
-            user_prompt=json.dumps(stems_payload, ensure_ascii=False),
-            schema_name="forge_l3_quiz_blind_solve",
+            user_prompt=qblind_user,
+            estimated_content_tokens=3000,
+            step_max_tokens=14336,
             timeout_seconds=300.0,
-            generation_params={"max_tokens": 3500},
         )
+        with llm_bridge.bind_forge_execution_plan(qblind_plan):
+            res = await llm_bridge.call_forge_llm_with_runtime(
+                critic_target,
+                system_instructions=blind_sys,
+                user_prompt=qblind_user,
+                schema_name="forge_l3_quiz_blind_solve",
+                timeout_seconds=qblind_plan.timeout_seconds,
+                generation_params=qblind_plan.to_generation_params(),
+            )
         parsed = None if res.truncated else _parse_verification_object(res.text)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
+        if llm_bridge.is_fatal_batch_error(exc):
+            raise
         _LOGGER.warning("L3 quiz blind critic failed: %s", exc)
         return []
 
@@ -905,14 +963,24 @@ async def _repair_exam_markdown(
         f"## 本轮待核实的问题\n{issue_lines}\n\n"
         f"## 当前试卷完整 Markdown\n{markdown[:40_000]}"
     )
-    res = await llm_bridge.call_forge_llm_with_runtime(
+    exam_repair_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="medium_content",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
-        schema_name="forge_exam_local_repair",
+        estimated_content_tokens=6000,
+        step_max_tokens=24576,
         timeout_seconds=300.0,
-        generation_params={"max_tokens": 8192},
     )
+    with llm_bridge.bind_forge_execution_plan(exam_repair_plan):
+        res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            schema_name="forge_exam_local_repair",
+            timeout_seconds=exam_repair_plan.timeout_seconds,
+            generation_params=exam_repair_plan.to_generation_params(),
+        )
     if res.truncated:
         return markdown, []
     patched, count = _apply_search_replace_patches(markdown, res.text)
@@ -995,14 +1063,25 @@ async def _repair_quiz_questions(
         '严格输出单个 JSON 对象：{"repaired":[{"question_number":1,"type":"single_choice|multiple_choice|true_false|fill_blank|short_answer",'
         '"stem":"...","options":["A. ..."],"answer":"A","explanation":"...","knowledge_point":"...","source_citation":"...","hint":"..."}]}'
     )
-    res = await llm_bridge.call_forge_llm_with_runtime(
+    qrep_user = json.dumps(target_payload, ensure_ascii=False)
+    qrep_plan = llm_bridge.plan_forge_execution(
         target,
+        task_profile="medium_content",
         system_instructions=sys_prompt,
-        user_prompt=json.dumps(target_payload, ensure_ascii=False),
-        schema_name="forge_quiz_local_repair",
+        user_prompt=qrep_user,
+        estimated_content_tokens=3200,
+        step_max_tokens=16384,
         timeout_seconds=300.0,
-        generation_params={"max_tokens": 4096},
     )
+    with llm_bridge.bind_forge_execution_plan(qrep_plan):
+        res = await llm_bridge.call_forge_llm_with_runtime(
+            target,
+            system_instructions=sys_prompt,
+            user_prompt=qrep_user,
+            schema_name="forge_quiz_local_repair",
+            timeout_seconds=qrep_plan.timeout_seconds,
+            generation_params=qrep_plan.to_generation_params(),
+        )
     parsed = None if res.truncated else _parse_verification_object(res.text)
     repaired_list = parsed.get("repaired") if isinstance(parsed, dict) else None
     if not isinstance(repaired_list, list):

@@ -9837,3 +9837,100 @@
 .sn-custom-options > summary span { background:var(--sn-accent-soft); border-radius:7px; padding:3px 7px; font-size:12px; }
 .sn-custom-options[open] > * + * { margin-block: 12px; }
 .sn-option-error { color: var(--sn-danger, #c24437); overflow-wrap:anywhere; }
+
+/* P1 Decoupled StudyBook Widget & PPT SVG Placeholders (calm, minimal) */
+.sn-book-widget-placeholder {
+  margin: 14px 0;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px dashed var(--sn-border, #d8dfe6);
+  background: var(--sn-surface-subtle, rgba(20, 92, 82, 0.03));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.sn-book-widget-placeholder.is-failed {
+  border-color: rgba(180, 35, 24, 0.35);
+  background: rgba(180, 35, 24, 0.04);
+}
+.sn-book-widget-placeholder-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.sn-book-widget-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sn-accent, #145c52);
+  letter-spacing: 0.02em;
+}
+.sn-book-widget-placeholder.is-failed .sn-book-widget-badge {
+  color: var(--sn-danger, #b42318);
+}
+.sn-book-widget-placeholder-copy strong {
+  font-size: 14px;
+  color: var(--sn-text, #111827);
+}
+.sn-book-widget-placeholder-copy p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--sn-muted, #52606d);
+}
+.sn-book-widget-error {
+  font-size: 12px;
+  color: var(--sn-danger, #b42318);
+}
+.sn-ppt-svg-placeholder {
+  width: 100%;
+  height: 100%;
+  min-height: 220px;
+  padding: 20px;
+  border-radius: 12px;
+  border: 1.5px dashed currentColor;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  box-sizing: border-box;
+  opacity: 0.92;
+}
+.sn-ppt-svg-placeholder-tag {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.sn-ppt-svg-placeholder-brief {
+  margin: 0;
+  max-width: 440px;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.sn-ppt-svg-placeholder-err {
+  font-size: 12px;
+  color: #dc2626;
+}
+.sn-ppt-svg-gen-btn {
+  margin-top: 4px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: default;
+}
+.sn-ppt-svg-gen-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+  background: rgba(127, 127, 127, 0.12);
+}
+.sn-ppt-svg-gen-btn:disabled {
+  opacity: 0.6;
+}

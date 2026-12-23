@@ -1535,6 +1535,8 @@ export type SlideLayout =
   | "quiz_check"
   | "summary"
 export type SlideVisualKind = "none" | "mermaid" | "chart" | "svg"
+export type SlideVisualStatus = "none" | "placeholder" | "ready" | "failed"
+export type PptSvgVisualMode = "placeholder" | "auto"
 
 export type PptOutputMode = "full_deck" | "outline_only"
 export type PptPurpose = "lecture" | "exam_sprint" | "defense" | "self_study"
@@ -1642,6 +1644,9 @@ export interface SlideItem {
   visual_kind: SlideVisualKind
   visual_code: string
   visual_brief?: string
+  visual_id?: string
+  visual_status?: SlideVisualStatus
+  visual_error?: string
   source_refs?: string[]
   takeaway?: string
   speaker_notes: string
@@ -1679,6 +1684,7 @@ export interface PresentationCreatePayload extends ForgeModelSelection {
   extra_prompt?: string
   allow_free_generation?: boolean
   focus_weak_points?: boolean
+  svg_visual_mode?: PptSvgVisualMode
   outline?: PresentationOutlineItem[]
 }
 
@@ -1782,6 +1788,18 @@ export function convertPresentationOutline(
 ): Promise<PresentationItem> {
   return requestJson<PresentationItem>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/presentations/${encodeURIComponent(presId)}/convert`,
+    { method: "POST", body: JSON.stringify(payload) },
+  )
+}
+
+export function generatePresentationSlideVisual(
+  notebookId: string,
+  presId: string,
+  slideIndex: number,
+  payload: ForgeModelSelection & { extra_instruction?: string } = {},
+): Promise<PresentationItem> {
+  return requestJson<PresentationItem>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/presentations/${encodeURIComponent(presId)}/slides/${slideIndex}/visual/generate`,
     { method: "POST", body: JSON.stringify(payload) },
   )
 }
@@ -2154,29 +2172,46 @@ export interface BookChapterStyleVariantSummary {
   updated_at: string
 }
 
+export type BookWidgetMode = "off" | "placeholder" | "auto"
+
+export interface BookBlockWidget {
+  widget_id: string
+  title: string
+  goal: string
+  status: "placeholder" | "ready" | "failed"
+  html?: string
+  revision?: number
+  model?: string
+  error?: string
+}
+
 export const BOOK_DEPTH_OPTIONS: readonly {
   value: BookDepthPreset
   label: string
   badge: string
   hint: string
+  defaultWidgetMode: BookWidgetMode
 }[] = [
   {
     value: "exam_sprint",
     label: "考前速通版",
-    badge: "直击高频",
-    hint: "提纲挈领、省去冗余铺垫，按考点密度自然分节，不设硬性字数上限",
+    badge: "约 1.5–2.5 千字",
+    hint: "直击高频考点、拿分公式与易错辨析，默认关闭互动微件以最快出稿",
+    defaultWidgetMode: "off",
   },
   {
     value: "standard",
     label: "标准精讲版",
-    badge: "推荐 · 自适应展开",
-    hint: "内容少则凝练、内容多则充分展开，确保核心概念、配图与例题不被压缩",
+    badge: "推荐 · 约 3–5.5 千字",
+    hint: "概念、配图与典型例题均衡展开，难点互动微件轻量占位、按需一键生成",
+    defaultWidgetMode: "placeholder",
   },
   {
     value: "deep",
     label: "深度研读版",
-    badge: "推导拉满",
-    hint: "不设字数上限，完整呈现公式推导、适用前提、边界特例与多维辨析",
+    badge: "按推导分节展开",
+    hint: "约 5–8.5 千字，系统呈现公式推导与边界辨析，可自动独立生成互动微件",
+    defaultWidgetMode: "auto",
   },
 ]
 
@@ -2270,6 +2305,7 @@ export interface BookOutlineCreatePayload extends ForgeModelSelection {
   depth_preset?: BookDepthPreset
   writing_style?: BookWritingStyle
   custom_style_note?: string
+  widget_mode?: BookWidgetMode
   chapter_count_hint?: number | null
   source_ids?: string[]
   conversation_ids?: string[]
@@ -2376,11 +2412,26 @@ export function updateStudyBookConfig(
     writing_style?: BookWritingStyle
     custom_style_note?: string
     depth_preset?: BookDepthPreset
+    widget_mode?: BookWidgetMode
   },
 ): Promise<BookDetailItem> {
   return requestJson<BookDetailItem>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/books/${encodeURIComponent(bookId)}/config`,
     { method: "PATCH", body: JSON.stringify(payload) },
+  )
+}
+
+export function generateStudyBookWidget(
+  notebookId: string,
+  bookId: string,
+  chapterId: string,
+  blockId: string,
+  widgetId: string,
+  payload: ForgeModelSelection & { extra_instruction?: string } = {},
+): Promise<BookDetailItem> {
+  return requestJson<BookDetailItem>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/books/${encodeURIComponent(bookId)}/chapters/${encodeURIComponent(chapterId)}/blocks/${encodeURIComponent(blockId)}/widgets/${encodeURIComponent(widgetId)}/generate`,
+    { method: "POST", body: JSON.stringify(payload) },
   )
 }
 

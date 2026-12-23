@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any, Callable, Literal
@@ -297,18 +298,33 @@ async def generate_exam_blueprint(
     user_parts.append(bundle.render_prompt_context(max_chars=6500))
 
     try:
-        res = await llm_bridge.call_forge_llm_with_runtime(
+        bp_user = "\n\n".join(user_parts)
+        bp_plan = llm_bridge.plan_forge_execution(
             target,
+            task_profile="short_structured",
             system_instructions=sys_prompt,
-            user_prompt="\n\n".join(user_parts),
-            schema_name="forge_exam_blueprint",
+            user_prompt=bp_user,
+            estimated_content_tokens=2600,
+            step_max_tokens=12288,
             timeout_seconds=240.0,
-            generation_params={"max_tokens": 4096},
         )
+        with llm_bridge.bind_forge_execution_plan(bp_plan):
+            res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=sys_prompt,
+                user_prompt=bp_user,
+                schema_name="forge_exam_blueprint",
+                timeout_seconds=bp_plan.timeout_seconds,
+                generation_params=bp_plan.to_generation_params(),
+            )
         parsed = try_parse_json_object(res.text)
         if parsed:
             return _normalize_blueprint_from_dict(parsed, target_kind="exam_paper", fallback=fallback)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
+        if llm_bridge.is_fatal_batch_error(exc):
+            raise
         _LOGGER.warning("Exam blueprint LLM planning fallback to skeleton: %s", exc)
     return fallback
 
@@ -348,18 +364,33 @@ async def generate_quiz_blueprint(
     user_parts.append(bundle.render_prompt_context(max_chars=5500))
 
     try:
-        res = await llm_bridge.call_forge_llm_with_runtime(
+        qbp_user = "\n\n".join(user_parts)
+        qbp_plan = llm_bridge.plan_forge_execution(
             target,
+            task_profile="short_structured",
             system_instructions=sys_prompt,
-            user_prompt="\n\n".join(user_parts),
-            schema_name="forge_quiz_blueprint",
+            user_prompt=qbp_user,
+            estimated_content_tokens=2200,
+            step_max_tokens=12288,
             timeout_seconds=240.0,
-            generation_params={"max_tokens": 3500},
         )
+        with llm_bridge.bind_forge_execution_plan(qbp_plan):
+            res = await llm_bridge.call_forge_llm_with_runtime(
+                target,
+                system_instructions=sys_prompt,
+                user_prompt=qbp_user,
+                schema_name="forge_quiz_blueprint",
+                timeout_seconds=qbp_plan.timeout_seconds,
+                generation_params=qbp_plan.to_generation_params(),
+            )
         parsed = try_parse_json_object(res.text)
         if parsed:
             return _normalize_blueprint_from_dict(parsed, target_kind="quiz", fallback=fallback)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
+        if llm_bridge.is_fatal_batch_error(exc):
+            raise
         _LOGGER.warning("Quiz blueprint LLM planning fallback to skeleton: %s", exc)
     return fallback
 

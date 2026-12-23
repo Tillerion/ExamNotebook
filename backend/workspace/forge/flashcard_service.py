@@ -23,6 +23,7 @@ from .grounding import (
     EXAM_CRAFT_RUBRIC,
     collect_course_evidence,
 )
+from . import llm_bridge
 from .llm_bridge import (
     call_forge_llm_with_runtime,
     resolve_forge_provider_runtime,
@@ -50,12 +51,14 @@ RATING_MAP: dict[int, Rating] = {
 
 FLASHCARD_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
+    "additionalProperties": False,
     "properties": {
         "has_more": {"type": "boolean"},
         "cards": {
             "type": "array",
             "items": {
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "card_type": {"type": "string", "enum": ["qa", "cloze"]},
                     "front": {"type": "string"},
@@ -64,11 +67,11 @@ FLASHCARD_JSON_SCHEMA: dict[str, Any] = {
                     "source_citation": {"type": "string"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                 },
-                "required": ["card_type", "front", "back"],
+                "required": ["card_type", "front", "back", "hint", "source_citation", "tags"],
             },
         },
     },
-    "required": ["cards"],
+    "required": ["has_more", "cards"],
 }
 
 _FLASHCARD_BATCH_SIZE = 25
@@ -569,14 +572,24 @@ async def generate_flashcards_batch(
             on_stage("generating", stage_msg, 48, runtime_target.display_label)
 
         try:
-            llm_res = await call_forge_llm_with_runtime(
+            fc_plan = llm_bridge.plan_forge_execution(
                 runtime_target,
+                task_profile="batched_list",
                 system_instructions=sys_prompt,
                 user_prompt=user_prompt,
-                json_schema=FLASHCARD_JSON_SCHEMA,
-                schema_name="forge_flashcards_batch",
+                estimated_content_tokens=max(1800, min(6000, batch_request_count * 200)),
                 timeout_seconds=600.0,
             )
+            with llm_bridge.bind_forge_execution_plan(fc_plan):
+                llm_res = await call_forge_llm_with_runtime(
+                    runtime_target,
+                    system_instructions=sys_prompt,
+                    user_prompt=user_prompt,
+                    json_schema=FLASHCARD_JSON_SCHEMA,
+                    schema_name="forge_flashcards_batch",
+                    timeout_seconds=fc_plan.timeout_seconds,
+                    generation_params=fc_plan.to_generation_params(),
+                )
         except WorkspaceError as exc:
             if not seen_fronts:
                 raise

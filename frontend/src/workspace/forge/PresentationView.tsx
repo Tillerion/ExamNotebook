@@ -51,6 +51,7 @@ import {
   createPresentation,
   deletePresentation,
   downloadForgeFileBlob,
+  generatePresentationSlideVisual,
   isActiveForgeJob,
   listPresentations,
   PPT_DENSITY_OPTIONS,
@@ -69,6 +70,7 @@ import {
   type PptLengthPreset,
   type PptOutputMode,
   type PptPurpose,
+  type PptSvgVisualMode,
   type PptTheme,
   type PresentationItem,
   type PresentationOutlineItem,
@@ -163,7 +165,61 @@ function countRevealSteps(slide: SlideItem): number {
   return cards.length >= 2 ? Math.min(4, cards.length) : Math.max(1, slide.bullets.length)
 }
 
-function SlideVisualRenderer({ slide, theme }: { slide: SlideItem; theme: PptTheme }) {
+function isDecoupledSvgPlaceholder(slide: SlideItem): boolean {
+  return (
+    slide.visual_kind === "svg" &&
+    !slide.visual_code.trim() &&
+    (slide.visual_status === "placeholder" ||
+      slide.visual_status === "failed" ||
+      Boolean(slide.visual_brief?.trim()) ||
+      Boolean(slide.visual_id?.trim()))
+  )
+}
+
+function SlideVisualRenderer({
+  slide,
+  theme,
+  generatingSvg = false,
+  onGenerateSvg,
+}: {
+  slide: SlideItem
+  theme: PptTheme
+  generatingSvg?: boolean
+  onGenerateSvg?: () => void
+}) {
+  if (isDecoupledSvgPlaceholder(slide)) {
+    return (
+      <div
+        className={`sn-ppt-svg-placeholder theme-${theme}${slide.visual_status === "failed" ? " is-failed" : ""}`}
+        data-testid={`ppt-svg-placeholder-${slide.index}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <span className="sn-ppt-svg-placeholder-tag">
+          {slide.visual_status === "failed" ? "SVG 图示生成未完成" : "独立 SVG 矢量图示占位"}
+        </span>
+        <p className="sn-ppt-svg-placeholder-brief">
+          {slide.visual_brief?.trim() || `为「${slide.title}」绘制 16:9 教学矢量图`}
+        </p>
+        {slide.visual_status === "failed" && slide.visual_error && (
+          <small className="sn-ppt-svg-placeholder-err">{slide.visual_error}</small>
+        )}
+        {onGenerateSvg && (
+          <button
+            type="button"
+            className="sn-ppt-svg-gen-btn"
+            disabled={generatingSvg}
+            data-testid={`ppt-svg-generate-${slide.index}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onGenerateSvg()
+            }}
+          >
+            {generatingSvg ? "正在绘制 SVG 图示…" : slide.visual_status === "failed" ? "重新生成 SVG" : "一键补全 SVG 图示"}
+          </button>
+        )}
+      </div>
+    )
+  }
   if (slide.visual_kind === "none" || !slide.visual_code.trim()) return null
   const fenceLang = slide.visual_kind === "chart" ? "chart" : slide.visual_kind
   const md = `\`\`\`${fenceLang}\n${slide.visual_code.trim()}\n\`\`\``
@@ -327,6 +383,8 @@ function SlideStageCanvas({
   quizRevealed = false,
   onToggleQuizReveal,
   thumbnail = false,
+  generatingSvg = false,
+  onGenerateSvg,
 }: {
   slide: SlideItem
   theme: PptTheme
@@ -338,8 +396,12 @@ function SlideStageCanvas({
   quizRevealed?: boolean
   onToggleQuizReveal?: () => void
   thumbnail?: boolean
+  generatingSvg?: boolean
+  onGenerateSvg?: () => void
 }) {
-  const hasVisual = slide.visual_kind !== "none" && Boolean(slide.visual_code.trim())
+  const hasVisual =
+    (slide.visual_kind !== "none" && Boolean(slide.visual_code.trim())) ||
+    isDecoupledSvgPlaceholder(slide)
   const hasFormula = Boolean(slide.formula_latex.trim())
   const pct = Math.round(((slideIdx + 1) / Math.max(1, totalSlides)) * 100)
 
@@ -588,7 +650,7 @@ function SlideStageCanvas({
               {thumbnail ? (
                 <div className="sn-ppt-thumb-vis-placeholder">{slide.visual_kind.toUpperCase()} 全景图解</div>
               ) : (
-                <SlideVisualRenderer slide={slide} theme={theme} />
+                <SlideVisualRenderer slide={slide} theme={theme} generatingSvg={generatingSvg} onGenerateSvg={onGenerateSvg} />
               )}
             </div>
             <div className="sn-ppt-pano-ins-row">
@@ -613,7 +675,7 @@ function SlideStageCanvas({
                   {thumbnail ? (
                     <div className="sn-ppt-thumb-vis-placeholder">{slide.visual_kind.toUpperCase()} 图示</div>
                   ) : (
-                    <SlideVisualRenderer slide={slide} theme={theme} />
+                    <SlideVisualRenderer slide={slide} theme={theme} generatingSvg={generatingSvg} onGenerateSvg={onGenerateSvg} />
                   )}
                 </div>
                 <div className={`sn-ppt-card sn-ppt-insight-card ${animClass(2)}`}>
@@ -647,7 +709,7 @@ function SlideStageCanvas({
                   {thumbnail ? (
                     <div className="sn-ppt-thumb-vis-placeholder">{slide.visual_kind.toUpperCase()} 图示</div>
                   ) : (
-                    <SlideVisualRenderer slide={slide} theme={theme} />
+                    <SlideVisualRenderer slide={slide} theme={theme} generatingSvg={generatingSvg} onGenerateSvg={onGenerateSvg} />
                   )}
                 </div>
               </>
@@ -799,6 +861,8 @@ export function PresentationView({
   const [allowFreeGen, setAllowFreeGen] = useState(false)
   const [focusWeakPoints, setFocusWeakPoints] = useState(false)
   const [confirmOutlineFirst, setConfirmOutlineFirst] = useState(false)
+  const [svgVisualMode, setSvgVisualMode] = useState<PptSvgVisualMode>("placeholder")
+  const [generatingSvgSlide, setGeneratingSvgSlide] = useState<number | null>(null)
   const [outlineDraft, setOutlineDraft, beginPreview] = usePreviewDraft<PresentationOutlineItem[]>()
   useTabWork(loadingOutline || !!outlineDraft)
   const [refineText, setRefineText] = useState("")
@@ -948,6 +1012,7 @@ export function PresentationView({
     extra_prompt: extraPrompt.trim(),
     allow_free_generation: allowFreeGen,
     focus_weak_points: focusWeakPoints,
+    ...(outputMode === "full_deck" && svgVisualMode !== "placeholder" ? { svg_visual_mode: svgVisualMode } : {}),
     outline: confirmedOutline ?? undefined,
     ...modelSelection,
   })
@@ -1240,7 +1305,29 @@ export function PresentationView({
       ) : creatingMode || !activeDeck ? (
         <div className="sn-forge-body">
           <div className="sn-plan-form sn-forge-form-card">
-            <CreationPlan kind="slides" title={title || notebookTitle} summary={lengthPreset === "custom" ? customSlideCount + " 页" : PPT_LENGTH_OPTIONS.find(p => p.value === lengthPreset)?.rangeHint ?? "自动规划"}>
+            <CreationPlan
+              kind="slides"
+              title={title || notebookTitle}
+              summary={lengthPreset === "custom" ? customSlideCount + " 页" : PPT_LENGTH_OPTIONS.find(p => p.value === lengthPreset)?.rangeHint ?? "自动规划"}
+              parameters={{
+                "输出形态": outputMode === "outline_only" ? "纯内容大纲" : "16:9 完整课件",
+                "目标页数": lengthPreset === "custom" ? `${customSlideCount} 页` : (PPT_LENGTH_OPTIONS.find(p => p.value === lengthPreset)?.rangeHint ?? "6–32 页"),
+                "复杂 SVG": outputMode === "outline_only" ? "不生成" : svgVisualMode === "auto" ? "独立自动绘制" : "按需一键补全",
+                "思考档位": modelSelection.reasoning_effort
+                  ? modelSelection.reasoning_effort === "off"
+                    ? "已关闭"
+                    : modelSelection.reasoning_effort
+                  : "跟随模型默认",
+                "预计步骤":
+                  outputMode === "outline_only"
+                    ? "资料融合 → 结构大纲"
+                    : svgVisualMode === "auto"
+                      ? "规划/逐页正文 → 独立 SVG 绘制"
+                      : confirmOutlineFirst
+                        ? "预览页序 → 逐页正文"
+                        : "直接生成结构化课件",
+              }}
+            >
               <div className="sn-plan-slide" style={{background:PPT_THEME_OPTIONS.find(p => p.value === theme)?.swatchBg}}>
                 <b>{title || notebookTitle}</b><hr/>{PPT_PURPOSE_OPTIONS.find(p => p.value === purpose)?.label}
               </div>
@@ -1370,26 +1457,53 @@ export function PresentationView({
                   />
                 </div>
               {outputMode === "full_deck" && (
-                <div className="sn-forge-field" data-testid="ppt-theme-picker-field">
-                  <span>视觉配色主题</span>
-                  <div className="sn-ppt-theme-grid">
-                    {PPT_THEME_OPTIONS.map((opt) => (
+                <>
+                  <div className="sn-forge-field" data-testid="ppt-svg-mode-field">
+                    <span>复杂 SVG 图示策略（与正文解耦，独立绘制）</span>
+                    <div className="sn-forge-seg" role="radiogroup" aria-label="SVG 图示策略">
                       <button
-                        key={opt.value}
                         type="button"
-                        className={`sn-ppt-theme-chip${theme === opt.value ? " is-active" : ""}`}
-                        onClick={() => setTheme(opt.value)}
-                        data-testid={`ppt-theme-${opt.value}`}
+                        role="radio"
+                        aria-checked={svgVisualMode === "placeholder"}
+                        className={svgVisualMode === "placeholder" ? "is-active" : ""}
+                        onClick={() => setSvgVisualMode("placeholder")}
+                        data-testid="ppt-svg-mode-placeholder"
                       >
-                        <span
-                          className="sn-ppt-theme-swatch"
-                          style={{ background: opt.swatchBg, borderColor: opt.swatchAccent }}
-                        />
-                        <span>{opt.label}</span>
+                        按需一键补全（推荐 · 更快）
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={svgVisualMode === "auto"}
+                        className={svgVisualMode === "auto" ? "is-active" : ""}
+                        onClick={() => setSvgVisualMode("auto")}
+                        data-testid="ppt-svg-mode-auto"
+                      >
+                        自动独立绘制 SVG
+                      </button>
+                    </div>
                   </div>
-                </div>
+                  <div className="sn-forge-field" data-testid="ppt-theme-picker-field">
+                    <span>视觉配色主题</span>
+                    <div className="sn-ppt-theme-grid">
+                      {PPT_THEME_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className={`sn-ppt-theme-chip${theme === opt.value ? " is-active" : ""}`}
+                          onClick={() => setTheme(opt.value)}
+                          data-testid={`ppt-theme-${opt.value}`}
+                        >
+                          <span
+                            className="sn-ppt-theme-swatch"
+                            style={{ background: opt.swatchBg, borderColor: opt.swatchAccent }}
+                          />
+                          <span>{opt.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
               )}
             <div className="sn-forge-form-group">
               <div className="sn-forge-group-head">
@@ -1872,6 +1986,26 @@ export function PresentationView({
                       onToggleQuizReveal={() => {
                         if (stepMode) setRevealedSteps(activeMaxSteps)
                         else setQuizRevealed(true)
+                      }}
+                      generatingSvg={generatingSvgSlide === activeSlide.index}
+                      onGenerateSvg={async () => {
+                        if (!activeDeck || generatingSvgSlide !== null) return
+                        setGeneratingSvgSlide(activeSlide.index)
+                        setError(null)
+                        try {
+                          const updated = await generatePresentationSlideVisual(
+                            notebookId,
+                            activeDeck.id,
+                            activeSlide.index,
+                            modelSelection,
+                          )
+                          applySavedDeck(updated)
+                          setNotice(`第 ${activeSlide.index} 页 SVG 矢量图示已独立绘制并挂回。`)
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "生成 SVG 图示失败")
+                        } finally {
+                          setGeneratingSvgSlide(null)
+                        }
                       }}
                     />
                   </ScaledSlideViewport>

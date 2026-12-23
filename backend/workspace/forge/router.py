@@ -56,6 +56,7 @@ from .book_service import (
     BookSaveFlashcardRequest,
     BookSaveMistakeRequest,
     BookSummaryResponse,
+    BookWidgetGenerateRequest,
     add_looseleaf_block,
     ask_book_companion,
     compile_all_remaining_chapters,
@@ -66,6 +67,7 @@ from .book_service import (
     delete_book_block,
     export_book_markdown,
     export_book_pdf,
+    generate_book_block_widget,
     get_book_detail,
     list_books,
     patch_book_reader_state,
@@ -187,9 +189,11 @@ from .ppt_service import (
     PresentationRefineRequest,
     PresentationResponse,
     PresentationThemeUpdateRequest,
+    PresentationVisualGenerateRequest,
     convert_outline_to_deck,
     create_presentation,
     delete_presentation,
+    generate_presentation_slide_visual,
     get_presentation,
     list_presentations,
     preview_presentation_outline,
@@ -1619,6 +1623,21 @@ async def api_convert_presentation_outline(
     return await convert_outline_to_deck(store, notebook_id, pres_id, payload)
 
 
+@router.post(
+    "/notebooks/{notebook_id}/forge/presentations/{pres_id}/slides/{slide_index}/visual/generate",
+    response_model=PresentationResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+async def api_generate_presentation_slide_visual(
+    notebook_id: str,
+    pres_id: str,
+    slide_index: int,
+    payload: PresentationVisualGenerateRequest | None = None,
+    store: WorkspaceStore = Depends(get_workspace),
+) -> PresentationResponse:
+    return await generate_presentation_slide_visual(store, notebook_id, pres_id, slide_index, payload)
+
+
 @router.get("/notebooks/{notebook_id}/forge/presentations/{pres_id}/export")
 def api_export_presentation(
     notebook_id: str,
@@ -1970,6 +1989,25 @@ async def api_rewrite_study_book_block(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> BookDetailResponse:
     return await rewrite_book_block(store, notebook_id, book_id, chapter_id, block_id, payload)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/forge/books/{book_id}/chapters/{chapter_id}/blocks/{block_id}/widgets/{widget_id}/generate",
+    response_model=BookDetailResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+async def api_generate_study_book_widget(
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    block_id: str,
+    widget_id: str,
+    payload: BookWidgetGenerateRequest | None = None,
+    store: WorkspaceStore = Depends(get_workspace),
+) -> BookDetailResponse:
+    return await generate_book_block_widget(
+        store, notebook_id, book_id, chapter_id, block_id, widget_id, payload
+    )
 
 
 @router.patch(

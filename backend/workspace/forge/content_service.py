@@ -16,6 +16,7 @@ from .grounding import (
     DIFFICULTY_DESCRIPTIONS,
     collect_course_evidence,
 )
+from . import llm_bridge
 from .llm_bridge import call_forge_llm_with_runtime, resolve_forge_provider_runtime
 from .models import (
     BookmarkCreateRequest,
@@ -123,12 +124,22 @@ async def create_report(
     if on_stage:
         on_stage("generating", f"正在由 {runtime_target.display_label} 撰写报告…", 48, runtime_target.display_label)
 
-    llm_res = await call_forge_llm_with_runtime(
+    report_plan = llm_bridge.plan_forge_execution(
         runtime_target,
+        task_profile="long_document",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
+        estimated_content_tokens=9000,
         timeout_seconds=600.0,
     )
+    with llm_bridge.bind_forge_execution_plan(report_plan):
+        llm_res = await call_forge_llm_with_runtime(
+            runtime_target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=report_plan.timeout_seconds,
+            generation_params=report_plan.to_generation_params(),
+        )
 
     if on_stage:
         on_stage("saving", "正在保存研习报告…", 88, f"{llm_res.provider_name} · {llm_res.model}")
@@ -223,12 +234,22 @@ async def refine_report(
         f"【原报告】\n{current.content_markdown}\n\n"
         f"{bundle.render_prompt_context(max_chars=7000)}"
     )
-    llm_res = await call_forge_llm_with_runtime(
+    refine_plan = llm_bridge.plan_forge_execution(
         runtime_target,
+        task_profile="medium_content",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
+        estimated_content_tokens=max(4500, min(11000, len(current.content_markdown) // 2 + 1200)),
         timeout_seconds=600.0,
     )
+    with llm_bridge.bind_forge_execution_plan(refine_plan):
+        llm_res = await call_forge_llm_with_runtime(
+            runtime_target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=refine_plan.timeout_seconds,
+            generation_params=refine_plan.to_generation_params(),
+        )
     now = utc_now()
     next_rev = current.revision + 1
     history = list(current.meta.get("refine_history") or [])
@@ -374,12 +395,24 @@ async def create_mindmap(
     if on_stage:
         on_stage("generating", f"正在由 {runtime_target.display_label} 梳理{layout_name.split('（')[0]}…", 48, runtime_target.display_label)
 
-    llm_res = await call_forge_llm_with_runtime(
+    # MindMap is sized by node/subtree count (compact Markdown heading tree)
+    mm_plan = llm_bridge.plan_forge_execution(
         runtime_target,
+        task_profile="medium_content",
         system_instructions=sys_prompt,
         user_prompt=user_prompt,
+        estimated_content_tokens=3200,
+        step_max_tokens=16384,
         timeout_seconds=600.0,
     )
+    with llm_bridge.bind_forge_execution_plan(mm_plan):
+        llm_res = await call_forge_llm_with_runtime(
+            runtime_target,
+            system_instructions=sys_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=mm_plan.timeout_seconds,
+            generation_params=mm_plan.to_generation_params(),
+        )
     node_count = _validate_mindmap(llm_res.text)
 
     if on_stage:
@@ -476,17 +509,30 @@ async def refine_mindmap(
 
     if on_stage:
         on_stage("generating", "正在等待模型修订导图…", 48, runtime_target.display_label)
-    llm_res = await call_forge_llm_with_runtime(
+    mm_refine_sys = (
+        "请按用户要求调整下方 Markmap Markdown 思维导图（仅输出 `#/##/###/####` 标题树，严格基于课程资料）。"
+    )
+    mm_refine_user = (
+        f"微调指令：{req.instruction.strip()}\n\n原导图：\n{current.content_markdown}\n\n"
+        f"{bundle.render_prompt_context(max_chars=6000)}"
+    )
+    mm_refine_plan = llm_bridge.plan_forge_execution(
         runtime_target,
-        system_instructions=(
-            "请按用户要求调整下方 Markmap Markdown 思维导图（仅输出 `#/##/###/####` 标题树，严格基于课程资料）。"
-        ),
-        user_prompt=(
-            f"微调指令：{req.instruction.strip()}\n\n原导图：\n{current.content_markdown}\n\n"
-            f"{bundle.render_prompt_context(max_chars=6000)}"
-        ),
+        task_profile="medium_content",
+        system_instructions=mm_refine_sys,
+        user_prompt=mm_refine_user,
+        estimated_content_tokens=max(2400, min(6000, len(current.content_markdown) // 2 + 800)),
+        step_max_tokens=16384,
         timeout_seconds=600.0,
     )
+    with llm_bridge.bind_forge_execution_plan(mm_refine_plan):
+        llm_res = await call_forge_llm_with_runtime(
+            runtime_target,
+            system_instructions=mm_refine_sys,
+            user_prompt=mm_refine_user,
+            timeout_seconds=mm_refine_plan.timeout_seconds,
+            generation_params=mm_refine_plan.to_generation_params(),
+        )
     meta = {
         **current.meta,
         "node_count": _validate_mindmap(llm_res.text),
