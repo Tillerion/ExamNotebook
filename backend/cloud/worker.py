@@ -58,7 +58,6 @@ def configure():
             EXAMNOTEBOOK_PUBLIC_EGRESS_ONLY="1",
             HF_HUB_OFFLINE="1",
             EXAMNOTEBOOK_WORKSPACE_RESPONSES="0",
-            EXAMNOTEBOOK_WORKSPACE_VISUAL_REVIEW="0",
         )
         # WorkspaceManager takes the actual config and workspace locks before verification.
         return None

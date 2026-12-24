@@ -77,7 +77,9 @@ for(const width of [310,390,412])test("普通表与工具行 "+width,async({page
       if(!pill.offsetWidth)continue
       let opacity=1
       for(let p:HTMLElement|null=pill;p;p=p.parentElement)opacity*=Number(getComputedStyle(p).opacity)
-      samples.push({opacity,color:getComputedStyle(pill).backgroundColor,gap:pill.getBoundingClientRect().top-el.getBoundingClientRect().bottom,
+      samples.push({opacity,color:getComputedStyle(pill).backgroundColor,
+        bottomGap:el.getBoundingClientRect().bottom-pill.getBoundingClientRect().bottom,
+        position:getComputedStyle(pill.parentElement!).position,
         wrapper:getComputedStyle(pill.parentElement!).backgroundColor,transition:getComputedStyle(pill).transitionProperty})
     }
     return samples
@@ -85,7 +87,7 @@ for(const width of [310,390,412])test("普通表与工具行 "+width,async({page
   console.log("PILL",width,frames[0],frames.at(-1))
   expect(frames.length).toBeGreaterThan(2)
   expect.soft(frames.every(f=>f.opacity===1 && !f.transition.includes("opacity") && f.color.startsWith("rgb(") &&
-    f.wrapper==="rgba(0, 0, 0, 0)" && f.gap>=6)).toBe(true)
+    f.wrapper==="rgba(0, 0, 0, 0)" && f.position==="absolute" && f.bottomGap>=6 && f.bottomGap<=24)).toBe(true)
   await page.screenshot({path:info.outputPath("pill-"+width+".png")})
   const tables=box.locator(".sn-markdown-table-scroll,.sn-rich-table-scroll")
   await expect(tables).toHaveCount(4)
@@ -158,23 +160,20 @@ for(const width of [310,390,412])test("普通表与工具行 "+width,async({page
       await page.screenshot({path:info.outputPath("chart-"+i+".png")})
     }
     const plot=box.locator(".sn-chart-scroll").first()
-    const open=box.locator("..").locator(".sn-wide-dock").getByRole("button",{name:"全屏读图"})
+    const plotOpen=plot.locator("..").getByRole("button",{name:"全屏读图"}).first()
     await plot.evaluate(el=>{
       const pane=el.closest(".sn-journal-messages-wrap")!
       pane.scrollTop+=el.getBoundingClientRect().top-pane.getBoundingClientRect().top+85
     })
-    await expect(open).toBeInViewport({ratio:1})
+    await expect(page.locator(".sn-wide-dock")).toHaveCount(0)
+    await plotOpen.evaluate(el=>el.scrollIntoView({block:"center"}))
+    await expect(plotOpen).toBeInViewport({ratio:1})
     const position=()=>plot.evaluate(el=>[el.scrollLeft,el.closest(".sn-journal-messages-wrap")!.scrollTop])
     const saved=await position()
-    const point=await open.evaluate(el=>{
-      const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2
-      return {x,y,hit:el.contains(document.elementFromPoint(x,y))}
-    })
-    expect(point.hit).toBe(true)
-    await page.mouse.click(point.x,point.y)
+    await plotOpen.click()
     await expect(page.getByRole("dialog",{name:"全屏读图"}).locator("canvas")).toBeVisible()
     await page.keyboard.press("Escape")
-    await expect(open).toBeFocused()
+    await expect(plotOpen).toBeFocused()
     await expect.poll(position).toEqual(saved)
     await expect(box.locator(".sn-chart-legend")).toContainText("44.44%")
     const graphic=box.locator(".sn-svg-preview")
@@ -186,7 +185,7 @@ for(const width of [310,390,412])test("普通表与工具行 "+width,async({page
   }
 })
 
-for(const width of [390,1440])test("来源阅读长表中段全屏 "+width,async({page,request,baseURL},info)=>{
+for(const width of [390,1440])test("来源阅读长表静态全屏且无底栏抖动 "+width,async({page,request,baseURL},info)=>{
   const title="长表阅读"+width
   const headers={Origin:baseURL!,"X-ExamNotebook-Action":"workspace"}
   const {id}=await (await request.post("/api/v1/notebooks",{headers,data:{title}})).json()
@@ -200,27 +199,25 @@ for(const width of [390,1440])test("来源阅读长表中段全屏 "+width,async
   await page.getByText("关系讲义.md",{exact:true}).first().click()
   const table=page.locator(".sn-markdown-table-scroll:visible").first()
   await expect(table).toBeVisible()
+  const beforeH=await page.locator(".sn-tab-zoom-surface:visible").first().evaluate(el=>el.clientHeight)
   await table.evaluate(el=>{el.scrollIntoView({block:"center"});el.scrollLeft=80})
-  const dock=page.locator(".sn-wide-dock:visible").getByRole("button",{name:"全屏查看表格"})
-  await expect(dock).toBeInViewport({ratio:1})
-  const xy=()=>table.evaluate(el=>[el.scrollLeft,el.getBoundingClientRect().top])
+  await expect(page.locator(".sn-wide-dock")).toHaveCount(0)
+  expect(await page.locator(".sn-tab-zoom-surface:visible").first().evaluate(el=>el.clientHeight)).toBe(beforeH)
+  await page.screenshot({path:info.outputPath("source-mid.png")})
+  const inlineOpen=table.locator("..").getByRole("button",{name:"全屏查看表格"}).first()
+  await inlineOpen.evaluate(el=>el.scrollIntoView({block:"center"}))
+  await expect(inlineOpen).toBeInViewport({ratio:1})
+  const xy=()=>table.evaluate(el=>[el.scrollLeft,Math.round(el.getBoundingClientRect().top)])
   const before=await xy()
   expect(before[0]).toBeGreaterThan(0)
-  expect(before[1]).toBeLessThan(0)
-  await page.screenshot({path:info.outputPath("source-mid.png")})
-  const point=await dock.evaluate(el=>{
-    const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2
-    return {x,y,hit:el.contains(document.elementFromPoint(x,y))}
-  })
-  expect(point.hit).toBe(true)
-  await page.mouse.click(point.x,point.y)
+  await inlineOpen.click()
   await expect(page.getByRole("dialog",{name:"查看表格"})).toBeVisible()
   await page.keyboard.press("Escape")
-  await expect(dock).toBeFocused()
+  await expect(inlineOpen).toBeFocused()
   await expect.poll(xy).toEqual(before)
 })
 
-test("桌面宽图中段操作保持横向滚动、焦点和草稿",async({page,request,baseURL},info)=>{
+test("桌面宽图静态顶部操作保持横向滚动、焦点和草稿且无底栏浮出",async({page,request,baseURL},info)=>{
   const headers={Origin:baseURL!,"X-ExamNotebook-Action":"workspace"}
   const title="宽图检查"
   const {id}=await (await request.post("/api/v1/notebooks",{headers,data:{title}})).json()
@@ -243,20 +240,24 @@ test("桌面宽图中段操作保持横向滚动、焦点和草稿",async({page,
   await chartBox.evaluate(el=>{
     el.scrollLeft=(el.scrollWidth-el.clientWidth)/2
     const pane=el.closest(".sn-journal-messages-wrap")!
+    pane.scrollTop=0
+  })
+  await page.waitForTimeout(120)
+  const baseH=await box.evaluate(el=>el.clientHeight)
+  await chartBox.evaluate(el=>{
+    const pane=el.closest(".sn-journal-messages-wrap")!
     pane.scrollTop+=el.getBoundingClientRect().top-pane.getBoundingClientRect().top+150
   })
-  const open=page.locator(".sn-wide-dock").getByRole("button",{name:"全屏读图"})
+  await expect(page.locator(".sn-wide-dock")).toHaveCount(0)
+  expect(await box.evaluate(el=>el.clientHeight)).toBe(baseH)
+  const open=chartBox.locator("..").getByRole("button",{name:"全屏读图"}).first()
+  await open.evaluate(el=>el.scrollIntoView({block:"center"}))
   await expect(open).toBeInViewport({ratio:1})
   const pos=()=>chartBox.evaluate(el=>[el.scrollLeft,el.closest(".sn-journal-messages-wrap")!.scrollTop])
   const before=await pos()
   expect(before[0]).toBeGreaterThan(30)
-  const target=await open.evaluate(el=>{
-    const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2
-    return {x,y,hit:el.contains(document.elementFromPoint(x,y))}
-  })
-  expect(target.hit).toBe(true)
   await page.screenshot({path:info.outputPath("wide-chart.png")})
-  await page.mouse.click(target.x,target.y)
+  await open.click()
   await expect(page.getByRole("dialog",{name:"全屏读图"}).locator("canvas")).toBeVisible()
   await page.keyboard.press("Escape")
   await expect(open).toBeFocused()

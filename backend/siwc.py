@@ -31,6 +31,20 @@ SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.
 ID_TOKEN_CLOCK_SKEW_SECONDS = 5
 APP = subscription.DIRECTORY
 PROFILE = APP / "registration.dpapi"
+_INITIAL_APP = APP
+_INITIAL_PROFILE = PROFILE
+
+
+def _app_dir() -> Path:
+    if APP != _INITIAL_APP:
+        return APP
+    return subscription._phase0_directory()
+
+
+def _profile_path() -> Path:
+    if PROFILE != _INITIAL_PROFILE:
+        return PROFILE
+    return _app_dir() / "registration.dpapi"
 
 
 def registration_lock():
@@ -45,8 +59,9 @@ def renewal_lock():
 
 @contextmanager
 def _file_lock(name):
-    APP.mkdir(parents=True, exist_ok=True)
-    with (APP / name).open("a+b") as lock:
+    app_dir = _app_dir()
+    app_dir.mkdir(parents=True, exist_ok=True)
+    with (app_dir / name).open("a+b") as lock:
         deadline = time.monotonic() + 25
         lock.seek(0)
         while True:
@@ -65,21 +80,25 @@ def _file_lock(name):
 
 
 def protected_write(record):
+    app_dir = _app_dir()
+    profile_path = _profile_path()
+    app_dir.mkdir(parents=True, exist_ok=True)
     data = win32crypt.CryptProtectData(
         json.dumps(record).encode(), "ExamNotebook", None, None, None, 1
     )
-    with tempfile.NamedTemporaryFile(dir=APP, delete=False) as handle:
+    with tempfile.NamedTemporaryFile(dir=app_dir, delete=False) as handle:
         handle.write(data)
         temp = Path(handle.name)
     try:
-        temp.replace(PROFILE)
+        temp.replace(profile_path)
     finally:
         temp.unlink(missing_ok=True)
 
 
 def registration():
-    if PROFILE.exists():
-        raw = win32crypt.CryptUnprotectData(PROFILE.read_bytes(), None, None, None, 1)[
+    profile_path = _profile_path()
+    if profile_path.exists():
+        raw = win32crypt.CryptUnprotectData(profile_path.read_bytes(), None, None, None, 1)[
             1
         ]
         return json.loads(raw)
@@ -87,8 +106,9 @@ def registration():
 
 
 def host_id():
-    APP.mkdir(parents=True, exist_ok=True)
-    path = APP / "host-id"
+    app_dir = _app_dir()
+    app_dir.mkdir(parents=True, exist_ok=True)
+    path = app_dir / "host-id"
     try:
         with path.open("x", encoding="ascii") as out:
             out.write("urn:uuid:" + str(uuid.uuid4()))
@@ -287,7 +307,7 @@ class Login:
     def status(self):
         with self.lock:
             reason = disabled_reason()
-            saved = not reason and PROFILE.exists()
+            saved = not reason and _profile_path().exists()
             account = subscription.grant() if saved else None
             if self.state == "succeeded" and not account:
                 self.state, self.message = "idle", ""
@@ -377,7 +397,7 @@ class Login:
                 path = _codex_catalog_snapshot_path(profile if isinstance(profile, dict) else {})
                 if path:
                     path.unlink(missing_ok=True)
-                PROFILE.unlink(missing_ok=True)
+                _profile_path().unlink(missing_ok=True)
                 subscription.clear_model_catalog_cache()
                 self._finish("idle", "已退出本机订阅。")
         except Exception:

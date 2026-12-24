@@ -91,7 +91,7 @@ def _select_parser_id(
 ) -> str:
     ext = Path(filename).suffix.lower() if filename else ""
     from ....cloud import policy
-    if policy.CLOUD and override_parser_id not in (None, "builtin"):
+    if policy.CLOUD and not policy.PERSONAL and override_parser_id not in (None, "builtin"):
         policy.forbidden()
     if override_parser_id is not None:
         parser = PARSERS_BY_ID.get(override_parser_id)
@@ -132,11 +132,12 @@ def parse_source_with_plugins(
     )
     from ....cloud import policy
     if policy.CLOUD:
-        configured_remote = policy.PERSONAL and parser_id_override is None and (
-            (chosen_id == "mineru" and cfg.mineru_mode == "cloud_api")
+        configured_remote = policy.PERSONAL and (
+            (chosen_id == "mineru" and cfg.mineru_mode == "cloud_api" and bool(cfg.mineru_api_token_encrypted))
             or (chosen_id == "docling" and bool(cfg.docling_serve_url.strip()))
         )
-        if image_method == "windows_ocr" or (chosen_id != "builtin" and not configured_remote):
+        allow_ocr = policy.PERSONAL
+        if (image_method == "windows_ocr" and not allow_ocr) or (chosen_id != "builtin" and not configured_remote):
             policy.forbidden()
     parser = PARSERS_BY_ID.get(chosen_id, _BUILTIN)
     if kind not in parser.supported_kinds:

@@ -1,4 +1,4 @@
-import { remote, apiFetch as fetch, storage as scopedStorage } from "../cloud/client"
+import { isPersonalCloud, remote, apiFetch as fetch, storage as scopedStorage } from "../cloud/client"
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
   DEFAULT_PREFERENCES, loadPreferences, PREFERENCES_STORAGE_KEY, sanitizePreferences,
@@ -48,7 +48,7 @@ async function send(write: Write) {
 
 export function useWorkspacePreferences() {
   const [prefs, setPrefs] = useState(loadPreferences)
-  const desktop = remote ? false : typeof window !== "undefined" && "__examNotebookDesktop" in window
+  const desktop = remote ? isPersonalCloud() : typeof window !== "undefined" && "__examNotebookDesktop" in window
   const legacyProfile = useRef(!remote)
   const [preferenceStatus, status] = useState<Status>(desktop ? "loading" : "local")
   const [generation, refresh] = useState(0)

@@ -10,6 +10,7 @@ import { fetchForgeSummary } from "../forge/forgeApi"
 import { getCachedSources, subscribeSourcesCache } from "../sources/sourceCache"
 import type { SourceItem, SourceKind } from "../sources/types"
 import { formatStudioTimestamp, type StudioNotebookSnapshot } from "./studioModel"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "../forge/ForgeNoticeBanner"
 
 const SUBJECT_PRESETS = [
   "经济学",
@@ -240,16 +241,22 @@ export function CourseOverviewView({
         </div>
       </header>
 
-      {error && (
-        <div className="sn-forge-alert is-error" role="alert" style={{ marginBottom: 12 }}>
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="sn-forge-alert" role="status" style={{ marginBottom: 12 }}>
-          {notice}
-        </div>
-      )}
+      <ForgeNoticeStack>
+        {error && (
+          <ForgeNoticeBanner
+            tone="error"
+            message={error}
+            onDismiss={() => setError(null)}
+          />
+        )}
+        {notice && (
+          <ForgeNoticeBanner
+            tone="info"
+            message={notice}
+            onDismiss={() => setNotice(null)}
+          />
+        )}
+      </ForgeNoticeStack>
 
       {/* Course Description */}
       <section className="sn-studio-view-section">

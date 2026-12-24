@@ -13,7 +13,7 @@ export function WideViewer({name,children}:{name:string,children:ReactNode}){
 
   return <>
     <button type="button" className="wide-open" aria-label={"全屏查看"+name}
-      onClick={e=>{if(!document.activeElement?.closest(".sn-wide-dock"))e.currentTarget.focus({preventScroll:true});setZoom(1);setOpen(true)}}><Maximize2 size={15}/>完整查看</button>
+      onClick={e=>{e.currentTarget.focus({preventScroll:true});setZoom(1);setOpen(true)}}><Maximize2 size={15}/>完整查看</button>
     {open && <ChatSheet className="wide-viewer" aria-label={"查看"+name} dismiss={()=>setOpen(false)}>
       <header>
         <strong>{name}</strong>

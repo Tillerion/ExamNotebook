@@ -269,8 +269,10 @@ test("长对话40轮与多组阅读",async({page,request,baseURL},info)=>{
   await expect(pager).toBeInViewport()
   const jump=page.locator(".sn-scroll-bottom-btn:visible").first()
   await expect(jump).toBeVisible()
-  const viewport=await page.locator(".sn-journal-messages-wrap:visible").first().boundingBox()
-  expect((await jump.boundingBox())!.y).toBeGreaterThanOrEqual(viewport!.y+viewport!.height-1)
+  const viewport=(await page.locator(".sn-journal-messages-wrap:visible").first().boundingBox())!
+  const jumpBox=(await jump.boundingBox())!
+  expect(jumpBox.y+jumpBox.height).toBeLessThanOrEqual(viewport.y+viewport.height+1)
+  expect(jumpBox.y).toBeGreaterThanOrEqual(viewport.y+viewport.height-80)
   await page.screenshot({path:info.outputPath("group.png")})
   const item=deferred.first()
   const first=await item.evaluate(el=>{

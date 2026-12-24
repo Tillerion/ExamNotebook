@@ -268,3 +268,51 @@ it("logout and account change lock an unverified legacy pack without destroying 
   expect(map.get(ownerKey)).toBe("locked:next")
   expect(map.get(packKey)).toBe("encrypted")
 })
+
+it("allows sandbox locally and in personal cloud (including first-frame meta) while blocking strict", async () => {
+  // 1. Gateway personal meta: allowed on first frame before /auth/me resolves
+  vi.stubGlobal("location", { origin: base, reload: vi.fn() })
+  vi.stubGlobal("document", {
+    querySelector: (selector: string) => {
+      if (selector.includes("exam-cloud")) return {}
+      if (selector.includes("exam-profile")) return { getAttribute: () => "personal" }
+      return null
+    },
+    body: { replaceChildren: vi.fn() },
+  })
+  vi.stubGlobal("window", new EventTarget())
+  const personalClient = await import("./client")
+  expect(personalClient.remote).toBe(true)
+  expect(personalClient.personalLogin).toBe(true)
+  expect(personalClient.isPersonalCloud()).toBe(true)
+  expect(personalClient.allowRemoteSandbox()).toBe(true)
+
+  // 2. Gateway strict meta: blocked on first frame
+  vi.resetModules()
+  vi.stubGlobal("location", { origin: base, reload: vi.fn() })
+  vi.stubGlobal("document", {
+    querySelector: (selector: string) => {
+      if (selector.includes("exam-cloud")) return {}
+      if (selector.includes("exam-profile")) return { getAttribute: () => "strict" }
+      return null
+    },
+    body: { replaceChildren: vi.fn() },
+  })
+  vi.stubGlobal("window", new EventTarget())
+  const strictClient = await import("./client")
+  expect(strictClient.remote).toBe(true)
+  expect(strictClient.personalLogin).toBe(false)
+  expect(strictClient.isPersonalCloud()).toBe(false)
+  expect(strictClient.allowRemoteSandbox()).toBe(false)
+
+  // 3. Authoritative /auth/me profile controls allowRemoteSandbox after login
+  vi.resetModules()
+  const authedStrict = await setup(() => json({}), () => ({ name: "alice", allow_web_search: 0, profile: "strict" }))
+  expect(authedStrict.isPersonalCloud()).toBe(false)
+  expect(authedStrict.allowRemoteSandbox()).toBe(false)
+
+  vi.resetModules()
+  const authedPersonal = await setup(() => json({}), () => ({ name: "alice", allow_web_search: 0, profile: "personal" }))
+  expect(authedPersonal.isPersonalCloud()).toBe(true)
+  expect(authedPersonal.allowRemoteSandbox()).toBe(true)
+})

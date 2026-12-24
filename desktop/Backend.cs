@@ -63,21 +63,35 @@ internal sealed class Backend : IDisposable
     Process? child;
     Task? stopping;
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<bool>> catalogReplies = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<string>> sourceLocalReplies = new();
 
     internal async Task ReadCatalogReplies(StreamReader reader)
     {
         try
         {
             while (await reader.ReadLineAsync() is string line)
+            {
                 if (line.Split(' ') is ["DIRECTORY", var ticket, var result] &&
                     catalogReplies.TryGetValue(ticket, out var reply))
+                {
                     reply.TrySetResult(result == "ok");
+                    continue;
+                }
+                if (line.StartsWith("SOURCE_LOCAL ", StringComparison.Ordinal))
+                {
+                    var parts = line.Split(' ', 3);
+                    if (parts.Length == 3 && sourceLocalReplies.TryGetValue(parts[1], out var localReply))
+                        localReply.TrySetResult(parts[2]);
+                }
+            }
         }
         catch (IOException) { }
         catch (ObjectDisposedException) { }
         finally
         {
             foreach (var reply in catalogReplies.Values) reply.TrySetResult(false);
+            foreach (var (ticket, reply) in sourceLocalReplies)
+                reply.TrySetResult($"{{\"ticket\":\"{ticket}\",\"ok\":false,\"code\":\"pipe_closed\"}}");
         }
     }
 
@@ -94,6 +108,23 @@ internal sealed class Backend : IDisposable
         }
         finally { catalogReplies.TryRemove(ticket, out _); }
     }
+
+    internal async Task<string?> SourceLocal(string command)
+    {
+        if (!Alive || child == null) return null;
+        var parts = command.Split(':');
+        if (parts.Length != 4) return null;
+        var ticket = parts[1];
+        var reply = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!sourceLocalReplies.TryAdd(ticket, reply)) return null;
+        try
+        {
+            await child.StandardInput.WriteLineAsync(command);
+            var json = await reply.Task.WaitAsync(TimeSpan.FromSeconds(25));
+            return Alive ? json : null;
+        }
+        finally { sourceLocalReplies.TryRemove(ticket, out _); }
+    }
     public event Action? Exited;
 
     internal static bool Matches(byte[] key, int port, string nonce, string proof)
@@ -105,13 +136,54 @@ internal sealed class Backend : IDisposable
 
     public bool Alive => child is { HasExited: false } && stopping is null;
 
+    static readonly HashSet<string> CodexDiagKeys = new(StringComparer.Ordinal)
+    {
+        "phase", "kind", "exc", "elapsed", "events", "bytes", "thinking", "text", "last"
+    };
+
+    static bool IsSafeDiagValue(ReadOnlySpan<char> value)
+    {
+        if (value.IsEmpty || value.Length > 48) return false;
+        foreach (var ch in value)
+        {
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch is '_' or '-' or '.'))
+                return false;
+        }
+        return true;
+    }
+
+    internal static string? SanitizeCodexDiag(string text)
+    {
+        var idx = text.IndexOf("CODEX_DIAG ", StringComparison.Ordinal);
+        if (idx < 0) return null;
+        var tokens = text[idx..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length < 3 || tokens[0] != "CODEX_DIAG") return null;
+        var safe = new List<string>(tokens.Length) { "CODEX_DIAG" };
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 1; i < tokens.Length; ++i)
+        {
+            var sep = tokens[i].IndexOf('=');
+            if (sep <= 0 || sep >= tokens[i].Length - 1) continue;
+            var key = tokens[i][..sep];
+            if (!CodexDiagKeys.Contains(key) || !seen.Add(key)) continue;
+            var val = tokens[i].AsSpan(sep + 1);
+            if (!IsSafeDiagValue(val)) continue;
+            safe.Add(tokens[i]);
+        }
+        if (!seen.Contains("phase") || !seen.Contains("kind")) return null;
+        return string.Join(' ', safe);
+    }
+
     // Ignore arbitrary text (including traceback paths and exception messages).
     // Bound both unfinished lines and writes, even for a noisy or broken worker.
     internal static async Task DrainErrors(Stream source, string? log)
     {
+        const int MaxCodexDiagLines = 200;
         var buffer = new byte[8192];
         var line = new byte[512];
         int length = 0;
+        int diagCount = 0;
         var recorded = new HashSet<string>();
         try
         {
@@ -128,6 +200,19 @@ internal sealed class Backend : IDisposable
                     var text = Encoding.ASCII.GetString(line, 0, length).TrimEnd('\r');
                     length = 0;
                     if (log is null) continue;
+                    var diag = SanitizeCodexDiag(text);
+                    if (diag is not null)
+                    {
+                        if (diagCount >= MaxCodexDiagLines) continue;
+                        ++diagCount;
+                        try
+                        {
+                            if (new FileInfo(log).LinkTarget is not null) continue;
+                            await File.AppendAllTextAsync(log, $"sidecar stderr {diag}\n").ConfigureAwait(false);
+                        }
+                        catch (Exception) { log = null; } // Keep draining after a failed write.
+                        continue;
+                    }
                     var code = text switch
                     {
                         _ when text.StartsWith("TimeoutError:", StringComparison.Ordinal) => "timeout",
@@ -164,6 +249,11 @@ internal sealed class Backend : IDisposable
         foreach (var arg in new[] { "-I", "-B", "-X", "utf8", Path.Combine(layout.Root, "desktop", "sidecar.py") })
             start.ArgumentList.Add(arg);
         foreach (var arg in args) start.ArgumentList.Add(arg);
+        if (args.Length == 0)
+        {
+            start.Environment["EXAMNOTEBOOK_CONFIG_DIR"] = layout.Config;
+            start.Environment["EXAMNOTEBOOK_DATA_DIR"] = Layout.ActivePath(layout.Config);
+        }
         configure?.Invoke(start);
         child = Process.Start(start) ?? throw new InvalidOperationException();
         job.Attach(child);

@@ -41,8 +41,8 @@ class VisualBlockSpec:
 
 
 def _resolve_node_executable() -> str | None:
-    from ...cloud.policy import CLOUD
-    if CLOUD:
+    from ...cloud import policy
+    if policy.CLOUD and not policy.PERSONAL:
         return None
     return shutil.which("node") or shutil.which("node.exe")
 

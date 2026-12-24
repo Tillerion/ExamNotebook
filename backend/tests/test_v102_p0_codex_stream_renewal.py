@@ -118,10 +118,16 @@ def _seed_book_with_chapters(
     chapter_count: int = 2,
     first_ready: bool = False,
 ) -> tuple[WorkspaceManager, str, str, list[str]]:
+    config_dir = tmp_path / "workspace_config"
     data_dir = tmp_path / "workspace_data"
+    local_app_data = tmp_path / "localappdata"
+    config_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
+    local_app_data.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(config_dir))
     monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(data_dir))
-    ws = WorkspaceManager()
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    ws = WorkspaceManager(config_root=config_dir, data_root=data_dir)
     nb_id = str(uuid.uuid4())
     book_id = str(uuid.uuid4())
     now = "2026-12-23T06:00:00Z"

@@ -38,6 +38,14 @@ export function supports(feature:Capability) {
   return !remote || (identity?.profile==="personal" && Array.isArray(identity.capabilities) &&
     identity.capabilities.includes(feature))
 }
+export function isPersonalCloud() {
+  if (!remote) return false
+  if (identity) return identity.profile === "personal"
+  return personalLogin
+}
+export function allowRemoteSandbox() {
+  return !remote || isPersonalCloud()
+}
 type Tokens = {access_token: string; refresh_token?: string; expires_in: number}
 let identity: Identity | undefined
 let tokens: Tokens | undefined
@@ -53,6 +61,7 @@ export function bindWorkspaceLifetime() {
 export const account = () => identity
 export const canSearch = () => !remote || !!identity?.allow_web_search
 export const subscribe = (notify: () => void) => {
+  if (typeof window === "undefined") return () => {}
   window.addEventListener("exam:identity", notify)
   return () => window.removeEventListener("exam:identity", notify)
 }

@@ -2222,24 +2222,57 @@ async def compile_book_chapter(
         timeout_seconds=chapter_timeout,
         compact_schema_contract=not use_strict_schema,
     )
+    max_chapter_attempts = 3
+    max_format_retries = 1
+    total_attempts_used = 0
+    transient_retries_used = 0
+    format_retries_used = 0
     try:
-        with llm_bridge.bind_forge_execution_plan(chapter_plan):
-            llm_res = await llm_bridge.call_forge_llm_with_runtime(
-                target,
-                system_instructions=sys_prompt,
-                user_prompt=user_prompt,
-                json_schema=_CHAPTER_BLOCKS_JSON_SCHEMA,
-                schema_name="forge_book_chapter_compile",
-                timeout_seconds=chapter_plan.timeout_seconds,
-                generation_params=chapter_plan.to_generation_params(),
-            )
-        parsed = try_parse_json_object(llm_res.text)
-        normalized = validate_and_normalize_book_blocks(
-            parsed,
-            model_name=llm_res.model,
-            allow_widget_placeholders=(effective_widget_mode != "off"),
-            truncated=llm_res.truncated,
-        )
+        while True:
+            remaining_calls = max(1, max_chapter_attempts - total_attempts_used)
+            retry_limit_for_call = max(0, remaining_calls - 1)
+            with (
+                llm_bridge.bind_forge_execution_plan(chapter_plan),
+                llm_bridge.bind_forge_retry_limit(retry_limit_for_call),
+            ):
+                llm_res = await llm_bridge.call_forge_llm_with_runtime(
+                    target,
+                    system_instructions=sys_prompt,
+                    user_prompt=user_prompt,
+                    json_schema=_CHAPTER_BLOCKS_JSON_SCHEMA,
+                    schema_name="forge_book_chapter_compile",
+                    timeout_seconds=chapter_plan.timeout_seconds,
+                    generation_params=chapter_plan.to_generation_params(),
+                )
+            attempts_this_call = max(1, int(getattr(llm_res, "attempts_used", 1) or 1))
+            total_attempts_used += attempts_this_call
+            transient_retries_used += max(0, attempts_this_call - 1)
+            try:
+                parsed = try_parse_json_object(llm_res.text)
+                normalized = validate_and_normalize_book_blocks(
+                    parsed,
+                    model_name=llm_res.model,
+                    allow_widget_placeholders=(effective_widget_mode != "off"),
+                    truncated=llm_res.truncated,
+                )
+                break
+            except WorkspaceError as parse_exc:
+                if (
+                    parse_exc.code == "forge_invalid_model_output"
+                    and not llm_res.truncated
+                    and format_retries_used < max_format_retries
+                    and total_attempts_used < max_chapter_attempts
+                ):
+                    format_retries_used += 1
+                    if on_stage:
+                        on_stage(
+                            "generating",
+                            f"第 {chapter.chapter_index} 章返回结构偶发瑕疵，正在自动重试（第 {format_retries_used}/{max_format_retries} 次）…",
+                            48,
+                            _format_target_label(target),
+                        )
+                    continue
+                raise
     except asyncio.CancelledError:
         restored_status: ChapterStatus = (
             "ready" if (prev_status == "ready" and had_blocks) else ("pending" if prev_status == "compiling" else prev_status)
@@ -2252,7 +2285,13 @@ async def compile_book_chapter(
             _recompute_book_status(conn, book_id)
         raise
     except Exception as exc:
-        err_msg = getattr(exc, "message", None) or str(exc) or "章节编译失败"
+        transient_retries_used += max(0, int(getattr(exc, "retry_attempts", 0) or 0))
+        total_retries = transient_retries_used + format_retries_used
+        base_msg = str(getattr(exc, "message", None) or str(exc) or "章节编译失败").strip()
+        if total_retries > 0 and not base_msg.startswith("已自动重试"):
+            err_msg = f"已自动重试 {total_retries} 次仍失败：{base_msg}"
+        else:
+            err_msg = base_msg
         with store.transaction(write=True) as conn:
             conn.execute(
                 "UPDATE forge_book_chapters SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",

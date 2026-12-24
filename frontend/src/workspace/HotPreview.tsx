@@ -35,7 +35,8 @@ export function HotPreview({course,resource,path,children}:{course?:string|null;
   const value=useSyncExternalStore(observeHot,()=>previewFor(endpoint),()=>undefined)
   if(!value)return <>{children}</>
   return <section ref={documentPinch} className="sn-hot-preview" data-reader={resource||"pdf"} style={{
-    overflow:"auto",maxHeight:"100%",minWidth:0,width:"100%",boxSizing:"border-box",padding:"12px 16px",
+    overflow:"auto",maxHeight:"100%",minWidth:0,width:"100%",boxSizing:"border-box",
+    paddingTop:"calc(var(--sn-reader-overlay-top, 0px) + 12px)",paddingRight:"16px",paddingBottom:"12px",paddingLeft:"16px",
     textAlign:"left",lineHeight:1.65,overflowWrap:"anywhere",whiteSpace:"pre-wrap"}}>
     <small role="status">本地只读 · 正在校验版本…</small>
     <div data-document-layer>{value instanceof Blob?<FirstPage blob={value}/>:value.map((p,i)=><article key={i}>

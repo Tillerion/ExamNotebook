@@ -12,6 +12,7 @@ import {
   NotchSlider,
   PaperFoldLoader,
   ScrollToBottomPill,
+  nextScrollToBottomVisible,
   SecretPasswordInput,
   SplitActionButton,
   StepTrack,
@@ -264,5 +265,19 @@ describe("UI Moments motion components", () => {
       )
     })
     expect(container.querySelector(".sn-chat-reasoning")?.getAttribute("data-open")).toBe("false")
+  })
+
+  it("nextScrollToBottomVisible enforces hysteresis band [80, 160] to prevent boundary flicker", () => {
+    // Hidden -> requires gap > 160 to appear
+    expect(nextScrollToBottomVisible(false, 0)).toBe(false)
+    expect(nextScrollToBottomVisible(false, 140)).toBe(false)
+    expect(nextScrollToBottomVisible(false, 160)).toBe(false)
+    expect(nextScrollToBottomVisible(false, 161)).toBe(true)
+
+    // Visible -> stays visible across the deadband [80, 160] and hides only when gap < 80
+    expect(nextScrollToBottomVisible(true, 160)).toBe(true)
+    expect(nextScrollToBottomVisible(true, 140)).toBe(true)
+    expect(nextScrollToBottomVisible(true, 80)).toBe(true)
+    expect(nextScrollToBottomVisible(true, 79)).toBe(false)
   })
 })

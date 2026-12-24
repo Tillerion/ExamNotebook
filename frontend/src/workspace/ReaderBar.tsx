@@ -15,51 +15,33 @@ export function useReaderBar(key:string) {
   useEffect(()=>{if(!tools)setModify(false)},[tools])
   const [hidden,setHidden]=useState(false)
   useEffect(()=>{setTools(false);setHidden(false)},[key])
-  useEffect(()=>{
-    if (!key || tools) return
-    let userScroll=0
-    const intent=(event:Event)=>{
-      // Panning an enlarged slide can emit a horizontal scroll event while
-      // its scrollTop still reflects the pinch anchor, not a reading swipe.
-      const panning=event.target instanceof Element &&
-        event.target.closest("[data-document-scale]:not([data-document-scale='1'])")
-      userScroll=panning || ("touches" in event && (event as TouchEvent).touches.length!==1)?0:performance.now()+550
-    }
-    document.addEventListener("wheel",intent,true)
-    document.addEventListener("touchmove",intent,true)
-    const last=new WeakMap<Element,number>()
-    function scroll(event:Event) {
-      if(performance.now()>userScroll)return
-      const el=event.target
-      if (!(el instanceof HTMLElement) || !el.closest(".sn-pane-main") ||
-        el.closest("dialog,textarea,pre,.sn-mindmap-menu,.sn-forge-view:has(.sn-plan-form),.sn-studio-tab-scroll:has(.sn-plan-form)") || el.clientHeight<180) return
-      const previous=last.get(el)??0
-      if(!el.closest(".sn-forge-paper-sheet,.sn-book-paper-stage,.sn-reader-canvas-stage,.sn-study-body,.sn-forge-body,.fusion-pdf-text"))return
-      if(Math.abs(el.scrollTop-previous)<20 && el.scrollTop>5)return
-      last.set(el,el.scrollTop)
-      setHidden(el.scrollTop>48 && el.scrollTop>previous)
-    }
-    document.addEventListener("scroll",scroll,true)
-    return ()=>{
-      document.removeEventListener("wheel",intent,true)
-      document.removeEventListener("touchmove",intent,true)
-      document.removeEventListener("scroll",scroll,true)
-    }
-  },[key,tools])
   return {tools,setTools,hidden,setHidden,modify,setModify,primary,setPrimary}
 }
 
-export function ReaderBar({bar,title,back,filter,kind}:{
-  bar:ReturnType<typeof useReaderBar>,title:string,back:()=>void,filter:boolean,kind?:string|null
+export function ReaderRevealButton({bar}:{bar:ReturnType<typeof useReaderBar>}) {
+  return (
+    <button
+      type="button"
+      className="reader-reveal"
+      aria-label="显示阅读栏"
+      title="退出沉浸阅读"
+      onClick={()=>bar.setHidden(false)}
+    >
+      <Minimize2 size={17}/>
+    </button>
+  )
+}
+
+export function ReaderBar({bar,title,back,filter,immersiveAvailable=true}:{
+  bar:ReturnType<typeof useReaderBar>,title:string,back:()=>void,filter:boolean,kind?:string|null,immersiveAvailable?:boolean
 }) {
-  const {tools,setTools,hidden,setHidden}=bar
-  if(hidden)return <button className="reader-reveal" aria-label="显示阅读栏" onClick={()=>setHidden(false)}><Minimize2 size={17}/></button>
+  const {tools,setTools,setHidden}=bar
   return <div className="reader-bar">
-    <button aria-label="返回列表" onClick={()=>bar.modify?bar.setModify(false):tools?setTools(false):back()}><ArrowLeft size={20}/></button>
+    <button type="button" aria-label="返回列表" onClick={()=>bar.modify?bar.setModify(false):tools?setTools(false):back()}><ArrowLeft size={20}/></button>
     <strong>{title}</strong>
     {filter && <span className="reader-primary" ref={bar.setPrimary}/>}
-    {!tools && <button aria-label="沉浸阅读" onClick={()=>setHidden(true)}><Maximize2 size={17}/></button>}
-    <button aria-expanded={tools} aria-label="阅读工具" onClick={()=>setTools(!tools)}>
+    {immersiveAvailable && !tools && <button type="button" aria-label="沉浸阅读" onClick={()=>setHidden(true)}><Maximize2 size={17}/></button>}
+    <button type="button" aria-expanded={tools} aria-label="阅读工具" onClick={()=>setTools(!tools)}>
       {tools?"完成":filter?"筛选":<Ellipsis size={22}/>}
     </button>
   </div>

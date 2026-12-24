@@ -68,6 +68,7 @@ import {
 } from "./simpleMindMapAdapter"
 import { HeaderFold } from "../HeaderFold"
 import { prepareLabels, anchorBranches, mapTextWidth, keepMapVisible } from "./mapGeometry"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
 import "./forge.css"
 
 let mindMapLoaderPromise: Promise<typeof import("simple-mind-map").default> | null = null
@@ -1089,12 +1090,22 @@ export function MindMapView({
         </div>
       </header></ReaderSlot>
 
-      {error && (
-        <div className="sn-forge-alert is-error" role="alert">
-          {error}
-        </div>
-      )}
-      {notice && <div className="sn-forge-alert">{notice}</div>}
+      <ForgeNoticeStack>
+        {error && (
+          <ForgeNoticeBanner
+            tone="error"
+            message={error}
+            onDismiss={() => setError(null)}
+          />
+        )}
+        {notice && (
+          <ForgeNoticeBanner
+            tone="info"
+            message={notice}
+            onDismiss={() => setNotice(null)}
+          />
+        )}
+      </ForgeNoticeStack>
 
       {readCancelled ? (
         <div className="sn-forge-empty map-wait" role="status">已取消加载

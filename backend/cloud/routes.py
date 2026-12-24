@@ -9,6 +9,10 @@ def _compile(table):
         methods, path = line.split()
         pattern = (
             re.escape("/api/v1" + path)
+            .replace(
+                ":skill_id",
+                r"(?!.*\.\.)(?!\.+(?:/|$))[A-Za-z0-9_.:-]+(?:/(?!\.+(?:/|$))[A-Za-z0-9_.:-]+)*",
+            )
             .replace(":id", "[A-Za-z0-9_-]+")
             .replace(":kind", "[a-z_-]+")
         )
@@ -143,6 +147,7 @@ DELETE,PATCH /notebooks/:id/forge/folders/:kind/:id
 GET,POST /notebooks/:id/forge/html-artifacts
 DELETE,GET /notebooks/:id/forge/html-artifacts/:id
 GET /notebooks/:id/forge/html-artifacts/:id/export
+GET /notebooks/:id/forge/html-artifacts/:id/preview
 POST /notebooks/:id/forge/html-artifacts/:id/refine
 POST /notebooks/:id/forge/html-artifacts/:id/restore
 POST /notebooks/:id/forge/html-artifacts/:id/verify
@@ -197,20 +202,34 @@ GET,PUT /notebooks/:id/study-path
 GET,PUT /settings/desktop-preferences
 GET,PUT /settings/forge-tools
 GET,PUT /settings/welcome
-GET /skills
+GET /knowledge/parsers
+GET,POST /skills
+PATCH,DELETE /skills/:skill_id
+POST /skills/import-upload
+POST /skills/import-url
 """)
+
+_PERSONAL_PROVIDER_MODELS = re.compile(r"/api/v1/providers/[A-Za-z0-9_-]+/models")
 
 
 def permitted(method, path, personal):
-    # Personal clients consume the host catalogue. Only strict tenants own BYOK.
-    if personal and (
-        path.startswith("/api/v1/providers") and (
-            method != "GET" or path not in {
-                "/api/v1/providers", "/api/v1/providers/slots", "/api/v1/providers/presets"
-            }
-        ) or path == "/api/v1/knowledge/parsers/settings" or (path == "/api/v1/settings/desktop-preferences" and method != "GET")
-    ):
-        return False
+    # Personal clients consume the host catalogue (read providers, refresh saved
+    # provider models, switch capability slots) but cannot mutate credentials,
+    # base_urls, web-search config, Codex OAuth, or local CLIs. Only strict tenants own BYOK.
+    if personal and path.startswith("/api/v1/providers"):
+        allow_personal_provider = (
+            (method == "GET" and (
+                path in {
+                    "/api/v1/providers",
+                    "/api/v1/providers/slots",
+                    "/api/v1/providers/presets",
+                }
+                or bool(_PERSONAL_PROVIDER_MODELS.fullmatch(path))
+            ))
+            or (method == "PUT" and path == "/api/v1/providers/slots")
+        )
+        if not allow_personal_provider:
+            return False
     for methods, regex in COMMON_ROUTES + (PERSONAL_ROUTES if personal else []):
         if method in methods and regex.fullmatch(path):
             return True

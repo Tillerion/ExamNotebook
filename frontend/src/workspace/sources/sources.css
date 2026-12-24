@@ -1106,3 +1106,8 @@
   border-bottom: 1px solid var(--sn-border, #d7ddd9);
   flex-shrink: 0;
 }
+
+.sn-epub-toc {
+  padding: 10px 8px;
+  box-sizing: border-box;
+}

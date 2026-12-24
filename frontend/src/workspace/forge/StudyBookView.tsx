@@ -113,6 +113,7 @@ import {
   type ForgeJobKind,
   type ForgeModelSelection,
 } from "./forgeApi"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
 import "./forge.css"
 
 const bookSummaryCache = new Map<string, BookSummaryItem[]>()
@@ -1914,32 +1915,22 @@ export function StudyBookView({
         </header></ReaderSlot>
       )}
 
-      {error && (
-        <div className="sn-forge-alert is-error" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            className="sn-book-alert-dismiss"
-            onClick={() => setError(null)}
-            aria-label="关闭错误提示"
-          >
-            ✕
-          </button>
-        </div>
-      )}
-      {notice && (
-        <div className="sn-forge-alert is-info" role="status">
-          <span>{notice}</span>
-          <button
-            type="button"
-            className="sn-book-alert-dismiss"
-            onClick={() => setNotice(null)}
-            aria-label="关闭提示"
-          >
-            ✕
-          </button>
-        </div>
-      )}
+      <ForgeNoticeStack>
+        {error && (
+          <ForgeNoticeBanner
+            tone="error"
+            message={error}
+            onDismiss={() => setError(null)}
+          />
+        )}
+        {notice && (
+          <ForgeNoticeBanner
+            tone="info"
+            message={notice}
+            onDismiss={() => setNotice(null)}
+          />
+        )}
+      </ForgeNoticeStack>
 
       {loading || detailLoading ? (
         <div className="sn-forge-body" data-testid="book-loading-skeleton">

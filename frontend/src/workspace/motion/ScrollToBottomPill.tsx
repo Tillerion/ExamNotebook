@@ -5,6 +5,13 @@ import { ArrowDown } from "lucide-react"
  * (via UI Moments, MIT License): hidden at bottom -> circular arrow when scrolled up
  * -> expanded pill with label when new streaming output arrives off-screen.
  */
+export const SCROLL_TO_BOTTOM_SHOW_GAP = 160
+export const SCROLL_TO_BOTTOM_HIDE_GAP = 80
+
+export function nextScrollToBottomVisible(prev: boolean, gap: number): boolean {
+  return prev ? gap >= SCROLL_TO_BOTTOM_HIDE_GAP : gap > SCROLL_TO_BOTTOM_SHOW_GAP
+}
+
 export interface ScrollToBottomPillProps {
   visible: boolean
   hasNewActivity?: boolean

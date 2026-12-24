@@ -28,7 +28,7 @@ from .common import (
     verify_workspace_action,
 )
 from .db import WorkspaceStore
-from .providers.public_network import PublicAsyncTransport
+from .providers.public_network import PublicAsyncTransport, check_domain
 
 router = APIRouter(tags=["skills"])
 
@@ -1281,6 +1281,10 @@ async def api_import_skill_upload(
 def _validate_skill_url(url: httpx.URL) -> httpx.URL:
     if url.scheme != "https" or not url.host or url.userinfo:
         raise WorkspaceError(422, "invalid_url", "仅支持不含登录信息的公网 HTTPS 链接导入 Skill。")
+    try:
+        check_domain(url)
+    except WorkspaceError as exc:
+        raise WorkspaceError(422, "invalid_url", "仅支持不含登录信息的公网 HTTPS 链接导入 Skill。") from exc
     return url
 
 

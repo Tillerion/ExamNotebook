@@ -18,9 +18,11 @@ internal record Layout(string Root, string Python, string Config, string Scope)
         if (string.IsNullOrWhiteSpace(localRoot) || !Path.IsPathFullyQualified(localRoot))
             throw new DirectoryNotFoundException();
         var preview = Path.Combine(localRoot, "ExamNotebook-C31-Dev");
+        var previewConfig = Path.Combine(preview, "config");
         Environment.SetEnvironmentVariable("LOCALAPPDATA", preview);
-        Environment.SetEnvironmentVariable("EXAMNOTEBOOK_CONFIG_DIR", Path.Combine(preview, "config"));
+        Environment.SetEnvironmentVariable("EXAMNOTEBOOK_CONFIG_DIR", previewConfig);
         Environment.SetEnvironmentVariable("EXAMNOTEBOOK_DATA_DIR", Path.Combine(preview, "workspace"));
+        Environment.SetEnvironmentVariable("EXAMNOTEBOOK_DATA_DIR", ActivePath(previewConfig));
         Environment.SetEnvironmentVariable("EXAMNOTEBOOK_SECRET_KEY", null);
         Environment.SetEnvironmentVariable("EXAMNOTEBOOK_CLAUDE_CLI_OAUTH_TOKEN", null);
         Environment.SetEnvironmentVariable("EXAMNOTEBOOK_MODEL_DIR", null);

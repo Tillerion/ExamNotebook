@@ -179,7 +179,7 @@ internal class PersonalHost(Layout layout)
         if ((await process.StandardOutput.ReadLineAsync(token))?.Split(' ') is not ["BOUND", var id, var bound]
             || bound != port.ToString() || !int.TryParse(id, out int pid) || !backend.Owns(pid))
             throw new HostError($"服务 {port} 启动失败，请检查端口、工作区独占锁和配置。");
-        if (role == "worker" && mode.AllowLocalCodex)
+        if (role == "worker")
             _ = backend.ReadCatalogReplies(process.StandardOutput);
         else
             _ = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);

@@ -1116,10 +1116,14 @@
 /* ---------- Chat Scroll-to-Bottom Pill (Astryx ChatLayoutScrollButton, MIT) ---------- */
 
 .sn-scroll-bottom-wrap {
-  flex: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 12px;
+  z-index: 12;
   display: flex;
   justify-content: center;
-  padding-block: 8px;
+  padding-block: 0;
   background: transparent;
   pointer-events: none;
 }

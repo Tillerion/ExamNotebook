@@ -1402,7 +1402,9 @@ class TurnService:
                                 )
                                 provider_id = hub_runtime.id
                     # Never send a personal workspace question to a second recipient implicitly.
-                    backup_resolved = None if policy.PERSONAL and policy.CLOUD else resolve_slot_runtime(conn, "chat_backup")
+                    backup_resolved = resolve_slot_runtime(conn, "chat_backup")
+                    if backup_resolved is not None and policy.CLOUD and backup_resolved[0].protocol in ("local_cli", "codex_siwc"):
+                        backup_resolved = None
                     if backup_resolved is not None:
                         backup_runtime, backup_model, _ = backup_resolved
                     if attachment_ids:
@@ -2036,7 +2038,9 @@ class TurnService:
                                     conn, enabled[0].id, require_enabled=True
                                 )
                                 provider_id = hub_runtime.id
-                    backup_resolved = None if policy.PERSONAL and policy.CLOUD else resolve_slot_runtime(conn, "chat_backup")
+                    backup_resolved = resolve_slot_runtime(conn, "chat_backup")
+                    if backup_resolved is not None and policy.CLOUD and backup_resolved[0].protocol in ("local_cli", "codex_siwc"):
+                        backup_resolved = None
                     if backup_resolved is not None:
                         backup_runtime, backup_model, _ = backup_resolved
                     if attachment_ids:

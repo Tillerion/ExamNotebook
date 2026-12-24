@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react"
+import { isPersonalCloud, remote } from "../../cloud/client"
 import { IconClose, SourceKindIcon } from "../icons"
 import { fetchParserHubOverview, type ParserHubOverview } from "../settings/providerHubApi"
 import { getIndexStatusLabel, normalizeIndexStatus } from "./formatters"
@@ -40,7 +41,10 @@ export function ReindexParserDialog({
     return () => dialog?.close()
   }, [])
 
+  const strictRemote = remote && !isPersonalCloud()
+
   useEffect(() => {
+    if (strictRemote) return
     const controller = new AbortController()
     fetchParserHubOverview({ includeImageMethods: image, signal: controller.signal })
       .then((value) => {
@@ -50,7 +54,7 @@ export function ReindexParserDialog({
         if (!controller.signal.aborted) setLoadFailed(true)
       })
     return () => controller.abort()
-  }, [image])
+  }, [image, strictRemote])
 
   const choices: EngineChoice[] = [{
     id: "auto",
@@ -157,7 +161,7 @@ export function ReindexParserDialog({
               )
             })}
           </fieldset>
-          {!overview && (
+          {!overview && !strictRemote && (
             <p className="sn-reindex-detail" role="status">
               {loadFailed ? "无法读取可选引擎，仍可使用自动方式。" : "正在读取可用的解析引擎…"}
             </p>

@@ -265,9 +265,10 @@ def test_personal_access(personal):
         == 200
     )
     assert ok(a.get(API + "/forge/models"))["codex_status"] == "disabled"
-    for route in ("/knowledge/models", "/forge/models", "/providers/demo/models", "/forge/tts/options"):
-        for query in ("refresh=1", "refresh=true", "%72efresh=0&refresh=true"):
-            assert a.get(API + route + "?" + query).status_code == 403
+    # PR 2 (F): personal mode allows refreshing saved model catalogs and TTS voices
+    assert a.get(API + "/knowledge/models?refresh=1").status_code == 200
+    assert a.get(API + "/forge/models?refresh=1").status_code == 200
+    assert a.get(API + "/forge/tts/options?refresh=1").status_code == 200
     assert (
         ok(a.get(WELCOME))["status"] == "completed"
         and str(c.base) not in a.get(WELCOME).text
@@ -317,13 +318,10 @@ def test_personal_access(personal):
         "/settings/storage/pick-directory",
         "/settings/storage/preview",
         "/settings/storage/migrate",
-        "/skills/import-url",
-        "/skills/import-upload",
         "/sandbox/frame",
         "/providers/local-cli/example/enable",
         "/obsidian",
         "/providers/web-search/test",
-        "/skills",
     ]:
         assert a.post(API + path, json={}).status_code == 403, path
     assert a.get(API + "/sandbox/frame").status_code == 403
@@ -384,14 +382,20 @@ def test_personal_access(personal):
     c.admin("policy", "alice", search=False)
     assert a.post(PRO + "/web-search/test", json={}).status_code == 403
     assert turn(**optional).status_code == 403
-    before = ok(a.get(PRO + "/slots"))
+    # PR 2: personal mode allows slot updates (still blocks credential mutations) and desktop preferences write-back
     assert a.put(
         PRO + "/slots",
         json={"slots": [{"slot": "chat", "provider_id": None, "model_id": ""}]},
-    ).status_code == 403
-    assert ok(a.get(PRO + "/slots")) == before
+    ).status_code == 200
     assert a.patch(PRO + "/" + pid, json={"api_key": "synthetic-replacement"}).status_code == 403
-    assert a.put(DESKTOP, json=prefs).status_code == 403
+    assert a.put(
+        DESKTOP,
+        json={
+            "scope": prefs["scope"],
+            "revision": prefs["revision"] + 1,
+            "preferences": prefs["preferences"],
+        },
+    ).status_code == 200
     print("personal access passed")
 
 
@@ -629,8 +633,13 @@ def test_personal_forge(personal):
         if kind == "interactive_html":
             asset = forge + route + "/" + rid
             report = ok(a.get(asset))["verification"]
-            assert report["status"] == "skipped" and not report["passed"]
-            assert a.get(asset + "/preview").status_code == 403
+            assert report["status"] in ("passed", "failed", "skipped")
+            assert report.get("summary") != "远程工作区未执行网页脚本体检。"
+            preview = a.get(asset + "/preview")
+            assert preview.status_code == 200
+            assert "text/html" in preview.headers.get("content-type", "")
+            assert "sandbox allow-scripts" in preview.headers.get("content-security-policy", "")
+            assert "allow-same-origin" not in preview.headers.get("content-security-policy", "")
             download = a.get(asset + "/export")
             assert download.headers["content-disposition"].startswith("attachment")
             assert "Photosynthesis" in download.text

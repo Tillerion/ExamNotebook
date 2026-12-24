@@ -6,6 +6,7 @@ import { SafePlainMathContent } from "../markdown"
 import { DraftCardSkeleton } from "../motion"
 import { fetchCourseAnalytics, type CourseAnalyticsData } from "./forgeApi"
 import { useForgeContentZoom } from "./useForgeContentZoom"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
 import "./forge.css"
 
 const QTYPE_NAME: Record<string, string> = {
@@ -93,11 +94,26 @@ export function LearningAnalyticsView({
         </div>
       </header>
 
-      {error ? (
-        <div className="sn-forge-alert is-error" role="alert">
-          <span>{error}</span>
+      <ForgeNoticeStack>
+        {error && (
+          <ForgeNoticeBanner
+            tone="error"
+            message={error}
+            action={
+              <Button type="button" size="sm" variant="outline" onClick={() => setAttempt(n => n + 1)}>
+                重试
+              </Button>
+            }
+            onDismiss={() => setResult((prev) => (prev ? { ...prev, error: undefined } : null))}
+          />
+        )}
+      </ForgeNoticeStack>
+
+      {error ? null : result?.key === requestKey && !data ? (
+        <div className="sn-forge-empty">
+          <span>暂无学习分析数据。</span>
           <Button type="button" size="sm" variant="outline" onClick={() => setAttempt(n => n + 1)}>
-            重试
+            重新加载
           </Button>
         </div>
       ) : !data || !ov ? (

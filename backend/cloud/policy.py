@@ -1,5 +1,6 @@
 """Worker-only policy. Consult it at side effects too, including background tasks."""
 
+import ipaddress
 import json
 import os
 import threading
@@ -69,12 +70,63 @@ def endpoint(url, *, web=False):
             forbidden()
 
 
+def is_personal_ollama_url(url):
+    """Allow loopback or RFC1918 LAN endpoints for persisted personal Ollama providers only."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parts = urlsplit(url.strip())
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        return False
+    host = parts.hostname.strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # Allow local mDNS/LAN hostnames only, never metadata/instance-data aliases.
+        if host.split(".")[0] in ("metadata", "instance-data"):
+            return False
+        return host.endswith((".local", ".lan", ".home.arpa"))
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        return False
+    if ip.is_loopback:
+        return True
+    if ip.version == 4:
+        return (
+            ip in ipaddress.ip_network("10.0.0.0/8")
+            or ip in ipaddress.ip_network("172.16.0.0/12")
+            or ip in ipaddress.ip_network("192.168.0.0/16")
+        )
+    return ip in ipaddress.ip_network("fc00::/7")
+
+
+def is_personal_ollama(preset_id, protocol, url, *, persisted=False):
+    return (
+        CLOUD
+        and PERSONAL
+        and persisted
+        and preset_id == "ollama"
+        and protocol == "openai_compat"
+        and is_personal_ollama_url(url)
+    )
+
+
 def local_codex():
     return CLOUD and PERSONAL and os.getenv("EXAM_PERSONAL_ALLOW_LOCAL_CODEX") == "1"
 
 
 def catalog_read(refresh):
-    if CLOUD and refresh:
+    if CLOUD and not PERSONAL and refresh:
         forbidden()
 
 
@@ -87,7 +139,7 @@ def require_inference():
             )
 
 
-def provider(protocol, url):
+def provider(protocol, url, *, preset_id=None, persisted=False):
     if CLOUD:
         if protocol in ("local_cli", "codex_siwc"):
             raise WorkspaceError(
@@ -97,6 +149,9 @@ def provider(protocol, url):
             )
         if protocol not in ("openai_compat", "anthropic", "gemini"):
             forbidden()
+        if is_personal_ollama(preset_id, protocol, url, persisted=persisted):
+            enabled()
+            return
         endpoint(url)
 
 
@@ -121,9 +176,10 @@ def model_mode(cfg, model):
 def check_model(cfg, model, optional=False):
     if not CLOUD:
         return
-    provider(cfg.protocol, cfg.base_url)
+    ollama_ok = is_personal_ollama(cfg.preset_id, cfg.protocol, cfg.base_url, persisted=True)
+    provider(cfg.protocol, cfg.base_url, preset_id=cfg.preset_id, persisted=True)
     if (
-        not cfg.api_key
+        (not cfg.api_key and not ollama_ok)
         or not model
         or any(c in model for c in "?#%\\")
         or ".." in model

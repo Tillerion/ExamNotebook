@@ -1828,18 +1828,12 @@ def _assert_local_desktop_request(request: Request) -> None:
         raise WorkspaceError(403, "local_open_disabled", "仅允许在本机环回访问时调用本机 Office 打开副本。")
 
 
-@router.post(
-    "/notebooks/{notebook_id}/sources/{source_id}/open-local",
-    dependencies=[Depends(verify_workspace_action)],
-)
-def open_source_in_local_app(
-    notebook_id: UUID,
-    source_id: UUID,
-    request: Request,
-    store: WorkspaceStore = Depends(get_workspace),
+def open_source_local_internal(
+    store: WorkspaceStore,
+    notebook_id: UUID | str,
+    source_id: UUID | str,
 ) -> dict[str, Any]:
-    """Launch the OS default Office/document app on the workspace copy (loopback desktop only)."""
-    _assert_local_desktop_request(request)
+    """Launch the OS default Office/document app on the workspace copy (desktop-owned call only)."""
     with store.transaction(write=False) as conn:
         row = require_source(conn, notebook_id, source_id)
         orig_path = source_path(store, row)
@@ -1858,15 +1852,12 @@ def open_source_in_local_app(
     return {"opened": True, "filename": filename}
 
 
-@router.post(
-    "/notebooks/{notebook_id}/sources/{source_id}/sync-local",
-    dependencies=[Depends(verify_workspace_action)],
-)
-def sync_source_after_local_edit(
-    notebook_id: UUID,
-    source_id: UUID,
-    request: Request,
-    store: WorkspaceStore = Depends(get_workspace),
+def sync_source_local_internal(
+    store: WorkspaceStore,
+    notebook_id: UUID | str,
+    source_id: UUID | str,
+    *,
+    index_service: Any = None,
 ) -> dict[str, Any]:
     """Re-hash workspace copy after local Office editing, bump version if changed, and refresh preview/index."""
     nb_id = str(notebook_id)
@@ -1899,7 +1890,6 @@ def sync_source_after_local_edit(
                 "WHERE id = ? AND notebook_id = ?",
                 (new_size, new_sha, new_version, src_id, nb_id),
             )
-            index_service = getattr(request.app.state, "index_service", None)
             if index_service is not None:
                 now = utc_now()
                 conn.execute(
@@ -1908,7 +1898,6 @@ def sync_source_after_local_edit(
                     "VALUES (?, ?, ?, 'queued', ?, ?)",
                     (src_id, nb_id, new_version, now, now),
                 )
-        index_service = getattr(request.app.state, "index_service", None)
         if index_service is not None and hasattr(index_service, "notify"):
             index_service.notify()
 
@@ -1935,6 +1924,42 @@ def sync_source_after_local_edit(
         "size": new_size,
         "sha256": new_sha,
     }
+
+
+@router.post(
+    "/notebooks/{notebook_id}/sources/{source_id}/open-local",
+    dependencies=[Depends(verify_workspace_action)],
+)
+def open_source_in_local_app(
+    notebook_id: UUID,
+    source_id: UUID,
+    request: Request,
+    store: WorkspaceStore = Depends(get_workspace),
+) -> dict[str, Any]:
+    """Launch the OS default Office/document app on the workspace copy (loopback desktop only)."""
+    _assert_local_desktop_request(request)
+    return open_source_local_internal(store, notebook_id, source_id)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/sources/{source_id}/sync-local",
+    dependencies=[Depends(verify_workspace_action)],
+)
+def sync_source_after_local_edit(
+    notebook_id: UUID,
+    source_id: UUID,
+    request: Request,
+    store: WorkspaceStore = Depends(get_workspace),
+) -> dict[str, Any]:
+    """Re-hash workspace copy after local Office editing, bump version if changed, and refresh preview/index."""
+    _assert_local_desktop_request(request)
+    index_service = getattr(request.app.state, "index_service", None)
+    return sync_source_local_internal(
+        store,
+        notebook_id,
+        source_id,
+        index_service=index_service,
+    )
 
 
 @router.get("/notebooks/{notebook_id}/sources/{source_id}/preview.pdf")

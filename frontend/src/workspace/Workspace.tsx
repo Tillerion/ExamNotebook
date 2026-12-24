@@ -12,8 +12,7 @@ import {actions,commands,chord,Shortcuts} from "./Shortcuts"
 import "./polish.css"
 import "./desktop21.css"
 import { ConnectionSettings } from "../cloud/Access"
-import { account, remote, supports, apiFetch as fetch, storage as bookStorage } from "../cloud/client"
-import { useChatHeader } from "./journal/useChatHeader"
+import { account, isPersonalCloud, remote, supports, apiFetch as fetch, storage as bookStorage } from "../cloud/client"
 import { useChatViewport } from "./journal/useChatViewport"
 import {
   lazy,
@@ -230,7 +229,7 @@ import "./study.css"
 import "./workspace.css"
 import "./fusion.css"
 import "./reader.css"
-import { ReaderDeck, ReaderBar, TouchWorkspace, useReaderBar } from "./ReaderBar"
+import { ReaderDeck, ReaderBar, ReaderRevealButton, TouchWorkspace, useReaderBar } from "./ReaderBar"
 import { activeFusionNav, fusionLayout } from "./fusion"
 import { TabletTools } from "./TabletTools"
 import { MessageCircle, Settings } from "lucide-react"
@@ -4793,7 +4792,6 @@ export function Workspace({
     mobilePane,startHubSourcesByNotebook,selectedSourceByNotebook,handleSelectSource])
   const mobileChat = fusion!=="desktop" && compactLayout && !!activeConversationId && !activeSplit && !forgePreviewVisible
   useEffect(() => setShowChatWorkspace(false), [activeConversationId, mobilePane])
-  const compactChatHeader = useChatHeader(workspaceRef, fusion==="phone" && mobileChat && mobilePane==="main" && !showChatWorkspace && !switcherOpen ? activeConversationId : null)
   useChatViewport(workspaceRef, (mobileChat || tablet) && mobilePane === "main" && !showChatWorkspace)
   const hasNotesTab = currentNotebookTabs.tabs.some((t) => t.kind === "notes")
 
@@ -4848,6 +4846,38 @@ export function Workspace({
   const sourceReading=!forgePreviewVisible && activeTab?.kind==="source"
   const reading=fusion!=="desktop" && mobilePane==="main" && (sourceReading || !!toolId)
   const bar=useReaderBar(reading?[selectedNotebook?.id,activeTab?.id,forgePreview?.focus.id].join("/"):"")
+  const hasReturnThread = Boolean(
+    reading &&
+    !tablet &&
+    returnToThread &&
+    activeTab?.kind === "source" &&
+    selectedNotebook &&
+    returnToThread.course === selectedNotebook.id &&
+    activeTab.sourceId === returnToThread.source &&
+    currentNotebookTabs.tabs.some((t) => t.id === returnToThread.tabId),
+  )
+
+  useLayoutEffect(() => {
+    const offset =
+      reading && !tablet
+        ? bar.hidden
+          ? "env(safe-area-inset-top, 0px)"
+          : hasReturnThread
+            ? "calc(92px + env(safe-area-inset-top, 0px))"
+            : "calc(44px + env(safe-area-inset-top, 0px))"
+        : compactLayout && fusion !== "desktop"
+          ? "calc(59px + env(safe-area-inset-top, 0px))"
+          : compactLayout
+            ? `${Math.round(50 * prefs.uiScale)}px`
+            : `${Math.round(62 * prefs.uiScale)}px`
+    document.documentElement.style.setProperty("--sn-global-top-offset", offset)
+  }, [reading, tablet, bar.hidden, hasReturnThread, compactLayout, fusion, prefs.uiScale])
+
+  useEffect(() => {
+    return () => {
+      document.documentElement.style.removeProperty("--sn-global-top-offset")
+    }
+  }, [])
   const noteEditor=fusion==="phone" && activeTab?.kind==="notes" && editingCourse===selectedNotebook?.id
   const studyLayer = settingsOpen ? (sectionList ? "settings" : "details") :
     switcherOpen ? "switcher" : expanded!==null ? "expanded" : sourceTools ? "manage" : reading && bar.tools ? bar.modify?"reader-modify":"reader-tools" : reading && bar.hidden ? "immersive" : noteEditor ? "note-editor" : "page"
@@ -5340,7 +5370,7 @@ export function Workspace({
     { id: "personalize", label: "学习偏好", name:"个性化", group:"常用", icon:GraduationCap, keywords:"个性化 记忆 上下文 题量 教学 练习 难度 生成", render:() => learningSettings() },
     { id: "shortcuts", label:"快捷键", group:"常用", icon:Keyboard, keywords:"键盘 搜索 操作", render:()=> <Shortcuts saved={prefs.shortcuts} save={shortcuts=>updatePrefs({shortcuts})}/> },
     { id: "providers", label:"模型与厂商", group:"AI 与资料", icon:Cpu, keywords:"API Key 密钥 订阅 Codex 本地 模型目录 联网 搜索 视觉 语音 图像 向量槽 推理 连接", render:() => <ProvidersSettingsPanel key={guideStep !== null ? guideTarget : "settings"} guided={guideStep !== null}
-      initialTab={guideStep !== null && (guideTarget === "agents" || guideTarget === "slots" || guideTarget === "search") ? guideTarget : searchEntry && !remote ? "search" : "api"}/> },
+      initialTab={guideStep !== null && (guideTarget === "agents" || guideTarget === "slots" || guideTarget === "search") ? guideTarget : isPersonalCloud() ? "slots" : searchEntry && !remote ? "search" : "api"}/> },
     { id: "parsers", label:"解析与检索", group:"AI 与资料", icon:ScanText, keywords:"OCR PDF MinerU Docling MarkItDown PageIndex 向量 BGE 索引 扫描", render:() => <ParserRetrievalSettingsPanel/> },
     { id: "skills", label:"技能库", group:"AI 与资料", icon:Blocks, keywords:"学科 Skill", render:() => <SkillsSettingsPanel/> },
     { id: "code", label:"代码与排版", group:"个性化", icon:Code2, keywords:"高亮 配色 Python SQL 主题 行内 语言", render:() => <CodePaletteSettingsCard/> },
@@ -5349,10 +5379,16 @@ export function Workspace({
     { id: "obsidian", label:"Obsidian", group:"数据与集成", icon:BookMarked, keywords:"同步 笔记库 Vault 导出", render:() => <ObsidianSettingsPanel/> },
     { id: "help", label:"帮助与版本", group:"支持", icon:CircleHelp, keywords:"指南 欢迎 入门 故障", render:() => <QuickStart onConnect={() => { setSettingsQuery(""); selectSection("connection") }} onStart={() => { setGuideStep(0); closeSettingsDrawer() }}/> },
   ]
+  const personalCloud = isPersonalCloud()
+  const hiddenInMode = (id: SettingsSectionId) => {
+    if (personalCloud) return ["storage", "obsidian"].includes(id)
+    if (remote) return ["obsidian", "storage", "parsers"].includes(id) || (id === "skills" && !supports("skills"))
+    return false
+  }
   const availableSections = settingsSections.filter(section =>
-    !(account()?.profile === "personal" && ["providers","parsers","storage","obsidian"].includes(section.id)) &&
-    (fusion==="desktop" || !["storage","obsidian","parsers"].includes(section.id)))
-  const filteredSections = availableSections.filter(s => !remote || (!["obsidian","storage","parsers"].includes(s.id) && (s.id !== "skills" || supports("skills")))).filter(s =>
+    !hiddenInMode(section.id) &&
+    (fusion === "desktop" || personalCloud || !["storage", "obsidian", "parsers"].includes(section.id)))
+  const filteredSections = availableSections.filter(s =>
     [s.label, s.group, s.keywords].join(" ").toLowerCase().includes(settingsQuery.trim().toLowerCase()))
   const selectSection = (id: SettingsSectionId) => {
     setSettingsSection(id)
@@ -5360,7 +5396,7 @@ export function Workspace({
   }
 
   const activeSettingsSection =
-    availableSections.find((s) => s.id === settingsSection && (!remote || !["obsidian","storage","parsers"].includes(s.id))) ??
+    availableSections.find((s) => s.id === settingsSection) ??
     settingsSections[0]
 
   const handleSettingsTabKeyDown = (
@@ -5447,9 +5483,8 @@ export function Workspace({
             : undefined)
         }
       >
-        {compactChatHeader && <button type="button" className="sn-show-header" aria-label="显示对话顶栏"><IconChevronDown size={16}/></button>}
-        <header className="sn-topbar" inert={compactChatHeader || undefined}>
-          {reading && <ReaderBar bar={bar} kind={toolId} filter={toolId==="mistakes"}
+        <header className="sn-topbar" inert={reading && !tablet && bar.hidden || undefined} aria-hidden={reading && !tablet && bar.hidden || undefined}>
+          {reading && <ReaderBar bar={bar} kind={toolId} filter={toolId==="mistakes"} immersiveAvailable={!tablet}
             title={sourceReading?activeTab.title:studioItems.find(item=>item.id===toolId)?.title??"阅读"}
             back={()=>{
               setForgePreview(undefined)
@@ -5756,6 +5791,7 @@ export function Workspace({
             </button>
           </div>
         </header>
+        {reading && !tablet && bar.hidden && <ReaderRevealButton bar={bar} />}
 
         {statusNotice && (
           <div className="sn-toast" role="status" aria-live="polite">

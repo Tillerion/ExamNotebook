@@ -5,6 +5,7 @@ import { SafeMarkdownContent } from "../markdown"
 import { SourceChip } from "./SourceChip"
 import { useForgeContentZoom } from "./useForgeContentZoom"
 import { deleteBookmark, listBookmarks, type BookmarkItem } from "./forgeApi"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
 import "./forge.css"
 
 const bookmarksMemoryCache = new Map<string, BookmarkItem[]>()
@@ -69,11 +70,15 @@ export function BookmarksView({
         </div>
       </header>
 
-      {error && (
-        <div className="sn-forge-alert is-error" role="alert">
-          {error}
-        </div>
-      )}
+      <ForgeNoticeStack>
+        {error && (
+          <ForgeNoticeBanner
+            tone="error"
+            message={error}
+            onDismiss={() => setError(null)}
+          />
+        )}
+      </ForgeNoticeStack>
 
       {loading ? (
         <HotPreview course={notebookId} resource="forge/bookmarks"><div className="sn-forge-empty">正在加载收藏摘录…</div></HotPreview>

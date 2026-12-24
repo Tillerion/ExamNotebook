@@ -5,6 +5,19 @@ body:has(#root > .sn-workspace) {
   margin: 0;
 }
 
+:root,
+.sn-workspace {
+  /* Unified Z-Index Scale */
+  --sn-z-sticky-bar: 20;
+  --sn-z-tabbar-overlay: 30;
+  --sn-z-topbar: 35;
+  --sn-z-immersive-reveal: 40;
+  --sn-z-popover: 50;
+  --sn-z-toast: 80;
+  --sn-z-fullscreen: 200;
+  --sn-z-critical-notice: 320;
+}
+
 .sn-workspace {
   /* C3.1 · 松青书页 */
   --sn-surface-rail: #f8faf9;
@@ -81,6 +94,11 @@ body:has(#root > .sn-workspace) {
 
   --sn-topbar-h: calc(62px * var(--sn-scale));
   --sn-panehead-h: calc(49px * var(--sn-scale));
+
+  /* Global Safe Chrome Anchor Offsets (desktop defaults) */
+  --sn-chrome-top-offset: var(--sn-topbar-h);
+  --sn-chrome-bottom-offset: 0px;
+  --sn-reader-overlay-top: 0px;
 
   color-scheme: light;
   position: relative;
@@ -303,7 +321,7 @@ body:has(#root > .sn-workspace) {
   padding: 0 calc(14px * var(--sn-scale));
   background: var(--sn-surface-rail);
   border-bottom: 1px solid var(--sn-border);
-  z-index: 20;
+  z-index: var(--sn-z-sticky-bar, 20);
 }
 
 .sn-workspace .sn-topbar-left,
@@ -2038,10 +2056,10 @@ body:has(#root > .sn-workspace) {
 /* Status Toast */
 .sn-workspace .sn-toast {
   position: fixed;
-  bottom: calc(18px * var(--sn-scale));
+  bottom: calc(var(--sn-chrome-bottom-offset, 0px) + 14px);
   left: 50%;
   transform: translateX(-50%);
-  z-index: 60;
+  z-index: var(--sn-z-toast, 80);
   display: flex;
   align-items: center;
   gap: calc(10px * var(--sn-scale));
@@ -2059,7 +2077,7 @@ body:has(#root > .sn-workspace) {
 .sn-workspace .sn-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: var(--sn-z-popover, 50);
   background: rgba(15, 22, 20, 0.45);
   display: flex;
   align-items: center;
@@ -2293,7 +2311,7 @@ body:has(#root > .sn-workspace) {
 }
 
 .sn-workspace[data-layout="compact"] .sn-toast {
-  bottom: calc(64px * var(--sn-scale) + env(safe-area-inset-bottom, 0px));
+  bottom: calc(var(--sn-chrome-bottom-offset, 0px) + 14px);
   left: 12px;
   right: 12px;
   max-width: none;

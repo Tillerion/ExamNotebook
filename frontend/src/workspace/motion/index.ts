@@ -19,7 +19,13 @@ export { StrokeCheckbox, type StrokeCheckboxProps } from "./StrokeCheckbox"
 export { HueOrbitPicker, type HueOrbitPickerProps } from "./HueOrbitPicker"
 export { useSlidingIndicator } from "./useSlidingIndicator"
 export { ChatReasoningBlock, type ChatReasoningBlockProps } from "./ChatReasoningBlock"
-export { ScrollToBottomPill, type ScrollToBottomPillProps } from "./ScrollToBottomPill"
+export {
+  ScrollToBottomPill,
+  nextScrollToBottomVisible,
+  SCROLL_TO_BOTTOM_SHOW_GAP,
+  SCROLL_TO_BOTTOM_HIDE_GAP,
+  type ScrollToBottomPillProps,
+} from "./ScrollToBottomPill"
 export {
   SplitActionButton,
   type SplitActionButtonProps,

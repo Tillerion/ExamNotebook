@@ -8,7 +8,7 @@ import { composerModelLabel, modelLabel } from "../modelLabel"
 import {effortTitle} from "../efforts"
 import {trackEmpty} from "./emptyConversation"
 import { useSyncExternalStore as useSearchPermission } from "react"
-import { storage, account, remote, supports, canSearch, subscribe as subscribePermission } from "../../cloud/client"
+import { storage, account, remote, isPersonalCloud, supports, canSearch, subscribe as subscribePermission } from "../../cloud/client"
 import { WorkspaceImage } from "../../cloud/Media"
 import { createPortal } from "react-dom"
 import { ChatSheet } from "./ChatSheet"
@@ -47,6 +47,7 @@ import {
   prefersReducedMotion,
   safeAnimate,
   ScrollToBottomPill,
+  nextScrollToBottomVisible,
   TagPicker,
 } from "../motion"
 import { createFlashcard } from "../forge/forgeApi"
@@ -972,7 +973,6 @@ export function ConversationThreadView({
       return value
     }
   },[notebookId,conversationId])
-  const [readingBack,setReadingBack]=useState(false)
   const [photos,setPhotos]=useState<File[]|null>(null)
   useEffect(()=>{setPhotos(null);setAttachMenu(false)},[conversationId,notebookId])
   const [attachMenu, setAttachMenu] = useState<DOMRect|false>(false)
@@ -2285,7 +2285,7 @@ export function ConversationThreadView({
         model: patch.default_model || null,
         reasoningEffort: patch.default_reasoning_effort || null,
       })
-      if (remote) return
+      if (remote && !isPersonalCloud()) return
     }
     void updateGlobalComposerDefaults(patch).catch(() => {})
   }
@@ -2359,7 +2359,6 @@ export function ConversationThreadView({
 
   const needsHubReload = hubLoadFailed && (provider === "hub" || !responsesAvailable)
   const hasDraft = Boolean(questionInput || pendingAttachments.length || examSelection || recovery !== "ready")
-  const compactComposer = Boolean(readingBack && navigation?.mobile && !hasDraft && !attachmentsBusy)
   useTabWork(hasDraft || attachmentsBusy || isRunningTurn || !!photos)
   useLayoutEffect(()=>{
     if(notebookId && conversationId)trackEmpty(notebookId,conversationId,
@@ -4143,13 +4142,13 @@ export function ConversationThreadView({
           </button>
         </ChatSheet>}
 
+      <div className="sn-journal-messages-stage">
       <div
         ref={messagesScrollRef}
         className="sn-journal-messages-wrap"
         onScroll={(event) => {
           const box = event.currentTarget
           const gap = box.scrollHeight - box.scrollTop - box.clientHeight
-          if(navigation?.mobile && autoScrollUntilRef.current <= performance.now() && (gap>180 || gap<40))setReadingBack(gap>180)
           if (
             autoScrollUntilRef.current > performance.now() &&
             (box.scrollTop < prevScrollTopRef.current - 2 || gap <= 64)
@@ -4163,8 +4162,7 @@ export function ConversationThreadView({
             return
           }
           followingMessagesRef.current = gap <= 64
-          const nextUp = gap > 140
-          setScrolledUp((prev) => (prev === nextUp ? prev : nextUp))
+          setScrolledUp((prev) => nextScrollToBottomVisible(prev, gap))
         }}
       >
         {effective.loading && effective.messages.length === 0 ? (
@@ -5004,30 +5002,25 @@ export function ConversationThreadView({
           </ol>
         )}
       </div>
-      <div className="sn-reading-actions">
-        <div className="sn-wide-dock"/>
-        <ScrollToBottomPill
-          visible={scrolledUp}
-          hasNewActivity={Boolean(activeTurn && activeTurn.status === "running")}
-          onClick={() => {
-            const box = messagesScrollRef.current
-            if (!box) return
-            autoScrollUntilRef.current = performance.now() + 1200
-            prevScrollTopRef.current = box.scrollTop
-            followingMessagesRef.current = true
-            setScrolledUp(false)
-            // The mobile composer grows back when leaving reading mode. Scroll
-            // against the resulting viewport, not the previous compact one.
-            setReadingBack(false)
-            requestAnimationFrame(() => {
-              if (messagesScrollRef.current !== box || !followingMessagesRef.current) return
-              box.scrollTo({
-                top: box.scrollHeight,
-                behavior: prefersReducedMotion() ? "auto" : "smooth",
-              })
+      <ScrollToBottomPill
+        visible={scrolledUp}
+        hasNewActivity={Boolean(activeTurn && activeTurn.status === "running")}
+        onClick={() => {
+          const box = messagesScrollRef.current
+          if (!box) return
+          autoScrollUntilRef.current = performance.now() + 1200
+          prevScrollTopRef.current = box.scrollTop
+          followingMessagesRef.current = true
+          setScrolledUp(false)
+          requestAnimationFrame(() => {
+            if (messagesScrollRef.current !== box || !followingMessagesRef.current) return
+            box.scrollTo({
+              top: box.scrollHeight,
+              behavior: prefersReducedMotion() ? "auto" : "smooth",
             })
-          }}
-        />
+          })
+        }}
+      />
       </div>
 
       {selectMode && completedTurns.length > 0 && (
@@ -5231,10 +5224,6 @@ export function ConversationThreadView({
           )}
 
           <div
-            onClick={event=>{
-              if(event.currentTarget.dataset.reading && !(event.target as Element).closest("button,a,input,textarea"))composerInputRef.current?.focus()
-            }}
-            data-reading={compactComposer || undefined}
             className={`sn-composer-card${isDragOverComposer ? " is-drag-over" : ""}`}
             onDragOver={handleComposerDragOver}
             onDragLeave={event => {
@@ -6392,7 +6381,7 @@ export function ConversationThreadView({
                 ref={composerInputRef}
                 className="sn-journal-composer-input"
                 aria-label="输入课程问题"
-                placeholder={compactComposer ? "继续提问…" : ghost || composing ? "" : effective.messages.length ? "继续提问，或输入 / 选择工具" : "输入课程问题，或粘贴题目图片"}
+                placeholder={ghost || composing ? "" : effective.messages.length ? "继续提问，或输入 / 选择工具" : "输入课程问题，或粘贴题目图片"}
                 rows={1}
                 disabled={!notebookId || !conversationId || isRunningTurn}
                 value={questionInput}

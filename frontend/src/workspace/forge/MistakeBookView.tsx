@@ -42,6 +42,7 @@ import {
   type MistakePage,
   type ForgeFolders,
 } from "./forgeApi"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
 import "./forge.css"
 
 const MISTAKE_PAGE_SIZE = 24
@@ -432,27 +433,33 @@ export function MistakeBookView({
           </>}
         </nav></ReaderSlot>
       )}
-      <div style={{ padding: "0 16px" }}>
-        <ForgeHandoffBanner
-          intent={launchIntent}
-          target="mistakes"
-          description="已自动按该考点过滤错题列表"
-          onBackToPath={onBackToPath}
-          onClear={() => {
-            setFilters({})
-            setOffset(0)
-            onClearLaunchIntent?.()
-          }}
-        />
-      </div>
+      {launchIntent?.target === "mistakes" && (
+        <div className="sn-forge-handoff-wrap">
+          <ForgeHandoffBanner
+            intent={launchIntent}
+            target="mistakes"
+            description="已自动按该考点过滤错题列表"
+            onBackToPath={onBackToPath}
+            onClear={() => {
+              setFilters({})
+              setOffset(0)
+              onClearLaunchIntent?.()
+            }}
+          />
+        </div>
+      )}
       {!folderSummary && <ReaderSlot group="read"><MistakeFilterBar value={filters} facets={page?.facets ?? {}} total={waiting ? undefined : page?.total}
         onChange={(next) => { setError(null); setFilters(next); setOffset(0); setPickedIds([]) }} /></ReaderSlot>}
 
-      {error && (
-        <div className="sn-forge-alert is-error" role="alert">
-          {error}
-        </div>
-      )}
+      <ForgeNoticeStack>
+        {error && (
+          <ForgeNoticeBanner
+            tone="error"
+            message={error}
+            onDismiss={() => setError(null)}
+          />
+        )}
+      </ForgeNoticeStack>
 
       {folderSummary ? (
         <div className="sn-forge-body">

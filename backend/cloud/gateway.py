@@ -20,6 +20,12 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
+from ..workspace.sandbox_host import (
+    FORGE_HTML_HOST_CSP,
+    FORGE_HTML_HOST_HTML,
+    SANDBOX_HOST_CSP,
+    SANDBOX_HOST_HTML,
+)
 from .public_assets import PUBLIC_CACHE, public_asset
 from .auth import MIB, Auth
 from .config import (
@@ -67,6 +73,10 @@ RETURN = {
 }
 METHODS = "GET, HEAD, POST, PUT, PATCH, DELETE"
 PATH = re.compile(rb"/(?:api/v1|auth)(?:/[A-Za-z0-9_-]+(?:\.pdf)?)+")
+_SKILL_SEG = rb"(?!\.+(?:/|$))(?:[A-Za-z0-9_.-]|(?::|%3[Aa]))+"
+PERSONAL_SKILL_PATH = re.compile(
+    rb"/api/v1/skills/(?!.*\.\.)" + _SKILL_SEG + rb"(?:/" + _SKILL_SEG + rb")*"
+)
 TURN = re.compile(
     r"/api/v1/notebooks/[\w-]+/conversations/[\w-]+/(?:turns|messages/[\w-]+/regenerate)"
 )
@@ -393,10 +403,21 @@ class Gateway:
             or not (
                 PATH.fullmatch(req.scope["raw_path"])
                 or (
+                    PERSONAL
+                    and req.method in ("PATCH", "DELETE")
+                    and PERSONAL_SKILL_PATH.fullmatch(req.scope["raw_path"])
+                )
+                or (
                     req.method in ("GET", "HEAD")
-                    and re.fullmatch(
-                        rb"/(?:sw[.]js|manifest[.]webmanifest|icons/(?:app[.]svg|(?:192|512)[.]png)|assets/[A-Za-z0-9._-]+|fonts/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+[.]woff2)?",
-                        req.scope["raw_path"],
+                    and (
+                        re.fullmatch(
+                            rb"/(?:sw[.]js|manifest[.]webmanifest|icons/(?:app[.]svg|(?:192|512)[.]png)|assets/[A-Za-z0-9._-]+|fonts/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+[.]woff2)?",
+                            req.scope["raw_path"],
+                        )
+                        or (
+                            PERSONAL
+                            and req.scope["raw_path"] in (b"/sandbox/frame", b"/sandbox/html-host")
+                        )
                     )
                 )
             )
@@ -447,11 +468,32 @@ class Gateway:
             return static
         if path == "/" and (self.dist / "index.html").is_file():
             html = (self.dist / "index.html").read_text("utf-8")
+            frame_src = "'self'" if PERSONAL else "'none'"
             return HTMLResponse(
                 html.replace("<head>", '<head><meta name="exam-cloud" content="1">'
                              f'<meta name="exam-profile" content="{PROFILE}">', 1),
                 headers={
-                    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'",
+                    "Content-Security-Policy": f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; frame-src {frame_src}; form-action 'none'; base-uri 'none'",
+                    "Referrer-Policy": "no-referrer",
+                },
+            )
+        if path == "/sandbox/frame" and req.method in ("GET", "HEAD"):
+            if not PERSONAL:
+                raise Refused(403)
+            return HTMLResponse(
+                SANDBOX_HOST_HTML,
+                headers={
+                    "Content-Security-Policy": SANDBOX_HOST_CSP,
+                    "Referrer-Policy": "no-referrer",
+                },
+            )
+        if path == "/sandbox/html-host" and req.method in ("GET", "HEAD"):
+            if not PERSONAL:
+                raise Refused(403)
+            return HTMLResponse(
+                FORGE_HTML_HOST_HTML,
+                headers={
+                    "Content-Security-Policy": FORGE_HTML_HOST_CSP,
                     "Referrer-Policy": "no-referrer",
                 },
             )
@@ -666,9 +708,10 @@ class Gateway:
             return JSONResponse(issued)
         if not path.startswith("/api/v1/"):
             raise Refused(403)
-        # Reading models is a workspace operation. Explicit directory refresh
-        # belongs to the desktop's private pipe, including provider and TTS lists.
-        if (req.method == "GET" and path.rstrip("/").endswith(("/models", "/forge/tts/options"))
+        # Reading models is a workspace operation. In strict mode, explicit
+        # directory refresh is blocked; personal mode allows refreshing saved
+        # provider catalogs and TTS voices without exposing write credentials.
+        if (not PERSONAL and req.method == "GET" and path.rstrip("/").endswith(("/models", "/forge/tts/options"))
                 and any(name.lower() == "refresh" for name in req.query_params)):
             raise Refused(403)
         if self.active[user] >= BUSINESS_CONCURRENCY + int(path.endswith("/cancel")):
@@ -716,12 +759,20 @@ class Gateway:
             query=req.scope["query_string"] or None,
         )
         secret = key(link(user) / "service.key")
+        path_part, _, query_part = url.raw_path.partition(b"?")
+        signed_request = (
+            req.scope["method"]
+            + " "
+            + path_part.decode("ascii")
+            + "?"
+            + query_part.decode("ascii")
+        )
         assertion = sign(
             secret,
             "workspace",
             30,
             sub=user,
-            request=target(req.scope),
+            request=signed_request,
             policy=row,
             profile=PROFILE,
         )

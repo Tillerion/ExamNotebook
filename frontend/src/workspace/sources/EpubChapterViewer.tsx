@@ -35,7 +35,9 @@ export function EpubChapterViewer({
   const [error, setError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [chapterIndex, setChapterIndex] = useState(1)
-  const [tocOpen, setTocOpen] = useState(true)
+  const [tocOpen, setTocOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 640 : true,
+  )
 
   useEffect(() => {
     const controller = new AbortController()
@@ -194,13 +196,13 @@ export function EpubChapterViewer({
         >
           {tocOpen && (
             <aside
+              className="sn-epub-toc"
               aria-label="EPUB 章节目录"
               style={{
                 width: 230,
                 flexShrink: 0,
                 borderRight: "1px solid var(--sn-border, #e5e7eb)",
                 overflowY: "auto",
-                padding: "10px 8px",
                 background: "var(--sn-surface-subtle, #f9fafb)",
               }}
             >

@@ -324,8 +324,8 @@ async def _verify_and_auto_repair_html(
     on_stage: Callable[[str, str, int, str], None] | None = None,
 ) -> tuple[str, HtmlVerificationReport]:
     clean_html, _ = sanitize_source_html(extract_html_document(source_html))
-    from ...cloud.policy import CLOUD
-    if CLOUD:
+    from ...cloud import policy
+    if policy.CLOUD and not policy.PERSONAL:
         return clean_html, await verify_bundled_html_async(clean_html)
     if not auto_verify:
         return clean_html, HtmlVerificationReport(

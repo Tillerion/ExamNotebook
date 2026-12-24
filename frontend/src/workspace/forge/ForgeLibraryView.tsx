@@ -7,6 +7,7 @@ import { StudioKindIcon } from "../icons"
 import { ForgeFolderCard } from "./ForgeFolderCard"
 import { ForgeFolderDialog, type FolderAction } from "./ForgeFolderDialog"
 import { browseForgeLibrary, type ForgeFeedItem, type ForgeLibraryMode, type ForgeLibraryPage } from "./forgeApi"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
 
 const OPTIONS: [ForgeLibraryMode, string][] = [
   ["all", "全部"], ["types", "按类型"], ["folders", "我的文件夹"],
@@ -117,9 +118,20 @@ export function ForgeLibraryView({
           placeholder="搜索成果名称" maxLength={240} value={search} onChange={(event) => { setSearch(event.target.value); setOffset(0) }} />
         {!loading && page && <span className="sn-collection-count" role="status">共 {page.total} 项</span>}
       </div>}
-      {error && <div className="sn-forge-alert is-error" role="alert">
-        {error} <Button size="sm" variant="ghost" onClick={groupId || folderId ? goBack : update}>{groupId || folderId ? "返回列表" : "重试"}</Button>
-      </div>}
+      <ForgeNoticeStack>
+        {error && (
+          <ForgeNoticeBanner
+            tone="error"
+            message={error}
+            action={
+              <Button size="sm" variant="ghost" onClick={groupId || folderId ? goBack : update}>
+                {groupId || folderId ? "返回列表" : "重试"}
+              </Button>
+            }
+            onDismiss={() => setError("")}
+          />
+        )}
+      </ForgeNoticeStack>
       <div className="sn-forge-body">
         {loading && !page ? <p role="status">正在读取成果…</p> : listMode ? (
           <>
