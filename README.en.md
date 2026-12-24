@@ -8,8 +8,8 @@
 <p>Organize course handouts, notes, grounded Q&A, interactive study books, verified mock exams,<br />mistake logs, and FSRS flashcards — with built-in Pandas learning analytics and plugin-free Obsidian sync.</p>
 
 <p>
-  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.2">
-    <img src="https://img.shields.io/badge/Release-v1.0.2-0f5f53?style=flat-square" alt="Release v1.0.2" />
+  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.3">
+    <img src="https://img.shields.io/badge/Release-v1.0.3-0f5f53?style=flat-square" alt="Release v1.0.3" />
   </a>
   <a href="https://github.com/Tillerion/ExamNotebook/releases">
     <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%2B%20Android%20APK-1d7a6c?style=flat-square" alt="Windows x64 + Android APK" />
@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ Download v1.0.2 (Windows Portable + Android APK)</a></strong>
+  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ Download v1.0.3 (Windows Portable + Android APK)</a></strong>
   &nbsp;·&nbsp;
   <a href="#feature-highlights">Feature Highlights</a>
   &nbsp;·&nbsp;
