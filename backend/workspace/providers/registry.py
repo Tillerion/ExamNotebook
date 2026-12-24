@@ -1517,7 +1517,12 @@ def _row_to_response(row: sqlite3.Row) -> ProviderConfigResponse:
 
 def _row_to_runtime(row: sqlite3.Row) -> ProviderRuntimeConfig:
     from ...cloud import policy
-    policy.provider(row["protocol"], row["base_url"])
+    policy.provider(
+        row["protocol"],
+        row["base_url"],
+        preset_id=row["preset_id"],
+        persisted=True,
+    )
     encrypted = str(row["api_key_encrypted"] or "")
     plain_key = decrypt_secret(encrypted) if encrypted else ""
     preset_id = str(row["preset_id"])
@@ -1565,9 +1570,15 @@ def list_providers(conn: sqlite3.Connection) -> list[ProviderConfigResponse]:
 
 
 def has_enabled_chat_provider(conn: sqlite3.Connection) -> bool:
-    from ...cloud.policy import CLOUD
-    if CLOUD:
-        return any(p.enabled and p.has_api_key for p in list_providers(conn))
+    from ...cloud import policy
+    if policy.CLOUD:
+        return any(
+            p.enabled and (
+                p.has_api_key
+                or policy.is_personal_ollama(p.preset_id, p.protocol, p.base_url, persisted=True)
+            )
+            for p in list_providers(conn)
+        )
     from .local_cli import local_cli_launch_path
 
     try:
@@ -1797,7 +1808,8 @@ def list_capability_slots(conn: sqlite3.Connection) -> list[SlotBinding]:
                 except WorkspaceError:
                     config = {"invalid": True}
             codex = not row["provider_id"] and config.get("provider_kind") == "codex_siwc"
-            if CLOUD and (codex or row["protocol"] in ("codex_siwc", "local_cli")):
+            from ...cloud import policy as cloud_policy
+            if CLOUD and ((codex and not cloud_policy.local_codex()) or row["protocol"] in ("codex_siwc", "local_cli")):
                 out.append(SlotBinding(slot=slot))
                 continue
             if CLOUD and slot != "web_search":
@@ -1822,12 +1834,18 @@ def save_capability_slots(
     now = utc_now()
     for item in items:
         from ...cloud import policy
-        if policy.CLOUD and (item.provider_kind or item.slot == "web_search"):
+        if policy.CLOUD and item.slot == "web_search":
             policy.forbidden()
+        if policy.CLOUD and item.provider_kind:
+            if not (policy.local_codex() and item.provider_kind == "codex_siwc"):
+                policy.forbidden()
+            from ..knowledge.provider import is_responses_available
+            if not is_responses_available():
+                policy.forbidden()
         if item.slot == "web_search":
             raise WorkspaceError(422, "invalid_input", "请通过独立的联网搜索设置管理此槽位。")
         pid = item.provider_id.strip() if isinstance(item.provider_id, str) and item.provider_id.strip() else None
-        config = dict(item.config)
+        config = {} if policy.CLOUD else dict(item.config)
         config.pop("provider_kind", None)
         if item.provider_kind == "codex_siwc":
             if pid is not None or item.slot not in ("chat", "chat_backup", "memory", "reasoning", "critic", "vision"):
@@ -1835,13 +1853,15 @@ def save_capability_slots(
             config["provider_kind"] = "codex_siwc"
         if pid is not None:
             exists = conn.execute(
-                "SELECT protocol FROM provider_configs WHERE id = ?", (pid,)
+                "SELECT protocol, enabled FROM provider_configs WHERE id = ?", (pid,)
             ).fetchone()
             if exists is None:
                 raise WorkspaceError(
                     404, "provider_not_found", f"槽位 {item.slot} 绑定的模型厂商不存在。"
                 )
             if policy.CLOUD and exists["protocol"] in ("codex_siwc", "local_cli"):
+                policy.forbidden()
+            if policy.CLOUD and policy.PERSONAL and not int(exists["enabled"]):
                 policy.forbidden()
             if exists["protocol"] == "local_cli" and item.slot not in ("chat", "chat_backup", "memory", "reasoning", "critic"):
                 raise WorkspaceError(422, "invalid_input", "本机 CLI 只支持文本对话与推理。")

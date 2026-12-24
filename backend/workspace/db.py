@@ -8,10 +8,11 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -25,8 +26,29 @@ COPY_CHUNK_BYTES = 64 * 1024
 DEFAULT_SUBDIRECTORY_NAME = "ExamNotebook"
 DATA_FOLDERS = ("originals", "course-files", "forge_audio")
 _FILE_READ_ONLY_VOLUME = 0x00080000
+_INITIAL_LOCALAPPDATA = (
+    ""
+    if (
+        os.environ.get("EXAMNOTEBOOK_TEST_MODE", "").strip() == "1"
+        or os.environ.get("PLAYWRIGHT_TEST", "").strip() == "1"
+    )
+    else os.environ.get("LOCALAPPDATA", "").strip()
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class _TestIsolationError(RuntimeError):
+    """Raised when automated tests attempt to open or activate a live user workspace."""
+
+
+class _WindowsGuid(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
 
 MIGRATIONS: tuple[tuple[int, str, tuple[str, ...]], ...] = (
     (
@@ -1695,6 +1717,158 @@ def _default_config_root() -> Path:
     return base / "ExamNotebook"
 
 
+def _is_test_runtime() -> bool:
+    """Detect whether the process is running under automated tests unless explicitly opted out."""
+    if os.environ.get("EXAMNOTEBOOK_ALLOW_LIVE_WORKSPACE", "").strip() == "1":
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST", "").strip():
+        return True
+    if os.environ.get("EXAMNOTEBOOK_TEST_MODE", "").strip() == "1":
+        return True
+    if os.environ.get("PLAYWRIGHT_TEST", "").strip() == "1":
+        return True
+    return "pytest" in sys.modules
+
+
+def _windows_known_folder_path(
+    data1: int, data2: int, data3: int, data4: tuple[int, ...]
+) -> Path | None:
+    """Query a real Windows Known Folder via SHGetKnownFolderPath (immune to env overrides)."""
+    if os.name != "nt":
+        return None
+    try:
+        folder_id = _WindowsGuid(data1, data2, data3, (ctypes.c_ubyte * 8)(*data4))
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_WindowsGuid),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+
+        raw_ptr = ctypes.c_void_p()
+        hr = shell32.SHGetKnownFolderPath(
+            ctypes.byref(folder_id), 0, None, ctypes.byref(raw_ptr)
+        )
+        try:
+            if hr != 0 or not raw_ptr.value:
+                return None
+            value = ctypes.wstring_at(raw_ptr.value).strip()
+            return Path(value) if value else None
+        finally:
+            if raw_ptr.value:
+                ole32.CoTaskMemFree(raw_ptr)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _windows_known_local_appdata() -> Path | None:
+    """Return real OS LocalAppData via FOLDERID_LocalAppData {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}."""
+    return _windows_known_folder_path(
+        0xF1B32785, 0x6FBA, 0x4FCF, (0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91)
+    )
+
+
+def _windows_known_profile() -> Path | None:
+    """Return real OS user profile via FOLDERID_Profile {5E6C858F-0E22-4760-9AFE-EA3317B67173}."""
+    return _windows_known_folder_path(
+        0x5E6C858F, 0x0E22, 0x4760, (0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73)
+    )
+
+
+def _live_user_config_roots() -> list[Path]:
+    """Return real OS-level user config directories independent of overridden env vars."""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        known_local = _windows_known_local_appdata()
+        if known_local is not None:
+            candidates.append(known_local / "ExamNotebook")
+        known_profile = _windows_known_profile()
+        if known_profile is not None:
+            candidates.append(known_profile / "AppData" / "Local" / "ExamNotebook")
+            candidates.append(known_profile / "ExamNotebook")
+        if _INITIAL_LOCALAPPDATA:
+            candidates.append(Path(_INITIAL_LOCALAPPDATA) / "ExamNotebook")
+
+    homes: list[Path] = []
+    try:
+        homes.append(Path.home())
+    except RuntimeError:
+        pass
+    if os.name == "nt":
+        userprofile = os.environ.get("USERPROFILE", "").strip()
+        if userprofile:
+            homes.append(Path(userprofile))
+        homedrive = os.environ.get("HOMEDRIVE", "").strip()
+        homepath = os.environ.get("HOMEPATH", "").strip()
+        if homedrive and homepath:
+            homes.append(Path(f"{homedrive}{homepath}"))
+
+    seen_homes: set[Path] = set()
+    for home in homes:
+        try:
+            resolved_home = _resolve_path(home)
+        except WorkspaceError:
+            continue
+        if resolved_home in seen_homes:
+            continue
+        seen_homes.add(resolved_home)
+        if os.name == "nt":
+            candidates.append(resolved_home / "AppData" / "Local" / "ExamNotebook")
+            candidates.append(resolved_home / "ExamNotebook")
+        else:
+            candidates.append(resolved_home / ".config" / "ExamNotebook")
+            candidates.append(resolved_home / "ExamNotebook")
+
+    result: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = _resolve_path(candidate)
+        except WorkspaceError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            result.append(resolved)
+    return result
+
+
+def _live_user_data_roots(live_config_roots: Sequence[Path]) -> list[Path]:
+    """Return protected live data roots derived from real user config directories."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path) -> None:
+        try:
+            resolved = _resolve_path(path)
+        except WorkspaceError:
+            return
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+
+    for cfg in live_config_roots:
+        _add(cfg / "workspace")
+        loc_file = cfg / "workspace-location.json"
+        if not loc_file.is_file():
+            continue
+        try:
+            payload = json.loads(loc_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            raw_path = payload.get("path")
+            if isinstance(raw_path, str):
+                raw_path = raw_path.strip()
+                if raw_path and "\x00" not in raw_path and Path(raw_path).is_absolute():
+                    _add(Path(raw_path))
+    return roots
+
+
 def _parse_max_upload_bytes() -> int | None:
     raw = os.environ.get("EXAMNOTEBOOK_MAX_UPLOAD_MIB", "").strip()
     if not raw:
@@ -1712,15 +1886,35 @@ def _parse_max_upload_bytes() -> int | None:
     return None if mib == 0 else mib * 1024 * 1024
 
 
+def _strip_win_extended_drive_prefix(path: Path) -> Path:
+    """Strip Windows extended drive prefix `\\\\?\\X:\\...` while preserving `\\\\?\\UNC\\...`."""
+    if os.name != "nt":
+        return path
+    raw = str(path)
+    if (
+        len(raw) >= 7
+        and raw.startswith("\\\\?\\")
+        and raw[4].isalpha()
+        and raw[5] == ":"
+        and raw[6] in ("\\", "/")
+    ):
+        return Path(raw[4:])
+    return path
+
+
 def _resolve_path(path: Path) -> Path:
     try:
-        return path.resolve(strict=False)
+        normalized = _strip_win_extended_drive_prefix(path)
+        resolved = normalized.resolve(strict=False)
+        return _strip_win_extended_drive_prefix(resolved)
     except (OSError, RuntimeError, ValueError) as exc:
         raise WorkspaceError(422, "invalid_path", "提供的存储路径无效。") from exc
 
 
 def _overlaps(a: Path, b: Path) -> bool:
-    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+    a_norm = _strip_win_extended_drive_prefix(a)
+    b_norm = _strip_win_extended_drive_prefix(b)
+    return a_norm == b_norm or a_norm.is_relative_to(b_norm) or b_norm.is_relative_to(a_norm)
 
 
 def _is_unc_or_device_path(raw: str) -> bool:
@@ -1921,6 +2115,7 @@ class WorkspaceManager:
     def __init__(
         self, config_root: Path | None = None, data_root: Path | None = None, *, serving: bool = False
     ) -> None:
+        self._explicit_config_root: bool = config_root is not None
         raw_config = Path(config_root) if config_root is not None else _default_config_root()
         self.config_root: Path = _resolve_path(raw_config)
         self.location_file: Path = self.config_root / "workspace-location.json"
@@ -1936,13 +2131,16 @@ class WorkspaceManager:
 
         from .existing import instance_lock
 
-        self._config_lock = instance_lock(self.config_root) if serving else None
+        self._config_lock = None
         self._root_lock = None
         self._pending_file = self.config_root / "workspace-next.json"
         self._pending_path: Path | None = None
         self._previous_path: Path | None = None
         self._switch_error = ""
         try:
+            # Enforce live config-root guard before taking any locks or reading config files.
+            self._enforce_test_isolation_guard(None)
+            self._config_lock = instance_lock(self.config_root) if serving else None
             self._start(data_root)
         except Exception:
             self.close()
@@ -1953,10 +2151,34 @@ class WorkspaceManager:
             if lock:
                 lock.release()
 
+    def _enforce_test_isolation_guard(self, active_root: Path | None) -> None:
+        """Hard circuit-breaker preventing test runs from opening real user config/data roots."""
+        if not _is_test_runtime():
+            return
+        live_configs = _live_user_config_roots()
+        for live_cfg in live_configs:
+            if _overlaps(self.config_root, live_cfg):
+                raise _TestIsolationError(
+                    f"Refusing to open live user workspace in test mode (config_root={self.config_root})"
+                )
+        if active_root is None:
+            return
+        live_datas = _live_user_data_roots(live_configs)
+        for live_data in live_datas:
+            if _overlaps(active_root, live_data):
+                raise _TestIsolationError(
+                    f"Refusing to open live user workspace in test mode (active_root={active_root})"
+                )
+            if _overlaps(self.default_root, live_data):
+                raise _TestIsolationError(
+                    f"Refusing to open live user workspace in test mode (default_root={self.default_root})"
+                )
+
     def _start(self, data_root: Path | None) -> None:
         from .existing import instance_lock
 
         active_root = self._resolve_initial_root(data_root)
+        self._enforce_test_isolation_guard(active_root)
         if data_root is not None:
             self._validate_workspace_root(self.default_root)
         self._validate_workspace_root(active_root)
@@ -2012,7 +2234,21 @@ class WorkspaceManager:
                     (PARSER_RETRIEVAL_SETTINGS_KEY, initial.model_dump_json(), utc_now()),
                 )
 
+    def _uses_env_data_dir(self) -> bool:
+        """Whether EXAMNOTEBOOK_DATA_DIR applies to this WorkspaceManager instance."""
+        return not self._explicit_config_root
+
     def _resolve_initial_root(self, data_root: Path | None) -> Path:
+        env_data = os.environ.get("EXAMNOTEBOOK_DATA_DIR", "").strip()
+        env_path: Path | None = None
+        if data_root is None and env_data and self._uses_env_data_dir():
+            raw_env_path = Path(env_data)
+            if not raw_env_path.is_absolute():
+                raise WorkspaceError(
+                    500, "invalid_config", "EXAMNOTEBOOK_DATA_DIR 必须为绝对路径。"
+                )
+            env_path = _resolve_path(raw_env_path)
+
         if self.location_file.exists():
             try:
                 payload = json.loads(self.location_file.read_text(encoding="utf-8"))
@@ -2025,25 +2261,45 @@ class WorkspaceManager:
                     500, "invalid_config", "工作区位置配置文件缺少有效的 path 字段。"
                 )
             previous = payload.get("previous_path")
+            resolved_previous: Path | None = None
             if isinstance(previous, str) and Path(previous).is_absolute():
                 self._previous_path = Path(previous)
+                resolved_previous = _resolve_path(self._previous_path)
             raw_path = payload["path"].strip()
             if not raw_path or "\x00" in raw_path or not Path(raw_path).is_absolute():
                 raise WorkspaceError(
                     500, "invalid_config", "工作区位置配置文件中的路径无效。"
                 )
-            return _resolve_path(Path(raw_path))
+            configured_path = _resolve_path(Path(raw_path))
+
+            if data_root is not None:
+                explicit_root = self.default_root
+                if explicit_root != configured_path and (
+                    resolved_previous is None or explicit_root != resolved_previous
+                ):
+                    raise WorkspaceError(
+                        500,
+                        "workspace_config_conflict",
+                        f"显式指定的 data_root ({explicit_root}) 与配置目录中的 workspace-location.json ({configured_path}) 不一致，拒绝静默覆盖。",
+                    )
+            explicit_config_env = bool(os.environ.get("EXAMNOTEBOOK_CONFIG_DIR", "").strip())
+            if env_path is not None and env_path != configured_path:
+                if not (
+                    explicit_config_env
+                    and resolved_previous is not None
+                    and env_path == resolved_previous
+                ):
+                    raise WorkspaceError(
+                        500,
+                        "workspace_config_conflict",
+                        f"EXAMNOTEBOOK_DATA_DIR ({env_path}) 与配置目录中的 workspace-location.json ({configured_path}) 不一致，拒绝静默覆盖。",
+                    )
+            return configured_path
 
         if data_root is not None:
             return self.default_root
-        env_data = os.environ.get("EXAMNOTEBOOK_DATA_DIR", "").strip()
-        if env_data:
-            env_path = Path(env_data)
-            if not env_path.is_absolute():
-                raise WorkspaceError(
-                    500, "invalid_config", "EXAMNOTEBOOK_DATA_DIR 必须为绝对路径。"
-                )
-            return _resolve_path(env_path)
+        if env_path is not None:
+            return env_path
         return self.default_root
 
     def _validate_workspace_root(self, candidate: Path) -> None:
@@ -2186,8 +2442,12 @@ class WorkspaceManager:
             request = json.loads(self._pending_file.read_text("utf-8"))
             if not isinstance(request, dict) or request.get("from") != str(self._store.root):
                 raise ValueError()
-            with inspect_workspace(self, request.get("path"), None) as (store, path, _, lock):
-                if str(path) != request.get("path") or identity(store.db_path) != request.get("identity"):
+            raw_target = request.get("path")
+            if isinstance(raw_target, str) and raw_target.strip():
+                self._enforce_test_isolation_guard(_resolve_path(Path(raw_target)))
+            with inspect_workspace(self, raw_target, None) as (store, path, _, lock):
+                self._enforce_test_isolation_guard(path)
+                if str(path) != raw_target or identity(store.db_path) != request.get("identity"):
                     raise ValueError()
                 for directory in (store.previews, store.staging):
                     directory.mkdir(exist_ok=True)
@@ -2197,6 +2457,8 @@ class WorkspaceManager:
                     self._root_lock.release()
                     self._root_lock = lock
             return True
+        except _TestIsolationError:
+            raise
         except (WorkspaceError, OSError, ValueError, RuntimeError, sqlite3.Error):
             self._switch_error = "上次切换未完成，仍使用原工作区。请检查目标是否完整、可写且未被占用。"
             return False

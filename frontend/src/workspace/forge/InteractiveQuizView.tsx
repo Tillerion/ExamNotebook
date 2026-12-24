@@ -52,6 +52,7 @@ import {
   type QuizQuestionType,
   type QuizSession,
 } from "./forgeApi"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
 import "./forge.css"
 
 const quizSessionsMemoryCache = new Map<string, QuizSession[]>()
@@ -125,6 +126,7 @@ export function InteractiveQuizView({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [dismissedL3SessionId, setDismissedL3SessionId] = useState<string | null>(null)
   const [collectingKey, setCollectingKey] = useState<string | null>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
   const [modelAvailable, setModelAvailable] = useState(false)
@@ -510,17 +512,32 @@ export function InteractiveQuizView({
         </div>
       </header></ReaderSlot>
 
-      {!creatingMode && verificationSummary?.l3_status === "incomplete" && (
-        <div className="sn-forge-alert is-info" role="status">
-          深度审题未完成。请核对参考答案后再使用。
-        </div>
-      )}
-      {error && (
-        <div className="sn-forge-alert is-error" role="alert">
-          {error}
-        </div>
-      )}
-      {notice && <div className="sn-forge-alert">{notice}</div>}
+      <ForgeNoticeStack>
+        {!creatingMode &&
+          verificationSummary?.l3_status === "incomplete" &&
+          dismissedL3SessionId !== (activeSession?.id ?? "__none__") && (
+            <ForgeNoticeBanner
+              tone="info"
+              autoDismissMs={0}
+              message="深度审题未完成。请核对参考答案后再使用。"
+              onDismiss={() => setDismissedL3SessionId(activeSession?.id ?? "__none__")}
+            />
+          )}
+        {error && (
+          <ForgeNoticeBanner
+            tone="error"
+            message={error}
+            onDismiss={() => setError(null)}
+          />
+        )}
+        {notice && (
+          <ForgeNoticeBanner
+            tone="info"
+            message={notice}
+            onDismiss={() => setNotice(null)}
+          />
+        )}
+      </ForgeNoticeStack>
 
       {loading ? (
         <HotPreview course={notebookId} resource="forge/quizzes"><div className="sn-forge-empty">正在加载测验记录…</div></HotPreview>

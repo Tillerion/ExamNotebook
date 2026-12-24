@@ -151,7 +151,7 @@ def maintain_subscription(stop: threading.Event) -> None:
     cached_meta: tuple[bool, bool, object, float | None, float | None, float | None] | None = None
 
     while not stop.is_set():
-        profile_path = subscription.DIRECTORY / "registration.dpapi"
+        profile_path = subscription._phase0_directory() / "registration.dpapi"
         sig = _profile_stat_sig(profile_path)
         if sig is None:
             cached_sig = None

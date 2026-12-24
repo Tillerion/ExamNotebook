@@ -27,9 +27,20 @@ internal static class Checks
             Check(results is [true, false], "private pipe correlates out-of-order replies");
             Check(await child.Catalog("verify:" + new string('a', 32)).WaitAsync(TimeSpan.FromSeconds(5)),
                 "private pipe accepts second stage with same ticket");
+            var nbId = "11111111-2222-3333-4444-555555555555";
+            var srcId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+            var openTicket = new string('d', 32);
+            var syncTicket = new string('e', 32);
+            var openReply = await child.SourceLocal($"openSourceLocal:{openTicket}:{nbId}:{srcId}").WaitAsync(TimeSpan.FromSeconds(5));
+            Check(openReply != null && openReply.Contains("\"opened\":true", StringComparison.Ordinal),
+                "private pipe handles openSourceLocal");
+            var syncReply = await child.SourceLocal($"syncSourceLocal:{syncTicket}:{nbId}:{srcId}").WaitAsync(TimeSpan.FromSeconds(5));
+            Check(syncReply != null && syncReply.Contains("\"changed\":true", StringComparison.Ordinal),
+                "private pipe handles syncSourceLocal");
             await child.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
             await reader;
             Check(!await child.Catalog("catalog:" + new string('c', 32)), "closed pipe refuses refresh");
+            Check(await child.SourceLocal($"openSourceLocal:{new string('f', 32)}:{nbId}:{srcId}") == null, "closed pipe refuses source local");
         }
         var args = WebProxyOptions.Manual("http=localhost:8000;https=localhost:8001",
             "<local>;*.example.test;<-loopback>", false).AdditionalBrowserArguments;
@@ -60,6 +71,18 @@ internal static class Checks
         Check(File.ReadAllLines(stderr).SequenceEqual(new[] { "sidecar stderr server-error",
             "sidecar stderr frame relay", "sidecar stderr timeout", "sidecar stderr reset" }),
             "stderr only records fixed categories and safe frames");
+        var diagLog = Path.Combine(root, "logs", "codex-diag.log");
+        var diagNoise = Encoding.UTF8.GetBytes(
+            "WARNING:backend.subscription:CODEX_DIAG phase=responses kind=stream_disconnected exc=RemoteProtocolError elapsed=12.5s events=4 bytes=512 thinking=100 text=200 last=response.output_text.delta token=sk-secret path=C:/private/file\n" +
+            "WARNING:backend.subscription:CODEX_DIAG badonly=1\n" +
+            "WARNING:backend.subscription:unrelated warning Bearer secret\n");
+        using (var diagInput = new MemoryStream(diagNoise))
+        {
+            await Backend.DrainErrors(diagInput, diagLog).WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        Check(File.ReadAllLines(diagLog).SequenceEqual(new[] {
+            "sidecar stderr CODEX_DIAG phase=responses kind=stream_disconnected exc=RemoteProtocolError elapsed=12.5s events=4 bytes=512 thinking=100 text=200 last=response.output_text.delta"
+        }), "stderr records only allowlisted sanitized CODEX_DIAG tokens");
         var codes = new[] { Status.ValidProxyAuthenticationRequired, Status.CannotConnect, Status.Timeout,
             Status.CertificateExpired, Status.HostNameNotResolved };
         foreach (var code in codes)
@@ -138,6 +161,18 @@ internal static class Checks
             Console.WriteLine($"DIRECTORY {b} error");
             Console.WriteLine($"DIRECTORY {a} ok");
             if (Console.ReadLine() == "verify:" + a) Console.WriteLine($"DIRECTORY {a} ok");
+            var openLine = Console.ReadLine();
+            if (openLine != null && openLine.StartsWith("openSourceLocal:", StringComparison.Ordinal))
+            {
+                var t = openLine.Split(':')[1];
+                Console.WriteLine($"SOURCE_LOCAL {t} {{\"ticket\":\"{t}\",\"ok\":true,\"opened\":true,\"filename\":\"lecture.pptx\"}}");
+            }
+            var syncLine = Console.ReadLine();
+            if (syncLine != null && syncLine.StartsWith("syncSourceLocal:", StringComparison.Ordinal))
+            {
+                var t = syncLine.Split(':')[1];
+                Console.WriteLine($"SOURCE_LOCAL {t} {{\"ticket\":\"{t}\",\"ok\":true,\"changed\":true,\"version\":2,\"size\":128,\"sha256\":\"abc\"}}");
+            }
             Console.ReadLine();
             return;
         }
@@ -190,8 +225,30 @@ internal static class Checks
             DesktopCommands.Read(origin, home, url ?? home, expected ?? nonce, nonce + ":" + command, online, codex);
         foreach (var command in new[] {"login", "local", "proxy", "codex", "tray", "mode"})
             Check(Read(command) == command && DesktopCommands.Question(command, new("personal")) != null, "confirmed " + command);
-        foreach (var command in new[] {"login:x", "logs", "Login", "logout", "status", "refresh", "open", "write", "token"})
+        Check(Read("logs", online:false) == "logs" && Read("logs", online:true) == "logs" && Read("logs:x") == null,
+            "local and online desktop logs command");
+        foreach (var command in new[] {"login:x", "Login", "logout", "status", "refresh", "open", "write", "token"})
             Check(Read(command) == null, "no online command " + command);
+        var validNb = "11111111-2222-3333-4444-555555555555";
+        var validSrc = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        foreach (var action in new[] { "openSourceLocal", "syncSourceLocal" })
+        {
+            var ticket = Guid.NewGuid().ToString("N");
+            var req = $"{action}:{ticket}:{validNb}:{validSrc}";
+            Check(Read(req, online:true, codex:false) == req, "private source local " + action);
+            Check(Read(req, online:false, codex:true) == null, "offline rejects source local " + action);
+            Check(Read(req, expected:Guid.NewGuid().ToString("N")) == null, "stale document rejects " + action);
+            Check(Read(req, "https://foreign.test/") == null && Read(req, home + "preview") == null,
+                "foreign origin rejects " + action);
+            foreach (var bad in new[] {
+                $"{action}:{ticket}:../etc/passwd:{validSrc}",
+                $"{action}:{ticket}:{validNb}:not-a-uuid",
+                $"{action}:{ticket}:{validNb}:{validSrc.ToUpperInvariant()}",
+                $"{action}:short:{validNb}:{validSrc}",
+                $"{action}:{ticket}:{validNb}:{validSrc}:extra",
+            })
+                Check(Read(bad, online:true, codex:true) == null, "malformed source local rejected " + bad);
+        }
         Check(Read("reset-password", online:false) == "reset-password" && Read("reset-password") == "reset-password" &&
             DesktopCommands.Question("reset-password", new()) != null, "local and online reset requires confirmation");
         Check(Read("reset-password", "https://foreign.test/") == null &&

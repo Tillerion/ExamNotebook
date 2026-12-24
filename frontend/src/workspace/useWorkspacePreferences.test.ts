@@ -6,9 +6,13 @@ import { apiFetch } from "../cloud/client"
 import { DEFAULT_PREFERENCES, PREFERENCES_STORAGE_KEY } from "./preferences"
 import { useWorkspacePreferences } from "./useWorkspacePreferences"
 
-const mode = vi.hoisted(() => ({remote:true}))
+const mode = vi.hoisted(() => ({remote:true, personal:false}))
 vi.mock("../cloud/client", () => ({
-  get remote() { return mode.remote }, supports: () => true, storage: () => localStorage, apiFetch: vi.fn(),
+  get remote() { return mode.remote },
+  isPersonalCloud: () => mode.remote && mode.personal,
+  supports: () => true,
+  storage: () => localStorage,
+  apiFetch: vi.fn(),
 }))
 
 const request = vi.mocked(apiFetch)
@@ -31,6 +35,7 @@ function Probe() {
 beforeEach(async () => {
   // Fusion disables the desktop sync endpoint in every browser profile.
   mode.remote=false
+  mode.personal=false
   vi.stubGlobal("__examNotebookDesktop", {})
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   request.mockReset().mockResolvedValueOnce(server(2))
@@ -40,6 +45,7 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount())
   mode.remote = true
+  mode.personal = false
   localStorage.clear()
   vi.unstubAllGlobals()
 })
@@ -217,13 +223,25 @@ it.each([
   }
 })
 
-it("keeps gateway preferences local even when the desktop capability is advertised",async()=>{
+it("keeps strict gateway preferences local and syncs personal gateway preferences",async()=>{
   act(()=>root.unmount())
   mode.remote=true
+  mode.personal=false
   request.mockReset()
   root=createRoot(document.createElement("div"))
   await act(async()=>root.render(createElement(Probe)))
   await act(async()=>state.updatePrefs({themeMode:"dark"}))
   expect(request).not.toHaveBeenCalled()
   expect(state.prefs.themeMode).toBe("dark")
+
+  // Personal cloud mode syncs reads and writes back to the workspace DB
+  act(()=>root.unmount())
+  mode.remote=true
+  mode.personal=true
+  request.mockReset().mockResolvedValueOnce(server(5, "green")).mockResolvedValueOnce(server(6, "wine"))
+  root=createRoot(document.createElement("div"))
+  await act(async()=>root.render(createElement(Probe)))
+  await act(async()=>state.updatePrefs({accentColor:"wine"}))
+  expect(writes()).toHaveLength(1)
+  expect(writes()[0]).toMatchObject({revision:6, preferences:{accentColor:"wine"}})
 })

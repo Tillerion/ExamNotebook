@@ -57,6 +57,7 @@ import {
   type InteractiveHtmlPageType,
   type InteractiveHtmlVisualStyle,
 } from "./forgeApi"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
 import "./forge.css"
 
 const PAGE_TYPE_OPTIONS: Array<{
@@ -519,16 +520,22 @@ export function InteractiveHtmlView({
             onBackToPath={onBackToPath}
           />
 
-          {notice && (
-            <div className="sn-forge-banner is-info" role="status">
-              <span>{notice}</span>
-            </div>
-          )}
-          {error && (
-            <div className="sn-forge-banner is-error" role="alert">
-              <span>{error}</span>
-            </div>
-          )}
+          <ForgeNoticeStack>
+            {notice && (
+              <ForgeNoticeBanner
+                tone="info"
+                message={notice}
+                onDismiss={() => setNotice(null)}
+              />
+            )}
+            {error && (
+              <ForgeNoticeBanner
+                tone="error"
+                message={error}
+                onDismiss={() => setError(null)}
+              />
+            )}
+          </ForgeNoticeStack>
 
           <section className="sn-plan-form sn-html-form-card">
             <CreationPlan kind="html" title={titleDraft || notebookTitle} summary={PAGE_TYPE_OPTIONS.find(p => p.value === pageType)?.label ?? "交互网页"}>
@@ -927,22 +934,22 @@ export function InteractiveHtmlView({
         </div>
       )}
 
-      {notice && (
-        <div className="sn-forge-banner is-info" role="status" style={{ margin: "6px 14px 0" }}>
-          <span>{notice}</span>
-          <button type="button" className="sn-btn sn-btn-ghost sn-btn-sm" onClick={() => setNotice(null)}>
-            关闭
-          </button>
-        </div>
-      )}
-      {error && (
-        <div className="sn-forge-banner is-error" role="alert" style={{ margin: "6px 14px 0" }}>
-          <span>{error}</span>
-          <button type="button" className="sn-btn sn-btn-ghost sn-btn-sm" onClick={() => setError(null)}>
-            关闭
-          </button>
-        </div>
-      )}
+      <ForgeNoticeStack>
+        {notice && (
+          <ForgeNoticeBanner
+            tone="info"
+            message={notice}
+            onDismiss={() => setNotice(null)}
+          />
+        )}
+        {error && (
+          <ForgeNoticeBanner
+            tone="error"
+            message={error}
+            onDismiss={() => setError(null)}
+          />
+        )}
+      </ForgeNoticeStack>
 
       <div className="sn-html-reader-body">
         {paneActive && readerTab === "preview" && (

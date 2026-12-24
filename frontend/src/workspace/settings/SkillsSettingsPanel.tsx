@@ -1,7 +1,7 @@
 import { SafeMarkdownContent } from "../markdown/SafeMarkdownContent"
 import { BookOpen, PencilLine, Sparkles, Calculator, BrainCircuit, BriefcaseBusiness, FlaskConical, CodeXml, TrendingUp, Cpu, Landmark, Languages, Scale, Workflow, Sigma, Stethoscope, Atom, ChartColumn, type LucideIcon } from "lucide-react"
 import { Choice } from "./../Choice"
-import { remote } from "../../cloud/client"
+import { isPersonalCloud, remote } from "../../cloud/client"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   createSkill,
@@ -61,6 +61,7 @@ scopes: [chat, exam, quiz, report]
 `
 
 export function SkillsSettingsPanel() {
+  const canEdit = !remote || isPersonalCloud()
   const [skills, setSkills] = useState<SkillItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -280,7 +281,7 @@ export function SkillsSettingsPanel() {
         <div>
 
         </div>
-        {!remote && <div className="sn-skills-header-actions">
+        {canEdit && <div className="sn-skills-header-actions">
           <button
             type="button"
             className="sn-btn sn-btn-ghost sn-btn-sm"
@@ -362,7 +363,7 @@ export function SkillsSettingsPanel() {
         <div className="sn-skills-empty">正在加载技能库…</div>
       ) : filteredSkills.length === 0 ? (
         <div className="sn-skills-empty">
-          {!remote && tab === "custom"
+          {canEdit && tab === "custom"
             ? "还没有自定义或外部导入的 Skill。你可以点击右上角「+ 新建 Skill」、「导入 .md / 链接」，或从内置学科点「复制并自定义」。"
             : "没有匹配该关键词的 Skill。"}
         </div>
@@ -393,7 +394,7 @@ export function SkillsSettingsPanel() {
                 <h3 className="skill-detail-name">{skill.name}</h3>
                 <small>{isBuiltin ? "系统内置" : "自定义"} · 适用范围 {skill.scopes.map(scope => SCOPE_LABELS[scope]).join("、") || "未指定"}</small>
                 <div className="sn-skill-card-head">
-                  {!remote && canToggleGlobal && (
+                  {canEdit && canToggleGlobal && (
                     <label
                       className="sn-skill-global-toggle"
                       title="全局默认开启后，所有课程默认叠加此增效 Skill（默认关闭）"
@@ -415,14 +416,14 @@ export function SkillsSettingsPanel() {
                 )}
 
                 <div className="sn-skill-card-actions">
-                  {!remote && <button
+                  {canEdit && <button
                     type="button"
                     className="sn-btn sn-btn-ghost sn-btn-sm"
                     onClick={() => openForkEditor(skill)}
                   >
                     复制并自定义
                   </button>}
-                  {!remote && !isBuiltin && (
+                  {canEdit && !isBuiltin && (
                     <>
                       <button
                         type="button"

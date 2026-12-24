@@ -109,17 +109,46 @@ def put_parsers_settings(
 ) -> ParserHubOverviewResponse:
     """Persist parser plugin selection, MinerU/Docling config, and retrieval strategy."""
     from ....cloud import policy
-    if policy.CLOUD and payload.model_fields_set - {"embedding_backend", "retrieval_strategy"}:
-        policy.forbidden()
+    _PERSONAL_SENSITIVE_FIELDS = {
+        "mineru_mode",
+        "mineru_api_base",
+        "mineru_api_token",
+        "clear_mineru_token",
+        "docling_serve_url",
+    }
+    if policy.CLOUD:
+        if not policy.PERSONAL:
+            if payload.model_fields_set - {"embedding_backend", "retrieval_strategy"}:
+                policy.forbidden()
+        else:
+            if payload.model_fields_set & _PERSONAL_SENSITIVE_FIELDS:
+                policy.forbidden()
     with store.transaction(write=True) as conn:
+        current_cfg = load_parser_retrieval_settings(conn)
+        if policy.CLOUD and policy.PERSONAL:
+            mineru_cloud_ready = (
+                current_cfg.mineru_mode == "cloud_api"
+                and bool(current_cfg.mineru_api_token_encrypted)
+            )
+            docling_cloud_ready = bool(current_cfg.docling_serve_url.strip())
+            for choice in (payload.pdf_parser, payload.office_parser):
+                if choice is None or choice == "builtin":
+                    continue
+                if choice == "mineru" and mineru_cloud_ready:
+                    continue
+                if choice == "docling" and docling_cloud_ready:
+                    continue
+                policy.forbidden()
+            if payload.image_parser == "mineru" and not mineru_cloud_ready:
+                policy.forbidden()
         cloud_emb = resolve_slot_runtime(conn, "embedding")
         if (payload.embedding_backend == "provider_slot" and cloud_emb is None
-                and load_parser_retrieval_settings(conn).embedding_backend != "provider_slot"):
+                and current_cfg.embedding_backend != "provider_slot"):
             raise WorkspaceError(422, "invalid_input", "请先绑定可用的向量模型槽位。")
         cfg = save_parser_retrieval_settings(conn, payload)
     return ParserHubOverviewResponse(
         settings=to_public_parser_settings(cfg),
-        parsers=[] if policy.CLOUD else list_parser_availabilities(cfg),
+        parsers=[] if (policy.CLOUD and not policy.PERSONAL) else list_parser_availabilities(cfg),
         embedding=EmbeddingStatusSummary(
             active_backend=cfg.embedding_backend,
             local_model=DEFAULT_EMBEDDING_MODEL,

@@ -1,4 +1,5 @@
 import { Choice } from "./../Choice"
+import { isPersonalCloud } from "../../cloud/client"
 import { useCallback, useEffect, useState } from "react"
 import { SecretPasswordInput } from "../motion"
 import {
@@ -15,6 +16,7 @@ import {
 import "./v2-settings.css"
 
 export function ParserRetrievalSettingsPanel() {
+  const personalMode = isPersonalCloud()
   const [overview, setOverview] = useState<ParserHubOverview | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -91,23 +93,30 @@ export function ParserRetrievalSettingsPanel() {
     setError(null)
     setNotice(null)
     try {
-      const data = await updateParserHubSettings({
+      const basePayload = {
         pdf_parser: nextPdf,
         office_parser: nextOffice,
         image_parser: nextImage,
         image_vision_enabled: nextImage === "vision_or_ocr",
         fallback_to_builtin: overrides?.fallback_to_builtin ?? fallbackToBuiltin,
-        mineru_mode: nextMode,
-        mineru_api_base: (overrides?.mineru_api_base ?? mineruApiBase).trim(),
-        ...(includeToken && mineruTokenInput.trim()
-          ? { mineru_api_token: mineruTokenInput.trim() }
-          : {}),
-        docling_serve_url: (overrides?.docling_serve_url ?? doclingUrl).trim(),
         retrieval_strategy: overrides?.retrieval_strategy ?? retrievalStrategy,
         embedding_backend: overrides?.embedding_backend ?? embeddingBackend,
-      })
+      }
+      const data = await updateParserHubSettings(
+        personalMode
+          ? basePayload
+          : {
+              ...basePayload,
+              mineru_mode: nextMode,
+              mineru_api_base: (overrides?.mineru_api_base ?? mineruApiBase).trim(),
+              ...(includeToken && mineruTokenInput.trim()
+                ? { mineru_api_token: mineruTokenInput.trim() }
+                : {}),
+              docling_serve_url: (overrides?.docling_serve_url ?? doclingUrl).trim(),
+            },
+      )
       applyOverview(data)
-      if (includeToken) setMineruTokenInput("")
+      if (includeToken && !personalMode) setMineruTokenInput("")
       setNotice(note)
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存失败。")
@@ -126,12 +135,23 @@ export function ParserRetrievalSettingsPanel() {
 
   const parsers = overview?.parsers ?? []
   const emb = overview?.embedding
+  const mineruCloudReady = Boolean(
+    overview?.settings.mineru_mode === "cloud_api" && overview?.settings.has_mineru_token,
+  )
+  const doclingCloudReady = Boolean(
+    parsers.find((p) => p.id === "docling" && p.mode === "http_service" && p.available),
+  )
   const mineruSelected = [pdfParser, officeParser, imageParser].includes("mineru")
-  const incompatibleMineru = mineruMode === "local_cli" &&
+  const incompatibleMineru = !personalMode && mineruMode === "local_cli" &&
     (officeParser === "mineru" || imageParser === "mineru")
 
   return (
     <div className="sn-v2-panel" data-testid="parser-retrieval-settings-panel">
+      {personalMode && (
+        <div className="sn-v2-banner" role="note" data-testid="personal-parsers-notice">
+          个人联网下可调整检索策略、向量后端、图片识图与单机已配好的云端解析器；修改 MinerU Token、Docling 地址或本机 CLI 请切回电脑单机模式。
+        </div>
+      )}
       {error && (
         <div className="sn-v2-banner is-error" role="alert">
           {error}
@@ -176,9 +196,9 @@ export function ParserRetrievalSettingsPanel() {
               data-testid="pdf-parser-select"
             >
               <option value="builtin">内置轻量解析（pypdf · 零依赖）</option>
-              <option value="mineru">MinerU（复杂公式/双栏/表格专攻）</option>
-              <option value="markitdown">MarkItDown（可选插件）</option>
-              <option value="docling">Docling（结构化版面/表格）</option>
+              <option value="mineru" disabled={personalMode && !mineruCloudReady}>MinerU（复杂公式/双栏/表格专攻）</option>
+              <option value="markitdown" disabled={personalMode}>MarkItDown（可选插件）</option>
+              <option value="docling" disabled={personalMode && !doclingCloudReady}>Docling（结构化版面/表格）</option>
             </Choice>
           </label>
 
@@ -194,9 +214,9 @@ export function ParserRetrievalSettingsPanel() {
               data-testid="office-parser-select"
             >
               <option value="builtin">内置原生 OOXML 解析</option>
-              <option value="mineru" disabled={mineruMode === "local_cli"}>MinerU（限云端）</option>
-              <option value="markitdown">MarkItDown（可选插件）</option>
-              <option value="docling">Docling（结构化版面）</option>
+              <option value="mineru" disabled={mineruMode === "local_cli" || (personalMode && !mineruCloudReady)}>MinerU（限云端）</option>
+              <option value="markitdown" disabled={personalMode}>MarkItDown（可选插件）</option>
+              <option value="docling" disabled={personalMode && !doclingCloudReady}>Docling（结构化版面）</option>
             </Choice>
           </label>
 
@@ -212,7 +232,7 @@ export function ParserRetrievalSettingsPanel() {
               data-testid="image-parser-select"
             >
               <option value="vision_or_ocr">视觉模型槽位优先（降级本机 OCR）</option>
-              <option value="mineru" disabled={mineruMode === "local_cli"}>MinerU（限云端）</option>
+              <option value="mineru" disabled={mineruMode === "local_cli" || (personalMode && !mineruCloudReady)}>MinerU（限云端）</option>
               <option value="local_ocr">本机 OCR（不可用时仅记录元数据）</option>
             </Choice>
           </label>
@@ -232,7 +252,7 @@ export function ParserRetrievalSettingsPanel() {
         </div>
       </section>
 
-      <section className="sn-v2-section">
+      {!personalMode && <section className="sn-v2-section" data-testid="parser-credentials-section">
         <h4>🔬 MinerU 与 Docling 外部引擎凭据</h4>
         <div className="sn-v2-form">
           <label className="sn-v2-field">
@@ -303,7 +323,7 @@ export function ParserRetrievalSettingsPanel() {
             />
           </label>
         </div>
-      </section>
+      </section>}
 
       <section className="sn-v2-section">
         <h4>如何找资料</h4>

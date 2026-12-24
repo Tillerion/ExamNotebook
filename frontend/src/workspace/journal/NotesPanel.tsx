@@ -6,7 +6,7 @@ import { OfflinePack } from "../OfflinePack"
 import { useConnection } from "../useConnection"
 import { onResume, recovered, useRecovery } from "../../cloud/drafts"
 import {createPortal} from "react-dom"
-import {storage,remote} from "../../cloud/client"
+import {storage,remote,isPersonalCloud} from "../../cloud/client"
 import { useNoteCreation } from "./useNoteCreation"
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react"
 import {
@@ -283,7 +283,7 @@ export function NotesPanel({
     try{
       const store=storage("sessionStorage")
       store.setItem("selection:"+draftKey,JSON.stringify(effective.selectedNoteId))
-      if(pending&&!remote)store.setItem("edit:"+draftKey,JSON.stringify(snapshot))
+      if(pending&&(!remote||isPersonalCloud()))store.setItem("edit:"+draftKey,JSON.stringify(snapshot))
     }catch{/* Keep the in-memory draft and beforeunload guard when storage is blocked. */}
   },[draftKey,ready,pending,snapshot])
   useEffect(() => {

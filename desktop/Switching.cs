@@ -144,7 +144,7 @@ internal sealed partial class MainWindow
                 url = gateway == null ? "" : origin.AbsoluteUri, proxy = mode.AllowSystemProxy,
                 codex = mode.AllowLocalCodex, tray = mode.MinimizeToTray });
             await view.CoreWebView2.ExecuteScriptAsync(
-                $"if(window===top && !window.__examExternalWorkspace && location.pathname==='/' && !location.search && location.origin === '{origin.GetLeftPart(UriPartial.Authority)}') {{window.__examHost={state};window.dispatchEvent(new Event('exam-host'))}}");
+                $"if(window===top && !window.__examExternalWorkspace && location.pathname==='/' && !location.search && location.origin === '{origin.GetLeftPart(UriPartial.Authority)}') {{if(!('__examNotebookDesktop' in window)) Object.defineProperty(window,'__examNotebookDesktop',{{value:true}});window.__examHost={state};window.dispatchEvent(new Event('exam-host'))}}");
         }
         catch { if (navigation == e.NavigationId) document = null; }
     }
@@ -187,6 +187,33 @@ internal sealed partial class MainWindow
                     await view.CoreWebView2.ExecuteScriptAsync(
                         $"if (window === top && !window.__examExternalWorkspace && window.__examHost?.id === '{stamp}') " +
                         $"window.dispatchEvent(new CustomEvent('exam-directory', {{detail:'{command}:{result}'}}))");
+                }
+                catch { /* Navigation or shutdown invalidated this document. */ }
+                return;
+            }
+            if (command.Split(':') is ["openSourceLocal" or "syncSourceLocal", var localTicket, _, _])
+            {
+                var worker = backend;
+                try
+                {
+                    if (!await LocalDocument() || !mode.Online || worker == null || worker != backend || consent != null) return;
+                    string? rawJson;
+                    try { rawJson = await worker.SourceLocal(command); }
+                    catch { rawJson = null; }
+                    if (worker != backend || !await LocalDocument() || consent != null) return;
+                    string safeDetail;
+                    try
+                    {
+                        using var parsed = JsonDocument.Parse(rawJson ?? "");
+                        safeDetail = JsonSerializer.Serialize(parsed.RootElement);
+                    }
+                    catch
+                    {
+                        safeDetail = JsonSerializer.Serialize(new { ticket = localTicket, ok = false, code = "local_bridge_error" });
+                    }
+                    await view.CoreWebView2.ExecuteScriptAsync(
+                        $"if (window === top && !window.__examExternalWorkspace && window.__examHost?.id === '{stamp}') " +
+                        $"window.dispatchEvent(new CustomEvent('exam-source-local', {{detail:{safeDetail}}}))");
                 }
                 catch { /* Navigation or shutdown invalidated this document. */ }
                 return;
@@ -259,10 +286,11 @@ internal sealed partial class MainWindow
                 finally { consent = null; }
                 return;
             }
-            if (command == "logs" && gateway == null && !mode.Online && origin.IsLoopback)
+            if (command == "logs" && ((mode.Online && gateway != null) || (gateway == null && !mode.Online && origin.IsLoopback)))
             {
                 try
                 {
+                    if (!await LocalDocument() || consent != null) return;
                     var root = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA")!, "ExamNotebook-PersonalCloud");
                     var logs = Path.Combine(root, "logs");
                     if (!Directory.Exists(logs) || new DirectoryInfo(root).LinkTarget != null ||

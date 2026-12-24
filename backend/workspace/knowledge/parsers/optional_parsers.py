@@ -82,6 +82,18 @@ class MarkItDownParser:
     def check_availability(
         self, settings: ParserRetrievalSettings
     ) -> ParserAvailability:
+        from ....cloud import policy
+        if policy.CLOUD:
+            return ParserAvailability(
+                id=self.id,
+                display_name=self.display_name,
+                description="轻量开源多格式转换器，擅长把 DOCX / PPTX / XLSX 转为干净 Markdown。",
+                supported_kinds=list(self.supported_kinds),
+                available=False,
+                mode="python_pkg",
+                status_message="联网模式不支持本机 MarkItDown 插件，请在单机模式下使用。",
+                requires_config=False,
+            )
         installed = importlib.util.find_spec("markitdown") is not None
         return ParserAvailability(
             id=self.id,
@@ -137,7 +149,30 @@ class DoclingParser:
     def check_availability(
         self, settings: ParserRetrievalSettings
     ) -> ParserAvailability:
+        from ....cloud import policy
         has_url = bool(settings.docling_serve_url.strip())
+        if policy.CLOUD:
+            if has_url:
+                return ParserAvailability(
+                    id=self.id,
+                    display_name=self.display_name,
+                    description="通过独立部署的 Docling Serve HTTP 服务解析复杂版面与表格（Linux 容器友好）。",
+                    supported_kinds=list(self.supported_kinds),
+                    available=True,
+                    mode="http_service",
+                    status_message="已配置 Docling Serve 云端服务（地址请在电脑单机模式中修改）。",
+                    requires_config=True,
+                )
+            return ParserAvailability(
+                id=self.id,
+                display_name=self.display_name,
+                description="IBM 开源高精度文档版面与表格解析引擎，支持填写 Docling Serve 地址或本机安装。",
+                supported_kinds=list(self.supported_kinds),
+                available=False,
+                mode="http_service",
+                status_message="尚未配置 Docling Serve 服务，请切回电脑单机模式填写服务地址。",
+                requires_config=True,
+            )
         installed = importlib.util.find_spec("docling") is not None
         if has_url:
             return ParserAvailability(

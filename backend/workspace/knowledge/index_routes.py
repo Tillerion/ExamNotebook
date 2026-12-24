@@ -29,7 +29,7 @@ async def index_source(
 ) -> IndexedSourceResponse:
     """Trigger synchronous bounded extraction and versioned index rebuild for one source."""
     from ...cloud import policy
-    if policy.CLOUD and (parser_id not in (None, "builtin") or image_method == "windows_ocr"):
+    if policy.CLOUD and not policy.PERSONAL and (parser_id not in (None, "builtin") or image_method == "windows_ocr"):
         policy.forbidden()
     raw_body = (await request.body()).strip()
     if raw_body and raw_body != b"{}":

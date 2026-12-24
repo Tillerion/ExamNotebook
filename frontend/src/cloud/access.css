@@ -14,7 +14,7 @@
 .sn-conflict button {border:1px solid #deb973;background:white;color:#683914;border-radius:5px;cursor:pointer;padding:4px}
 .sn-cloud-form button:disabled {opacity:.6}
 .sn-cloud-form [role=alert] {color:#af4028}
-.sn-cloud-notice {position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:10000;background:#fff5d6;color:#683914;padding:8px 15px;border:1px solid #deb973;border-radius:8px}
+.sn-cloud-notice {position:fixed;top:calc(var(--sn-global-top-offset, env(safe-area-inset-top, 0px)) + 8px);left:50%;transform:translateX(-50%);max-width:calc(100vw - 24px);box-sizing:border-box;z-index:var(--sn-z-critical-notice, 320);background:#fff5d6;color:#683914;padding:8px 15px;min-height:36px;border:1px solid #deb973;border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,.14);cursor:pointer}
 
 .sn-host-card {display:grid;gap:12px;padding:16px;border:1px solid var(--sn-border);border-radius:14px;background:var(--sn-accent-soft)}
 .sn-host-card label {display:flex;align-items:center;gap:9px;cursor:pointer}

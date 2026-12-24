@@ -453,8 +453,8 @@ async def _run_l2_sandbox_verification(
 
     outcome._checked.clear()
     outcome.l2_status = "incomplete"
-    from ...cloud.policy import CLOUD
-    if CLOUD:
+    from ...cloud import policy
+    if policy.CLOUD and not policy.PERSONAL:
         return []
     mod_list = ", ".join(sorted(modalities))
     sys_prompt = (

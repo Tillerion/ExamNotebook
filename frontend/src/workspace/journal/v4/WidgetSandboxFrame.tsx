@@ -1,6 +1,6 @@
-import { remote } from "../../../cloud/client"
+import { allowRemoteSandbox, remote, subscribe } from "../../../cloud/client"
 import { Code2, Maximize2, Minimize2, RotateCcw } from "lucide-react"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { SafePlainMathContent } from "../SafeMarkdownContent"
 import type { V4SandboxLib, V4WidgetPart } from "./types"
 
@@ -52,6 +52,14 @@ function shouldUseHostedSandboxFrame(): boolean {
   if (typeof window === "undefined" || typeof navigator === "undefined") return false
   if (/jsdom/i.test(navigator.userAgent)) return false
   return window.location.protocol === "http:" || window.location.protocol === "https:"
+}
+
+export function getWidgetSandboxHostUrl(
+  isRemote: boolean = remote,
+  sandboxAllowed: boolean = allowRemoteSandbox(),
+): string | null {
+  if (!sandboxAllowed) return null
+  return isRemote ? "/sandbox/frame" : "/api/v1/sandbox/frame"
 }
 
 export function readSandboxThemeSnapshot(): SandboxThemeSnapshot {
@@ -731,7 +739,13 @@ export function WidgetSandboxFrame({
   const previewInitializedRef = useRef(false)
   const initialStateRef = useRef(initialState)
   initialStateRef.current = initialState
-  const useHostedFrame = !remote && shouldUseHostedSandboxFrame()
+  const sandboxAllowed = useSyncExternalStore(
+    subscribe,
+    allowRemoteSandbox,
+    allowRemoteSandbox,
+  )
+  const hostedFrameUrl = getWidgetSandboxHostUrl(remote, sandboxAllowed)
+  const useHostedFrame = hostedFrameUrl !== null && shouldUseHostedSandboxFrame()
   const hostReadyRef = useRef(false)
 
   const libsKey = effectiveLibs.join(",")
@@ -926,7 +940,7 @@ export function WidgetSandboxFrame({
     hostReadyRef.current = false
   }, [frameKey])
 
-  if (remote) return <p role="note">远程工作区未开放交互代码运行。</p>
+  if (!sandboxAllowed) return <p role="note">远程工作区未开放交互代码运行。</p>
   return (
     <section
       className={`sn-v4-block sn-v4-widget${isFullscreen ? " is-fullscreen" : ""}`}
@@ -1022,7 +1036,8 @@ export function WidgetSandboxFrame({
             title={part.meta.title || "动态交互演示沙箱"}
             className="sn-v4-sandbox-iframe"
             sandbox={SANDBOX_PERMISSIONS}
-            src={useHostedFrame ? "/api/v1/sandbox/frame" : undefined}
+            referrerPolicy="no-referrer"
+            src={useHostedFrame ? hostedFrameUrl ?? undefined : undefined}
             srcDoc={srcDoc}
             style={{ height: `${height}px` }}
             onLoad={

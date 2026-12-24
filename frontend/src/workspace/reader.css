@@ -16,14 +16,249 @@
     & .reader-bar .reader-primary button {max-width:96px;box-shadow:none}
     & .reader-primary svg {display:none}
   }
-  & :is(.reader-bar button,.reader-reveal) {display:grid;place-items:center;border:0;background:transparent;color:inherit;min-width:44px;height:44px}
-  & .reader-reveal {position:fixed;top:env(safe-area-inset-top);right:0;z-index:40;background:var(--sn-surface);border-radius:16px;opacity:.78}
+  & :where(.reader-bar button,.reader-reveal) {display:grid;place-items:center;border:0;background:transparent;color:inherit;min-width:44px;height:44px}
+  & button.reader-reveal {
+    position:fixed;top:calc(env(safe-area-inset-top, 0px) + 6px);right:8px;z-index:var(--sn-z-immersive-reveal, 40);
+    border-radius:999px;border:1px solid var(--sn-border-strong,var(--sn-border));
+    background:color-mix(in srgb,var(--sn-surface) 88%,transparent);
+    backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+    color:var(--sn-ink);box-shadow:0 2px 10px rgba(0,0,0,.16);cursor:pointer;
+  }
   &:not([data-fusion=tablet]) {
-    /* The bottom divider occupies one pixel inside the border box. */
-    & > .sn-topbar {height:calc(45px + env(safe-area-inset-top));min-height:0;padding-inline:4px;flex:none}
+    --sn-reader-bar-h:calc(44px + env(safe-area-inset-top, 0px));
+    --sn-chrome-top-offset:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px));
+    --sn-reader-overlay-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px));
+    --sn-chrome-bottom-offset:env(safe-area-inset-bottom, 0px);
+    position:relative;
+    &:has(.sn-pane-main > .sn-tabbar .sn-return-thread):not(:has([data-testid=pdf-annotation-toolbar])) {--sn-reader-tabbar-h:48px}
+    &[data-immersive] {
+      --sn-chrome-top-offset:env(safe-area-inset-top, 0px);
+      --sn-reader-overlay-top:env(safe-area-inset-top, 0px);
+    }
+    & > .sn-topbar {
+      position:absolute;top:0;left:0;right:0;z-index:var(--sn-z-topbar, 35);
+      height:var(--sn-reader-bar-h);min-height:0;
+      padding:env(safe-area-inset-top, 0px) 4px 0;
+      border-bottom:0;box-shadow:inset 0 -1px 0 var(--sn-border);
+      background:var(--sn-surface);flex:none;
+      transform:translateY(0);transition:transform 180ms var(--sn-ease-standard);
+    }
     & > .sn-topbar > :is(.sn-topbar-left,.sn-topbar-right), & > .sn-mobile-nav {display:none!important}
     & .sn-pane-main {padding-bottom:env(safe-area-inset-bottom)}
-    &[data-immersive] > .sn-topbar {height:0;padding:0;border:0;overflow:visible}
+    & .sn-pane-main:has(> .sn-tabbar .sn-return-thread):not(:has([data-testid=pdf-annotation-toolbar])) {--sn-reader-tabbar-h:48px}
+    & .sn-pane-main > .sn-tabbar {
+      position:absolute;top:var(--sn-reader-bar-h);left:0;right:0;z-index:var(--sn-z-tabbar-overlay, 30);
+      height:48px;min-height:48px;box-sizing:border-box;background:var(--sn-surface);
+      transform:translateY(0);transition:transform 180ms var(--sn-ease-standard);
+    }
+    &[data-immersive] > .sn-topbar {transform:translateY(-100%);pointer-events:none}
+    &:is([data-immersive],:has([data-testid=pdf-annotation-toolbar])) .sn-pane-main > .sn-tabbar:has(.sn-return-thread) {
+      transform:translateY(calc(-100% - var(--sn-reader-bar-h)));pointer-events:none;
+    }
+    /* Unified Forge top notice / banner / handoff avoidance (shrinks to safe-area in immersive) */
+    & .sn-forge-view:not(:has(.sn-plan-form)) > :is(.sn-forge-notice-stack,.sn-forge-alert,.sn-forge-banner,.sn-forge-handoff-wrap) {
+      margin-top:calc(var(--sn-reader-overlay-top) + 8px);
+    }
+    & .sn-forge-view:not(:has(.sn-plan-form)) > :is(.sn-forge-notice-stack,.sn-forge-alert,.sn-forge-banner,.sn-forge-handoff-wrap) ~ :is(.sn-forge-notice-stack,.sn-forge-alert,.sn-forge-banner,.sn-forge-handoff-wrap) {
+      margin-top:8px;
+    }
+    &[data-immersive] .sn-forge-view:not(:has(.sn-plan-form)) > :is(.sn-forge-notice-stack,.sn-forge-alert,.sn-forge-banner,.sn-forge-handoff-wrap) {
+      margin-right:60px;
+    }
+    & .sn-forge-view:not(:has(.sn-plan-form)):has(> :is(.sn-forge-notice-stack,.sn-forge-alert,.sn-forge-banner,.sn-forge-handoff-wrap)) {
+      & .sn-forge-body,
+      & .sn-forge-paper-sheet,
+      & .sn-book-stage-body > .sn-book-paper-stage:not(.is-paginated),
+      & .sn-book-stage-body:has(> .sn-book-paper-stage.is-paginated) {
+        padding-top:10px;
+      }
+    }
+    /* Studio / non-forge reading views & HotPreview top avoidance */
+    & .sn-lp-shell {
+      padding-block-start:calc(var(--sn-reader-overlay-top) + 12px);
+    }
+    & .sn-studio-view:not(:has(> .sn-lp-shell)) {
+      padding:calc(var(--sn-reader-overlay-top) + 14px) 16px 24px;
+    }
+    & .sn-studio-view-empty {
+      padding-top:calc(var(--sn-reader-overlay-top) + 24px);
+    }
+    & .sn-hot-preview {
+      padding-top:calc(var(--sn-reader-overlay-top) + 12px);
+    }
+    /* Hide redundant inline preview close button (ReaderBar back arrow performs the same action) */
+    & .sn-forge-inline-reader > button {display:none}
+    & .sn-forge-view:not(:has(.sn-plan-form)) .sn-forge-paper-sheet {
+      padding-top:calc(var(--sn-reader-bar-h) + 16px);
+      scroll-padding-top:calc(var(--sn-reader-bar-h) + 12px);
+    }
+    & .sn-book-stage-body > .sn-book-paper-stage:not(.is-paginated) {
+      padding-top:calc(var(--sn-reader-bar-h) + 12px);
+      scroll-padding-top:calc(var(--sn-reader-bar-h) + 12px);
+    }
+    & .sn-book-stage-body:has(> .sn-book-paper-stage.is-paginated) {
+      padding-top:var(--sn-reader-bar-h);
+    }
+    & .sn-book-toc {padding-top:var(--sn-reader-bar-h)}
+    & .sn-forge-view:not(:has(.sn-plan-form)) .sn-forge-body:not(:has(> .sn-forge-paper-sheet, > .sn-typst-pdf-preview)) {
+      padding-top:calc(var(--sn-reader-bar-h) + 8px);
+      scroll-padding-top:calc(var(--sn-reader-bar-h) + 12px);
+    }
+    & [data-testid=forge-mistakes-view] > .sn-forge-header:has(.sn-mistake-undo) {
+      margin-top:var(--sn-reader-overlay-top);
+    }
+    & [data-testid=forge-mistakes-view]:has(> .sn-forge-header .sn-mistake-undo) > :is(.sn-forge-notice-stack,.sn-forge-alert,.sn-forge-banner,.sn-forge-handoff-wrap) {
+      margin-top:8px;
+    }
+    & [data-testid=forge-mistakes-view]:has(> .sn-forge-header .sn-mistake-undo) > .sn-forge-body {
+      padding-top:8px;
+    }
+    & .sn-typst-pdf-preview:has(> .sn-exam-question-selection) > .sn-exam-question-selection {
+      margin-top:calc(var(--sn-reader-overlay-top) + 6px);
+      margin-inline:8px;
+    }
+    & .sn-typst-pdf-preview:has(> .sn-exam-question-selection) .sn-reader-pdf > .sn-reader-toolbar {
+      top:0;
+    }
+    & .sn-typst-pdf-preview:has(> .sn-exam-question-selection) .sn-reader-pdf .sn-reader-canvas-stage {
+      padding-top:56px;
+      scroll-padding-top:52px;
+    }
+    & .sn-forge-view:has(.sn-plan-form),
+    & .sn-html-reader,
+    & .sn-html-view.is-fullscreen {
+      padding-top:var(--sn-reader-bar-h);
+      box-sizing:border-box;
+    }
+    &:has(.sn-html-view.is-fullscreen) > .sn-topbar {z-index:calc(var(--sn-z-fullscreen, 200) + 10)}
+    & :is(.sn-reader-pdf,.sn-reader-doc-view,.sn-reader-image-view,.sn-reader-sheet) {position:relative}
+    & :is(.sn-reader-doc-view,.sn-reader-image-view,.sn-reader-sheet) .sn-reader-file-meta:not(:has(.sn-reader-citation-pill)) {display:none}
+    & :is(.sn-reader-pdf,.sn-reader-doc-view,.sn-reader-image-view,.sn-reader-sheet) > .sn-reader-toolbar {
+      position:absolute;top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px));left:0;right:0;z-index:var(--sn-z-sticky-bar, 20);
+      min-height:44px;padding-block:0;
+      transform:translateY(0);transition:transform 180ms var(--sn-ease-standard);
+    }
+    &[data-immersive] :is(.sn-reader-pdf,.sn-reader-doc-view,.sn-reader-image-view,.sn-reader-sheet) > .sn-reader-toolbar {
+      transform:translateY(calc(-100% - var(--sn-reader-bar-h) - var(--sn-reader-tabbar-h, 0px)));
+      pointer-events:none;
+    }
+    & .sn-reader-body {position:relative}
+    & .sn-reader-body [data-testid=pdf-annotation-toolbar] {
+      position:absolute;top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px));left:0;right:0;z-index:22;
+    }
+    & .sn-reader-pdf .sn-reader-canvas-stage {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px + 12px);
+      scroll-padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px + 8px);
+    }
+    & .sn-reader-pdf:has(> .sn-reader-toolbar.has-citation) .sn-reader-canvas-stage {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 78px + 12px);
+    }
+    & .sn-reader-pdf .fusion-pdf-text {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px + 18px);
+    }
+    & .sn-reader-doc-view :is(.sn-reader-doc-scroll,.sn-reader-scroll) {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px + 16px);
+      scroll-padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px + 12px);
+    }
+    & .sn-reader-doc-view .sn-reader-edit-pane {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px);
+      box-sizing:border-box;
+    }
+    & .sn-reader-doc-view:has(> .sn-reader-toolbar.has-citation) :is(.sn-reader-doc-scroll,.sn-reader-scroll) {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 78px + 16px);
+    }
+    & .sn-reader-doc-view:has(> .sn-reader-toolbar.has-citation) .sn-reader-edit-pane {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 78px);
+    }
+    & [data-testid=epub-chapter-viewer] > .sn-reader-toolbar {
+      flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
+      height:44px;min-height:44px;box-sizing:border-box;padding-inline:6px;gap:4px;
+    }
+    & [data-testid=epub-chapter-viewer] > .sn-reader-toolbar::-webkit-scrollbar {display:none}
+    & [data-testid=epub-chapter-viewer] > .sn-reader-toolbar .sn-reader-toolbar-group {
+      flex-wrap:nowrap;flex:none;gap:4px;margin-left:0;
+    }
+    & [data-testid=epub-chapter-viewer] > .sn-reader-toolbar :is(button,a,.sn-choice) {
+      flex:none;white-space:nowrap;min-height:36px;height:36px;padding-inline:8px;
+    }
+    & [data-testid=epub-chapter-viewer] > .sn-reader-toolbar .sn-choice {max-width:132px!important;overflow:hidden}
+    & [data-testid=epub-chapter-viewer] > .sn-reader-toolbar .sn-choice-text {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    & [data-testid=epub-chapter-viewer] aside[aria-label="EPUB 章节目录"] {
+      width:min(230px, 68vw)!important;
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px + 10px);
+      box-sizing:border-box;
+    }
+    & [data-testid=epub-chapter-viewer] .sn-reader-scroll {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px);
+    }
+    & .sn-reader-image-view .sn-reader-image-stage {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px + 8px);
+    }
+    & :is(.sn-reader-doc-view,.sn-reader-pdf,.sn-reader-image-view) > .sn-reader-toolbar + :is(.sn-reader-edit-banner,.sn-reader-citation-banner,.sn-reader-evidence-context) {
+      margin-top:calc(var(--sn-reader-overlay-top) + 44px);
+    }
+    & :is(.sn-reader-doc-view,.sn-reader-pdf,.sn-reader-image-view) > .sn-reader-toolbar.has-citation + :is(.sn-reader-edit-banner,.sn-reader-citation-banner,.sn-reader-evidence-context) {
+      margin-top:calc(var(--sn-reader-overlay-top) + 78px);
+    }
+    &[data-immersive] :is(.sn-reader-doc-view,.sn-reader-pdf,.sn-reader-image-view) > .sn-reader-toolbar + :is(.sn-reader-edit-banner,.sn-reader-citation-banner,.sn-reader-evidence-context),
+    &[data-immersive] :is(.sn-reader-doc-view,.sn-reader-pdf,.sn-reader-image-view) > .sn-reader-toolbar.has-citation + :is(.sn-reader-edit-banner,.sn-reader-citation-banner,.sn-reader-evidence-context) {
+      margin-top:calc(var(--sn-reader-overlay-top) + 8px);
+      margin-right:60px;
+    }
+    & .sn-reader-doc-view:has(> :is(.sn-reader-edit-banner,.sn-reader-citation-banner)) :is(.sn-reader-doc-scroll,.sn-reader-scroll,.sn-reader-edit-pane) {
+      padding-top:12px;
+    }
+    & .sn-reader-doc-view:has(> :is(.sn-reader-edit-banner,.sn-reader-citation-banner)) .sn-reader-edit-pane {
+      padding-top:0;
+    }
+    & .sn-reader-pdf:has(> :is(.sn-reader-citation-banner,.sn-reader-evidence-context)) .sn-reader-canvas-stage,
+    & .sn-reader-image-view:has(> :is(.sn-reader-citation-banner,.sn-reader-evidence-context)) .sn-reader-image-stage {
+      padding-top:12px;
+    }
+    & .sn-reader-body > .sn-reader-citation-banner,
+    & .sn-reader-office-notice {
+      margin-top:var(--sn-reader-overlay-top);
+    }
+    &[data-immersive] .sn-reader-body > .sn-reader-citation-banner,
+    &[data-immersive] .sn-reader-office-notice {
+      margin-top:calc(var(--sn-reader-overlay-top) + 8px);
+      margin-right:60px;
+    }
+    & .sn-reader-body:has(> .sn-reader-citation-banner) :is(.sn-reader-pdf,.sn-reader-doc-view,.sn-reader-image-view,.sn-reader-sheet) > .sn-reader-toolbar,
+    & .sn-reader-body:has(.sn-reader-office-notice) .sn-reader-pdf > .sn-reader-toolbar {
+      top:0;
+    }
+    & .sn-reader-body:has(> .sn-reader-citation-banner) :is(.sn-reader-canvas-stage,.sn-reader-doc-scroll,.sn-reader-scroll,.sn-reader-image-stage),
+    & .sn-reader-body:has(.sn-reader-office-notice) .sn-reader-pdf .sn-reader-canvas-stage {
+      padding-top:56px;
+    }
+    & .sn-reader-sheet > .sn-reader-toolbar {
+      height:44px;min-height:44px;box-sizing:border-box;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;padding-block:0;
+    }
+    & .sn-reader-sheet > .sn-reader-toolbar::-webkit-scrollbar {display:none}
+    & .sn-reader-sheet > .sn-reader-toolbar .sn-reader-toolbar-group {flex-wrap:nowrap;flex:none}
+    & .sn-reader-sheet > .sn-reader-toolbar :is(button,.sn-choice) {min-height:36px;height:36px;flex:none;white-space:nowrap}
+    & .sn-reader-sheet .sn-reader-table-wrap {
+      padding-top:0;
+      scroll-padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px);
+    }
+    & .sn-reader-sheet .sn-reader-table {
+      margin-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px);
+      border-collapse:separate;border-spacing:0;
+    }
+    & .sn-reader-sheet .sn-reader-table :is(th,td) {
+      border-top:0;border-left:0;
+    }
+    & .sn-reader-sheet .sn-reader-table thead th {
+      top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px) + 44px);
+      background:var(--fusion-soft, var(--sn-surface-rail));
+      box-shadow:0 -2px 0 var(--fusion-soft, var(--sn-surface-rail)), inset 0 -1px 0 var(--sn-border);
+    }
+    &[data-immersive] .sn-reader-sheet .sn-reader-table thead th {top:0}
+    & .sn-source-reader > .sn-reader-state,
+    & .sn-source-reader > .sn-reader-body:not(:has(.sn-reader-pdf,.sn-reader-doc-view,.sn-reader-image-view,.sn-reader-sheet)) {
+      padding-top:calc(var(--sn-reader-bar-h) + var(--sn-reader-tabbar-h, 0px));
+    }
   }
   &[data-fusion=tablet] .reader-bar {width:auto;max-width:38%;flex:1}
   & .sn-studio-tab-scroll:not(:has(.sn-plan-form)) {padding:0;min-height:0}
@@ -73,7 +308,6 @@
   & .sn-reader-pdf .sn-reader-toolbar {min-height:44px;padding-block:0}
   & .sn-reader-pdf .sn-reader-toolbar button {min-height:44px}
   &:not([data-reader-tools]) .fusion-pdf-actions:not(:has(+.fusion-pdf-text)){display:none}
-  &[data-immersive] .sn-reader-pdf .sn-reader-toolbar {display:none}
 }
 .sn-workspace:is([data-fusion=phone],[data-fusion=portrait]) {
   & [data-testid=pdf-annotation-toolbar] {
@@ -122,8 +356,13 @@
 .sn-workspace[data-fusion=desktop] .pdf-selectable {display:none}
 
 .sn-workspace[data-reading-pane]:not([data-fusion=tablet]) > .sn-body {overflow:clip}
-
-.sn-workspace[data-reading-pane=source]:not([data-fusion=tablet]):is([data-immersive],:has([data-testid=pdf-annotation-toolbar])) .sn-tabbar {display:none!important}
+@media (prefers-reduced-motion: reduce) {
+  .sn-workspace[data-reading-pane]:not([data-fusion=tablet]) > .sn-topbar,
+  .sn-workspace[data-reading-pane]:not([data-fusion=tablet]) .sn-pane-main > .sn-tabbar,
+  .sn-workspace[data-reading-pane]:not([data-fusion=tablet]) .sn-reader-toolbar {
+    transition:none;
+  }
+}
 
 .chart-pages {display:flex;align-items:center;gap:8px;overflow:auto;max-width:100%;overscroll-behavior-x:contain}
 .chart-pages button,.table-mode {min-height:44px;flex:none;padding-inline:12px;color:inherit;background:var(--fusion-soft);border-radius:10px}

@@ -157,7 +157,6 @@ for(const long of [true,false]){
     }
     await scroll.evaluate(el=>{el.scrollIntoView({block:"center"});el.scrollLeft=0})
     const inline=box.getByRole("button",{name:"全屏查看"+kind}).first()
-    const open=box.locator("..").locator(".sn-wide-dock").getByRole("button",{name:"全屏查看"+kind})
     const hint=inline.locator("..").locator(".sn-wide-edges")
     await expect(hint).toHaveAttribute("data-edges","2")
     if (kind==="表格" && fusion==="tablet") {
@@ -176,6 +175,7 @@ for(const long of [true,false]){
     await expect(hint).toHaveAttribute("data-edges","1")
     await scroll.evaluate(el=>el.scrollLeft=(el.scrollWidth-el.clientWidth)/2)
     await expect(hint).toHaveAttribute("data-edges","3")
+    const beforeMidHeight=await box.evaluate(el=>el.clientHeight)
     for(const fraction of [.25,.5]){
       const geometry=await scroll.evaluate((el,f)=>{
         const head=el.querySelector("thead") ?? el.firstElementChild!
@@ -188,21 +188,18 @@ for(const long of [true,false]){
       },fraction)
       expect(geometry).toEqual({position:"static",clear:true,gone:true})
     }
-    await expect(open).toBeVisible()
+    // Dynamic bottom-bar fullscreen dock is removed so mid-block scrolling causes 0px jitter.
+    await expect(page.locator(".sn-wide-dock")).toHaveCount(0)
+    expect(await box.evaluate(el=>el.clientHeight)).toBe(beforeMidHeight)
+    await shot(kind+"-mid")
+    await inline.evaluate(el=>el.scrollIntoView({block:"center"}))
+    await expect(inline).toBeInViewport({ratio:.98})
     const position=()=>scroll.evaluate(el=>[el.scrollLeft,el.closest(".sn-journal-messages-wrap")!.scrollTop])
     const saved=await position()
     const pdfState=()=>pdf.evaluate(el=>[el.width,el.height,el.getBoundingClientRect().top,
       el.closest(".sn-tab-zoom-boundary")?.getAttribute("data-tab-zoom")])
     const original= fusion==="tablet"?await pdfState():null
-    await shot(kind+"-mid")
-    await expect(open).toBeInViewport({ratio:.98})
-    const point=await open.evaluate(el=>{
-      const r=el.getBoundingClientRect(), box=el.closest(".sn-reading-actions")!.previousElementSibling!.getBoundingClientRect()
-      const x=r.x+r.width/2,y=r.y+r.height/2
-      return {x,y,inside:box.bottom<=r.top+1 && r.bottom<=innerHeight && el.contains(document.elementFromPoint(x,y))}
-    })
-    expect(point.inside).toBe(true)
-    await page.mouse.click(point.x,point.y)
+    await inline.click()
     const dialog=page.getByRole("dialog",{name:"查看"+kind})
     await expect(dialog).toBeVisible()
     await dialog.getByRole("button",{name:"放大"}).click()
@@ -210,7 +207,7 @@ for(const long of [true,false]){
     expect(Math.abs((await dialog.boundingBox())!.height-height)).toBeLessThan(2)
     await page.keyboard.press("Escape")
     await expect(dialog).toBeHidden()
-    await expect(open).toBeFocused()
+    await expect(inline).toBeFocused()
     await expect.poll(position).toEqual(saved)
     await expect(input).toHaveValue("保留草稿")
     if(original)expect(await pdfState()).toEqual(original)
@@ -219,34 +216,28 @@ for(const long of [true,false]){
     await input.fill("")
     await input.blur()
     const card=page.locator(".sn-composer-card:visible").first()
-    // Measure after the previous composer layout has settled.
+    const baselineCardH=(await card.boundingBox())!.height
+    const baselineBoxH=await box.evaluate(el=>el.clientHeight)
     const gap=async(n:number)=>{
       await box.evaluate((el,n)=>{el.scrollTop=el.scrollHeight-el.clientHeight-n},n)
-      await page.waitForTimeout(120)
+      await page.waitForTimeout(100)
     }
-    await gap(10)
-    await gap(179)
-    await expect(card).not.toHaveAttribute("data-reading","true")
-    await gap(181)
-    await expect(card).toHaveAttribute("data-reading","true")
-    await expect(input).toHaveAttribute("placeholder","继续提问…")
+    for(const n of [10,179,181,450,110,41,39]){
+      await gap(n)
+      await expect(card).not.toHaveAttribute("data-reading","true")
+      expect(Math.abs((await card.boundingBox())!.height-baselineCardH)).toBeLessThanOrEqual(1)
+      expect(await box.evaluate(el=>el.clientHeight)).toBe(baselineBoxH)
+    }
     const plus=card.getByTestId("composer-attach-trigger")
     await expect(plus).toBeVisible()
-    await shot("collapsed")
+    await shot("steady")
     await plus.click()
     await expect(page.locator(".fusion-attach:visible").first()).toBeVisible()
     await page.keyboard.press("Escape")
     await plus.blur()
-    // Removing the back-to-bottom button itself grows the viewport by 48px.
-    await gap(110)
-    await gap(41)
-    await expect(card).toHaveAttribute("data-reading","true")
-    await gap(39)
-    await expect(card).not.toHaveAttribute("data-reading","true")
     await gap(450)
-    await card.click({position:{x:(await card.boundingBox())!.width-13,y:25}})
+    await input.click()
     await expect(input).toBeFocused()
-    await expect.poll(async()=>(await card.boundingBox())!.height).toBeGreaterThan(55)
     await page.keyboard.type("draft")
     await input.blur()
     await expect(card).not.toHaveAttribute("data-reading","true")
@@ -406,7 +397,7 @@ test("版本与脱敏诊断同源",async({page},info)=>{
  await page.getByRole("tab",{name:"帮助与版本"}).click()
  const title=page.getByRole("heading",{name:/版本与更新/})
  const label=(await title.innerText()).split("版本与更新 · ")[1]
- expect(label).toMatch(/^ExamNotebook v1\.0\.1 · 构建 ([0-9a-f]{8}|未知)(（本地修改）)?$/)
+ expect(label).toMatch(/^ExamNotebook v1\.0\.2 · 构建 ([0-9a-f]{8}|未知)(（本地修改）)?$/)
  await expect(page.locator("footer.sn-save-status")).toHaveText(label)
  const body=await page.getByRole("heading",{name:"反馈与诊断"}).locator("..").locator("p").first().innerText()
  expect(body.startsWith(label)).toBe(true)

@@ -1,6 +1,8 @@
 import { attachDocumentPinch, documentPinch } from "../documentPinch"
 import { flushSync } from "react-dom"
 import { onResume, recovered, useRecovery } from "../../cloud/drafts"
+import { account, gateway, remote } from "../../cloud/client"
+import { desktopControls, requestDesktopSourceLocal } from "../../cloud/desktopHost"
 import { WorkspaceImage, WorkspaceLink } from "../../cloud/Media"
 import {
   lazy,
@@ -15,6 +17,7 @@ import {
 } from "react"
 import { ExternalLink } from "lucide-react"
 import {
+  IconClose,
   IconDownload,
   IconFitWindow,
   IconMore,
@@ -538,7 +541,15 @@ function TextContentViewer({
 
       {saveError && (
         <div className="sn-reader-edit-banner is-error" role="alert">
-          {saveError}
+          <span>{saveError}</span>
+          <button
+            type="button"
+            className="sn-reader-btn"
+            aria-label="关闭错误提示"
+            onClick={() => setSaveError(null)}
+          >
+            <IconClose size={14} />
+          </button>
         </div>
       )}
       {saveNotice && (
@@ -1368,12 +1379,26 @@ export function SourceReader({
     setPreviewNonce(0)
   }, [source?.id, source?.version])
 
+  const desktopBridge = typeof window !== "undefined"
+    ? desktopControls(window, gateway, remote, account()?.profile)
+    : null
+  const canUseLocalOffice = !remote || Boolean(desktopBridge)
+
   const handleOpenOfficeLocally = useCallback(async () => {
     if (!source || officeActionBusy) return
     setOfficeActionBusy(true)
     setOfficeNotice(null)
     try {
-      await openSourceLocally(source.notebook_id, source.id)
+      if (remote) {
+        const controls = desktopControls(window, gateway, remote, account()?.profile)
+        if (!controls) {
+          setOfficeNotice("仅电脑本机桌面端支持直接调用本机 Office 打开。")
+          return
+        }
+        await requestDesktopSourceLocal(controls, "openSourceLocal", source.notebook_id, source.id)
+      } else {
+        await openSourceLocally(source.notebook_id, source.id)
+      }
       setOfficeNotice(
         "已调用本机 Office/默认程序打开副本；保存后点击「刷新同步」即可更新预览与索引。",
       )
@@ -1389,15 +1414,25 @@ export function SourceReader({
     setOfficeActionBusy(true)
     setOfficeNotice(null)
     try {
-      const res = await syncSourceLocalEdits(source.notebook_id, source.id)
-      if (res.changed) {
+      let res: { changed?: boolean; version?: number; size?: number; sha256?: string }
+      if (remote) {
+        const controls = desktopControls(window, gateway, remote, account()?.profile)
+        if (!controls) {
+          setOfficeNotice("仅电脑本机桌面端支持同步本机 Office 编辑。")
+          return
+        }
+        res = await requestDesktopSourceLocal(controls, "syncSourceLocal", source.notebook_id, source.id)
+      } else {
+        res = await syncSourceLocalEdits(source.notebook_id, source.id)
+      }
+      if (res.changed && typeof res.version === "number" && typeof res.size === "number" && typeof res.sha256 === "string") {
         const cached = getCachedSources(source.notebook_id)
         if (cached) {
           setCachedSources(
             source.notebook_id,
             cached.map((s) =>
               s.id === source.id
-                ? { ...s, version: res.version, size: res.size, sha256: res.sha256 }
+                ? { ...s, version: res.version!, size: res.size!, sha256: res.sha256! }
                 : s,
             ),
           )
@@ -1913,6 +1948,7 @@ export function SourceReader({
             <div style={{ display: "flex", flexDirection: "column", flex: "1 1 auto", minHeight: 0, height: "100%" }}>
               {officeNotice && (
                 <div
+                  className="sn-reader-office-notice"
                   role="status"
                   style={{
                     display: "flex",
@@ -1995,7 +2031,7 @@ export function SourceReader({
                             ? ` (${pdfAnnotations.totalCount})`
                             : ""}
                         </button>
-                        {isOfficeCanvasSource && (
+                        {isOfficeCanvasSource && canUseLocalOffice && (
                           <>
                             <button
                               type="button"

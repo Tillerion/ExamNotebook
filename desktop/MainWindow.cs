@@ -128,9 +128,11 @@ internal sealed partial class MainWindow : Form
             // sandboxed preview frames separate from this top-document guard.
             if (Environment.GetCommandLineArgs().Skip(1).FirstOrDefault() == "--dev")
                 await core.AddScriptToExecuteOnDocumentCreatedAsync("if(window===top && location.hostname==='127.0.0.1') window.__examDevPreview=true");
-            await core.AddScriptToExecuteOnDocumentCreatedAsync("""
+            var managedDesktopFlag = managed ? "true" : "false";
+            await core.AddScriptToExecuteOnDocumentCreatedAsync($$"""
                 if (window === window.top) {
-                  if (location.protocol === "http:" && location.hostname === "127.0.0.1")
+                  if ((location.protocol === "http:" && location.hostname === "127.0.0.1") ||
+                      ({{managedDesktopFlag}} && location.protocol === "https:" && location.hostname.endsWith(".ts.net") && !window.__examExternalWorkspace))
                     Object.defineProperty(window, "__examNotebookDesktop", { value: true });
                   const guard = event => {
                     const a = event.composedPath().find(n => n instanceof HTMLAnchorElement);

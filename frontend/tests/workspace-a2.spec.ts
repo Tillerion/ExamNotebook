@@ -225,7 +225,9 @@ for (const theme of ["light","dark"]) test.describe("A2 "+theme,()=>{
       await expect(jump).toBeVisible()
       await expect(wrap.getByRole("button",{name:/复制 LaTeX/})).toHaveCount(0)
       const viewport=(await wrap.boundingBox())!
-      expect((await jump.boundingBox())!.y).toBeGreaterThanOrEqual(viewport.y+viewport.height)
+      const jumpBox=(await jump.boundingBox())!
+      expect(jumpBox.y+jumpBox.height).toBeLessThanOrEqual(viewport.y+viewport.height+1)
+      expect(jumpBox.y).toBeGreaterThanOrEqual(viewport.y+viewport.height-80)
       await page.waitForTimeout(400)
       await page.screenshot({path:info.outputPath("chat.png")})
       const overflow=await eq.evaluateAll(els=>els.map(el=>{

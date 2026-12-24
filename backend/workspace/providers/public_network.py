@@ -5,11 +5,94 @@ import ipaddress
 import os
 import re
 import socket
+from typing import Any
 from urllib import request as system
 
 import httpx
 
 from ..common import WorkspaceError
+
+_TCP_KEEPALIVE_IDLE_MS = 30_000
+_TCP_KEEPALIVE_INTERVAL_MS = 10_000
+_TCP_KEEPALIVE_IDLE_SECONDS = 30
+_TCP_KEEPALIVE_INTERVAL_SECONDS = 10
+_TCP_KEEPALIVE_COUNT = 6
+
+
+def _enable_tcp_keepalive(sock: Any) -> bool:
+    """Best-effort TCP SO_KEEPALIVE setup to reduce proxy/NAT idle cuts on long streams."""
+    if sock is None:
+        return False
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except (OSError, AttributeError, ValueError):
+        return False
+    if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+        ioctl_target = sock if hasattr(sock, "ioctl") else getattr(sock, "_sock", None)
+        if ioctl_target is not None and hasattr(ioctl_target, "ioctl"):
+            try:
+                ioctl_target.ioctl(
+                    socket.SIO_KEEPALIVE_VALS,
+                    (1, _TCP_KEEPALIVE_IDLE_MS, _TCP_KEEPALIVE_INTERVAL_MS),
+                )
+            except (OSError, AttributeError, ValueError):
+                pass
+    else:
+        for opt_name, value in (
+            ("TCP_KEEPIDLE", _TCP_KEEPALIVE_IDLE_SECONDS),
+            ("TCP_KEEPALIVE", _TCP_KEEPALIVE_IDLE_SECONDS),
+            ("TCP_KEEPINTVL", _TCP_KEEPALIVE_INTERVAL_SECONDS),
+            ("TCP_KEEPCNT", _TCP_KEEPALIVE_COUNT),
+        ):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+                except (OSError, AttributeError, ValueError):
+                    pass
+    return True
+
+
+class _KeepaliveAsyncNetworkBackend:
+    """Thin httpcore AsyncNetworkBackend wrapper that enables TCP keepalive on new connections."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        stream = await self._inner.connect_tcp(
+            host,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+        try:
+            sock = stream.get_extra_info("socket")
+        except Exception:
+            sock = None
+        _enable_tcp_keepalive(sock)
+        return stream
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        return await self._inner.connect_unix_socket(
+            path, timeout=timeout, socket_options=socket_options
+        )
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
 
 
 def public_egress_enabled() -> bool:
@@ -140,6 +223,17 @@ class PublicSyncTransport(_Policy, httpx.HTTPTransport):
 
 
 class PublicAsyncTransport(_Policy, httpx.AsyncHTTPTransport):
+    def __init__(self, *, configured=False):
+        super().__init__(configured=configured)
+        pool = getattr(self, "_pool", None)
+        backend = getattr(pool, "_network_backend", None)
+        if (
+            pool is not None
+            and backend is not None
+            and not isinstance(backend, _KeepaliveAsyncNetworkBackend)
+        ):
+            pool._network_backend = _KeepaliveAsyncNetworkBackend(backend)
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         try:
             prepared = await asyncio.wait_for(

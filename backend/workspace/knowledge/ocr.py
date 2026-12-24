@@ -250,7 +250,11 @@ def prepare_ocr_png_from_bytes(
 
 
 def _find_powershell() -> str | None:
-    if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
+    from ...cloud import policy
+    if policy.CLOUD:
+        if not policy.PERSONAL:
+            return None
+    elif os.environ.get("EXAMNOTEBOOK_CLOUD") == "1" and os.environ.get("EXAM_CLOUD_PROFILE") != "personal":
         return None
     if sys.platform != "win32":
         return None

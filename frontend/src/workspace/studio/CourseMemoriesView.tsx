@@ -16,6 +16,7 @@ import {
 } from "lucide-react"
 import { SafeMarkdownContent } from "../markdown"
 import { ForgeModelPicker } from "../forge/ForgeModelPicker"
+import { ForgeNoticeBanner, ForgeNoticeStack } from "../forge/ForgeNoticeBanner"
 import { ForgeSourcePicker, useForgeSourceSelection } from "../forge/ForgeSourcePicker"
 import { SourceChip } from "../forge/SourceChip"
 import type { ForgeModelSelection, ForgeTutorAttachment } from "../forge/forgeApi"
@@ -169,8 +170,13 @@ export function CourseMemoriesView({
 
   const [loading, setLoading] = useState(true)
   const [busyMessage, setBusyMessage] = useState<string | null>(null)
+  const [busyMinimized, setBusyMinimized] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!busyMessage) setBusyMinimized(false)
+  }, [busyMessage])
 
   // Override state for gentle vs deliberate reminder toggle
   const [overrideSnapshot, setOverrideSnapshot] = useState<NotebookLearningOverride | null>(null)
@@ -1381,6 +1387,17 @@ export function CourseMemoriesView({
                   距离考试 {profile.days_until_exam} 天
                 </span>
               )}
+              {busyMessage && busyMinimized && (
+                <button
+                  type="button"
+                  className="sn-lp-countdown-pill"
+                  onClick={() => setBusyMinimized(false)}
+                  title="展开后台任务提示"
+                  data-testid="v25-busy-minimized-pill"
+                >
+                  后台运行中…
+                </button>
+              )}
             </div>
             <p className="sn-lp-subtitle">
               章节进度与盲区诊断 · 交互式概念图谱与思维导图 · 红黄蓝绿灰四象限与 Forge 联动研习
@@ -1451,31 +1468,52 @@ export function CourseMemoriesView({
           </button>
         </nav>
 
-        {busyMessage && (
-          <div className="sn-lp-banner" role="status">
-            <span>{busyMessage}</span>
-          </div>
-        )}
-        {notice && (
-          <div className="sn-lp-banner" role="status">
-            <span>{notice}</span>
-            <button type="button" className="sn-btn sn-btn-ghost sn-btn-sm" onClick={() => setNotice(null)}>
-              关闭
-            </button>
-          </div>
-        )}
-        {error && (
-          <div className="sn-lp-banner is-error" role="alert">
-            <span>{error}</span>
-            <button type="button" className="sn-btn sn-btn-ghost sn-btn-sm"
-              disabled={loading || Boolean(busyMessage)} onClick={() => void loadAll()}>
-              重新加载
-            </button>
-            <button type="button" className="sn-btn sn-btn-ghost sn-btn-sm" onClick={() => setError(null)}>
-              关闭
-            </button>
-          </div>
-        )}
+        <ForgeNoticeStack>
+          {busyMessage && !busyMinimized && (
+            <ForgeNoticeBanner
+              tone="info"
+              autoDismissMs={0}
+              message={busyMessage}
+              dismissLabel="收起，后台运行"
+              action={
+                <button
+                  type="button"
+                  className="sn-btn sn-btn-ghost sn-btn-sm"
+                  onClick={() => setBusyMinimized(true)}
+                  data-testid="v25-busy-minimize-btn"
+                >
+                  后台运行
+                </button>
+              }
+              onDismiss={() => setBusyMinimized(true)}
+              testId="v25-busy-banner"
+            />
+          )}
+          {notice && (
+            <ForgeNoticeBanner
+              tone="info"
+              message={notice}
+              onDismiss={() => setNotice(null)}
+            />
+          )}
+          {error && (
+            <ForgeNoticeBanner
+              tone="error"
+              message={error}
+              action={
+                <button
+                  type="button"
+                  className="sn-btn sn-btn-ghost sn-btn-sm"
+                  disabled={loading || Boolean(busyMessage)}
+                  onClick={() => void loadAll()}
+                >
+                  重新加载
+                </button>
+              }
+              onDismiss={() => setError(null)}
+            />
+          )}
+        </ForgeNoticeStack>
 
         {loading && !profile ? (
           <div className="sn-lp-empty">

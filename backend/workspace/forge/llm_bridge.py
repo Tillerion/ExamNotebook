@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+import random
 import sqlite3
 import tempfile
 import time
@@ -51,12 +52,31 @@ _CODEX_CATALOG_FETCH_TIMEOUT_SECONDS = 12.0
 _CODEX_CATALOG_SNAPSHOT_MAX_BYTES = 256 * 1024
 _CODEX_CATALOG_SNAPSHOT_TTL_SECONDS = 7 * 24 * 60 * 60
 
+DEFAULT_TRANSIENT_MAX_RETRIES = 2
+TRANSIENT_RETRY_BASE_DELAYS: tuple[float, ...] = (2.0, 5.0)
+TRANSIENT_RETRY_JITTER_RATIO = 0.2
+TRANSIENT_RETRY_MIN_REMAINING_SECONDS = 60.0
+TRANSIENT_RETRY_MAX_ELAPSED_RATIO = 0.75
+
 _ACTIVE_STAGE_CALLBACK: ContextVar[Callable[[str, str, int, str], None] | None] = ContextVar(
     "forge_active_stage_callback", default=None
 )
 _ACTIVE_EXECUTION_PLAN: ContextVar[ExecutionPlan | None] = ContextVar(
     "forge_active_execution_plan", default=None
 )
+_ACTIVE_MAX_TRANSIENT_RETRIES: ContextVar[int | None] = ContextVar(
+    "forge_active_max_transient_retries", default=None
+)
+
+
+@contextmanager
+def bind_forge_retry_limit(max_retries: int | None) -> Iterator[None]:
+    """Bind a per-task transient retry ceiling without altering mockable signatures."""
+    token = _ACTIVE_MAX_TRANSIENT_RETRIES.set(max_retries)
+    try:
+        yield
+    finally:
+        _ACTIVE_MAX_TRANSIENT_RETRIES.reset(token)
 
 
 @contextmanager
@@ -267,6 +287,7 @@ class ForgeLLMResult:
     truncated: bool = False
     finish_reason: str | None = None
     execution_plan: ExecutionPlan | None = None
+    attempts_used: int = 1
 
 
 def _is_agent_or_plan(protocol: str, preset_id: str) -> bool:
@@ -802,6 +823,130 @@ def target_supports_strict_json_schema(target: ForgeRuntimeTarget) -> bool:
     return cap.supports_strict_json_schema
 
 
+_RETRY_FORBIDDEN_WORKSPACE_CODES = frozenset(
+    {
+        "provider_authorization_required",
+        "provider_forbidden",
+        "cloud_forbidden",
+        "model_selection_invalid",
+        "forge_model_required",
+        "provider_rate_limited",
+        "forge_output_truncated",
+        "invalid_input",
+    }
+)
+_PERMANENT_UNAVAILABLE_MARKERS = (
+    "已禁用",
+    "未配置",
+    "不存在",
+    "不受支持",
+    "API Key",
+    "请先",
+)
+
+
+def _is_retryable_codex_error(exc: BaseException) -> bool:
+    if isinstance(
+        exc,
+        (
+            asyncio.CancelledError,
+            subscription.AuthorizationRequired,
+            subscription.OutputTruncated,
+            subscription.ProtocolViolation,
+        ),
+    ):
+        return False
+    if isinstance(exc, subscription.Unavailable):
+        if exc.status in (401, 402, 403, 422, 429):
+            return False
+        msg = str(exc)
+        if subscription.STALE_MESSAGE in msg or msg == subscription.PROXY_MESSAGE:
+            return False
+        return bool(getattr(exc, "retryable", False))
+    return False
+
+
+def _is_retryable_hub_error(exc: BaseException) -> bool:
+    if isinstance(exc, asyncio.CancelledError):
+        return False
+    if not isinstance(exc, WorkspaceError):
+        return False
+    if exc.status in (401, 402, 403, 422, 429):
+        return False
+    if exc.code in _RETRY_FORBIDDEN_WORKSPACE_CODES:
+        return False
+    msg = exc.message or ""
+    if subscription.STALE_MESSAGE in msg:
+        return False
+    if exc.code == "provider_stream_interrupted":
+        return True
+    if exc.code == "turn_timeout" and exc.status == 504:
+        return True
+    if exc.code == "provider_unavailable" and exc.status in (502, 503):
+        if any(marker in msg for marker in _PERMANENT_UNAVAILABLE_MARKERS):
+            return False
+        if "HTTP " in msg and not ("HTTP 502" in msg or "HTTP 503" in msg):
+            return False
+        return True
+    return False
+
+
+def _has_retry_budget(elapsed_s: float, total_budget_s: float) -> tuple[bool, float]:
+    """Return (allowed, remaining_s) guarding both minimum remaining time and elapsed ratio."""
+    remaining_s = total_budget_s - elapsed_s
+    if total_budget_s <= 0 or remaining_s <= 0:
+        return False, 0.0
+    if total_budget_s >= 240.0:
+        min_remaining = TRANSIENT_RETRY_MIN_REMAINING_SECONDS
+    else:
+        min_remaining = min(TRANSIENT_RETRY_MIN_REMAINING_SECONDS, total_budget_s * 0.25)
+    if remaining_s < min_remaining:
+        return False, remaining_s
+    if (elapsed_s / total_budget_s) >= TRANSIENT_RETRY_MAX_ELAPSED_RATIO:
+        return False, remaining_s
+    return True, remaining_s
+
+
+def _compute_retry_delay(retry_index: int) -> float:
+    delays = TRANSIENT_RETRY_BASE_DELAYS
+    if not delays:
+        return 0.0
+    base = max(0.0, float(delays[min(retry_index, len(delays) - 1)]))
+    if base <= 0.0:
+        return 0.0
+    jitter_ratio = max(0.0, float(TRANSIENT_RETRY_JITTER_RATIO))
+    jitter = random.uniform(-jitter_ratio, jitter_ratio) * base if jitter_ratio > 0 else 0.0
+    return max(0.0, base + jitter)
+
+
+def _emit_retry_stage(
+    display_label: str,
+    *,
+    retry_attempt: int,
+    total_retries: int,
+) -> None:
+    stage_cb = _ACTIVE_STAGE_CALLBACK.get()
+    if stage_cb is None:
+        return
+    try:
+        stage_cb(
+            "generating",
+            f"连接波动，正在自动重试（第 {retry_attempt}/{total_retries} 次）…",
+            30,
+            display_label,
+        )
+    except (subscription.AuthorizationRequired, subscription.Unavailable, asyncio.CancelledError):
+        raise
+    except Exception:
+        _LOGGER.debug("Forge retry stage callback ignored error", exc_info=True)
+
+
+def _attach_retry_attempts(err: WorkspaceError, retries_used: int) -> WorkspaceError:
+    if retries_used > 0:
+        setattr(err, "retry_attempts", retries_used)
+    return err
+
+
 async def call_forge_llm_with_runtime(
     target: ForgeRuntimeTarget,
     *,
@@ -814,6 +959,7 @@ async def call_forge_llm_with_runtime(
     task_profile: TaskProfile | None = None,
     execution_plan: ExecutionPlan | None = None,
     compact_schema_contract: bool = False,
+    max_transient_retries: int | None = None,
 ) -> ForgeLLMResult:
     """Execute real AI generation via Codex SIWC or Provider Hub (never falls back to offline)."""
     from ...cloud import policy
@@ -844,62 +990,101 @@ async def call_forge_llm_with_runtime(
     effective_timeout = float(active_plan.timeout_seconds or timeout_seconds)
     effective_gen_params = active_plan.to_generation_params(generation_params)
 
-    on_text_delta, on_thinking_delta, on_activity = _build_stage_stream_callbacks(
-        target.display_label
-    )
+    if max_transient_retries is not None:
+        resolved_max_retries = max(0, int(max_transient_retries))
+    else:
+        ctx_limit = _ACTIVE_MAX_TRANSIENT_RETRIES.get()
+        resolved_max_retries = max(
+            0,
+            int(DEFAULT_TRANSIENT_MAX_RETRIES if ctx_limit is None else ctx_limit),
+        )
+
+    started_at = time.monotonic()
+
     if target.kind == "codex_siwc":
         wire_schema = (
             _strictify_schema(json_schema) if json_schema is not None else None
         )
         effective_schema_name = schema_name if wire_schema is not None else None
-        # Allow deep reasoning models up to 5 min silent thinking per chunk and up to 20 min total
-        effective_request_timeout = min(300.0, max(90.0, effective_timeout))
-        try:
-            res = await subscription.run_structured_response(
-                input_items=[{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
-                instructions=system_instructions,
-                schema_name=effective_schema_name,
-                json_schema=wire_schema,
-                selected_model=target.model_id or None,
-                reasoning_effort=target.reasoning_effort,
-                overall_timeout=effective_timeout,
-                request_timeout=effective_request_timeout,
-                max_sse_bytes=32_000_000,
-                max_output_bytes=512_000,
-                on_text_delta=on_text_delta,
-                on_reasoning_delta=on_thinking_delta,
-                on_activity=on_activity,
+        for attempt_idx in range(resolved_max_retries + 1):
+            elapsed_s = max(0.0, time.monotonic() - started_at)
+            attempt_timeout = max(1.0, effective_timeout - elapsed_s)
+            # Allow deep reasoning models up to 5 min silent thinking per chunk and up to 20 min total
+            effective_request_timeout = min(300.0, max(90.0, attempt_timeout))
+            on_text_delta, on_thinking_delta, on_activity = _build_stage_stream_callbacks(
+                target.display_label
             )
-        except subscription.AuthorizationRequired as exc:
-            raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
-        except subscription.OutputTruncated as exc:
-            raise WorkspaceError(502, "forge_output_truncated", str(exc)) from exc
-        except subscription.Unavailable as exc:
-            if exc.status == 401:
+            try:
+                res = await subscription.run_structured_response(
+                    input_items=[{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
+                    instructions=system_instructions,
+                    schema_name=effective_schema_name,
+                    json_schema=wire_schema,
+                    selected_model=target.model_id or None,
+                    reasoning_effort=target.reasoning_effort,
+                    overall_timeout=attempt_timeout,
+                    request_timeout=effective_request_timeout,
+                    max_sse_bytes=32_000_000,
+                    max_output_bytes=512_000,
+                    on_text_delta=on_text_delta,
+                    on_reasoning_delta=on_thinking_delta,
+                    on_activity=on_activity,
+                )
+            except subscription.AuthorizationRequired as exc:
                 raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
-            if exc.status == 403:
-                raise WorkspaceError(403, "provider_forbidden", str(exc)) from exc
-            if exc.status == 422:
-                raise WorkspaceError(422, "model_selection_invalid", str(exc)) from exc
-            status = exc.status if exc.status in (429, 502, 503, 504) else 503
-            raise WorkspaceError(status, "provider_unavailable", str(exc)) from exc
-        except Exception as exc:
-            raise WorkspaceError(
-                503,
-                "forge_generation_failed",
-                "订阅推理暂不可用，请在电脑端检查授权。" if policy.CLOUD else f"Codex 模型生成失败：{exc}",
-            ) from exc
+            except subscription.OutputTruncated as exc:
+                raise WorkspaceError(502, "forge_output_truncated", str(exc)) from exc
+            except subscription.ProtocolViolation as exc:
+                raise WorkspaceError(502, "provider_unavailable", str(exc)) from exc
+            except subscription.Unavailable as exc:
+                if _is_retryable_codex_error(exc) and attempt_idx < resolved_max_retries:
+                    now_elapsed = max(0.0, time.monotonic() - started_at)
+                    allowed, remaining_s = _has_retry_budget(now_elapsed, effective_timeout)
+                    delay = _compute_retry_delay(attempt_idx)
+                    if allowed and remaining_s > delay:
+                        _emit_retry_stage(
+                            target.display_label,
+                            retry_attempt=attempt_idx + 1,
+                            total_retries=resolved_max_retries,
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                if exc.status == 401:
+                    raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
+                if exc.status == 403:
+                    raise WorkspaceError(403, "provider_forbidden", str(exc)) from exc
+                if exc.status == 422:
+                    raise WorkspaceError(422, "model_selection_invalid", str(exc)) from exc
+                status = exc.status if exc.status in (429, 502, 503, 504) else 503
+                raise _attach_retry_attempts(
+                    WorkspaceError(status, "provider_unavailable", str(exc)),
+                    attempt_idx,
+                ) from exc
+            except Exception as exc:
+                raise _attach_retry_attempts(
+                    WorkspaceError(
+                        503,
+                        "forge_generation_failed",
+                        "订阅推理暂不可用，请在电脑端检查授权。" if policy.CLOUD else f"Codex 模型生成失败：{exc}",
+                    ),
+                    attempt_idx,
+                ) from exc
 
-        raw_text = (res.output_text or "").strip()
-        if not raw_text:
-            raise WorkspaceError(502, "forge_empty_output", "AI 模型返回了空内容，请重试或切换模型。")
-        return ForgeLLMResult(
-            text=raw_text,
-            generation_mode="llm",
-            provider_name="Codex 官方订阅",
-            model=res.model,
-            execution_plan=active_plan,
-        )
+            raw_text = (res.output_text or "").strip()
+            if not raw_text:
+                raise _attach_retry_attempts(
+                    WorkspaceError(502, "forge_empty_output", "AI 模型返回了空内容，请重试或切换模型。"),
+                    attempt_idx,
+                )
+            return ForgeLLMResult(
+                text=raw_text,
+                generation_mode="llm",
+                provider_name="Codex 官方订阅",
+                model=res.model,
+                execution_plan=active_plan,
+                attempts_used=attempt_idx + 1,
+            )
 
     cfg, model_id = target.cfg, target.model_id
     hub_schema = (
@@ -908,39 +1093,68 @@ async def call_forge_llm_with_runtime(
         else json_schema
     )
 
-    res = await run_hub_completion(
-        cfg,
-        model=model_id,
-        instructions=system_instructions,
-        user_prompt=user_prompt,
-        json_schema=hub_schema,
-        schema_name=schema_name,
-        reasoning_effort=target.reasoning_effort,
-        timeout_seconds=effective_timeout,
-        on_text_delta=on_text_delta,
-        on_thinking_delta=on_thinking_delta,
-        generation_params=effective_gen_params,
-        enforce_token_cap=active_plan.enforce_hard_limit,
-        execution_plan=active_plan,
-    )
-    output_text = (res.output_text or "").strip()
-    if not output_text:
-        raise WorkspaceError(502, "forge_empty_output", f"模型「{res.model}」返回了空内容，请重试。")
-    if res.truncated:
-        raise WorkspaceError(
-            502,
-            "forge_output_truncated",
-            f"模型「{res.model}」输出达到长度上限被截断，生成内容不完整；请适当精简题量或范围、提高最大输出上限或调低思考档位后重试。",
+    for attempt_idx in range(resolved_max_retries + 1):
+        elapsed_s = max(0.0, time.monotonic() - started_at)
+        attempt_timeout = max(1.0, effective_timeout - elapsed_s)
+        on_text_delta, on_thinking_delta, _on_activity = _build_stage_stream_callbacks(
+            target.display_label
         )
-    return ForgeLLMResult(
-        text=output_text,
-        generation_mode="llm",
-        provider_name=res.provider_name,
-        model=res.model,
-        truncated=res.truncated,
-        finish_reason=res.finish_reason,
-        execution_plan=active_plan,
-    )
+        try:
+            res = await run_hub_completion(
+                cfg,
+                model=model_id,
+                instructions=system_instructions,
+                user_prompt=user_prompt,
+                json_schema=hub_schema,
+                schema_name=schema_name,
+                reasoning_effort=target.reasoning_effort,
+                timeout_seconds=attempt_timeout,
+                on_text_delta=on_text_delta,
+                on_thinking_delta=on_thinking_delta,
+                generation_params=effective_gen_params,
+                enforce_token_cap=active_plan.enforce_hard_limit,
+                execution_plan=active_plan,
+            )
+        except WorkspaceError as exc:
+            if _is_retryable_hub_error(exc) and attempt_idx < resolved_max_retries:
+                now_elapsed = max(0.0, time.monotonic() - started_at)
+                allowed, remaining_s = _has_retry_budget(now_elapsed, effective_timeout)
+                delay = _compute_retry_delay(attempt_idx)
+                if allowed and remaining_s > delay:
+                    _emit_retry_stage(
+                        target.display_label,
+                        retry_attempt=attempt_idx + 1,
+                        total_retries=resolved_max_retries,
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+            raise _attach_retry_attempts(exc, attempt_idx)
+
+        output_text = (res.output_text or "").strip()
+        if not output_text:
+            raise _attach_retry_attempts(
+                WorkspaceError(502, "forge_empty_output", f"模型「{res.model}」返回了空内容，请重试。"),
+                attempt_idx,
+            )
+        if res.truncated:
+            raise WorkspaceError(
+                502,
+                "forge_output_truncated",
+                f"模型「{res.model}」输出达到长度上限被截断，生成内容不完整；请适当精简题量或范围、提高最大输出上限或调低思考档位后重试。",
+            )
+        return ForgeLLMResult(
+            text=output_text,
+            generation_mode="llm",
+            provider_name=res.provider_name,
+            model=res.model,
+            truncated=res.truncated,
+            finish_reason=res.finish_reason,
+            execution_plan=active_plan,
+            attempts_used=attempt_idx + 1,
+        )
+
+    raise WorkspaceError(503, "provider_unavailable", "模型调用失败，请重试。")
 
 
 def try_parse_json_object(raw: str) -> dict[str, Any] | None:

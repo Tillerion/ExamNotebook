@@ -554,7 +554,6 @@ export function TabZoomBoundary({
           {children}
         </TabZoomContext.Provider>
       </div>
-      {!messagesOnly && <div className="sn-wide-dock"/>}
     </div>
   )
 }

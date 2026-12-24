@@ -1,7 +1,7 @@
 import {ModelOption} from "./ModelOption"
 import {effortTitle,formatReasoningEffortLabel} from "../efforts"
 import { Choice } from "./../Choice"
-import { remote, supports } from "../../cloud/client"
+import { isPersonalCloud, remote, supports } from "../../cloud/client"
 import { CodexLogin } from "./CodexLogin"
 import { PROVIDER_HUB_CHANGED_EVENT } from "./providerHubApi"
 import { SearchSettings } from "./SearchSettings"
@@ -178,6 +178,7 @@ function withSearchConfig(slots: ProviderListResponse["slots"], config?: SearchC
 }
 
 export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {initialTab?:TopSectionTab | "search"; guided?:boolean}) {
+  const personalMode = isPersonalCloud()
   const [presets, setPresets] = useState<ProviderPreset[]>([])
   const [overview, setOverview] = useState<ProviderListResponse | null>(null)
   // 刷新和其他槽位保存都返回整表。请求期间完成的搜索写入优先于旧回执。
@@ -187,7 +188,11 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
   const [notice, setNotice] = useState<string | null>(null)
 
   // Three-section top navigation (Cherry Studio + Orca pattern)
-  const [activeTab, setActiveTab] = useState<TopSectionTab>(initialTab === "search" ? "slots" : initialTab)
+  const [activeTab, setActiveTab] = useState<TopSectionTab>(
+    personalMode
+      ? (initialTab === "api" ? "api" : "slots")
+      : (initialTab === "search" ? "slots" : initialTab),
+  )
   const [platformSearch, setPlatformSearch] = useState("")
   const [selectedApiId, setSelectedApiId] = useState<string | null>(null)
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
@@ -217,7 +222,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
   }, [])
 
   useEffect(() => {
-    if (remote) return
+    if (remote && !personalMode) return
     const changed = () => {
       const request = ++catalogRequest.current
       setLoadingCodexCatalog(false)
@@ -231,7 +236,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
     window.addEventListener(PROVIDER_HUB_CHANGED_EVENT, changed)
     if (!guided && activeTab === "slots") void loadCodexCatalog()
     return () => window.removeEventListener(PROVIDER_HUB_CHANGED_EVENT, changed)
-  }, [activeTab, guided, loadCodexCatalog])
+  }, [activeTab, guided, loadCodexCatalog, personalMode])
 
   // Add-provider form state (shared by API & Coding Plan tabs)
   const [addingKind, setAddingKind] = useState<null | "api" | "coding_plan">(null)
@@ -776,56 +781,60 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
 
             <div className="sn-mhub-model-right">
               <ModelCapabilityBadges model={m} />
-              <button
-                type="button"
-                className={`sn-mhub-icon-op${isEditingCap ? " is-active" : ""}`}
-                title="设置输入/输出模态与能力标签"
-                onClick={() => {
-                  if (isEditingCap) {
-                    setEditingModelKey(null)
-                    setModelDraft(null)
-                  } else {
-                    setEditingModelKey(mKey)
-                    setModelDraft({
-                      ...m,
-                      input_modalities: [...(m.input_modalities ?? ["text"])],
-                      output_modalities: [...(m.output_modalities ?? ["text"])],
-                    })
-                  }
-                }}
-              >
-                <Settings2 size={13.5} />
-              </button>
-              {mode === "enabled_list" ? (
-                <button
-                  type="button"
-                  className="sn-mhub-icon-op is-remove"
-                  disabled={isSavingModels}
-                  title="停用（从常用列表移出，不删除目录）"
-                  onClick={() => void handleToggleSingleModel(provider, m.id, false)}
-                >
-                  <Minus size={14} />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className={`sn-mhub-pick-btn${enabled ? " is-picked" : ""}`}
-                  disabled={isSavingModels}
-                  onClick={() => void handleToggleSingleModel(provider, m.id, !enabled)}
-                  data-testid={`catalog-toggle-${m.id}`}
-                >
-                  {enabled ? (
-                    <>
-                      <Check size={12} />
-                      <span>已启用</span>
-                    </>
+              {!personalMode && (
+                <>
+                  <button
+                    type="button"
+                    className={`sn-mhub-icon-op${isEditingCap ? " is-active" : ""}`}
+                    title="设置输入/输出模态与能力标签"
+                    onClick={() => {
+                      if (isEditingCap) {
+                        setEditingModelKey(null)
+                        setModelDraft(null)
+                      } else {
+                        setEditingModelKey(mKey)
+                        setModelDraft({
+                          ...m,
+                          input_modalities: [...(m.input_modalities ?? ["text"])],
+                          output_modalities: [...(m.output_modalities ?? ["text"])],
+                        })
+                      }
+                    }}
+                  >
+                    <Settings2 size={13.5} />
+                  </button>
+                  {mode === "enabled_list" ? (
+                    <button
+                      type="button"
+                      className="sn-mhub-icon-op is-remove"
+                      disabled={isSavingModels}
+                      title="停用（从常用列表移出，不删除目录）"
+                      onClick={() => void handleToggleSingleModel(provider, m.id, false)}
+                    >
+                      <Minus size={14} />
+                    </button>
                   ) : (
-                    <>
-                      <Plus size={12} />
-                      <span>启用</span>
-                    </>
+                    <button
+                      type="button"
+                      className={`sn-mhub-pick-btn${enabled ? " is-picked" : ""}`}
+                      disabled={isSavingModels}
+                      onClick={() => void handleToggleSingleModel(provider, m.id, !enabled)}
+                      data-testid={`catalog-toggle-${m.id}`}
+                    >
+                      {enabled ? (
+                        <>
+                          <Check size={12} />
+                          <span>已启用</span>
+                        </>
+                      ) : (
+                        <>
+                          <Plus size={12} />
+                          <span>启用</span>
+                        </>
+                      )}
+                    </button>
                   )}
-                </button>
+                </>
               )}
             </div>
           </div>
@@ -965,57 +974,65 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             </div>
           </div>
 
-          <div className="sn-mhub-detail-ops">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={provider.enabled}
-              className={`sn-mhub-switch${provider.enabled ? " is-on" : ""}`}
-              onClick={() => void handleToggleProviderEnabled(provider)}
-              title={provider.enabled ? "停用该平台" : "启用该平台"}
-            >
-              <span className="sn-mhub-switch-thumb" />
-            </button>
-          </div>
+          {!personalMode && (
+            <div className="sn-mhub-detail-ops">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={provider.enabled}
+                className={`sn-mhub-switch${provider.enabled ? " is-on" : ""}`}
+                onClick={() => void handleToggleProviderEnabled(provider)}
+                title={provider.enabled ? "停用该平台" : "启用该平台"}
+              >
+                <span className="sn-mhub-switch-thumb" />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Action bar */}
         <div className="sn-mhub-action-bar">
+          {!personalMode && (
+            <>
+              <button
+                type="button"
+                className="sn-v2-btn"
+                onClick={() => (isEditingConn ? setEditingConnId(null) : startEditConn(provider))}
+              >
+                <Sliders size={13} />
+                <span>{isEditingConn ? "收起连接配置" : "编辑连接 / 密钥"}</span>
+              </button>
+              <button
+                type="button"
+                className="sn-v2-btn"
+                disabled={testingId === provider.id}
+                onClick={() => void handleTest(provider.id)}
+              >
+                <Zap size={13} />
+                <span>{testingId === provider.id ? "测试中…" : "测试连接"}</span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="sn-v2-btn"
-            onClick={() => (isEditingConn ? setEditingConnId(null) : startEditConn(provider))}
-          >
-            <Sliders size={13} />
-            <span>{isEditingConn ? "收起连接配置" : "编辑连接 / 密钥"}</span>
-          </button>
-          <button
-            type="button"
-            className="sn-v2-btn"
-            disabled={testingId === provider.id}
-            onClick={() => void handleTest(provider.id)}
-          >
-            <Zap size={13} />
-            <span>{testingId === provider.id ? "测试中…" : "测试连接"}</span>
-          </button>
-          <button
-            type="button"
-            className="sn-v2-btn"
-            disabled={syncingId === provider.id}
+            disabled={syncingId === provider.id || (personalMode && !provider.enabled)}
             onClick={() => void handleRefreshModels(provider)}
             data-testid={`sync-models-btn-${provider.id}`}
           >
             <RefreshCw size={13} />
-            <span>{syncingId === provider.id ? "同步中…" : "同步模型目录"}</span>
+            <span>{syncingId === provider.id ? "同步中…" : "刷新模型目录"}</span>
           </button>
-          <button
-            type="button"
-            className="sn-v2-btn is-danger"
-            onClick={() => void handleDeleteProvider(provider)}
-          >
-            <Trash2 size={13} />
-            <span>移除</span>
-          </button>
+          {!personalMode && (
+            <button
+              type="button"
+              className="sn-v2-btn is-danger"
+              onClick={() => void handleDeleteProvider(provider)}
+            >
+              <Trash2 size={13} />
+              <span>移除</span>
+            </button>
+          )}
         </div>
 
         {testRes && (
@@ -1088,7 +1105,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             </span>
           </div>
           <div className="sn-mhub-models-ops">
-            {isAgg && provider.models.length > 0 && (
+            {!personalMode && isAgg && provider.models.length > 0 && (
               <button
                 type="button"
                 className="sn-v2-btn"
@@ -1113,13 +1130,13 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
               data-testid={`manage-models-btn-${provider.id}`}
             >
               <Search size={13} />
-              <span>{isCatalogOpen ? "返回已启用清单" : `挑选 / 管理全部 (${provider.models.length})`}</span>
+              <span>{isCatalogOpen ? "返回已启用清单" : personalMode ? `浏览全部目录 (${provider.models.length})` : `挑选 / 管理全部 (${provider.models.length})`}</span>
             </button>
           </div>
         </div>
 
         {/* Manual quick add model */}
-        <div className="sn-mhub-quick-add">
+        {!personalMode && <div className="sn-mhub-quick-add">
           <input
             type="text"
             placeholder="手动补充自定义模型 ID（例如 deepseek/deepseek-v4.1-flash）"
@@ -1141,7 +1158,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             <Plus size={13} />
             <span>加入并启用</span>
           </button>
-        </div>
+        </div>}
 
         {isCatalogOpen ? (
           /* Full searchable catalog picker */
@@ -1385,54 +1402,95 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
 
   return (
     <div className="sn-v2-panel sn-mhub-root" data-testid="providers-settings-panel">
+      {personalMode && (
+        <div className="sn-v2-banner" role="note" data-testid="personal-providers-notice">
+          个人联网下可自由切换默认模型与刷新目录；新增或修改 API Key 请切回电脑单机模式。
+        </div>
+      )}
       {/* Three-section top switcher (Cherry Studio + Orca clear separation) */}
       <div className="sn-mhub-top-tabs" role="tablist" aria-label="模型管理分区">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "api"}
-          className={`sn-mhub-top-tab${activeTab === "api" ? " is-active" : ""}`}
-          onClick={() => {
-            setActiveTab("api")
-            setAddingKind(null)
-          }}
-          data-testid="settings-tab-api"
-        >
-          <Cloud size={14} />
-          <span>模型服务（纯 API）</span>
-          <span className="sn-mhub-tab-count">{apiProviders.length}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "agents"}
-          className={`sn-mhub-top-tab${activeTab === "agents" ? " is-active" : ""}`}
-          onClick={() => {
-            setActiveTab("agents")
-            setAddingKind(null)
-          }}
-          data-testid="settings-tab-agents"
-        >
-          <Bot size={14} />
-          <span>{remote ? codex?.enabled ? "订阅与套餐" : "编程套餐" : "智能体与订阅"}</span>
-          <span className="sn-mhub-tab-count">
-            {agentAndPlanProviders.length + (codex?.available ? 1 : 0)}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "slots"}
-          className={`sn-mhub-top-tab${activeTab === "slots" ? " is-active" : ""}`}
-          onClick={() => {
-            setActiveTab("slots")
-            setAddingKind(null)
-          }}
-          data-testid="settings-tab-slots"
-        >
-          <Sliders size={14} />
-          <span>默认模型</span>
-        </button>
+        {personalMode ? (
+          <>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "slots"}
+              className={`sn-mhub-top-tab${activeTab === "slots" ? " is-active" : ""}`}
+              onClick={() => {
+                setActiveTab("slots")
+                setAddingKind(null)
+              }}
+              data-testid="settings-tab-slots"
+            >
+              <Sliders size={14} />
+              <span>能力槽位分配</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "api"}
+              className={`sn-mhub-top-tab${activeTab === "api" ? " is-active" : ""}`}
+              onClick={() => {
+                setActiveTab("api")
+                setAddingKind(null)
+              }}
+              data-testid="settings-tab-api"
+            >
+              <Cloud size={14} />
+              <span>已配厂商（只读概览）</span>
+              <span className="sn-mhub-tab-count">{allProviders.length}</span>
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "api"}
+              className={`sn-mhub-top-tab${activeTab === "api" ? " is-active" : ""}`}
+              onClick={() => {
+                setActiveTab("api")
+                setAddingKind(null)
+              }}
+              data-testid="settings-tab-api"
+            >
+              <Cloud size={14} />
+              <span>模型服务（纯 API）</span>
+              <span className="sn-mhub-tab-count">{apiProviders.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "agents"}
+              className={`sn-mhub-top-tab${activeTab === "agents" ? " is-active" : ""}`}
+              onClick={() => {
+                setActiveTab("agents")
+                setAddingKind(null)
+              }}
+              data-testid="settings-tab-agents"
+            >
+              <Bot size={14} />
+              <span>{remote ? codex?.enabled ? "订阅与套餐" : "编程套餐" : "智能体与订阅"}</span>
+              <span className="sn-mhub-tab-count">
+                {agentAndPlanProviders.length + (codex?.available ? 1 : 0)}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "slots"}
+              className={`sn-mhub-top-tab${activeTab === "slots" ? " is-active" : ""}`}
+              onClick={() => {
+                setActiveTab("slots")
+                setAddingKind(null)
+              }}
+              data-testid="settings-tab-slots"
+            >
+              <Sliders size={14} />
+              <span>默认模型</span>
+            </button>
+          </>
+        )}
       </div>
 
       {error && (
@@ -1447,7 +1505,22 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
       )}
 
       {/* ==================== TAB 1: API MODEL SERVICES ==================== */}
-      {activeTab === "api" && (
+      {activeTab === "api" && (() => {
+        const displayProviders = personalMode
+          ? allProviders.filter((p) => {
+              const q = platformSearch.trim().toLowerCase()
+              if (!q) return true
+              return (
+                p.name.toLowerCase().includes(q) ||
+                p.preset_id.toLowerCase().includes(q) ||
+                p.models.some((m) => m.id.toLowerCase().includes(q) || m.display_name.toLowerCase().includes(q))
+              )
+            })
+          : filteredApiProviders
+        const displaySelected = personalMode
+          ? (allProviders.find((p) => p.id === selectedApiId) ?? allProviders[0] ?? null)
+          : selectedApiProvider
+        return (
         <div className="sn-mhub-split" data-testid="settings-api-services">
           <aside className="sn-mhub-sidebar">
             <div className="sn-mhub-side-search">
@@ -1461,13 +1534,15 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             </div>
 
             <div className="sn-mhub-side-list">
-              {filteredApiProviders.length === 0 ? (
+              {displayProviders.length === 0 ? (
                 <p className="sn-v2-cli-muted" style={{ padding: "10px 6px" }}>
-                  暂未添加纯 API 平台，点击下方添加 OpenRouter、DeepSeek、Gemini 等。
+                  {personalMode
+                    ? "当前尚未在电脑单机模式下配置任何 API 厂商。"
+                    : "暂未添加纯 API 平台，点击下方添加 OpenRouter、DeepSeek、Gemini 等。"}
                 </p>
               ) : (
-                filteredApiProviders.map((prov) => {
-                  const active = prov.id === selectedApiId && !addingKind
+                displayProviders.map((prov) => {
+                  const active = prov.id === displaySelected?.id && !addingKind
                   const enabledCount = prov.models.filter((m) => isModelEnabled(m)).length
                   return (
                     <button
@@ -1492,40 +1567,47 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
               )}
             </div>
 
-            <button
-              type="button"
-              className="sn-mhub-side-add"
-              onClick={() => openAddForm("api", "openrouter")}
-              data-testid="add-api-provider-btn"
-            >
-              <Plus size={14} />
-              <span>添加 API 服务商</span>
-            </button>
+            {!personalMode && (
+              <button
+                type="button"
+                className="sn-mhub-side-add"
+                onClick={() => openAddForm("api", "openrouter")}
+                data-testid="add-api-provider-btn"
+              >
+                <Plus size={14} />
+                <span>添加 API 服务商</span>
+              </button>
+            )}
           </aside>
 
           <div className="sn-mhub-main">
-            {addingKind === "api" ? (
+            {!personalMode && addingKind === "api" ? (
               renderAddProviderForm()
-            ) : selectedApiProvider ? (
-              renderProviderDetail(selectedApiProvider, { isAgentOrPlan: false })
+            ) : displaySelected ? (
+              renderProviderDetail(displaySelected, { isAgentOrPlan: false })
             ) : (
               <div className="sn-mhub-empty-box">
                 <p className="sn-v2-empty">
-                  左侧管理所有按量付费的纯 API 厂商与聚合平台（如 OpenRouter、DeepSeek、OpenAI、Gemini、硅基流动、本地 Ollama）。
+                  {personalMode
+                    ? "尚未配置模型厂商。请切回电脑单机模式，在「模型与厂商」中添加并启用。"
+                    : "左侧管理所有按量付费的纯 API 厂商与聚合平台（如 OpenRouter、DeepSeek、OpenAI、Gemini、硅基流动、本地 Ollama）。"}
                 </p>
-                <button
-                  type="button"
-                  className="sn-v2-btn is-primary"
-                  onClick={() => openAddForm("api", "openrouter")}
-                >
-                  <Plus size={13} />
-                  <span>添加第一个 API 服务商</span>
-                </button>
+                {!personalMode && (
+                  <button
+                    type="button"
+                    className="sn-v2-btn is-primary"
+                    onClick={() => openAddForm("api", "openrouter")}
+                  >
+                    <Plus size={13} />
+                    <span>添加第一个 API 服务商</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
         </div>
-      )}
+        )
+      })()}
 
       {/* ==================== TAB 2: AGENTS, SUBSCRIPTIONS & CODING PLANS ==================== */}
       {activeTab === "agents" && (
@@ -1672,7 +1754,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
           }> = []
 
           const codexSelected = slotItem.provider_kind === "codex_siwc"
-          if (!remote && (codex?.available || codexSelected) && ["chat", "chat_backup", "memory", "reasoning", "critic", "vision"].includes(slotKey)) {
+          if ((!remote || personalMode) && (codex?.available || codexSelected) && ["chat", "chat_backup", "memory", "reasoning", "critic", "vision"].includes(slotKey)) {
             const rawCodexModels = (codexCatalog?.models ?? []).filter(
               (m) => m.provider_kind === "codex_siwc",
             )
@@ -1998,13 +2080,22 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
               </div>
             </div>
 
-            <SearchSettings
-              saved={slotByKey.get("web_search")?.config as unknown as SearchConfig}
-              onSaved={config => {
-                lastSearchWrite.current = { config }
-                setOverview(prev => prev && { ...prev, slots: withSearchConfig(prev.slots, config) })
-              }}
-            />
+            {personalMode ? (
+              <div className="sn-v2-slot-group" data-slot="web_search" data-testid="personal-web-search-readonly">
+                <div className="sn-v2-slot-group-head">
+                  <h4>联网搜索</h4>
+                  <p>个人联网模式下外部搜索端点与密钥为只读，如需修改或测试请切回电脑单机模式。</p>
+                </div>
+              </div>
+            ) : (
+              <SearchSettings
+                saved={slotByKey.get("web_search")?.config as unknown as SearchConfig}
+                onSaved={config => {
+                  lastSearchWrite.current = { config }
+                  setOverview(prev => prev && { ...prev, slots: withSearchConfig(prev.slots, config) })
+                }}
+              />
+            )}
 
             <div className="sn-v2-slot-group is-secondary">
               <div className="sn-v2-slot-group-head">

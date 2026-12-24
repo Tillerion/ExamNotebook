@@ -1,5 +1,6 @@
 import version from "../../version.json"
-import { account, remote, supports, apiFetch as fetch } from "../../cloud/client"
+import { account, gateway, remote, supports, apiFetch as fetch } from "../../cloud/client"
+import { desktopControls } from "../../cloud/desktopHost"
 import { useEffect, useState, type ReactNode } from "react"
 import { BookOpen, ChevronRight, Database, Cpu, ScanText, GraduationCap } from "lucide-react"
 import { ChatSheet } from "../journal/ChatSheet"
@@ -229,6 +230,7 @@ export function QuickStart({onStart,onConnect}:{onStart:()=>void;onConnect:()=>v
   const restricted=remote && account()?.profile!=="personal"
   const [diagnostic,setDiagnostic]=useState("")
   const host=Reflect.get(window,"__examHost")
+  const controls = typeof window !== "undefined" ? desktopControls(window, gateway, remote, account()?.profile) : null
   const system=/Windows|Android|iPhone|iPad|Macintosh|Linux/.exec(navigator.userAgent)?.[0]??"未知系统"
   const info=[buildLabel,system,host?"桌面版":"浏览器",remote?"远程工作区":"本机工作区",navigator.onLine?"在线":"离线"].join(" · ")
   async function check(){
@@ -276,7 +278,7 @@ export function QuickStart({onStart,onConnect}:{onStart:()=>void;onConnect:()=>v
     <nav>{["报告 Bug","提出建议"].map(kind=><a key={kind} target="_blank" rel="noreferrer"
       href={repo+"/issues/new?"+new URLSearchParams({title:"["+kind+"] ",body:info+"\n\n请补充说明，提交前请移除私人信息。"})}>{kind}</a>)}
       <button className="sn-btn" onClick={async()=>{try{await navigator.clipboard.writeText(info);setDiagnostic("已复制脱敏诊断")}catch{setDiagnostic("无法使用剪贴板，请手动复制上方信息")}}}>复制脱敏诊断</button>
-      {!remote&&host&&!host.online&&<button className="sn-btn" onClick={()=>Reflect.get(window,"chrome").webview.postMessage(host.id+":logs")}>打开日志目录</button>}
+      {controls&&<button type="button" className="sn-btn" data-testid="open-logs-dir-btn" onClick={()=>controls.send("logs")}>打开日志目录</button>}
     </nav>
     <span role="status">{diagnostic}</span></section>
     <section><h4>欢迎向导与指南</h4>

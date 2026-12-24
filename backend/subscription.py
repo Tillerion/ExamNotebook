@@ -43,8 +43,28 @@ _ACTIVITY_EVENT_TYPES = frozenset(
     }
 )
 
-DIRECTORY = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ExamNotebook/phase0"
+def _default_phase0_directory() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    base = Path(local_app_data) if local_app_data else Path.home()
+    return base / "ExamNotebook" / "phase0"
+
+
+DIRECTORY = _default_phase0_directory()
 RESULT = DIRECTORY / "last-live.json"
+_INITIAL_DIRECTORY = DIRECTORY
+_INITIAL_RESULT = RESULT
+
+
+def _phase0_directory() -> Path:
+    if DIRECTORY != _INITIAL_DIRECTORY:
+        return DIRECTORY
+    return _default_phase0_directory()
+
+
+def _result_path() -> Path:
+    if RESULT != _INITIAL_RESULT:
+        return RESULT
+    return _phase0_directory() / "last-live.json"
 PROMPT = (
     "用中文简短解释市场均衡及需求截距提高的影响。需求 Qd=a-bP，供给 Qs=c+dP。"
     "formula 字段仅包含均衡价格与数量的一般 LaTeX 公式，不加数学定界符。"
@@ -75,9 +95,18 @@ PROXY_MESSAGE = "订阅代理连接失败，请在电脑端检查代理设置。
 
 
 class Unavailable(Exception):
-    def __init__(self, status: int, reason: str):
+    def __init__(
+        self,
+        status: int,
+        reason: str,
+        *,
+        retryable: bool = False,
+        error_kind: str = "",
+    ):
         super().__init__(reason)
         self.status = status
+        self.retryable = bool(retryable)
+        self.error_kind = str(error_kind or "")
 
 
 class ProtocolViolation(Unavailable):
@@ -115,9 +144,39 @@ class CatalogModel:
 
 
 _CATALOG_CACHE_TTL_SECONDS = 300.0
+_CATALOG_TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (0.6, 1.5)
 _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_GENERATION = 0
 _CATALOG_CACHE: dict[str, tuple[float, list[CatalogModel], str]] = {}
+
+
+def _sanitize_diag_token(value: str, *, default: str = "none", max_len: int = 48) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "").strip())
+    cleaned = cleaned.strip("_")[:max_len]
+    return cleaned or default
+
+
+def _log_codex_diag(
+    *,
+    phase: str,
+    kind: str,
+    exc: BaseException,
+    elapsed_s: float,
+    stats: Mapping[str, Any] | None = None,
+) -> None:
+    s = stats or {}
+    _LOGGER.warning(
+        "CODEX_DIAG phase=%s kind=%s exc=%s elapsed=%.1fs events=%d bytes=%d thinking=%d text=%d last=%s",
+        _sanitize_diag_token(phase, default="unknown"),
+        _sanitize_diag_token(kind, default="unknown"),
+        _sanitize_diag_token(type(exc).__name__, default="Exception"),
+        max(0.0, float(elapsed_s)),
+        int(s.get("sse_events", 0) or 0),
+        int(s.get("sse_bytes", 0) or 0),
+        int(s.get("thinking_chars", 0) or 0),
+        int(s.get("text_chars", 0) or 0),
+        _sanitize_diag_token(str(s.get("last_event_type") or ""), default="none"),
+    )
 
 _KNOWN_CATALOG_VISION_RE = re.compile(
     r"^(?:"
@@ -235,11 +294,11 @@ def _profile():
         from .cloud.policy import local_codex
         if not local_codex():
             return None
-        if os.name != "nt" or not (DIRECTORY / "registration.dpapi").exists():
+        if os.name != "nt" or not (_phase0_directory() / "registration.dpapi").exists():
             return None
     else:
         from .siwc import disabled_reason
-        if disabled_reason() or not (DIRECTORY / "registration.dpapi").exists():
+        if disabled_reason() or not (_phase0_directory() / "registration.dpapi").exists():
             return None
     import pywintypes
 
@@ -316,7 +375,7 @@ def _require_login(account, expected):
 
 def _registration_stat_sig() -> tuple[str, int, int, int] | None:
     """Return a lightweight non-secret filesystem signature for registration.dpapi."""
-    profile_path = DIRECTORY / "registration.dpapi"
+    profile_path = _phase0_directory() / "registration.dpapi"
     try:
         st = profile_path.stat()
     except OSError:
@@ -747,20 +806,23 @@ def renew_local_grant(expected=None) -> Mapping[str, Any]:
 
 def saved():
     try:
-        if RESULT.stat().st_size <= 48000:
-            return SavedReply.model_validate_json(RESULT.read_bytes())
+        result_path = _result_path()
+        if result_path.stat().st_size <= 48000:
+            return SavedReply.model_validate_json(result_path.read_bytes())
     except (ValueError, OSError):
         pass
     return None
 
 
 def save(reply):
-    DIRECTORY.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=DIRECTORY, delete=False) as handle:
+    directory = _phase0_directory()
+    result_path = _result_path()
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
         handle.write(reply.model_dump_json().encode())
         name = Path(handle.name)
     try:
-        name.replace(RESULT)
+        name.replace(result_path)
     finally:
         name.unlink(missing_ok=True)
 
@@ -775,9 +837,12 @@ def check_http(response):
         503: "订阅服务暂不可用。",
     }
     status = response.status_code
+    is_transient_http = status in (502, 503)
     raise Unavailable(
         status if status in messages else 502,
         messages.get(status, f"订阅服务返回 HTTP {status}。"),
+        retryable=is_transient_http,
+        error_kind=f"http_{status}" if is_transient_http else "",
     )
 
 
@@ -945,41 +1010,175 @@ async def fetch_model_catalog(
                     return list(cached[1]), cached[2]
 
     token = str(resolved_account["access_token"]).strip()
-    client_kwargs: dict[str, Any] = {
-        "headers": {"Authorization": f"Bearer {token}"},
-        "timeout": max(1.0, float(timeout)),
-        "follow_redirects": False,
-    }
-    if transport is not None:
-        client_kwargs["transport"] = transport
-    else:
-        client_kwargs.update(_subscription_egress_options())
-        if managed:
-            _guard_dispatch(client_kwargs, resolved_account)
 
-    try:
-        async with httpx.AsyncClient(**client_kwargs) as client:
+    def _build_catalog_client_kwargs() -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "headers": {"Authorization": f"Bearer {token}"},
+            "timeout": max(1.0, float(timeout)),
+            "follow_redirects": False,
+        }
+        if transport is not None:
+            kwargs["transport"] = transport
+        else:
+            kwargs.update(_subscription_egress_options())
+            if managed:
+                _guard_dispatch(kwargs, resolved_account)
+        return kwargs
+
+    retry_delays = tuple(_CATALOG_TRANSIENT_RETRY_DELAYS)
+    parsed: list[CatalogModel] | None = None
+    for attempt in range(len(retry_delays) + 1):
+        attempt_start = time.monotonic()
+        retry_exc: Unavailable | None = None
+        retry_cause: BaseException | None = None
+        try:
+            async with httpx.AsyncClient(**_build_catalog_client_kwargs()) as client:
+                if managed:
+                    _check_current(resolved_account)
+                catalog = await client.get(api_base + "/models")
+                if managed:
+                    _check_stream_current(resolved_account)
+                check_http(catalog)
+                if len(catalog.content) > MAX_CATALOG_BYTES:
+                    raise Unavailable(502, "模型目录响应超出大小上限。")
+                parsed = parse_catalog_models(catalog.json())
+                break
+        except asyncio.CancelledError:
+            raise
+        except Unavailable as exc:
+            if exc.status == 401 and account is None and not isinstance(exc, AuthorizationRequired):
+                await asyncio.to_thread(_reject_local_grant, resolved_account)
+            if exc.retryable and exc.status in (502, 503):
+                _log_codex_diag(
+                    phase="models",
+                    kind=exc.error_kind or f"http_{exc.status}",
+                    exc=exc,
+                    elapsed_s=time.monotonic() - attempt_start,
+                )
+                retry_exc = exc
+                retry_cause = exc
+            else:
+                raise
+        except WorkspaceError as error:
+            raise Unavailable(error.status, error.message) from None
+        except httpx.ProxyError:
+            raise Unavailable(502, PROXY_MESSAGE) from None
+        except (TimeoutError, httpx.TimeoutException) as error:
+            kind = "connect_timeout" if isinstance(error, httpx.ConnectTimeout) else "timeout"
+            _log_codex_diag(
+                phase="models",
+                kind=kind,
+                exc=error,
+                elapsed_s=time.monotonic() - attempt_start,
+            )
+            retry_exc = Unavailable(
+                504,
+                "获取模型目录超时，请稍后重试。",
+                retryable=True,
+                error_kind=kind,
+            )
+            retry_cause = error
+        except httpx.ConnectError as error:
+            _log_codex_diag(
+                phase="models",
+                kind="connect_error",
+                exc=error,
+                elapsed_s=time.monotonic() - attempt_start,
+            )
+            retry_exc = Unavailable(
+                502,
+                "连接订阅服务失败（请检查网络或代理设置），请重试。",
+                retryable=True,
+                error_kind="connect_error",
+            )
+            retry_cause = error
+        except (
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.ProtocolError,
+        ) as error:
+            _log_codex_diag(
+                phase="models",
+                kind="stream_disconnected",
+                exc=error,
+                elapsed_s=time.monotonic() - attempt_start,
+            )
+            retry_exc = Unavailable(
+                502,
+                "订阅服务流式连接中途断开（获取模型目录阶段），请重试。",
+                retryable=True,
+                error_kind="stream_disconnected",
+            )
+            retry_cause = error
+        except (httpx.DecodingError, json.JSONDecodeError, UnicodeDecodeError) as error:
+            _log_codex_diag(
+                phase="models",
+                kind="decode_error",
+                exc=error,
+                elapsed_s=time.monotonic() - attempt_start,
+            )
+            raise Unavailable(
+                502,
+                "订阅服务返回数据帧解析异常（获取模型目录阶段），请重试。",
+                retryable=True,
+                error_kind="decode_error",
+            ) from error
+        except httpx.RequestError as error:
+            _log_codex_diag(
+                phase="models",
+                kind="request_error",
+                exc=error,
+                elapsed_s=time.monotonic() - attempt_start,
+            )
+            retry_exc = Unavailable(
+                502,
+                "连接订阅服务失败（请检查网络或代理设置），请重试。",
+                retryable=True,
+                error_kind="request_error",
+            )
+            retry_cause = error
+        except (KeyError, TypeError) as error:
+            _log_codex_diag(
+                phase="models",
+                kind="internal_data_error",
+                exc=error,
+                elapsed_s=time.monotonic() - attempt_start,
+            )
+            raise Unavailable(
+                502,
+                "订阅服务响应数据结构异常。",
+                retryable=False,
+                error_kind="internal_data_error",
+            ) from error
+        except ValueError as error:
+            _log_codex_diag(
+                phase="models",
+                kind="value_error",
+                exc=error,
+                elapsed_s=time.monotonic() - attempt_start,
+            )
+            raise Unavailable(
+                502,
+                "订阅服务返回格式异常。",
+                retryable=False,
+                error_kind="value_error",
+            ) from error
+
+        if retry_exc is not None:
+            if attempt >= len(retry_delays):
+                if retry_cause is not None and retry_cause is not retry_exc:
+                    raise retry_exc from retry_cause
+                raise retry_exc
             if managed:
                 _check_current(resolved_account)
-            catalog = await client.get(api_base + "/models")
+            delay = max(0.0, float(retry_delays[attempt]))
+            if delay > 0:
+                await asyncio.sleep(delay)
             if managed:
-                _check_stream_current(resolved_account)
-            check_http(catalog)
-            if len(catalog.content) > MAX_CATALOG_BYTES:
-                raise Unavailable(502, "模型目录响应超出大小上限。")
-            parsed = parse_catalog_models(catalog.json())
-    except Unavailable as exc:
-        if exc.status == 401 and account is None and not isinstance(exc, AuthorizationRequired):
-            await asyncio.to_thread(_reject_local_grant, resolved_account)
-        raise
-    except WorkspaceError as error:
-        raise Unavailable(error.status, error.message) from None
-    except httpx.ProxyError:
-        raise Unavailable(502, PROXY_MESSAGE) from None
-    except (TimeoutError, httpx.TimeoutException) as error:
-        raise Unavailable(504, "获取模型目录超时，请稍后重试。") from error
-    except (httpx.RequestError, ValueError, KeyError, TypeError) as error:
-        raise Unavailable(502, "订阅服务连接或返回格式异常。") from error
+                _check_current(resolved_account)
+
+    assert parsed is not None
 
     fetched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     if managed:
@@ -1309,7 +1508,13 @@ def _handle_sse_data(
         return "done"
     event = json.loads(value)
     if not isinstance(event, Mapping):
-        raise Unavailable(502, "订阅服务连接或返回格式异常。")
+        summary = _format_progress_summary(stats_out)
+        raise Unavailable(
+            502,
+            f"订阅服务返回数据帧解析异常{summary}，请重试。",
+            retryable=True,
+            error_kind="decode_error",
+        )
     event_type = event.get("type")
     if isinstance(event_type, str) and stats_out is not None:
         stats_out["sse_events"] = int(stats_out.get("sse_events", 0)) + 1
@@ -1318,7 +1523,8 @@ def _handle_sse_data(
         if _is_rate_limit_event(event):
             raise Unavailable(429, "已达到用量限制，请在 ChatGPT 用量设置中查看。")
         summary = _format_progress_summary(stats_out)
-        if _incomplete_reason(event) == "max_output_tokens":
+        reason = _incomplete_reason(event)
+        if reason == "max_output_tokens":
             raise OutputTruncated(
                 502,
                 f"订阅模型输出达到长度上限被截断{summary}，建议精简任务范围、拆批或调低思考档位后重试。",
@@ -1326,12 +1532,19 @@ def _handle_sse_data(
         raise Unavailable(
             502,
             f"订阅服务返回未完成状态{summary}，本次生成未完整结束，请重试。",
+            retryable=(reason != "content_filter"),
+            error_kind="sse_incomplete",
         )
     if event_type in ("error", "response.failed"):
         if _is_rate_limit_event(event):
             raise Unavailable(429, "已达到用量限制，请在 ChatGPT 用量设置中查看。")
         summary = _format_progress_summary(stats_out)
-        raise Unavailable(502, f"订阅服务未完成本次生成{summary}。")
+        raise Unavailable(
+            502,
+            f"订阅服务未完成本次生成{summary}。",
+            retryable=True,
+            error_kind="sse_failed",
+        )
     if isinstance(event_type, str) and event_type in _ACTIVITY_EVENT_TYPES:
         if on_before_event is not None:
             on_before_event()
@@ -1470,7 +1683,12 @@ async def _consume_bounded_responses_sse(
                 return outcome
             if outcome == "done":
                 summary = _format_progress_summary(stats_out)
-                raise Unavailable(502, f"回复流中途断开，未收到完成事件{summary}，请重试。")
+                raise Unavailable(
+                    502,
+                    f"回复流中途断开，未收到完成事件{summary}，请重试。",
+                    retryable=True,
+                    error_kind="stream_disconnected",
+                )
 
     tail = decoder.decode(b"", final=True)
     if pending_cr:
@@ -1483,12 +1701,22 @@ async def _consume_bounded_responses_sse(
                 return outcome
             if outcome == "done":
                 summary = _format_progress_summary(stats_out)
-                raise Unavailable(502, f"回复流中途断开，未收到完成事件{summary}，请重试。")
+                raise Unavailable(
+                    502,
+                    f"回复流中途断开，未收到完成事件{summary}，请重试。",
+                    retryable=True,
+                    error_kind="stream_disconnected",
+                )
     outcome = flush_event()
     if isinstance(outcome, ResponsesResult):
         return outcome
     summary = _format_progress_summary(stats_out)
-    raise Unavailable(502, f"回复流中途断开，未收到完成事件{summary}，请重试。")
+    raise Unavailable(
+        502,
+        f"回复流中途断开，未收到完成事件{summary}，请重试。",
+        retryable=True,
+        error_kind="stream_disconnected",
+    )
 
 
 async def run_structured_response(
@@ -1674,7 +1902,15 @@ async def run_structured_response(
                     reasoning_effort=resolved_effort,
                 )
     except Unavailable as exc:
-        _sync_stream_stats()
+        elapsed_s = _sync_stream_stats()
+        if exc.retryable:
+            _log_codex_diag(
+                phase="responses" if response_connected else "responses_connect",
+                kind=exc.error_kind or f"http_{exc.status}",
+                exc=exc,
+                elapsed_s=elapsed_s,
+                stats=stream_stats,
+            )
         if exc.status == 401 and account is None and not isinstance(exc, AuthorizationRequired):
             await asyncio.to_thread(_reject_local_grant, resolved_account)
         raise
@@ -1700,13 +1936,27 @@ async def run_structured_response(
             int(stream_stats["text_chars"]),
             str(stream_stats["last_event_type"] or "none"),
         )
+        _log_codex_diag(
+            phase="responses" if response_connected else "responses_connect",
+            kind="read_timeout",
+            exc=error,
+            elapsed_s=elapsed_s,
+            stats=stream_stats,
+        )
         raise Unavailable(
             504,
             f"订阅服务连续 {req_s} 秒无新响应（已等待 {shown_elapsed} 秒），请检查网络或重试。",
+            retryable=True,
+            error_kind="read_timeout",
         ) from error
     except httpx.TimeoutException as error:
         elapsed_s = _sync_stream_stats()
         shown_elapsed = max(1, int(round(elapsed_s)))
+        timeout_kind = (
+            "connect_timeout"
+            if isinstance(error, httpx.ConnectTimeout)
+            else "transport_timeout"
+        )
         _LOGGER.warning(
             "Codex SIWC transport timeout (%s): elapsed_s=%.2f request_timeout=%.1f overall_timeout=%.1f",
             type(error).__name__,
@@ -1714,9 +1964,20 @@ async def run_structured_response(
             effective_request,
             effective_overall,
         )
+        _log_codex_diag(
+            phase="responses" if response_connected else "responses_connect",
+            kind=timeout_kind,
+            exc=error,
+            elapsed_s=elapsed_s,
+            stats=stream_stats,
+        )
         raise Unavailable(
             504,
             f"连接订阅服务超时（已等待 {shown_elapsed} 秒），请检查网络或重试。",
+            retryable=isinstance(
+                error, (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.WriteTimeout)
+            ),
+            error_kind=timeout_kind,
         ) from error
     except TimeoutError as error:
         elapsed_s = _sync_stream_stats()
@@ -1737,6 +1998,13 @@ async def run_structured_response(
             text_chars,
             str(stream_stats["last_event_type"] or "none"),
         )
+        _log_codex_diag(
+            phase="responses" if response_connected else "responses_connect",
+            kind="overall_timeout",
+            exc=error,
+            elapsed_s=elapsed_s,
+            stats=stream_stats,
+        )
         if text_chars > 0:
             phase_hint = f"正在输出正文，已接收 {text_chars:,} 字"
         elif thinking_chars > 0:
@@ -1748,10 +2016,107 @@ async def run_structured_response(
         raise Unavailable(
             504,
             f"订阅任务已运行 {shown_elapsed} 秒（达到 {overall_s} 秒总时长上限，{phase_hint}）仍未完成，建议调低思考档位、精简单次任务范围或重试。",
+            retryable=False,
+            error_kind="overall_timeout",
         ) from error
-    except (httpx.RequestError, ValueError, KeyError, TypeError) as error:
-        _sync_stream_stats()
-        raise Unavailable(502, "订阅服务连接或返回格式异常。") from error
+    except httpx.ConnectError as error:
+        elapsed_s = _sync_stream_stats()
+        _log_codex_diag(
+            phase="responses" if response_connected else "responses_connect",
+            kind="connect_error",
+            exc=error,
+            elapsed_s=elapsed_s,
+            stats=stream_stats,
+        )
+        raise Unavailable(
+            502,
+            "连接订阅服务失败（请检查网络或代理设置），请重试。",
+            retryable=True,
+            error_kind="connect_error",
+        ) from error
+    except (
+        httpx.RemoteProtocolError,
+        httpx.ReadError,
+        httpx.WriteError,
+        httpx.ProtocolError,
+    ) as error:
+        elapsed_s = _sync_stream_stats()
+        _log_codex_diag(
+            phase="responses" if response_connected else "responses_connect",
+            kind="stream_disconnected",
+            exc=error,
+            elapsed_s=elapsed_s,
+            stats=stream_stats,
+        )
+        summary = _format_progress_summary(stream_stats)
+        raise Unavailable(
+            502,
+            f"订阅服务流式连接中途断开{summary}，请重试。",
+            retryable=True,
+            error_kind="stream_disconnected",
+        ) from error
+    except (httpx.DecodingError, json.JSONDecodeError, UnicodeDecodeError) as error:
+        elapsed_s = _sync_stream_stats()
+        _log_codex_diag(
+            phase="responses" if response_connected else "responses_connect",
+            kind="decode_error",
+            exc=error,
+            elapsed_s=elapsed_s,
+            stats=stream_stats,
+        )
+        summary = _format_progress_summary(stream_stats)
+        raise Unavailable(
+            502,
+            f"订阅服务返回数据帧解析异常{summary}，请重试。",
+            retryable=True,
+            error_kind="decode_error",
+        ) from error
+    except httpx.RequestError as error:
+        elapsed_s = _sync_stream_stats()
+        _log_codex_diag(
+            phase="responses" if response_connected else "responses_connect",
+            kind="request_error",
+            exc=error,
+            elapsed_s=elapsed_s,
+            stats=stream_stats,
+        )
+        summary = _format_progress_summary(stream_stats)
+        raise Unavailable(
+            502,
+            f"订阅服务流式连接中途断开{summary}，请重试。",
+            retryable=True,
+            error_kind="request_error",
+        ) from error
+    except (KeyError, TypeError) as error:
+        elapsed_s = _sync_stream_stats()
+        _log_codex_diag(
+            phase="responses" if response_connected else "responses_connect",
+            kind="internal_data_error",
+            exc=error,
+            elapsed_s=elapsed_s,
+            stats=stream_stats,
+        )
+        raise Unavailable(
+            502,
+            "订阅服务响应数据结构异常。",
+            retryable=False,
+            error_kind="internal_data_error",
+        ) from error
+    except ValueError as error:
+        elapsed_s = _sync_stream_stats()
+        _log_codex_diag(
+            phase="responses" if response_connected else "responses_connect",
+            kind="value_error",
+            exc=error,
+            elapsed_s=elapsed_s,
+            stats=stream_stats,
+        )
+        raise Unavailable(
+            502,
+            "订阅服务返回格式异常。",
+            retryable=False,
+            error_kind="value_error",
+        ) from error
 
 
 async def generate():

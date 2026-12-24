@@ -195,16 +195,17 @@ def save_parser_retrieval_settings(
 def to_public_parser_settings(
     settings: ParserRetrievalSettings,
 ) -> ParserRetrievalSettingsResponse:
+    from ....cloud import policy
     has_token = False
     masked = ""
     if settings.mineru_api_token_encrypted:
         try:
             plain = decrypt_secret(settings.mineru_api_token_encrypted)
             has_token = bool(plain)
-            masked = mask_secret(plain)
+            masked = ("••••" if has_token else "") if policy.CLOUD else mask_secret(plain)
         except Exception:
             has_token = True
-            masked = "••••（需重新保存）"
+            masked = "••••" if policy.CLOUD else "••••（需重新保存）"
     return ParserRetrievalSettingsResponse(
         pdf_parser=settings.pdf_parser,
         office_parser=settings.office_parser,
@@ -212,10 +213,10 @@ def to_public_parser_settings(
         image_vision_enabled=bool(settings.image_vision_enabled),
         fallback_to_builtin=bool(settings.fallback_to_builtin),
         mineru_mode=settings.mineru_mode,
-        mineru_api_base=settings.mineru_api_base,
+        mineru_api_base="" if policy.CLOUD else settings.mineru_api_base,
         has_mineru_token=has_token,
         mineru_token_masked=masked,
-        docling_serve_url=settings.docling_serve_url,
+        docling_serve_url="" if policy.CLOUD else settings.docling_serve_url,
         retrieval_strategy=settings.retrieval_strategy,
         embedding_backend=settings.embedding_backend,
     )

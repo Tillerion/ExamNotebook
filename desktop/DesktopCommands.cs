@@ -2,17 +2,28 @@ namespace ExamNotebook;
 
 internal static class DesktopCommands
 {
+    static bool IsLowerHex32(string value) =>
+        value.Length == 32 && value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+
+    static bool IsLowerUuid(string value) =>
+        value.Length == 36 &&
+        Guid.TryParseExact(value, "D", out _) &&
+        value.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f') or '-');
+
     // Called only from CoreWebView2.WebMessageReceived (top document).
     // Frame.WebMessageReceived is deliberately not registered.
     internal static string? Read(Uri origin, string current, string source, string? document,
         string message, bool online, bool codex)
     {
         if (document == null || document.Length != 32 || current != source ||
-            !Links.Workspace(origin, current) || message.Length > 73 ||
+            !Links.Workspace(origin, current) || message.Length > 160 ||
             !message.StartsWith(document + ":", StringComparison.Ordinal)) return null;
         var command = message[33..];
         if (online && codex && command.Split(':') is ["catalog" or "verify", var ticket]
-            && ticket.Length == 32 && ticket.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+            && IsLowerHex32(ticket))
+            return command;
+        if (online && command.Split(':') is ["openSourceLocal" or "syncSourceLocal", var localTicket, var notebookId, var sourceId]
+            && IsLowerHex32(localTicket) && IsLowerUuid(notebookId) && IsLowerUuid(sourceId))
             return command;
         return command switch
         {
@@ -20,7 +31,7 @@ internal static class DesktopCommands
             "mode" or "tray" or "proxy" or "codex" => command,
             "copy" or "local" when online => command,
             "login" when online && codex => command,
-            "logs" when !online && origin.IsLoopback => command,
+            "logs" when online || origin.IsLoopback => command,
             _ => null
         };
     }

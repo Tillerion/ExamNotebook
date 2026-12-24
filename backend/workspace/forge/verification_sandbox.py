@@ -461,8 +461,8 @@ def run_python_sandbox(
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> SandboxRunResult:
     """Execute untrusted verification Python/SymPy/Pandas snippet inside the 3-layer isolated sandbox."""
-    from ...cloud.policy import CLOUD
-    if CLOUD:
+    from ...cloud import policy
+    if policy.CLOUD and not policy.PERSONAL:
         return SandboxRunResult(ok=False, blocked_reason="远程工作区未执行代码验算。")
     t0 = time.perf_counter()
     block_reason = audit_verification_code(code)

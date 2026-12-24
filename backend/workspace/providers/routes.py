@@ -301,10 +301,16 @@ async def get_provider_models(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ProviderModelsResponse:
     """Return saved or freshly fetched model list for a configured provider."""
-    from ...cloud.policy import catalog_read
-    catalog_read(refresh)
+    from ...cloud import policy
+    policy.catalog_read(refresh)
     with store.transaction(write=False) as conn:
         runtime = get_provider_runtime(conn, provider_id, require_enabled=False)
+    if policy.CLOUD and runtime.protocol in ("local_cli", "codex_siwc"):
+        policy.forbidden()
+    if policy.CLOUD and not refresh:
+        return ProviderModelsResponse(provider_id=provider_id, models=list(runtime.models))
+    if policy.CLOUD and policy.PERSONAL and not runtime.enabled:
+        policy.forbidden()
     if not refresh and runtime.models:
         return ProviderModelsResponse(provider_id=provider_id, models=list(runtime.models))
     fetched = await fetch_provider_models(runtime)

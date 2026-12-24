@@ -181,10 +181,16 @@ def _parse_data_url(data_url: str) -> tuple[str, str]:
     return mime, b64
 
 
+def _is_personal_local_ollama(cfg: ProviderRuntimeConfig) -> bool:
+    from ...cloud import policy
+    return policy.is_personal_ollama(cfg.preset_id, cfg.protocol, cfg.base_url, persisted=True)
+
+
 def _build_client(
     *,
     timeout_seconds: float,
     transport: httpx.AsyncBaseTransport | None = None,
+    allow_local_ollama: bool = False,
 ) -> httpx.AsyncClient:
     resolved_transport = transport if transport is not None else DEFAULT_HUB_TRANSPORT
     timeout = httpx.Timeout(
@@ -196,6 +202,13 @@ def _build_client(
     kwargs: dict[str, Any] = {"timeout": timeout, "follow_redirects": False}
     if resolved_transport is not None:
         kwargs["transport"] = resolved_transport
+    elif allow_local_ollama:
+        from ...cloud import policy
+        if policy.CLOUD and policy.PERSONAL:
+            kwargs["transport"] = httpx.AsyncHTTPTransport()
+            kwargs["trust_env"] = False
+        elif public_egress_enabled():
+            kwargs.update(service_options(PublicAsyncTransport))
     elif public_egress_enabled():
         kwargs.update(service_options(PublicAsyncTransport))
     return httpx.AsyncClient(**kwargs)
@@ -737,7 +750,11 @@ async def _run_openai_compat(
         total_bytes = 0
         input_tokens: int | None = None
         output_tokens: int | None = None
-        async with _build_client(timeout_seconds=timeout_seconds, transport=transport) as client:
+        async with _build_client(
+            timeout_seconds=timeout_seconds,
+            transport=transport,
+            allow_local_ollama=_is_personal_local_ollama(cfg),
+        ) as client:
             async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code != 200:
                     if optional_search and resp.status_code in (400, 403, 422):
@@ -1676,7 +1693,11 @@ async def run_hub_embeddings(
     cleaned = [t[:2_000] for t in texts]
 
     try:
-        async with _build_client(timeout_seconds=timeout_seconds, transport=transport) as client:
+        async with _build_client(
+            timeout_seconds=timeout_seconds,
+            transport=transport,
+            allow_local_ollama=_is_personal_local_ollama(cfg),
+        ) as client:
             if cfg.protocol == "openai_compat":
                 url = f"{cfg.base_url.rstrip('/')}/embeddings"
                 headers = {"Content-Type": "application/json"}
@@ -1898,8 +1919,9 @@ async def fetch_provider_models(
 ) -> list[ProviderModelEntry]:
     """Fetch available models from a provider's list-models endpoint with full modality & vendor metadata."""
     from ...cloud import policy
-    policy.provider(cfg.protocol, cfg.base_url)
-    if policy.CLOUD and not cfg.api_key:
+    ollama_ok = _is_personal_local_ollama(cfg)
+    policy.provider(cfg.protocol, cfg.base_url, preset_id=cfg.preset_id, persisted=True)
+    if policy.CLOUD and not cfg.api_key and not ollama_ok:
         policy.forbidden()
     if cfg.protocol == "local_cli":
         from .local_cli import fetch_local_cli_models
@@ -1913,7 +1935,11 @@ async def fetch_provider_models(
 
     discovered: list[ProviderModelEntry] = []
     try:
-        async with _build_client(timeout_seconds=timeout_seconds, transport=transport) as client:
+        async with _build_client(
+            timeout_seconds=timeout_seconds,
+            transport=transport,
+            allow_local_ollama=ollama_ok,
+        ) as client:
             base_url = cfg.base_url.rstrip("/")
             url = f"{base_url}/models"
             if cfg.protocol == "openai_compat":

@@ -14,6 +14,14 @@ import tempfile
 import threading
 from argparse import Namespace
 
+_STDOUT_LOCK = threading.Lock()
+
+
+def _emit_pipe_line(line: str) -> None:
+    with _STDOUT_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
 
 def cli():
     candidates = [Path(os.environ.get("EXAM_TAILSCALE_BIN", ""))]
@@ -240,7 +248,7 @@ class CatalogPipe:
                 ok = future.result()
             except Exception:
                 ok = False
-            print("DIRECTORY", ticket, "ok" if ok else "error", flush=True)
+            _emit_pipe_line(f"DIRECTORY {ticket} {'ok' if ok else 'error'}")
 
         # Bind at pipe receipt, before scheduling. ContextVars propagate into
         # the worker loop, including its read-only desktop grant resolver.
@@ -280,25 +288,102 @@ def serve(role, port, ip=None):
         access_log=False, limit_concurrency=64, timeout_keep_alive=5,
         timeout_graceful_shutdown=20))
 
+    source_local_slots = threading.BoundedSemaphore(4)
+
+    def handle_source_local(action, ticket, notebook_id, source_id):
+        from backend.workspace.common import WorkspaceError
+        from backend.workspace.office_preview import (
+            open_source_local_internal,
+            sync_source_local_internal,
+        )
+
+        if not source_local_slots.acquire(blocking=False):
+            busy = {"ticket": ticket, "ok": False, "code": "busy"}
+            _emit_pipe_line(f"SOURCE_LOCAL {ticket} {json.dumps(busy, ensure_ascii=False, separators=(',', ':'))}")
+            return
+
+        def _run():
+            payload = {"ticket": ticket, "ok": False, "code": "local_bridge_error"}
+            try:
+                manager = getattr(app.state, "workspace_manager", None)
+                if manager is None:
+                    payload["code"] = "workspace_unavailable"
+                else:
+                    with manager.lease() as store:
+                        if action == "openSourceLocal":
+                            result = open_source_local_internal(store, notebook_id, source_id)
+                            payload = {
+                                "ticket": ticket,
+                                "ok": True,
+                                "opened": bool(result.get("opened", True)),
+                                "filename": str(result.get("filename", "")),
+                            }
+                        else:
+                            index_service = getattr(app.state, "index_service", None)
+                            result = sync_source_local_internal(
+                                store,
+                                notebook_id,
+                                source_id,
+                                index_service=index_service,
+                            )
+                            payload = {
+                                "ticket": ticket,
+                                "ok": True,
+                                "source_id": str(result["source_id"]),
+                                "changed": bool(result["changed"]),
+                                "version": int(result["version"]),
+                                "size": int(result["size"]),
+                                "sha256": str(result["sha256"]),
+                            }
+            except WorkspaceError as exc:
+                payload = {"ticket": ticket, "ok": False, "code": str(exc.code)}
+            except Exception:
+                payload = {"ticket": ticket, "ok": False, "code": "local_bridge_error"}
+            finally:
+                source_local_slots.release()
+            _emit_pipe_line(
+                f"SOURCE_LOCAL {ticket} {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
+            )
+
+        threading.Thread(target=_run, daemon=True).start()
+
     def watch(loop):
-        pipe = CatalogPipe() if role == "worker" and app.state.desktop_subscription_reader else None
-        try:
-            if not pipe:
-                # Gateway / non-catalog worker only waits for parent stdin EOF.
+        if role != "worker":
+            try:
+                # Gateway only waits for parent stdin EOF.
                 sys.stdin.buffer.readline(96)
-                return
+            except OSError:
+                pass
+            finally:
+                server.should_exit = True
+            return
+
+        pipe = CatalogPipe() if app.state.desktop_subscription_reader else None
+        source_local_re = re.compile(
+            rb"(openSourceLocal|syncSourceLocal):([a-f0-9]{32}):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\r?\n"
+        )
+        try:
             while True:
-                line = sys.stdin.buffer.readline(96)
+                line = sys.stdin.buffer.readline(256)
                 if not line:
                     break
                 match = re.fullmatch(rb"(catalog|verify):([a-f0-9]{32})\r?\n", line)
-                if not match:
-                    break
-                action, ticket = (part.decode("ascii") for part in match.groups())
-                try:
-                    pipe.submit(loop, action, ticket)
-                except Exception:
-                    print("DIRECTORY", ticket, "error", flush=True)
+                if match:
+                    action, ticket = (part.decode("ascii") for part in match.groups())
+                    if not pipe:
+                        _emit_pipe_line(f"DIRECTORY {ticket} error")
+                        continue
+                    try:
+                        pipe.submit(loop, action, ticket)
+                    except Exception:
+                        _emit_pipe_line(f"DIRECTORY {ticket} error")
+                    continue
+                local_match = source_local_re.fullmatch(line)
+                if local_match:
+                    action, ticket, nb_id, src_id = (part.decode("ascii") for part in local_match.groups())
+                    handle_source_local(action, ticket, nb_id, src_id)
+                    continue
+                break
         except OSError:
             pass
         finally:
