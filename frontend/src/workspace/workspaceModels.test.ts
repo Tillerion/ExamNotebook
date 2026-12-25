@@ -7,6 +7,8 @@ import {
 } from "./accentColor"
 import {
   clampPaneWidths,
+  clampReadingSize,
+  clampReadingSpacing,
   clampUiScalePercent,
   DEFAULT_CUSTOM_ACCENT_HEX,
   DEFAULT_LEFT_WIDTH,
@@ -17,8 +19,12 @@ import {
   getCompactBreakpointPx,
   getReadingWidthCssVars,
   loadPreferences,
+  MAX_READING_SIZE,
+  MAX_READING_SPACING,
   MAX_UI_SCALE,
   MIN_LEFT_WIDTH,
+  MIN_READING_SIZE,
+  MIN_READING_SPACING,
   MIN_RIGHT_WIDTH,
   MIN_UI_SCALE,
   normalizeUiScale,
@@ -109,12 +115,53 @@ describe("workspace preferences and width clamping", () => {
   })
 
   test("keeps existing accents and validates reading and grading settings independently", () => {
-    expect(sanitizePreferences({})).toMatchObject({ accentColor: "green", instantGrade: true })
+    expect(sanitizePreferences({})).toMatchObject({
+      accentColor: "green",
+      instantGrade: true,
+      readingSize: 17.5,
+      readingSpacing: 1.8,
+    })
     expect(sanitizePreferences({ accentColor: "blue", readingPaper: "bad", readingSize: 80,
       readingSpacing: null, instantGrade: "false" })).toEqual({ ...DEFAULT_PREFERENCES, accentColor: "blue" })
-    const prefs = { ...DEFAULT_PREFERENCES, themeMode: "system", readingPaper: "warm",
+    // Legacy saved values stay 100% compatible without jumping
+    const legacy = { ...DEFAULT_PREFERENCES, themeMode: "system", readingPaper: "warm",
       readingSize: 21.5, readingSpacing: 2.1, instantGrade: false }
-    expect(sanitizePreferences(prefs)).toEqual(prefs)
+    expect(sanitizePreferences(legacy)).toEqual(legacy)
+    // Expanded boundaries accept [10, 36] px and [1.1, 3.0] line-height
+    expect(sanitizePreferences({ readingSize: MIN_READING_SIZE, readingSpacing: MIN_READING_SPACING })).toMatchObject({
+      readingSize: 10,
+      readingSpacing: 1.1,
+    })
+    expect(sanitizePreferences({ readingSize: MAX_READING_SIZE, readingSpacing: MAX_READING_SPACING })).toMatchObject({
+      readingSize: 36,
+      readingSpacing: 3,
+    })
+    expect(sanitizePreferences({ readingSize: 12.5, readingSpacing: 2.65 })).toMatchObject({
+      readingSize: 12.5,
+      readingSpacing: 2.65,
+    })
+    // Out-of-range and non-finite values fall back safely to defaults
+    expect(sanitizePreferences({ readingSize: 9.9, readingSpacing: 1.09 })).toMatchObject({
+      readingSize: 17.5,
+      readingSpacing: 1.8,
+    })
+    expect(sanitizePreferences({ readingSize: 36.1, readingSpacing: 3.01 })).toMatchObject({
+      readingSize: 17.5,
+      readingSpacing: 1.8,
+    })
+    expect(sanitizePreferences({ readingSize: Number.NaN, readingSpacing: Number.POSITIVE_INFINITY })).toMatchObject({
+      readingSize: 17.5,
+      readingSpacing: 1.8,
+    })
+    // Clamp helpers normalize precision and boundaries
+    expect(clampReadingSize(5)).toBe(10)
+    expect(clampReadingSize(99)).toBe(36)
+    expect(clampReadingSize(24.36)).toBe(24.4)
+    expect(clampReadingSize(Number.NaN)).toBe(17.5)
+    expect(clampReadingSpacing(0.5)).toBe(1.1)
+    expect(clampReadingSpacing(5)).toBe(3)
+    expect(clampReadingSpacing(1.654)).toBe(1.65)
+    expect(clampReadingSpacing(Number.POSITIVE_INFINITY)).toBe(1.8)
   })
 
   test("fault-tolerant load/save handles malformed JSON and storage errors", () => {

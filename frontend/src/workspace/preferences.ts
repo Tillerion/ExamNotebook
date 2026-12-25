@@ -19,11 +19,37 @@ export const READING_PAPERS = {
   sage: ["灰绿", "#ebf3ed", "#192b27"],
 } as const
 export type ReadingPaper = keyof typeof READING_PAPERS
+export const MIN_READING_SIZE = 10
+export const MAX_READING_SIZE = 36
+export const READING_SIZE_STEP = 0.5
+export const READING_SIZE_LARGE_STEP = 2
+export const READING_SIZE_FINE_STEP = 0.1
+export const READING_SIZE_DECIMALS = 1
+
+export const MIN_READING_SPACING = 1.1
+export const MAX_READING_SPACING = 3.0
+export const READING_SPACING_STEP = 0.05
+export const READING_SPACING_LARGE_STEP = 0.1
+export const READING_SPACING_FINE_STEP = 0.01
+export const READING_SPACING_DECIMALS = 2
+
 export const STUDY_DEFAULTS = {
   readingPaper: "white" as ReadingPaper,
   readingSize: 17.5,
   readingSpacing: 1.8,
   instantGrade: true,
+}
+
+export function clampReadingSize(value: number): number {
+  if (!Number.isFinite(value)) return STUDY_DEFAULTS.readingSize
+  const clamped = Math.min(MAX_READING_SIZE, Math.max(MIN_READING_SIZE, value))
+  return Number(clamped.toFixed(READING_SIZE_DECIMALS))
+}
+
+export function clampReadingSpacing(value: number): number {
+  if (!Number.isFinite(value)) return STUDY_DEFAULTS.readingSpacing
+  const clamped = Math.min(MAX_READING_SPACING, Math.max(MIN_READING_SPACING, value))
+  return Number(clamped.toFixed(READING_SPACING_DECIMALS))
 }
 export type UiScale = number
 export type ReadingWidth = "standard" | "wide" | "full"
@@ -213,10 +239,10 @@ export function sanitizePreferences(raw: unknown): WorkspacePreferences {
     ...cleanModels(obj),
     readingPaper: typeof obj.readingPaper === "string" && Object.hasOwn(READING_PAPERS, obj.readingPaper)
       ? obj.readingPaper as ReadingPaper : STUDY_DEFAULTS.readingPaper,
-    readingSize: typeof obj.readingSize === "number" && obj.readingSize >= 15 && obj.readingSize <= 23
-      ? Number(obj.readingSize.toFixed(1)) : STUDY_DEFAULTS.readingSize,
-    readingSpacing: typeof obj.readingSpacing === "number" && obj.readingSpacing >= 1.5 && obj.readingSpacing <= 2.2
-      ? Number(obj.readingSpacing.toFixed(2)) : STUDY_DEFAULTS.readingSpacing,
+    readingSize: typeof obj.readingSize === "number" && Number.isFinite(obj.readingSize) && obj.readingSize >= MIN_READING_SIZE && obj.readingSize <= MAX_READING_SIZE
+      ? Number(obj.readingSize.toFixed(READING_SIZE_DECIMALS)) : STUDY_DEFAULTS.readingSize,
+    readingSpacing: typeof obj.readingSpacing === "number" && Number.isFinite(obj.readingSpacing) && obj.readingSpacing >= MIN_READING_SPACING && obj.readingSpacing <= MAX_READING_SPACING
+      ? Number(obj.readingSpacing.toFixed(READING_SPACING_DECIMALS)) : STUDY_DEFAULTS.readingSpacing,
     instantGrade: typeof obj.instantGrade === "boolean" ? obj.instantGrade : STUDY_DEFAULTS.instantGrade,
     customAccentHex: normalizedHex ?? DEFAULT_CUSTOM_ACCENT_HEX,
     uiScale: normalizeUiScale(obj.uiScale),

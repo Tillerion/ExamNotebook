@@ -1,5 +1,24 @@
 import { createContext, useEffect, useState } from "react"
-import { READING_PAPERS, type ReadingPaper, type ThemeMode, type WorkspacePreferences } from "./preferences"
+import {
+  MAX_READING_SIZE,
+  MAX_READING_SPACING,
+  MIN_READING_SIZE,
+  MIN_READING_SPACING,
+  READING_PAPERS,
+  READING_SIZE_DECIMALS,
+  READING_SIZE_FINE_STEP,
+  READING_SIZE_LARGE_STEP,
+  READING_SIZE_STEP,
+  READING_SPACING_DECIMALS,
+  READING_SPACING_FINE_STEP,
+  READING_SPACING_LARGE_STEP,
+  READING_SPACING_STEP,
+  STUDY_DEFAULTS,
+  type ReadingPaper,
+  type ThemeMode,
+  type WorkspacePreferences,
+} from "./preferences"
+import { TypographyRangeControl } from "./TypographyRangeControl"
 
 export const ReadingActions = createContext<{
   home: () => void
@@ -41,16 +60,34 @@ export function StudyPreferences({ prefs, update }: {
         ))}
       </div>
     </div>
-    {(["readingSize", "readingSpacing"] as const).map(key => {
-      const size = key === "readingSize"
-      const label = size ? "内容字号" : "正文行距"
-      return <label key={key} className="sn-appearance-row sn-study-slider">
-        <span className="sn-appearance-label">{label}</span>
-        <input type="range" aria-label={label} min={size ? 15 : 1.5} max={size ? 23 : 2.2} step={size ? .1 : .01}
-          value={prefs[key]} onChange={event => update({ [key]: event.currentTarget.valueAsNumber })} />
-        <output>{prefs[key].toFixed(size ? 1 : 2)}{size ? " px" : " 倍"}</output>
-      </label>
-    })}
+    <TypographyRangeControl
+      label="内容字号"
+      value={prefs.readingSize}
+      defaultValue={STUDY_DEFAULTS.readingSize}
+      min={MIN_READING_SIZE}
+      max={MAX_READING_SIZE}
+      sliderStep={READING_SIZE_FINE_STEP}
+      keyboardStep={READING_SIZE_STEP}
+      largeStep={READING_SIZE_LARGE_STEP}
+      decimals={READING_SIZE_DECIMALS}
+      unit="px"
+      testIdPrefix="reading-size"
+      onChange={readingSize => update({ readingSize })}
+    />
+    <TypographyRangeControl
+      label="正文行距"
+      value={prefs.readingSpacing}
+      defaultValue={STUDY_DEFAULTS.readingSpacing}
+      min={MIN_READING_SPACING}
+      max={MAX_READING_SPACING}
+      sliderStep={READING_SPACING_FINE_STEP}
+      keyboardStep={READING_SPACING_STEP}
+      largeStep={READING_SPACING_LARGE_STEP}
+      decimals={READING_SPACING_DECIMALS}
+      unit="倍"
+      testIdPrefix="reading-spacing"
+      onChange={readingSpacing => update({ readingSpacing })}
+    />
     <div className="sn-appearance-row">
       <span className="sn-appearance-label">单选与判断题</span>
       <div className="sn-segmented" role="group" aria-label="随堂判题">

@@ -3,6 +3,8 @@ import { flushSync } from "react-dom"
 import { HotPreview } from "../HotPreview"
 import { HeaderFold } from "../HeaderFold"
 import { Choice } from "./../Choice"
+import { MAX_READING_SIZE, MIN_READING_SIZE } from "../preferences"
+import { TypographyRangeControl } from "../TypographyRangeControl"
 import { WorkspaceLink } from "../../cloud/Media"
 import {
   useCallback,
@@ -1941,9 +1943,26 @@ export default function PdfCanvasViewer({
         <div className="sn-reader-stage-wrap">
           <div className="fusion-pdf-actions">
             <button type="button" disabled={!pdfDoc} onClick={()=>setFlow(v=>!v)}>{flow?"回到原页":"文字重排"}</button>
-            {flow ? <label>字号<input aria-label="重排字号" type="range" min={15} max={32} value={flowSize}
-              onChange={event=>setFlowSize(Number(event.target.value))}/></label> :
-              <button type="button" disabled={isActivePageRendering} onClick={cropMargins}>裁白边</button>}
+            {flow ? (
+              <TypographyRangeControl
+                variant="inline"
+                label="字号"
+                rangeAriaLabel="重排字号"
+                inputAriaLabel="重排字号数值"
+                value={flowSize}
+                min={MIN_READING_SIZE}
+                max={MAX_READING_SIZE}
+                sliderStep={1}
+                keyboardStep={1}
+                largeStep={2}
+                decimals={0}
+                unit="px"
+                testIdPrefix="pdf-reflow-size"
+                onChange={setFlowSize}
+              />
+            ) : (
+              <button type="button" disabled={isActivePageRendering} onClick={cropMargins}>裁白边</button>
+            )}
           </div>
           {flow && <article key={page} ref={documentPinch} className="fusion-pdf-text" style={{fontSize:flowSize}}>
             <button type="button" onClick={()=>{setFlow(false);goToPage(page)}}>原件第 {page} 页 ↗</button>

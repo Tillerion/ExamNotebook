@@ -15,7 +15,7 @@ function snapshot() {
     paper: color("--sn-paper", dark ? "#1b2424" : "#ffffff"),
     accent: color("--sn-accent", dark ? "#83d6bb" : "#145c52"),
     ink: color("--sn-ink", dark ? "#eef5f4" : "#1a302c"),
-    labelSize: Math.round(size * .76),
+    labelSize: Math.min(24, Math.max(10, Math.round(size * .76))),
   }
 }
 
