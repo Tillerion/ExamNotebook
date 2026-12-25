@@ -1,4 +1,5 @@
 import { documentPinch } from "../documentPinch"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate, Settings2 } from "lucide-react"
 import {ReaderDelete, ReaderSlot, ReaderSubpage, useTouchWorkspace} from "../ReaderBar"
@@ -1433,9 +1434,11 @@ export function PresentationView({
             <CustomOptions error={error} preview={outlineDraft} tags={[!!title && "标题",purpose!=="lecture" && "场景",density!=="balanced" && "密度",theme!=="academic_blue" && "配色",allowFreeGen && "自由制作",confirmOutlineFirst && "先看页序",!!extraPrompt && "补充要求",focusWeakPoints && "薄弱点"]}>
               <label className="sn-forge-field">
                 <span>演示标题（可选）</span>
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={2}
+                  allowNewlines={false}
                   placeholder={`${notebookTitle} · ${outputMode === "outline_only" ? "PPT 深度大纲" : "核心考点精讲"}`}
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
@@ -1578,12 +1581,14 @@ export function PresentationView({
                   </div>
                   <div className="sn-forge-blueprint-list">
                     {outlineDraft.map((item, idx) => (
-                      <div key={idx} className="sn-forge-blueprint-row">
+                      <div key={idx} className="sn-forge-blueprint-row is-ppt">
                         <span className="sn-mono sn-forge-blueprint-num">P{item.index}</span>
                         <span className="sn-forge-blueprint-sec">{item.layout}</span>
-                        <input
-                          type="text"
+                        <AutoGrowTextarea
                           className="sn-forge-input sn-forge-blueprint-kp"
+                          minRows={1}
+                          maxRows={3}
+                          allowNewlines={false}
                           aria-label={`第 ${idx + 1} 页标题`}
                           maxLength={120}
                           value={item.title}
@@ -1809,18 +1814,19 @@ export function PresentationView({
               </span>
             </div>
             <div className="sn-forge-refine-input-row">
-              <input
-                type="text"
+              <AutoGrowTextarea
                 className="sn-forge-input"
-                placeholder="输入大纲修订指令（如：第 4 页补充讲义里的索引对比表、把公式推导写得更细致、整体精简到 12 页）…"
-                value={refineText}
-                onChange={(e) => setRefineText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
+                minRows={1}
+                maxRows={4}
+                submitOnEnter
+                onSubmit={() => {
+                  if (!refining && !savingOutline && !convertingDeck && !outlineDirty && modelAvailable && refineText.trim()) {
                     void handleRefine()
                   }
                 }}
+                placeholder="输入大纲修订指令（如：第 4 页补充讲义里的索引对比表、把公式推导写得更细致、整体精简到 12 页）…"
+                value={refineText}
+                onChange={(e) => setRefineText(e.target.value)}
               />
               <Button
                 type="button"
@@ -2113,9 +2119,16 @@ export function PresentationView({
                 </div>
               </div>
               <div className="sn-forge-refine-input-row">
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={4}
+                  submitOnEnter
+                  onSubmit={() => {
+                    if (!refining && modelAvailable && refineText.trim()) {
+                      void handleRefine()
+                    }
+                  }}
                   placeholder={
                     refineScope === "current"
                       ? `输入第 ${currentSlideIdx + 1} 页的局部调整指令（如：改成三段卡片 / 换成里程碑步骤 / 加随堂快测）…`
@@ -2123,12 +2136,6 @@ export function PresentationView({
                   }
                   value={refineText}
                   onChange={(e) => setRefineText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault()
-                      void handleRefine()
-                    }
-                  }}
                 />
                 <Button
                   type="button"

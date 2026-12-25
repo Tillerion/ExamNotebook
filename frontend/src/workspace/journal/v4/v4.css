@@ -1093,7 +1093,7 @@
   flex-wrap: wrap;
 }
 
-.sn-v4-clarify-custom input {
+.sn-v4-clarify-custom :is(input, textarea) {
   flex: 1 1 200px;
   min-inline-size: 0;
   padding: 6px 10px;

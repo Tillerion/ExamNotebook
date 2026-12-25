@@ -245,3 +245,157 @@ it("keeps strict gateway preferences local and syncs personal gateway preference
   expect(writes()).toHaveLength(1)
   expect(writes()[0]).toMatchObject({revision:6, preferences:{accentColor:"wine"}})
 })
+
+it("isolates mobile profile endpoint, ignores virtual-keyboard height resizes, and supports copy/reset device appearance", async () => {
+  act(() => root.unmount())
+  vi.unstubAllGlobals()
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  const origInnerWidth = window.innerWidth
+  const origInnerHeight = window.innerHeight
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 })
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: 844 })
+
+  mode.remote = true
+  mode.personal = true
+  request.mockReset()
+  // 1. Initial GET for mobile profile
+  request.mockResolvedValueOnce(
+    Response.json({
+      scope: "course",
+      revision: 10,
+      preferences: {
+        ...DEFAULT_PREFERENCES,
+        themeMode: "dark",
+        accentColor: "wine",
+        readingSize: 15.5,
+        readingSpacing: 1.7,
+        pdfFlowSize: 17,
+        instantGrade: false,
+        forgeNewTab: false,
+        shortcuts: { chat: "Alt+P" },
+      },
+    }),
+  )
+  root = createRoot(document.createElement("div"))
+  await act(async () => root.render(createElement(Probe)))
+
+  expect(state.deviceProfile).toBe("mobile")
+  expect(request.mock.calls[0]?.[0]).toBe("/api/v1/settings/desktop-preferences?device_profile=mobile")
+  expect(state.prefs.readingSize).toBe(15.5)
+  expect(state.prefs.pdfFlowSize).toBe(17)
+
+  // 2. Virtual keyboard height-only resize must NOT change deviceProfile or trigger a refetch
+  const callsBeforeKeyboard = request.mock.calls.length
+  await act(async () => {
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 460 })
+    window.dispatchEvent(new Event("resize"))
+  })
+  expect(state.deviceProfile).toBe("mobile")
+  expect(request.mock.calls.length).toBe(callsBeforeKeyboard)
+
+  // 3. Copy desktop appearance fetches ?profile=desktop and applies ONLY appearance fields (not global flags!)
+  request
+    .mockResolvedValueOnce(
+      Response.json({
+        scope: "course",
+        revision: 10,
+        preferences: {
+          ...DEFAULT_PREFERENCES,
+          themeMode: "light",
+          accentColor: "sea",
+          readingSize: 19.5,
+          readingSpacing: 1.85,
+          pdfFlowSize: 21,
+          instantGrade: true,
+          forgeNewTab: true,
+        },
+      }),
+    )
+    .mockResolvedValueOnce(Response.json({ scope: "course", revision: 11 }))
+
+  let copied = false
+  await act(async () => {
+    copied = await state.copyDesktopAppearance()
+  })
+  expect(copied).toBe(true)
+  expect(request.mock.calls[1]?.[0]).toBe("/api/v1/settings/desktop-preferences?device_profile=desktop")
+  expect(request.mock.calls[2]?.[0]).toBe("/api/v1/settings/desktop-preferences?device_profile=mobile")
+  expect(state.prefs.themeMode).toBe("light")
+  expect(state.prefs.accentColor).toBe("sea")
+  expect(state.prefs.readingSize).toBe(19.5)
+  expect(state.prefs.pdfFlowSize).toBe(21)
+  // Global preferences MUST NOT be overwritten by copying desktop appearance
+  expect(state.prefs.instantGrade).toBe(false)
+  expect(state.prefs.forgeNewTab).toBe(false)
+
+  // 4. Reset device appearance restores mobile comfortable defaults (15.5 / 1.7 / 17) without touching global flags!
+  request.mockResolvedValueOnce(Response.json({ scope: "course", revision: 12 }))
+  await act(async () => {
+    state.resetDeviceAppearance()
+  })
+  expect(state.prefs.themeMode).toBe("light")
+  expect(state.prefs.accentColor).toBe("green")
+  expect(state.prefs.readingSize).toBe(15.5)
+  expect(state.prefs.readingSpacing).toBe(1.7)
+  expect(state.prefs.pdfFlowSize).toBe(17)
+  expect(state.prefs.instantGrade).toBe(false)
+  expect(state.prefs.forgeNewTab).toBe(false)
+
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: origInnerWidth })
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: origInnerHeight })
+})
+
+it("clears uncommitted edits when crossing the 640px deviceProfile boundary", async () => {
+  act(() => root.unmount())
+  vi.unstubAllGlobals()
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  const origInnerWidth = window.innerWidth
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 })
+
+  mode.remote = true
+  mode.personal = true
+  request.mockReset()
+
+  const desktopGet = deferred()
+  const mobileGet = deferred()
+  request.mockReturnValueOnce(desktopGet.promise).mockReturnValueOnce(mobileGet.promise)
+
+  root = createRoot(document.createElement("div"))
+  await act(async () => root.render(createElement(Probe)))
+  expect(state.deviceProfile).toBe("desktop")
+
+  // User makes an uncommitted edit while desktop GET is still in-flight
+  await act(async () => {
+    state.updatePrefs({ accentColor: "wine", readingSize: 22 })
+  })
+
+  // Viewport crosses below 640px -> switches to mobile profile; uncommitted desktop edits MUST NOT leak
+  await act(async () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 })
+    window.dispatchEvent(new Event("resize"))
+  })
+  expect(state.deviceProfile).toBe("mobile")
+  expect(request.mock.calls[1]?.[0]).toBe("/api/v1/settings/desktop-preferences?device_profile=mobile")
+
+  await act(async () => {
+    mobileGet.resolve(
+      Response.json({
+        scope: "course",
+        revision: 3,
+        preferences: {
+          ...DEFAULT_PREFERENCES,
+          accentColor: "green",
+          readingSize: 15.5,
+          pdfFlowSize: 17,
+        },
+      }),
+    )
+  })
+
+  // Mobile bucket loaded cleanly with server's mobile values and ZERO PUT carrying desktop's leaked edits!
+  expect(state.prefs.accentColor).toBe("green")
+  expect(state.prefs.readingSize).toBe(15.5)
+  expect(writes()).toEqual([])
+
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: origInnerWidth })
+})

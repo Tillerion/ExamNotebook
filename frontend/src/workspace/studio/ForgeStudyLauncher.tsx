@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { ChevronDown, MessageSquare, Sparkles } from "lucide-react"
 import {
   FORGE_STUDY_TOOLS,
@@ -263,9 +264,10 @@ export function ForgeStudyLauncher({
         <strong>🎯 {topic}</strong>
         {chapterLabel && <span className="sn-lp-pill">{chapterLabel}</span>}
       </div>
-      <input
-        type="text"
+      <AutoGrowTextarea
         className="sn-lp-input sn-lp-launcher-note"
+        minRows={1}
+        maxRows={3}
         placeholder="可选：补一句要求，如“只出计算推导 / 难度拉高”…"
         value={customNote}
         onChange={(e) => setCustomNote(e.target.value)}

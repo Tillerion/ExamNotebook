@@ -88,14 +88,18 @@ import {
 import {
   type AccentColor,
   clampPaneWidths,
+  clampPdfFlowSize,
   DEFAULT_CUSTOM_ACCENT_HEX,
   DEFAULT_LEFT_WIDTH,
   DEFAULT_PREFERENCES,
+  DEVICE_APPEARANCE_KEYS,
+  DEVICE_PROFILE_LABELS,
   EXTRA_ACCENTS, READING_PAPERS, STUDY_DEFAULTS,
   DEFAULT_READING_WIDTH,
   DEFAULT_RIGHT_WIDTH,
   DEFAULT_UI_SCALE,
   getCompactBreakpointPx,
+  getProfileAppearanceDefaults,
   getReadingWidthCssVars,
   MAX_LEFT_WIDTH,
   MAX_RIGHT_WIDTH,
@@ -106,7 +110,7 @@ import {
   RESIZER_STEP_PX,
   type ThemeMode,
 } from "./preferences"
-import { useWorkspacePreferences } from "./useWorkspacePreferences"
+import { PdfFlowPrefContext, useWorkspacePreferences } from "./useWorkspacePreferences"
 import { useForgeTools } from "./studio/useForgeTools"
 import { WorkspaceScaleControl } from "./WorkspaceScaleControl"
 import { CourseCache } from "./CourseCache"
@@ -641,7 +645,24 @@ export function Workspace({
   >({})
   const [cachedSourcesCount, setCachedSourcesCount] = useState<number>(0)
 
-  const { prefs, updatePrefs, preferenceStatus, reloadPreferences } = useWorkspacePreferences()
+  const {
+    prefs,
+    updatePrefs,
+    preferenceStatus,
+    reloadPreferences,
+    deviceProfile,
+    copyDesktopAppearance,
+    resetDeviceAppearance,
+  } = useWorkspacePreferences()
+  const [appearanceActionMsg, setAppearanceActionMsg] = useState<string | null>(null)
+  const [copyingDesktopAppearance, setCopyingDesktopAppearance] = useState(false)
+  const pdfFlowPrefValue = useMemo(
+    () => ({
+      flowSize: prefs.pdfFlowSize,
+      setFlowSize: (next: number) => updatePrefs({ pdfFlowSize: clampPdfFlowSize(next) }),
+    }),
+    [prefs.pdfFlowSize, updatePrefs],
+  )
   const [containerWidth, setContainerWidth] = useState<number>(() =>
     typeof window !== "undefined" && window.innerWidth > 0
       ? window.innerWidth
@@ -793,6 +814,10 @@ export function Workspace({
   const [obsidianSyncOpen, setObsidianSyncOpen] = useState(false)
   const [hexDraft, setHexDraft] = useState<string>(() => prefs.customAccentHex)
   const [hexError, setHexError] = useState<string | null>(null)
+  useEffect(() => {
+    setHexDraft(prefs.customAccentHex)
+    setHexError(null)
+  }, [prefs.customAccentHex])
 
   const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null)
   const [paneMenu, setPaneMenu] = useState<PaneMenuState | null>(null)
@@ -935,7 +960,20 @@ export function Workspace({
     (window.matchMedia("(pointer: coarse)").matches || /Android|iPhone|iPad/.test(navigator.userAgent))
   const detectedLayout = fusionLayout(containerWidth, touchDevice, previewDevice)
   const [tabletMode,setTabletMode]=useState(()=>{
-    try{return localStorage.getItem("fusion-tablet-layout") || "auto"}catch{return "auto"}
+    try{
+      const scoped = bookStorage("localStorage")
+      const existing = scoped.getItem("fusion-tablet-layout")
+      if (existing === "auto" || existing === "dual" || existing === "single") return existing
+      const legacy = window.localStorage.getItem("fusion-tablet-layout")
+      if (legacy === "auto" || legacy === "dual" || legacy === "single") {
+        scoped.setItem("fusion-tablet-layout", legacy)
+        if (remote) {
+          try { window.localStorage.removeItem("fusion-tablet-layout") } catch {/* ignore */}
+        }
+        return legacy
+      }
+      return "auto"
+    }catch{return "auto"}
   })
   const preferDual=tabletMode==="dual" && containerWidth>=840 && detectedLayout!=="desktop"
   const fusion=preferDual ? "tablet" : detectedLayout
@@ -4029,29 +4067,36 @@ export function Workspace({
     }
   }, [hexDraft, updatePrefs])
 
-  const handleResetAppearance = useCallback(() => {
-    if (!prefs.forgeNewTab) setForgePreview(undefined)
-    setHexDraft(DEFAULT_CUSTOM_ACCENT_HEX)
-    setHexError(null)
-    updatePrefs({
-      themeMode: DEFAULT_PREFERENCES.themeMode,
-      accentColor: DEFAULT_PREFERENCES.accentColor,
-      customAccentHex: DEFAULT_CUSTOM_ACCENT_HEX,
-      uiScale: DEFAULT_UI_SCALE,
-      readingWidth: DEFAULT_READING_WIDTH,
-      forgeNewTab: DEFAULT_PREFERENCES.forgeNewTab,
-      ...STUDY_DEFAULTS,
-    })
-  }, [prefs.forgeNewTab, updatePrefs])
+  const deviceAppearanceDefaults = useMemo(
+    () => getProfileAppearanceDefaults(deviceProfile),
+    [deviceProfile],
+  )
 
-  const isDefaultAppearance =
-    prefs.themeMode === DEFAULT_PREFERENCES.themeMode &&
-    prefs.accentColor === DEFAULT_PREFERENCES.accentColor &&
-    prefs.customAccentHex === DEFAULT_CUSTOM_ACCENT_HEX &&
-    prefs.forgeNewTab === DEFAULT_PREFERENCES.forgeNewTab &&
-    prefs.uiScale === DEFAULT_UI_SCALE &&
-    prefs.readingWidth === DEFAULT_READING_WIDTH &&
-    (Object.keys(STUDY_DEFAULTS) as (keyof typeof STUDY_DEFAULTS)[]).every(key => prefs[key] === STUDY_DEFAULTS[key])
+  const handleResetAppearance = useCallback(() => {
+    setHexDraft(deviceAppearanceDefaults.customAccentHex)
+    setHexError(null)
+    resetDeviceAppearance()
+    setAppearanceActionMsg(`已恢复当前${DEVICE_PROFILE_LABELS[deviceProfile]}默认外观`)
+  }, [deviceAppearanceDefaults.customAccentHex, deviceProfile, resetDeviceAppearance])
+
+  const handleCopyDesktopAppearance = useCallback(async () => {
+    setCopyingDesktopAppearance(true)
+    setAppearanceActionMsg(null)
+    try {
+      const ok = await copyDesktopAppearance()
+      setAppearanceActionMsg(
+        ok
+          ? `已从电脑端复制外观到当前${DEVICE_PROFILE_LABELS[deviceProfile]}`
+          : "暂时无法读取电脑端外观设置，请稍后重试",
+      )
+    } finally {
+      setCopyingDesktopAppearance(false)
+    }
+  }, [copyDesktopAppearance, deviceProfile])
+
+  const isDefaultAppearance = DEVICE_APPEARANCE_KEYS.every(
+    (key) => prefs[key] === deviceAppearanceDefaults[key],
+  )
 
   const visibleSwitcherList =
     switcherFilter === "active" ? activeNotebooks : archivedNotebooks
@@ -5167,7 +5212,7 @@ export function Workspace({
           <div className="sn-segmented">{[["auto","自动"],["dual","优先双栏"],["single","单内容全屏"]].map(([id,label])=>
             <button type="button" key={id} aria-pressed={tabletMode===id} onClick={()=>{
               setTabletMode(id);setExpanded(null);pairedCourse.current=undefined
-              try{localStorage.setItem("fusion-tablet-layout",id)}catch{/* session only */}
+              try{bookStorage("localStorage").setItem("fusion-tablet-layout",id)}catch{/* session only */}
             }}><span>{label}</span><span aria-hidden>{tabletMode===id?"✓":""}</span></button>)}</div></fieldset>}
 
         <div className="sn-appearance-row sn-appearance-row-stack">
@@ -5349,6 +5394,47 @@ export function Workspace({
           </div>
         </div>
 
+        <div
+          className="sn-appearance-row sn-appearance-row-stack sn-appearance-device-scope"
+          data-testid="appearance-device-scope"
+          data-device-profile={deviceProfile}
+        >
+          <div className="sn-appearance-row-head">
+            <span className="sn-appearance-label">
+              当前设备作用域 · {DEVICE_PROFILE_LABELS[deviceProfile]}
+            </span>
+          </div>
+          <p className="sn-appearance-subhint" data-testid="appearance-device-scope-hint">
+            外观与阅读仅对当前{DEVICE_PROFILE_LABELS[deviceProfile]}生效，学习与模型偏好跨端同步。
+          </p>
+          <div className="sn-appearance-device-actions">
+            {deviceProfile !== "desktop" && (
+              <button
+                type="button"
+                className="sn-btn sn-btn-ghost sn-btn-sm"
+                disabled={copyingDesktopAppearance}
+                data-testid="copy-desktop-appearance-btn"
+                onClick={() => void handleCopyDesktopAppearance()}
+              >
+                {copyingDesktopAppearance ? "正在复制…" : "从电脑端复制外观"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="sn-btn sn-btn-ghost sn-btn-sm"
+              disabled={isDefaultAppearance}
+              data-testid="reset-device-appearance-btn"
+              onClick={handleResetAppearance}
+            >
+              恢复此设备默认
+            </button>
+          </div>
+          {appearanceActionMsg && (
+            <p className="sn-appearance-action-msg" role="status" data-testid="appearance-action-msg">
+              {appearanceActionMsg}
+            </p>
+          )}
+        </div>
 
       </div>
     </div>
@@ -5446,6 +5532,7 @@ export function Workspace({
     <GradingContext.Provider value={{ instant: prefs.instantGrade, setInstant: instantGrade => updatePrefs({ instantGrade }) }}>
     <WorkspaceScaleProvider value={prefs.uiScale}>
       <TouchWorkspace.Provider value={fusion !== "desktop"}>
+      <PdfFlowPrefContext.Provider value={pdfFlowPrefValue}>
       <CodePaletteProvider
         activeNotebookId={selectedNotebook && !selectedNotebook.archived ? selectedNotebook.id : null}
         activeNotebookTitle={selectedNotebook && !selectedNotebook.archived ? selectedNotebook.title : null}
@@ -7091,7 +7178,7 @@ export function Workspace({
                                 workFor(tab).draft = Symbol()
                             }}
                             onChange={e=>{if(tab.preview && (tab.kind!=="source" || (e.target as Element).matches("textarea,[contenteditable]")))applyTabMutation(tab.notebookId,s=>promoteEphemeralTab(s,tab.id))}}
-                            onClick={e=>{if(tab.preview && tab.kind==="studio" && (e.target as Element).closest("button,input,select,[role=button]"))applyTabMutation(tab.notebookId,s=>promoteEphemeralTab(s,tab.id))}}
+                            onClick={e=>{if(tab.preview && tab.kind==="studio" && (e.target as Element).closest("button,input,textarea,select,[role=button]"))applyTabMutation(tab.notebookId,s=>promoteEphemeralTab(s,tab.id))}}
                             aria-hidden={!vis.isVisible || undefined}
                             hidden={!vis.isVisible}
                             inert={!vis.isVisible || undefined}
@@ -8189,6 +8276,7 @@ export function Workspace({
         )}
       </div>
       </CodePaletteProvider>
+      </PdfFlowPrefContext.Provider>
       </TouchWorkspace.Provider>
     </WorkspaceScaleProvider>
     </GradingContext.Provider>

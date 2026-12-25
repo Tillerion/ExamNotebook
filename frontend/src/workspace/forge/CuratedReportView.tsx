@@ -1,4 +1,5 @@
 import {documentPinch} from "../documentPinch"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate } from "lucide-react"
 import { HotPreview } from "../HotPreview"
@@ -408,9 +409,11 @@ export function CuratedReportView({
             <CustomOptions error={error} tags={[!!title && "标题",allowFreeGen && "自由撰写",!!extraPrompt && "补充要求"]}>
               <label className="sn-forge-field" style={{ gridColumn: "1 / -1" }}>
                 <span>报告标题（可选）</span>
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={2}
+                  allowNewlines={false}
                   placeholder={`${notebookTitle} · 核心考点精讲`}
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
@@ -583,18 +586,19 @@ export function CuratedReportView({
           <ReaderSlot group="edit"><div className="sn-forge-refine-bar">
             <ForgeModelPicker compact disabled={refining} onChange={handleModelChange} />
             <div className="sn-forge-refine-input-row">
-              <input
-                type="text"
+              <AutoGrowTextarea
                 className="sn-forge-input"
-                placeholder="输入微调指令（例如：补充一节高频公式速查表）…"
-                value={refineText}
-                onChange={(e) => setRefineText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
+                minRows={1}
+                maxRows={4}
+                submitOnEnter
+                onSubmit={() => {
+                  if (!refining && modelAvailable && refineText.trim()) {
                     void handleRefine()
                   }
                 }}
+                placeholder="输入微调指令（例如：补充一节高频公式速查表）…"
+                value={refineText}
+                onChange={(e) => setRefineText(e.target.value)}
               />
               <Button
                 type="button"

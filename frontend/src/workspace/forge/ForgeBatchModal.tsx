@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import {
   AlertCircle,
   BookOpen,
@@ -453,10 +454,12 @@ export function ForgeBatchModal({
                     填入示例模板
                   </button>
                 </div>
-                <input
+                <AutoGrowTextarea
                   id="sn-batch-title-tpl-source"
-                  type="text"
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={3}
+                  allowNewlines={false}
                   data-testid="forge-batch-title-template"
                   placeholder={`默认：{{来源名}} · ${toolLabel}`}
                   value={titleTemplate}
@@ -584,10 +587,12 @@ export function ForgeBatchModal({
                     填入示例模板
                   </button>
                 </div>
-                <input
+                <AutoGrowTextarea
                   id="sn-batch-title-tpl-scope"
-                  type="text"
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={3}
+                  allowNewlines={false}
                   data-testid="forge-batch-title-template"
                   placeholder={`默认：${notebookTitle} · {{范围}} · ${toolLabel}`}
                   value={titleTemplate}

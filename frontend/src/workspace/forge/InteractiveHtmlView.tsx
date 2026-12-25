@@ -1,4 +1,5 @@
 import { documentPinch } from "../documentPinch"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate, Settings2 } from "lucide-react"
 import {ReaderDelete, ReaderSlot, useTouchWorkspace} from "../ReaderBar"
@@ -590,10 +591,12 @@ export function InteractiveHtmlView({
               <label className="sn-html-label" htmlFor="forge-html-title">
                 网页标题（留空自动生成）
               </label>
-              <input
+              <AutoGrowTextarea
                 id="forge-html-title"
-                type="text"
                 className="sn-forge-input"
+                minRows={1}
+                maxRows={2}
+                allowNewlines={false}
                 placeholder="例如：微观经济学供求均衡与从量税模拟器 / 2×2 矩阵几何变换"
                 value={titleDraft}
                 onChange={(e) => setTitleDraft(e.target.value)}
@@ -1076,18 +1079,19 @@ export function InteractiveHtmlView({
         <ReaderSlot group="edit"><footer className="sn-html-refine-bar">
           <ForgeModelPicker preferFastEffort compact disabled={Boolean(busyMsg)} onChange={handleModelChange} />
           <div className="sn-forge-refine-input-row">
-            <input
-              type="text"
+            <AutoGrowTextarea
               className="sn-forge-input sn-html-refine-input"
-              placeholder="输入持续修改指令（如：把滑块步长改为 0.5、增加一组预设案例、补充无谓损失公式推导）…"
-              value={refineText}
-              onChange={(e) => setRefineText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault()
+              minRows={1}
+              maxRows={4}
+              submitOnEnter
+              onSubmit={() => {
+                if (modelMeta.available && refineText.trim() && !busyMsg) {
                   void handleSubmitRefine()
                 }
               }}
+              placeholder="输入持续修改指令（如：把滑块步长改为 0.5、增加一组预设案例、补充无谓损失公式推导）…"
+              value={refineText}
+              onChange={(e) => setRefineText(e.target.value)}
               data-testid="html-refine-input"
             />
             <Button

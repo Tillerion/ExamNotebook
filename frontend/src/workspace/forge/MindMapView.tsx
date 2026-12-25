@@ -1,4 +1,5 @@
 import { CustomOptions } from "./CustomOptions"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { LayoutTemplate } from "lucide-react"
 import { saveBlob } from "../../cloud/Media"
 import { mindMapImage } from "./mindMapImage"
@@ -1189,9 +1190,11 @@ export function MindMapView({
             <CustomOptions error={error} tags={[!!title && "主题",styleMode!==initialPrefs.styleMode && "样式",allowFreeGen && "自由构建",!!extraPrompt && "补充要求"]}>
               <label className="sn-forge-field">
                 <span>中心主题（可选）</span>
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={2}
+                  allowNewlines={false}
                   placeholder={`${notebookTitle} · 知识体系全景图`}
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
@@ -1640,18 +1643,19 @@ export function MindMapView({
             </div>}
             <ForgeModelPicker preferFastEffort compact disabled={refining} onChange={handleModelChange} />
             <div className="sn-forge-refine-input-row">
-              <input
-                type="text"
+              <AutoGrowTextarea
                 className="sn-forge-input"
-                placeholder="微调导图结构（例如：把第三章拆细一层，补充典型公式）…"
-                value={refineText}
-                onChange={(e) => setRefineText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
+                minRows={1}
+                maxRows={4}
+                submitOnEnter
+                onSubmit={() => {
+                  if (!refining && modelAvailable && refineText.trim()) {
                     void handleRefine()
                   }
                 }}
+                placeholder="微调导图结构（例如：把第三章拆细一层，补充典型公式）…"
+                value={refineText}
+                onChange={(e) => setRefineText(e.target.value)}
               />
               <Button
                 type="button"

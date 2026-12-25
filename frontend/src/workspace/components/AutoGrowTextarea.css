@@ -1,0 +1,32 @@
+.sn-autogrow-textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  resize: none;
+  line-height: 1.45;
+  overflow-x: hidden;
+  overflow-y: hidden;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  font-family: inherit;
+  vertical-align: top;
+}
+
+/* Match single-line .sn-forge-input baseline visual height when minRows=1 */
+.sn-forge-view .sn-autogrow-textarea.sn-forge-input {
+  min-height: 36px;
+}
+
+/* Prevent iOS Safari / Android WebView auto-zoom on focus (font-size >= 16px) */
+@media (max-width: 767px), (pointer: coarse) {
+  .sn-autogrow-textarea,
+  .sn-forge-view .sn-autogrow-textarea.sn-forge-input,
+  .sn-forge-view .sn-autogrow-textarea.sn-forge-textarea {
+    font-size: max(16px, var(--sn-forge-text-control, 16px));
+  }
+}
+
+.sn-workspace:not([data-fusion="desktop"]) .sn-autogrow-textarea,
+.sn-workspace:not([data-fusion="desktop"]) .sn-forge-view .sn-autogrow-textarea.sn-forge-input {
+  font-size: max(16px, var(--sn-forge-text-control, 16px));
+}

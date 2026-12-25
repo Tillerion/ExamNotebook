@@ -1,4 +1,5 @@
 import {GraphicPreview} from "../../WideViewer"
+import { AutoGrowTextarea } from "../../components/AutoGrowTextarea"
 import {useTouchWorkspace} from "../../ReaderBar"
 import { ReadingTable } from "../../ReadingTable"
 import { usePlotPinch } from "./usePlotPinch"
@@ -2523,18 +2524,15 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
             </div>
             {props.allowCustomInput !== false && (
               <div className="sn-v4-clarify-custom">
-                <input
-                  type="text"
+                <AutoGrowTextarea
+                  minRows={1}
+                  maxRows={3}
+                  submitOnEnter
+                  onSubmit={submitCustom}
                   value={draft}
                   placeholder="或者补充你具体卡住的地方…"
                   aria-label="补充具体需求"
                   onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault()
-                      submitCustom()
-                    }
-                  }}
                 />
                 <button
                   type="button"

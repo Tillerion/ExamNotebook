@@ -1,4 +1,5 @@
 import { Choice } from "./../Choice"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { useEffect, useState } from "react"
 import { BUILTIN_QUIZ_DEFAULTS, QUIZ_COUNT_LIMITS, QUIZ_QUESTION_TYPE_LABELS,
  fetchGlobalLearningSettings, fetchNotebookLearningSettings, updateGlobalLearningSettings, updateNotebookLearningSettings, updateCourseSharing,
@@ -63,7 +64,7 @@ export function LearningPersonalizationPanel({ initialCourse, activeNotebookId:i
  {course?<>
    <strong>{activeNotebookTitle}</strong>
    <label>本课讲解风格<Choice value={course.explanation_style??""} onChange={e=>setCourse({...course,explanation_style:e.target.value as Explanation||null})}><option value="">跟随全局</option>{options}</Choice></label>
-   <label>教材与考试口径<input maxLength={200} placeholder="如按同济第七版符号与期末评分标准" value={course.exam_standard??""} onChange={e=>setCourse({...course,exam_standard:e.target.value})}/></label>
+   <label>教材与考试口径<AutoGrowTextarea minRows={1} maxRows={3} allowNewlines={false} maxLength={200} placeholder="如按同济第七版符号与期末评分标准" value={course.exam_standard??""} onChange={e=>setCourse({...course,exam_standard:e.target.value})}/></label>
    <label>本课补充指令<textarea rows={6} maxLength={1000} placeholder="与全局自定义指令一起生效" value={course.course_instruction} onChange={e=>setCourse({...course,course_instruction:e.target.value})}/></label>
  </>:<>
    <label>基础讲解风格<Choice value={g.explanation_style??"default"} onChange={e=>setG({...g,explanation_style:e.target.value as Explanation})}>{options}</Choice></label>

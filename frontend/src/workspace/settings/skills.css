@@ -304,7 +304,7 @@
   font-family: inherit;
 }
 
-.sn-skill-field textarea {
+.sn-skill-field textarea:not(.sn-autogrow-textarea) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   resize: vertical;
 }

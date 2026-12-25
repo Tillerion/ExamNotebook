@@ -1,4 +1,5 @@
 import { documentPinch } from "../documentPinch"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate, Settings2 } from "lucide-react"
 import { HeaderFold } from "../HeaderFold"
@@ -453,6 +454,27 @@ export function StudyBookView({
   const [savingMistakeKey, setSavingMistakeKey] = useState<string | null>(null)
   const [savingCardKey, setSavingCardKey] = useState<string | null>(null)
   const [pendingCompileStyle, setPendingCompileStyle] = useState<BookWritingStyle | null>(null)
+  const [isNarrowOutline, setIsNarrowOutline] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth <= 640 : false,
+  )
+  const [expandedOutlineIndices, setExpandedOutlineIndices] = useState<Set<number>>(() => new Set())
+
+  useEffect(() => {
+    if (typeof window === "undefined") return
+    const update = () => setIsNarrowOutline(window.innerWidth <= 640)
+    update()
+    window.addEventListener("resize", update)
+    return () => window.removeEventListener("resize", update)
+  }, [])
+
+  const toggleOutlineRowExpanded = useCallback((idx: number) => {
+    setExpandedOutlineIndices((prev) => {
+      const next = new Set(prev)
+      if (next.has(idx)) next.delete(idx)
+      else next.add(idx)
+      return next
+    })
+  }, [])
 
   const syncOutlineDraft = useCallback((book: BookDetailItem) => {
     const resolvedStyle = resolveWritingStyle(book.config?.writing_style)
@@ -482,6 +504,7 @@ export function StudyBookView({
       const firstActiveIdx = book.chapters.findIndex((c) => c.status !== "skipped")
       setSelectedOutlineRowIndices(firstActiveIdx >= 0 ? [firstActiveIdx] : [])
       setOutlineSourcesOpen(false)
+      setExpandedOutlineIndices(new Set())
     }
   }, [])
 
@@ -2031,7 +2054,7 @@ export function StudyBookView({
                       className={chapterCountMode === "auto" ? "is-active" : ""}
                       onClick={() => setChapterCountMode("auto")}
                     >
-                      AI 依据资料自适应（最多 20 章）
+                      AI 自适应（≤20 章）
                     </button>
                     <button
                       type="button"
@@ -2086,9 +2109,11 @@ export function StudyBookView({
             <CustomOptions error={error} tags={[!!titleDraft && "名称",writingStyleDraft!=="follow_personalization" && "风格",!!customStyleNoteDraft && "微调",allowFreeGen && "自由规划",!!extraPrompt && "补充要求",focusWeakPoints && "薄弱点"]}>
               <label className="sn-forge-field">
                 <span>教材名称（可选）</span>
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={2}
+                  allowNewlines={false}
                   placeholder={`${notebookTitle} · 精讲教材`}
                   value={titleDraft}
                   onChange={(e) => setTitleDraft(e.target.value)}
@@ -2125,9 +2150,11 @@ export function StudyBookView({
                   <strong>{writingStyleLabel(writingStyleDraft)}：</strong>
                   <span>{writingStyleHint(writingStyleDraft)}</span>
                 </div>
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={4}
+                  allowNewlines={false}
                   maxLength={160}
                   placeholder="自定义风格微调（可选，如：按考研 408 节奏写、公式符号逐一加中文注释）"
                   value={customStyleNoteDraft}
@@ -2189,7 +2216,7 @@ export function StudyBookView({
       ) : isOutlineGate ? (
         /* ==================== 2. OUTLINE REVIEW GATE ==================== */
         <div className="sn-forge-body">
-          <div className="sn-forge-form-card">
+          <div className="sn-plan-form sn-forge-form-card sn-book-outline-card">
             <div className="sn-forge-group-head">
               <h3 className="sn-forge-group-title">
                 第二步：审阅与调整章节大纲（支持预留空章与自定义首批编排）
@@ -2202,11 +2229,14 @@ export function StudyBookView({
             <div className="sn-forge-inline-controls">
               <label className="sn-forge-field" style={{ flex: 2 }}>
                 <span>教材名称</span>
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={2}
+                  allowNewlines={false}
                   value={outlineTitle}
                   onChange={(e) => setOutlineTitle(e.target.value)}
+                  data-testid="book-outline-title-input"
                 />
               </label>
               <label className="sn-forge-field" style={{ flex: 1 }}>
@@ -2246,189 +2276,293 @@ export function StudyBookView({
             <div className="sn-forge-inline-controls">
               <label className="sn-forge-field" style={{ flex: 1 }}>
                 <span>一句话简介</span>
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={4}
+                  allowNewlines={false}
                   value={outlineSubtitle}
                   onChange={(e) => setOutlineSubtitle(e.target.value)}
+                  data-testid="book-outline-subtitle-input"
                 />
               </label>
               <label className="sn-forge-field" style={{ flex: 1 }}>
                 <span>自定义风格微调（可选）</span>
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input"
+                  minRows={1}
+                  maxRows={4}
+                  allowNewlines={false}
                   maxLength={160}
                   placeholder="如：多举工程案例、每个公式补中文注释"
                   value={outlineCustomStyleNote}
                   onChange={(e) => setOutlineCustomStyleNote(e.target.value)}
+                  data-testid="book-outline-style-note-input"
                 />
               </label>
             </div>
 
+            {isNarrowOutline && outlineRows.length > 0 && (
+              <div className="sn-book-outline-list-bar" data-testid="book-outline-list-bar">
+                <span className="sn-book-outline-list-count">
+                  共 {outlineRows.length} 章 · 点击单章展开编辑
+                </span>
+                <button
+                  type="button"
+                  className="sn-forge-mini-btn"
+                  data-testid="book-outline-expand-all-btn"
+                  onClick={() => {
+                    const allExpanded = expandedOutlineIndices.size >= outlineRows.length
+                    setExpandedOutlineIndices(
+                      allExpanded ? new Set() : new Set(outlineRows.map((_, i) => i)),
+                    )
+                  }}
+                >
+                  {expandedOutlineIndices.size >= outlineRows.length ? "收起全部" : "展开全部"}
+                </button>
+              </div>
+            )}
+
             <div className="sn-book-outline-list" data-testid="book-outline-editor">
               {outlineRows.map((row, idx) => {
                 const isCheckedForInitial = selectedOutlineRowIndices.includes(idx)
+                const isExpanded = !isNarrowOutline || expandedOutlineIndices.has(idx)
+                const checkboxEl = activeBook.status === "outline_draft" ? (
+                  <input
+                    type="checkbox"
+                    className="sn-book-outline-compile-check"
+                    checked={!row.skipped && (initialCompileMode === "all" || (initialCompileMode === "first" ? idx === outlineRows.findIndex((r) => !r.skipped) : initialCompileMode === "custom" && isCheckedForInitial))}
+                    disabled={row.skipped}
+                    title="勾选后将在确认目录时一并编排本章"
+                    aria-label={`勾选首批编排第 ${idx + 1} 章`}
+                    data-testid={`book-outline-check-${idx}`}
+                    onChange={(e) => {
+                      const checked = e.target.checked
+                      setInitialCompileMode("custom")
+                      setSelectedOutlineRowIndices((prev) => {
+                        const base =
+                          initialCompileMode === "all"
+                            ? outlineRows.map((_, i) => i).filter((i) => !outlineRows[i].skipped)
+                            : initialCompileMode === "first"
+                              ? [outlineRows.findIndex((r) => !r.skipped)].filter((i) => i >= 0)
+                              : initialCompileMode === "none"
+                                ? []
+                                : prev
+                        if (checked) {
+                          return Array.from(new Set([...base, idx])).sort((a, b) => a - b)
+                        }
+                        return base.filter((i) => i !== idx)
+                      })
+                    }}
+                  />
+                ) : null
+
                 return (
                 <div
                   key={row.id || `draft-${idx}`}
-                  className={`sn-book-outline-row${row.skipped ? " is-skipped" : ""}${row.priority_flag === "focus" ? " is-focus" : ""}`}
+                  className={`sn-book-outline-row${row.skipped ? " is-skipped" : ""}${row.priority_flag === "focus" ? " is-focus" : ""}${!isExpanded ? " is-collapsed" : ""}`}
+                  data-testid={`book-outline-row-${idx}`}
+                  data-expanded={isExpanded ? "true" : "false"}
                 >
-                  <div className="sn-book-outline-row-head">
-                    {activeBook.status === "outline_draft" && (
-                      <input
-                        type="checkbox"
-                        className="sn-book-outline-compile-check"
-                        checked={!row.skipped && (initialCompileMode === "all" || (initialCompileMode === "first" ? idx === outlineRows.findIndex((r) => !r.skipped) : initialCompileMode === "custom" && isCheckedForInitial))}
-                        disabled={row.skipped}
-                        title="勾选后将在确认目录时一并编排本章"
-                        aria-label={`勾选首批编排第 ${idx + 1} 章`}
-                        data-testid={`book-outline-check-${idx}`}
-                        onChange={(e) => {
-                          const checked = e.target.checked
-                          setInitialCompileMode("custom")
-                          setSelectedOutlineRowIndices((prev) => {
-                            const base =
-                              initialCompileMode === "all"
-                                ? outlineRows.map((_, i) => i).filter((i) => !outlineRows[i].skipped)
-                                : initialCompileMode === "first"
-                                  ? [outlineRows.findIndex((r) => !r.skipped)].filter((i) => i >= 0)
-                                  : initialCompileMode === "none"
-                                    ? []
-                                    : prev
-                            if (checked) {
-                              return Array.from(new Set([...base, idx])).sort((a, b) => a - b)
-                            }
-                            return base.filter((i) => i !== idx)
-                          })
-                        }}
-                      />
-                    )}
-                    <span className="sn-mono sn-book-ch-num">第 {idx + 1} 章</span>
-                    <input
-                      type="text"
-                      className="sn-forge-input sn-book-outline-title-input"
-                      value={row.title}
-                      onChange={(e) =>
-                        setOutlineRows((prev) =>
-                          prev.map((it, i) => (i === idx ? { ...it, title: e.target.value } : it)),
-                        )
-                      }
-                    />
-                    <div className="sn-book-outline-row-ops">
+                  {isNarrowOutline && !isExpanded ? (
+                    <div className="sn-book-outline-compact-head">
+                      {checkboxEl}
                       <button
                         type="button"
-                        className={`sn-book-chip-toggle${row.priority_flag === "focus" ? " is-on" : ""}`}
-                        onClick={() =>
-                          setOutlineRows((prev) =>
-                            prev.map((it, i) =>
-                              i === idx
-                                ? { ...it, priority_flag: it.priority_flag === "focus" ? "normal" : "focus" }
-                                : it,
-                            ),
-                          )
-                        }
-                        title="标记为重点深讲章节"
+                        className="sn-book-outline-compact-trigger"
+                        aria-expanded={false}
+                        data-testid={`book-outline-toggle-${idx}`}
+                        onClick={() => toggleOutlineRowExpanded(idx)}
                       >
-                        <Flame size={12} />
-                        <span>重点</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={`sn-book-chip-toggle${row.skipped ? " is-skip" : ""}`}
-                        onClick={() =>
-                          setOutlineRows((prev) =>
-                            prev.map((it, i) => (i === idx ? { ...it, skipped: !it.skipped } : it)),
-                          )
-                        }
-                        title="已掌握可跳过，不消耗生成额度"
-                      >
-                        <span>{row.skipped ? "已跳过" : "跳过"}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="sn-forge-icon-btn"
-                        disabled={idx === 0}
-                        aria-label="上移章节"
-                        onClick={() => {
-                          setOutlineRows((prev) => {
-                            const next = [...prev]
-                            ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
-                            return next
-                          })
-                          setSelectedOutlineRowIndices((prev) =>
-                            prev
-                              .map((i) => (i === idx ? idx - 1 : i === idx - 1 ? idx : i))
-                              .sort((a, b) => a - b),
-                          )
-                        }}
-                      >
-                        <ArrowUp size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="sn-forge-icon-btn"
-                        disabled={idx === outlineRows.length - 1}
-                        aria-label="下移章节"
-                        onClick={() => {
-                          setOutlineRows((prev) => {
-                            const next = [...prev]
-                            ;[next[idx + 1], next[idx]] = [next[idx], next[idx + 1]]
-                            return next
-                          })
-                          setSelectedOutlineRowIndices((prev) =>
-                            prev
-                              .map((i) => (i === idx ? idx + 1 : i === idx + 1 ? idx : i))
-                              .sort((a, b) => a - b),
-                          )
-                        }}
-                      >
-                        <ArrowDown size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="sn-forge-icon-btn is-danger"
-                        disabled={outlineRows.length <= 1}
-                        aria-label="删除章节"
-                        onClick={() => {
-                          setOutlineRows((prev) => prev.filter((_, i) => i !== idx))
-                          setSelectedOutlineRowIndices((prev) =>
-                            prev.filter((i) => i !== idx).map((i) => (i > idx ? i - 1 : i)),
-                          )
-                        }}
-                      >
-                        <Trash2 size={13} />
+                        <span className="sn-mono sn-book-ch-num">第 {idx + 1} 章</span>
+                        <span className="sn-book-outline-compact-title">
+                          {row.title.trim() || "未命名章节"}
+                        </span>
+                        {row.priority_flag === "focus" && (
+                          <span className="sn-book-outline-mini-tag is-focus">重点</span>
+                        )}
+                        {row.skipped && (
+                          <span className="sn-book-outline-mini-tag is-skip">跳过</span>
+                        )}
+                        <ChevronDown size={15} className="sn-book-outline-chevron" aria-hidden="true" />
                       </button>
                     </div>
-                  </div>
-                  <div className="sn-book-outline-goal-row">
-                    <input
-                      type="text"
-                      className="sn-forge-input sn-book-outline-goal-input"
-                      placeholder="本章核心学习目标（留空可点右侧「AI 补目标」自动生成）…"
-                      value={row.goal}
-                      onChange={(e) =>
-                        setOutlineRows((prev) =>
-                          prev.map((it, i) => (i === idx ? { ...it, goal: e.target.value } : it)),
-                        )
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="sn-book-outline-ai-btn"
-                      disabled={suggestingGoalRowIdx !== null || !row.title.trim()}
-                      onClick={() => void handleSuggestChapterGoals([idx])}
-                      title="由 AI 结合全书目录与课程资料自动填写本章学习目标和核心概念"
-                      data-testid={`book-outline-suggest-row-${idx}`}
-                    >
-                      {suggestingGoalRowIdx === idx || suggestingGoalRowIdx === "all" ? (
-                        <Loader2 size={12} className="sn-spin" />
-                      ) : (
-                        <Wand2 size={12} />
-                      )}
-                      <span>AI 补目标</span>
-                    </button>
-                  </div>
+                  ) : (
+                    <>
+                      <div className="sn-book-outline-row-head">
+                        <div className="sn-book-outline-row-lead">
+                          {checkboxEl}
+                          <span className="sn-mono sn-book-ch-num">第 {idx + 1} 章</span>
+                          {isNarrowOutline && (
+                            <button
+                              type="button"
+                              className="sn-book-outline-collapse-btn"
+                              aria-expanded={true}
+                              aria-label={`收起第 ${idx + 1} 章`}
+                              data-testid={`book-outline-toggle-${idx}`}
+                              onClick={() => toggleOutlineRowExpanded(idx)}
+                            >
+                              <span>收起</span>
+                              <ChevronUp size={14} aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                        <AutoGrowTextarea
+                          className="sn-forge-input sn-book-outline-title-input"
+                          minRows={1}
+                          maxRows={3}
+                          allowNewlines={false}
+                          aria-label={`第 ${idx + 1} 章标题`}
+                          value={row.title}
+                          onChange={(e) =>
+                            setOutlineRows((prev) =>
+                              prev.map((it, i) => (i === idx ? { ...it, title: e.target.value } : it)),
+                            )
+                          }
+                          data-testid={`book-outline-row-title-${idx}`}
+                        />
+                        <div className="sn-book-outline-row-ops">
+                          <button
+                            type="button"
+                            className={`sn-book-chip-toggle${row.priority_flag === "focus" ? " is-on" : ""}`}
+                            onClick={() =>
+                              setOutlineRows((prev) =>
+                                prev.map((it, i) =>
+                                  i === idx
+                                    ? { ...it, priority_flag: it.priority_flag === "focus" ? "normal" : "focus" }
+                                    : it,
+                                ),
+                              )
+                            }
+                            title="标记为重点深讲章节"
+                          >
+                            <Flame size={12} />
+                            <span>重点</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`sn-book-chip-toggle${row.skipped ? " is-skip" : ""}`}
+                            onClick={() =>
+                              setOutlineRows((prev) =>
+                                prev.map((it, i) => (i === idx ? { ...it, skipped: !it.skipped } : it)),
+                              )
+                            }
+                            title="已掌握可跳过，不消耗生成额度"
+                          >
+                            <span>{row.skipped ? "已跳过" : "跳过"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="sn-forge-icon-btn"
+                            disabled={idx === 0}
+                            aria-label="上移章节"
+                            onClick={() => {
+                              setOutlineRows((prev) => {
+                                const next = [...prev]
+                                ;[next[idx - 1], next[idx]] = [next[idx], next[idx - 1]]
+                                return next
+                              })
+                              setSelectedOutlineRowIndices((prev) =>
+                                prev
+                                  .map((i) => (i === idx ? idx - 1 : i === idx - 1 ? idx : i))
+                                  .sort((a, b) => a - b),
+                              )
+                              setExpandedOutlineIndices((prev) => {
+                                const next = new Set<number>()
+                                prev.forEach((i) => {
+                                  next.add(i === idx ? idx - 1 : i === idx - 1 ? idx : i)
+                                })
+                                return next
+                              })
+                            }}
+                          >
+                            <ArrowUp size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="sn-forge-icon-btn"
+                            disabled={idx === outlineRows.length - 1}
+                            aria-label="下移章节"
+                            onClick={() => {
+                              setOutlineRows((prev) => {
+                                const next = [...prev]
+                                ;[next[idx + 1], next[idx]] = [next[idx], next[idx + 1]]
+                                return next
+                              })
+                              setSelectedOutlineRowIndices((prev) =>
+                                prev
+                                  .map((i) => (i === idx ? idx + 1 : i === idx + 1 ? idx : i))
+                                  .sort((a, b) => a - b),
+                              )
+                              setExpandedOutlineIndices((prev) => {
+                                const next = new Set<number>()
+                                prev.forEach((i) => {
+                                  next.add(i === idx ? idx + 1 : i === idx + 1 ? idx : i)
+                                })
+                                return next
+                              })
+                            }}
+                          >
+                            <ArrowDown size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="sn-forge-icon-btn is-danger"
+                            disabled={outlineRows.length <= 1}
+                            aria-label="删除章节"
+                            onClick={() => {
+                              setOutlineRows((prev) => prev.filter((_, i) => i !== idx))
+                              setSelectedOutlineRowIndices((prev) =>
+                                prev.filter((i) => i !== idx).map((i) => (i > idx ? i - 1 : i)),
+                              )
+                              setExpandedOutlineIndices((prev) => {
+                                const next = new Set<number>()
+                                prev.forEach((i) => {
+                                  if (i < idx) next.add(i)
+                                  else if (i > idx) next.add(i - 1)
+                                })
+                                return next
+                              })
+                            }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="sn-book-outline-goal-row">
+                        <AutoGrowTextarea
+                          className="sn-forge-input sn-book-outline-goal-input"
+                          minRows={1}
+                          maxRows={4}
+                          allowNewlines={false}
+                          aria-label={`第 ${idx + 1} 章学习目标`}
+                          placeholder="本章核心学习目标（留空可点「AI 补目标」自动生成）…"
+                          value={row.goal}
+                          onChange={(e) =>
+                            setOutlineRows((prev) =>
+                              prev.map((it, i) => (i === idx ? { ...it, goal: e.target.value } : it)),
+                            )
+                          }
+                          data-testid={`book-outline-row-goal-${idx}`}
+                        />
+                        <button
+                          type="button"
+                          className="sn-book-outline-ai-btn"
+                          disabled={suggestingGoalRowIdx !== null || !row.title.trim()}
+                          onClick={() => void handleSuggestChapterGoals([idx])}
+                          title="由 AI 结合全书目录与课程资料自动填写本章学习目标和核心概念"
+                          data-testid={`book-outline-suggest-row-${idx}`}
+                        >
+                          {suggestingGoalRowIdx === idx || suggestingGoalRowIdx === "all" ? (
+                            <Loader2 size={12} className="sn-spin" />
+                          ) : (
+                            <Wand2 size={12} />
+                          )}
+                          <span>AI 补目标</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
                 )
               })}
@@ -2442,7 +2576,8 @@ export function StudyBookView({
                   variant="outline"
                   disabled={outlineRows.length >= 20}
                   title={outlineRows.length >= 20 ? "单本教材最多支持 20 章" : undefined}
-                  onClick={() =>
+                  onClick={() => {
+                    const nextIndex = outlineRows.length
                     setOutlineRows((prev) =>
                       prev.length >= 20
                         ? prev
@@ -2458,7 +2593,10 @@ export function StudyBookView({
                             },
                           ],
                     )
-                  }
+                    if (nextIndex < 20) {
+                      setExpandedOutlineIndices((prev) => new Set(prev).add(nextIndex))
+                    }
+                  }}
                   data-testid="book-outline-add-chapter-btn"
                 >
                   <Plus size={13} />
@@ -2616,7 +2754,7 @@ export function StudyBookView({
               </div>
             )}
 
-            <div className="sn-book-outline-actions">
+            <div className="sn-book-outline-actions sn-plan-submit" data-testid="book-outline-submit-bar">
               <div style={{ flex: 1 }} />
 
               {activeBook.status !== "outline_draft" && (
@@ -3245,9 +3383,11 @@ export function StudyBookView({
                       </optgroup>
                     ))}
                   </Choice>
-                  <input
-                    type="text"
+                  <AutoGrowTextarea
                     className="sn-book-tools-style-input"
+                    minRows={1}
+                    maxRows={3}
+                    allowNewlines={false}
                     maxLength={160}
                     placeholder="自定义风格补充（仅影响后续未编章节）"
                     value={defaultStyleNoteDraft}
@@ -3634,9 +3774,11 @@ export function StudyBookView({
                               {/* Inline Manual Markdown Editor */}
                               {isEditingThis ? (
                                 <div className="sn-book-inline-editor">
-                                  <input
-                                    type="text"
+                                  <AutoGrowTextarea
                                     className="sn-forge-input"
+                                    minRows={1}
+                                    maxRows={2}
+                                    allowNewlines={false}
                                     value={editingBlock.title}
                                     onChange={(e) =>
                                       setEditingBlock((prev) =>
@@ -3905,20 +4047,17 @@ export function StudyBookView({
                                     </div>
                                   ))}
                                   <div className="sn-book-note-input-row">
-                                    <input
-                                      type="text"
+                                    <AutoGrowTextarea
                                       className="sn-forge-input"
+                                      minRows={1}
+                                      maxRows={4}
+                                      submitOnEnter
+                                      onSubmit={() => void handleAddBlockNote(block.id)}
                                       placeholder="记一句自己的理解或考场提醒（改写本节不会丢失）…"
                                       value={noteDraftMap[block.id] || ""}
                                       onChange={(e) =>
                                         setNoteDraftMap((prev) => ({ ...prev, [block.id]: e.target.value }))
                                       }
-                                      onKeyDown={(e) => {
-                                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                                          e.preventDefault()
-                                          void handleAddBlockNote(block.id)
-                                        }
-                                      }}
                                     />
                                     <Button
                                       type="button"
@@ -4371,18 +4510,15 @@ export function StudyBookView({
                             data-testid="book-doubt-memo-bar"
                           >
                             <HelpCircle size={14} style={{ color: "#d97706", flexShrink: 0 }} />
-                            <input
-                              type="text"
+                            <AutoGrowTextarea
+                              minRows={1}
+                              maxRows={4}
                               maxLength={240}
+                              submitOnEnter
+                              onSubmit={() => void handleSaveChapterDoubtMemo(activeChapter.id)}
                               placeholder="可选：记一句本章还没搞懂的地方（会显示在左侧目录方便回头复盘）"
                               value={doubtMemoDraft}
                               onChange={(e) => setDoubtMemoDraft(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                                  e.preventDefault()
-                                  void handleSaveChapterDoubtMemo(activeChapter.id)
-                                }
-                              }}
                               data-testid="book-doubt-memo-input"
                             />
                             <Button

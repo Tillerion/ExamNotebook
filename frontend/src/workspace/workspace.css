@@ -1770,6 +1770,31 @@ body:has(#root > .sn-workspace) {
   color: var(--sn-ink);
 }
 
+.sn-workspace .sn-appearance-device-scope {
+  background: color-mix(in srgb, var(--sn-accent-soft) 35%, var(--sn-surface-elevated));
+}
+
+.sn-workspace .sn-appearance-device-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.sn-workspace .sn-appearance-device-actions button {
+  border: 1px solid var(--sn-border);
+  background: var(--sn-surface-elevated);
+  border-radius: 8px;
+  white-space: nowrap;
+}
+
+.sn-workspace .sn-appearance-action-msg {
+  margin: 0;
+  font-size: calc(12.5px * var(--sn-scale));
+  color: var(--sn-accent);
+  line-height: 1.45;
+}
+
 .sn-workspace .sn-segmented {
   display: inline-flex;
   flex-wrap: wrap;
