@@ -258,7 +258,55 @@ def test_agy_four_layer_isolation_40kb_stdin_schema_and_streaming(monkeypatch: p
     assert not Path(str(captured["cwd"])).exists()
 
 
-def test_agy_effort_flag_passed_only_when_model_lacks_suffix(monkeypatch: pytest.MonkeyPatch):
+_SAMPLE_23_AGY_MODELS_OUTPUT = "\n".join([
+    "Fetching available models...",
+    "gemini-4-neon-low\tGemini 4 Neon (Low)",
+    "gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+    "gemini-4-neon-high\tGemini 4 Neon (High)",
+    "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+    "gemini-helium-low\tGemini Helium (Low)",
+    "gemini-helium-medium\tGemini Helium (Medium)",
+    "gemini-helium-high\tGemini Helium (High)",
+    "gemini-helium-xhigh\tGemini Helium (XHigh)",
+    "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+    "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)",
+    "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+    "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)",
+    "gemini-4-carbon-low\tGemini 4 Carbon (Low)",
+    "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)",
+    "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+    "claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+    "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+    "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+    "claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)",
+    "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)",
+    "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+    "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+    "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+])
+
+
+@pytest.mark.parametrize(
+    ("requested_model", "reasoning_effort", "expected_cli_model"),
+    [
+        ("gemini-4-neon", "high", "gemini-4-neon-high"),
+        ("gemini-4-neon", "xhigh", "gemini-4-neon-xhigh"),
+        ("gemini-4-carbon", "xhigh", "gemini-4-carbon-high"),
+        ("gemini-4-neon", None, "gemini-4-neon-medium"),
+        ("gemini-4-neon", "auto", "gemini-4-neon-medium"),
+        ("gemini-4-neon-low", None, "gemini-4-neon-low"),
+        ("gemini-4-neon-low", "high", "gemini-4-neon-low"),
+        ("gemini-pro-orchestrator-neon", None, "gemini-pro-orchestrator-neon"),
+        ("gemini-pro-orchestrator-neon", "high", "gemini-pro-orchestrator-neon"),
+        ("gemini-pro-orchestrator", "medium", "gemini-pro-orchestrator"),
+    ],
+)
+def test_agy_folded_model_transparent_slug_resolution_without_effort_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    requested_model: str,
+    reasoning_effort: str | None,
+    expected_cli_model: str,
+):
     monkeypatch.setenv("EXAMNOTEBOOK_AGY_CLI_PATH", sys.executable)
     spawn = asyncio.create_subprocess_exec
     seen_args: list[str] = []
@@ -272,18 +320,59 @@ def test_agy_effort_flag_passed_only_when_model_lacks_suffix(monkeypatch: pytest
         return await spawn(sys.executable, "-c", script, **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_subprocess)
+    known = local_cli.parse_agy_models_output(_SAMPLE_23_AGY_MODELS_OUTPUT)
     result = asyncio.run(
         local_cli.run_local_cli_completion(
-            SimpleNamespace(preset_id="agy_cli"),
-            model="gemini-pro-orchestrator",
+            SimpleNamespace(preset_id="agy_cli", models=tuple(known)),
+            model=requested_model,
             instructions="hi",
             user_prompt="hello",
-            reasoning_effort="medium",
+            reasoning_effort=reasoning_effort,
         )
     )
     assert result["output_text"] == "OK"
-    assert "--effort" in seen_args
-    assert seen_args[seen_args.index("--effort") + 1] == "medium"
+    assert "--effort" not in seen_args
+    assert seen_args[seen_args.index("--model") + 1] == expected_cli_model
+
+
+@pytest.mark.parametrize(
+    ("bad_model", "bad_effort"),
+    [
+        ("-danger", None),
+        ("gemini 4 neon", "high"),
+        ("gemini-4-neon;rm", "high"),
+        ("gemini-4-neon\nbad", None),
+        ("gemini-4-neon", "high;rm"),
+        ("gemini-4-neon", "--sandbox"),
+        ("gemini-4-neon", "invalid tier"),
+    ],
+)
+def test_agy_resolution_rejects_unsafe_model_or_effort_inputs(
+    monkeypatch: pytest.MonkeyPatch, bad_model: str, bad_effort: str | None
+):
+    monkeypatch.setenv("EXAMNOTEBOOK_AGY_CLI_PATH", sys.executable)
+    called = False
+
+    async def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("Subprocess must not spawn on invalid model/effort")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_if_called)
+
+    with pytest.raises(WorkspaceError) as exc_info:
+        asyncio.run(
+            local_cli.run_local_cli_completion(
+                SimpleNamespace(preset_id="agy_cli"),
+                model=bad_model,
+                instructions="hi",
+                user_prompt="hello",
+                reasoning_effort=bad_effort,
+            )
+        )
+    assert exc_info.value.status == 422
+    assert exc_info.value.code == "model_unavailable"
+    assert not called
 
 
 @pytest.mark.parametrize(
@@ -406,21 +495,47 @@ def test_agy_rejects_visual_attachments_and_never_advertises_vision(monkeypatch:
 
 
 def test_agy_models_and_usage_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    raw_models = (
-        "Fetching available models...\n"
-        "gemini-4-neon-high\tGemini Neon (High)\n"
-        "gemini-helium-high\tGemini Helium (High)\n"
-        "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n"
-    )
-    parsed_models = local_cli.parse_agy_models_output(raw_models)
+    parsed_models = local_cli.parse_agy_models_output(_SAMPLE_23_AGY_MODELS_OUTPUT)
     assert [m.id for m in parsed_models] == [
-        "gemini-4-neon-high",
-        "gemini-helium-high",
-        "claude-sonnet-5-5-high",
+        "gemini-4-neon",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
     ]
-    assert all(m.supports_vision is False for m in parsed_models)
-    assert parsed_models[0].context_window == 1_000_000
-    assert parsed_models[2].context_window == 200_000
+    by_id = {m.id: m for m in parsed_models}
+    assert by_id["gemini-4-neon"].display_name == "Gemini 4 Neon"
+    assert by_id["gemini-4-neon"].reasoning_efforts == ["low", "medium", "high", "xhigh"]
+    assert by_id["gemini-4-neon"].default_reasoning_effort == "medium"
+    assert by_id["gemini-helium"].reasoning_efforts == ["low", "medium", "high", "xhigh"]
+    assert by_id["gemini-4-hydrogen"].reasoning_efforts == ["low", "medium", "high", "xhigh"]
+    assert by_id["gemini-4-carbon"].display_name == "Gemini 4 Carbon"
+    assert by_id["gemini-4-carbon"].reasoning_efforts == ["low", "medium", "high"]
+    assert by_id["gemini-4-carbon"].default_reasoning_effort == "medium"
+    assert by_id["claude-opus-5-5"].reasoning_efforts == ["low", "medium", "high"]
+    assert by_id["claude-sonnet-5-5"].display_name == "Claude Sonnet 5.5"
+    assert by_id["claude-sonnet-5-5"].reasoning_efforts == ["low", "medium", "high"]
+    assert by_id["gemini-pro-orchestrator-neon"].reasoning_efforts == []
+    assert by_id["gemini-pro-orchestrator-neon"].default_reasoning_effort is None
+    assert by_id["gemini-pro-orchestrator-neon"].supports_reasoning is False
+    assert by_id["gemini-pro-orchestrator"].reasoning_efforts == []
+    assert by_id["gemini-pro-orchestrator"].default_reasoning_effort is None
+    assert by_id["gemini-pro-orchestrator"].supports_reasoning is False
+    assert all(m.supports_vision is False and m.supports_tools is False for m in parsed_models)
+    assert by_id["gemini-4-neon"].context_window == 1_000_000
+    assert by_id["claude-sonnet-5-5"].context_window == 200_000
+
+    # Folding is idempotent and registry enrichment preserves exact efforts (including xhigh & empty orchestrator)
+    assert local_cli.fold_agy_cli_models(parsed_models) == parsed_models
+    enriched = [registry.enrich_model_entry(m, provider_preset_id="agy_cli") for m in parsed_models]
+    enriched_by_id = {m.id: m for m in enriched}
+    assert enriched_by_id["gemini-4-neon"].reasoning_efforts == ["low", "medium", "high", "xhigh"]
+    assert enriched_by_id["gemini-4-carbon"].reasoning_efforts == ["low", "medium", "high"]
+    assert enriched_by_id["gemini-pro-orchestrator-neon"].reasoning_efforts == []
+    assert enriched_by_id["gemini-pro-orchestrator-neon"].default_reasoning_effort is None
 
     # Test detect_agy_models via mock subprocess
     monkeypatch.setenv("EXAMNOTEBOOK_AGY_CLI_PATH", sys.executable)
@@ -428,16 +543,13 @@ def test_agy_models_and_usage_parsing(tmp_path: Path, monkeypatch: pytest.Monkey
 
     async def fake_models_proc(*args, **kwargs):
         assert args[1] == "models"
-        script = f"print({raw_models!r})"
+        script = f"print({_SAMPLE_23_AGY_MODELS_OUTPUT!r})"
         return await spawn(sys.executable, "-c", script, **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_models_proc)
     live_models = asyncio.run(local_cli.detect_agy_models())
-    assert [m.id for m in live_models] == [
-        "gemini-4-neon-high",
-        "gemini-helium-high",
-        "claude-sonnet-5-5-high",
-    ]
+    assert len(live_models) == 8
+    assert [m.id for m in live_models] == [m.id for m in parsed_models]
 
     # Parse agy usage --json cleanly without credentials
     sample_usage = json.dumps({
@@ -479,6 +591,71 @@ def test_agy_models_and_usage_parsing(tmp_path: Path, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(subprocess, "run", fake_timeout)
     assert local_cli.fetch_agy_usage(Path(sys.executable), timeout_seconds=0.5) is None
+
+
+def test_legacy_persisted_23_agy_models_json_autofolds_on_read(
+    isolated_app_client, monkeypatch: pytest.MonkeyPatch
+):
+    """Old DB rows storing 23 raw effort-suffixed agy models auto-fold to 8 clean models without clicking Refresh."""
+    client, mgr = isolated_app_client
+    monkeypatch.setenv("EXAMNOTEBOOK_AGY_CLI_PATH", sys.executable)
+
+    legacy_rows = []
+    for raw_line in _SAMPLE_23_AGY_MODELS_OUTPUT.splitlines()[1:]:
+        slug, label = raw_line.split("\t", 1)
+        legacy_rows.append({
+            "id": slug,
+            "display_name": label,
+            "enabled": True,
+            "supports_vision": False,
+            "supports_reasoning": True,
+            "supports_tools": False,
+            # Simulate stale old enrichment that mistakenly gave orchestrators 3 efforts
+            "reasoning_efforts": ["low", "medium", "high"] if "orchestrator" in slug else [],
+            "default_reasoning_effort": "medium" if "orchestrator" in slug else None,
+            "slots": ["chat", "reasoning"],
+        })
+    assert len(legacy_rows) == 23
+
+    with mgr.lease() as store:
+        with store.transaction(write=True) as conn:
+            conn.execute(
+                "INSERT INTO provider_configs "
+                "(id, preset_id, name, protocol, base_url, api_key_encrypted, enabled, models_json, extra_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "legacy-agy-23",
+                    "agy_cli",
+                    "Antigravity CLI (agy)",
+                    "local_cli",
+                    "",
+                    "",
+                    1,
+                    json.dumps(legacy_rows, ensure_ascii=False),
+                    "{}",
+                    "2026-12-24T00:00:00Z",
+                    "2026-12-24T00:00:00Z",
+                ),
+            )
+
+    overview = client.get("/api/v1/providers").json()
+    agy = next(p for p in overview["providers"] if p["id"] == "legacy-agy-23")
+    assert len(agy["models"]) == 8
+    by_id = {m["id"]: m for m in agy["models"]}
+    assert by_id["gemini-4-neon"]["display_name"] == "Gemini 4 Neon"
+    assert by_id["gemini-4-neon"]["reasoning_efforts"] == ["low", "medium", "high", "xhigh"]
+    assert by_id["gemini-4-carbon"]["reasoning_efforts"] == ["low", "medium", "high"]
+    assert by_id["gemini-pro-orchestrator-neon"]["reasoning_efforts"] == []
+    assert by_id["gemini-pro-orchestrator-neon"]["default_reasoning_effort"] is None
+    assert by_id["gemini-pro-orchestrator"]["reasoning_efforts"] == []
+
+    # Runtime config also receives folded models cleanly
+    with mgr.lease() as store:
+        with store.transaction(write=False) as conn:
+            rt = registry.get_provider_runtime(conn, "legacy-agy-23")
+    assert len(rt.models) == 8
+    assert rt.find_model("gemini-4-neon").reasoning_efforts == ["low", "medium", "high", "xhigh"]
+    assert rt.find_model("gemini-pro-orchestrator-neon").reasoning_efforts == []
 
 
 def test_presets_and_local_cli_cleanup_and_legacy_db_compat(

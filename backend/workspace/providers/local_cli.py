@@ -40,7 +40,22 @@ DEFAULT_CLI_WHICH: Callable[[str], str | None] | None = None
 DEFAULT_AGY_USAGE_FETCHER: Callable[[Path], LocalCliUsageSummary | None] | None = None
 
 _SAFE_MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
+_AGY_EFFORT_ORDER: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+_AGY_EFFORT_RANK: dict[str, int] = {effort: idx for idx, effort in enumerate(_AGY_EFFORT_ORDER)}
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:none|low|medium|high|xhigh|max)$", re.IGNORECASE)
+_AGY_EFFORT_SPLIT_RE = re.compile(r"^(?P<base>.+)-(?P<effort>none|low|medium|high|xhigh|max)$", re.IGNORECASE)
+_AGY_LABEL_EFFORT_SUFFIX_RE = re.compile(
+    r"\s*[\(（]\s*(?:none|low|medium|high|xhigh|max)\s*[\)）]\s*$",
+    re.IGNORECASE,
+)
+_AGY_ALLOWED_EFFORT_INPUTS: frozenset[str] = frozenset({
+    "auto",
+    "default",
+    "off",
+    "on",
+    "minimal",
+    *_AGY_EFFORT_ORDER,
+})
 
 _AGY_OS_ENV_ALLOWLIST: frozenset[str] = frozenset({
     "systemroot",
@@ -114,10 +129,14 @@ def _cm(
     *,
     preset_id: str = "",
     reasoning: bool = False,
+    efforts: Sequence[str] | None = None,
+    default_effort: str | None = None,
     ctx: int | None = 200_000,
 ) -> ProviderModelEntry:
+    effort_list = [str(e).strip().lower() for e in (efforts or ()) if str(e).strip()]
+    has_reasoning = reasoning or any(e != "none" for e in effort_list)
     slots: list[Any] = ["chat"]
-    if reasoning:
+    if has_reasoning:
         slots.append("reasoning")
     return ProviderModelEntry(
         id=mid,
@@ -126,8 +145,10 @@ def _cm(
         input_modalities=["text"],
         output_modalities=["text"],
         supports_vision=False,
-        supports_reasoning=reasoning,
+        supports_reasoning=has_reasoning,
         supports_tools=False,
+        reasoning_efforts=effort_list,
+        default_reasoning_effort=default_effort if default_effort in effort_list else None,
         supports_structured_outputs=True,
         context_window=ctx,
         slots=slots,
@@ -145,13 +166,78 @@ LOCAL_CLI_SPECS: tuple[LocalCliSpec, ...] = (
         ),
         primary=True,
         default_models=(
-            _cm("gemini-4-neon-high", "Gemini Neon (High)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
-            _cm("gemini-4-neon-medium", "Gemini Neon (Medium)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
-            _cm("gemini-helium-high", "Gemini Helium (High)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
-            _cm("gemini-4-carbon-high", "Gemini Carbon (High)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
-            _cm("gemini-4-hydrogen-high", "Gemini Hydrogen (High)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
-            _cm("claude-opus-5-5-high", "Claude Opus 5.5 (High)", preset_id="agy_cli", reasoning=True, ctx=200_000),
-            _cm("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", preset_id="agy_cli", reasoning=True, ctx=200_000),
+            _cm(
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                preset_id="agy_cli",
+                reasoning=True,
+                efforts=("low", "medium", "high", "xhigh"),
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _cm(
+                "gemini-helium",
+                "Gemini Helium",
+                preset_id="agy_cli",
+                reasoning=True,
+                efforts=("low", "medium", "high", "xhigh"),
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _cm(
+                "gemini-4-hydrogen",
+                "Gemini 4 Hydrogen",
+                preset_id="agy_cli",
+                reasoning=True,
+                efforts=("low", "medium", "high", "xhigh"),
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _cm(
+                "gemini-4-carbon",
+                "Gemini 4 Carbon",
+                preset_id="agy_cli",
+                reasoning=True,
+                efforts=("low", "medium", "high"),
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _cm(
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+                preset_id="agy_cli",
+                reasoning=True,
+                efforts=("low", "medium", "high"),
+                default_effort="medium",
+                ctx=200_000,
+            ),
+            _cm(
+                "claude-sonnet-5-5",
+                "Claude Sonnet 5.5",
+                preset_id="agy_cli",
+                reasoning=True,
+                efforts=("low", "medium", "high"),
+                default_effort="medium",
+                ctx=200_000,
+            ),
+            _cm(
+                "gemini-pro-orchestrator-neon",
+                "Orchestrator (Neon)",
+                preset_id="agy_cli",
+                reasoning=False,
+                efforts=(),
+                default_effort=None,
+                ctx=1_000_000,
+            ),
+            _cm(
+                "gemini-pro-orchestrator",
+                "Orchestrator (Carbon)",
+                preset_id="agy_cli",
+                reasoning=False,
+                efforts=(),
+                default_effort=None,
+                ctx=1_000_000,
+            ),
         ),
     ),
     LocalCliSpec(
@@ -510,8 +596,120 @@ def detect_local_clis(
     return out
 
 
+def _pick_agy_default_effort(
+    efforts: Sequence[str], preferred: str | None = None
+) -> str | None:
+    if not efforts:
+        return None
+    if preferred and preferred in efforts:
+        return preferred
+    for candidate in ("medium", "high", "low"):
+        if candidate in efforts:
+            return candidate
+    return efforts[0]
+
+
+def _clean_agy_display_name(display_name: str, raw_id: str, base_id: str) -> str:
+    cleaned = _AGY_LABEL_EFFORT_SUFFIX_RE.sub("", (display_name or "").strip()).strip()
+    if not cleaned or cleaned.lower() == raw_id.lower():
+        return base_id
+    return cleaned
+
+
+def fold_agy_cli_models(entries: Sequence[ProviderModelEntry]) -> list[ProviderModelEntry]:
+    """Fold effort-suffixed `agy` model entries into clean base models (idempotent for already-folded lists)."""
+    if not entries:
+        return []
+
+    has_suffixed_entries = any(_AGY_EFFORT_SPLIT_RE.match(e.id.strip()) for e in entries if e.id)
+
+    order: list[str] = []
+    buckets: dict[str, dict[str, Any]] = {}
+
+    for entry in entries:
+        raw_id = (entry.id or "").strip()
+        if not raw_id or not _SAFE_MODEL_SLUG_RE.fullmatch(raw_id):
+            continue
+        match = _AGY_EFFORT_SPLIT_RE.match(raw_id)
+        if match:
+            base_id = match.group("base")
+            if not _SAFE_MODEL_SLUG_RE.fullmatch(base_id):
+                continue
+            effort = match.group("effort").lower()
+            discovered_efforts = [effort]
+            display_name = _clean_agy_display_name(entry.display_name, raw_id, base_id)
+            preferred_default = None
+        else:
+            base_id = raw_id
+            # If the batch came from legacy/raw 23-line suffixed output, standalone models without
+            # effort suffix (e.g. orchestrators) must stay effort-free even if old enrichment wrote efforts.
+            if has_suffixed_entries:
+                discovered_efforts = []
+                preferred_default = None
+            else:
+                discovered_efforts = [
+                    str(e).strip().lower()
+                    for e in (entry.reasoning_efforts or ())
+                    if str(e).strip().lower() in _AGY_EFFORT_RANK
+                ]
+                preferred_default = (
+                    entry.default_reasoning_effort.strip().lower()
+                    if isinstance(entry.default_reasoning_effort, str) and entry.default_reasoning_effort.strip()
+                    else None
+                )
+            display_name = (entry.display_name or "").strip() or base_id
+
+        bucket = buckets.get(base_id)
+        if bucket is None:
+            order.append(base_id)
+            lower_base = base_id.lower()
+            default_ctx = 200_000 if "claude" in lower_base else (1_000_000 if "gemini" in lower_base else 200_000)
+            bucket = {
+                "display_name": display_name,
+                "efforts": set(discovered_efforts),
+                "preferred_default": preferred_default,
+                "enabled": bool(entry.enabled),
+                "ctx": entry.context_window or default_ctx,
+            }
+            buckets[base_id] = bucket
+        else:
+            bucket["efforts"].update(discovered_efforts)
+            bucket["enabled"] = bucket["enabled"] or bool(entry.enabled)
+            if not bucket["preferred_default"] and preferred_default:
+                bucket["preferred_default"] = preferred_default
+            if bucket["display_name"] == base_id and display_name != base_id:
+                bucket["display_name"] = display_name
+
+    folded: list[ProviderModelEntry] = []
+    for base_id in order:
+        bucket = buckets[base_id]
+        ordered_efforts = [e for e in _AGY_EFFORT_ORDER if e in bucket["efforts"]]
+        default_effort = _pick_agy_default_effort(ordered_efforts, bucket["preferred_default"])
+        has_reasoning = any(e != "none" for e in ordered_efforts)
+        slots: list[Any] = ["chat", "reasoning"] if has_reasoning else ["chat"]
+        folded.append(
+            ProviderModelEntry(
+                id=base_id,
+                display_name=bucket["display_name"],
+                enabled=bucket["enabled"],
+                vendor=infer_model_vendor(base_id, "agy_cli"),
+                input_modalities=["text"],
+                output_modalities=["text"],
+                supports_vision=False,
+                supports_reasoning=has_reasoning,
+                supports_tools=False,
+                reasoning_efforts=ordered_efforts,
+                default_reasoning_effort=default_effort,
+                supports_structured_outputs=True,
+                context_window=bucket["ctx"],
+                slots=slots,
+            )
+        )
+    return folded
+
+
 def parse_agy_models_output(raw_text: str) -> list[ProviderModelEntry]:
-    """Parse tab-separated `agy models` output into text-only ProviderModelEntry items."""
+    """Parse tab-separated `agy models` output and fold effort-suffixed variants into base models."""
     entries: list[ProviderModelEntry] = []
     seen: set[str] = set()
     for raw_line in (raw_text or "").splitlines():
@@ -532,9 +730,8 @@ def parse_agy_models_output(raw_text: str) -> list[ProviderModelEntry]:
         seen.add(mid)
         lower = mid.lower()
         ctx = 200_000 if "claude" in lower else (1_000_000 if "gemini" in lower else 200_000)
-        reasoning = not lower.endswith("-none")
-        entries.append(_cm(mid, display, preset_id="agy_cli", reasoning=reasoning, ctx=ctx))
-    return entries
+        entries.append(_cm(mid, display, preset_id="agy_cli", reasoning=False, ctx=ctx))
+    return fold_agy_cli_models(entries)
 
 
 async def _reap_process(proc: asyncio.subprocess.Process) -> None:
@@ -639,22 +836,68 @@ async def fetch_local_cli_models(
     return list(LOCAL_CLI_BY_PRESET[preset_id].default_models)
 
 
-def _resolve_agy_effort(model: str, reasoning_effort: str | None) -> str | None:
-    """Return --effort value only when the model slug does not already pin an effort suffix."""
-    if not reasoning_effort:
-        return None
-    if model and _AGY_EFFORT_SUFFIX_RE.search(model):
-        return None
-    normalized = reasoning_effort.strip().lower()
-    if normalized in ("", "auto", "default"):
-        return None
-    if normalized == "off":
-        return "none"
-    if normalized == "on":
-        return "high"
-    if normalized in ("none", "low", "medium", "high", "xhigh", "max"):
-        return normalized
-    return None
+def _resolve_agy_cli_model_slug(
+    requested_model: str,
+    reasoning_effort: str | None = None,
+    known_models: Sequence[ProviderModelEntry] | None = None,
+) -> str:
+    """Resolve a folded base model + reasoning effort (or legacy suffixed slug) to the exact `agy --model` slug."""
+    raw_model = (requested_model or "").strip()
+    if raw_model and not _SAFE_MODEL_SLUG_RE.fullmatch(raw_model):
+        raise WorkspaceError(422, "model_unavailable", "本机 Antigravity CLI 模型标识格式无效。")
+
+    raw_effort = (reasoning_effort or "").strip().lower()
+    if raw_effort and raw_effort not in _AGY_ALLOWED_EFFORT_INPUTS:
+        raise WorkspaceError(422, "model_unavailable", "本机 Antigravity CLI 推理强度档位无效。")
+
+    if not raw_model:
+        return ""
+
+    # Legacy sessions / slot bindings that already include an explicit effort suffix pass through untouched.
+    if _AGY_EFFORT_SPLIT_RE.match(raw_model):
+        resolved = raw_model
+    else:
+        folded_known = fold_agy_cli_models(known_models) if known_models else []
+        matched = next((m for m in folded_known if m.id == raw_model), None)
+        if matched is None:
+            matched = next(
+                (m for m in LOCAL_CLI_BY_PRESET["agy_cli"].default_models if m.id == raw_model),
+                None,
+            )
+
+        mapped_effort: str | None
+        if raw_effort in ("", "auto", "default"):
+            mapped_effort = None
+        elif raw_effort == "off":
+            mapped_effort = "none"
+        elif raw_effort == "on":
+            mapped_effort = "high"
+        elif raw_effort == "minimal":
+            mapped_effort = "low"
+        else:
+            mapped_effort = raw_effort
+
+        if matched is not None:
+            supported = [e for e in _AGY_EFFORT_ORDER if e in (matched.reasoning_efforts or ())]
+            if not supported:
+                # Standalone non-effort models (e.g. gemini-pro-orchestrator-neon) pass through as-is.
+                resolved = raw_model
+            else:
+                if mapped_effort is None:
+                    effective = _pick_agy_default_effort(supported, matched.default_reasoning_effort)
+                elif mapped_effort in supported:
+                    effective = mapped_effort
+                else:
+                    target_rank = _AGY_EFFORT_RANK[mapped_effort]
+                    lower_or_equal = [e for e in supported if _AGY_EFFORT_RANK[e] <= target_rank]
+                    effective = lower_or_equal[-1] if lower_or_equal else supported[0]
+                resolved = f"{raw_model}-{effective}" if effective else raw_model
+        else:
+            resolved = f"{raw_model}-{mapped_effort}" if mapped_effort else raw_model
+
+    if not _SAFE_MODEL_SLUG_RE.fullmatch(resolved):
+        raise WorkspaceError(422, "model_unavailable", "本机 Antigravity CLI 模型标识格式无效。")
+    return resolved
 
 
 _AGY_TOOL_EVENT_TOKENS: frozenset[str] = frozenset({
@@ -703,13 +946,17 @@ async def _run_agy_cli_completion(
     history_messages: Sequence[Mapping[str, str]] = (),
     json_schema: Mapping[str, Any] | None = None,
     reasoning_effort: str | None = None,
+    known_models: Sequence[ProviderModelEntry] | None = None,
     timeout_seconds: float = DEFAULT_CLI_TIMEOUT_SECONDS,
     on_text_delta: Callable[[str], None] | None = None,
     on_thinking_delta: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run Antigravity CLI (agy) with four-layer isolation and real-time tool kill-switch."""
-    if model and not _SAFE_MODEL_SLUG_RE.fullmatch(model):
-        raise WorkspaceError(422, "model_unavailable", "本机 Antigravity CLI 模型标识格式无效。")
+    resolved_model = _resolve_agy_cli_model_slug(
+        model,
+        reasoning_effort=reasoning_effort,
+        known_models=known_models,
+    )
 
     sections = ["【系统指令】", f"{_AGY_NO_TOOL_GUARDRAIL}\n\n{instructions}".strip()]
     if history_messages:
@@ -757,11 +1004,8 @@ async def _run_agy_cli_completion(
             "--settings", str(settings_path),
             "--print-timeout", f"{max(5, int(timeout_seconds))}s",
         ]
-        if model:
-            args.extend(["--model", model])
-        effort_flag = _resolve_agy_effort(model, reasoning_effort)
-        if effort_flag:
-            args.extend(["--effort", effort_flag])
+        if resolved_model:
+            args.extend(["--model", resolved_model])
         if schema_path is not None:
             args.extend(["--json-schema", str(schema_path)])
 
@@ -902,7 +1146,7 @@ async def _run_agy_cli_completion(
         usage = usage if isinstance(usage, dict) else {}
         return {
             "output_text": text,
-            "model": model,
+            "model": resolved_model or model,
             "input_tokens": usage.get("input_tokens"),
             "output_tokens": usage.get("output_tokens"),
             "latency_ms": int((time.monotonic() - started) * 1000),
@@ -1094,6 +1338,7 @@ async def run_local_cli_completion(
             history_messages=history_messages,
             json_schema=json_schema,
             reasoning_effort=reasoning_effort,
+            known_models=getattr(cfg, "models", None),
             timeout_seconds=timeout_seconds,
             on_text_delta=on_text_delta,
             on_thinking_delta=on_thinking_delta,

@@ -233,4 +233,124 @@ describe("Issue #5 Plan A ProvidersSettingsPanel UI", () => {
     expect(form.textContent).toContain("$10 API Credits")
     expect(form.textContent).toContain("个人联网跨端同步")
   })
+
+  test("default model slot optgroups label local CLI and coding plans clearly", async () => {
+    vi.doMock("../../cloud/client", () => ({
+      remote: false,
+      gateway: false,
+      isPersonalCloud: () => false,
+      supports: () => true,
+      canSearch: () => true,
+      subscribe: () => () => {},
+      account: () => null,
+      apiFetch: vi.fn(),
+    }))
+    vi.doMock("./CodexLogin", () => ({
+      CodexLogin: () => <div data-testid="mock-codex-login">Codex 订阅</div>,
+    }))
+    vi.doMock("./providerHubApi", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("./providerHubApi")>()
+      return {
+        ...actual,
+        fetchProviderPresets: vi.fn(async () => samplePresets),
+        fetchProvidersOverview: vi.fn(async () => ({
+          providers: [
+            {
+              id: "p-agy",
+              preset_id: "agy_cli",
+              name: "Antigravity CLI (agy)",
+              protocol: "local_cli",
+              base_url: "",
+              has_api_key: false,
+              api_key_masked: "",
+              enabled: true,
+              models: [
+                {
+                  id: "gemini-4-neon",
+                  display_name: "Gemini 4 Neon",
+                  enabled: true,
+                  supports_vision: false,
+                  supports_reasoning: true,
+                  reasoning_efforts: ["low", "medium", "high", "xhigh"],
+                  default_reasoning_effort: "medium",
+                  supports_structured_outputs: true,
+                  slots: ["chat", "reasoning"],
+                },
+              ],
+              extra: {},
+              created_at: "2026-12-25T00:00:00Z",
+              updated_at: "2026-12-25T00:00:00Z",
+            },
+            {
+              id: "p-zhipu",
+              preset_id: "zhipu_coding",
+              name: "智谱 GLM Coding Plan",
+              protocol: "openai_compat",
+              base_url: "https://open.bigmodel.cn/api/coding/paas/v4",
+              has_api_key: true,
+              api_key_masked: "sk-****",
+              enabled: true,
+              models: [
+                {
+                  id: "glm-4.7",
+                  display_name: "GLM-4.7",
+                  enabled: true,
+                  supports_vision: false,
+                  supports_reasoning: true,
+                  reasoning_efforts: ["off", "on"],
+                  default_reasoning_effort: "on",
+                  supports_structured_outputs: true,
+                  slots: ["chat", "reasoning"],
+                },
+              ],
+              extra: {},
+              created_at: "2026-12-25T00:00:00Z",
+              updated_at: "2026-12-25T00:00:00Z",
+            },
+          ],
+          codex_siwc: { enabled: false, authorized: false, available: false },
+          local_clis: [],
+          slots: [{ slot: "chat", provider_id: "p-agy", model_id: "gemini-4-neon", config: {} }],
+          slot_metadata: {
+            chat: { label: "默认主模型", emoji: "💬", description: "默认对话模型" },
+          },
+        })),
+      }
+    })
+    vi.doMock("./learningPersonalizationApi", () => ({
+      DEFAULT_GENERATION_PARAMS: {
+        preset: "balanced",
+        temperature: null,
+        top_p: null,
+        top_k: null,
+        max_tokens: null,
+      },
+      fetchGlobalLearningSettings: vi.fn(async () => ({
+        default_reasoning_effort: "auto",
+        generation_params: {
+          preset: "balanced",
+          temperature: null,
+          top_p: null,
+          top_k: null,
+          max_tokens: null,
+        },
+      })),
+      updateGlobalLearningSettings: vi.fn(),
+    }))
+    vi.doMock("../forge/forgeModelCatalog", () => ({
+      getSharedForgeModels: vi.fn(async () => null),
+    }))
+
+    const { ProvidersSettingsPanel } = await import("./ProvidersSettingsPanel")
+    const el = mount(<ProvidersSettingsPanel initialTab="slots" />)
+    await flushPromises()
+
+    const chatSlot = el.querySelector('[data-slot="chat"]')
+    expect(chatSlot).not.toBeNull()
+    const groupLabels = Array.from(chatSlot!.querySelectorAll(".sn-choice-list small")).map(
+      (g) => g.textContent,
+    )
+    expect(groupLabels).toContain("Antigravity CLI (agy) · 本机 CLI")
+    expect(groupLabels).toContain("智谱 GLM Coding Plan · 订阅套餐")
+  })
 })

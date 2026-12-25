@@ -159,6 +159,7 @@ import {
 import {
   fetchProvidersOverview,
   isProviderChatModel,
+  isSubscriptionOrCliProvider,
   PROVIDER_HUB_CHANGED_EVENT,
   VENDOR_DISPLAY_LABELS,
   type ProviderConfig,
@@ -734,9 +735,11 @@ const MODE_OPTIONS: readonly { id: TurnMode; label: string }[] = [
   { id: "free", label: "自由问答" },
 ]
 
-const PROVIDER_OPTIONS: readonly { id: ProviderName; label: string }[] = [
-  { id: "responses", label: "订阅回答" },
-  { id: "hub", label: "模型厂商" },
+type ModelCamp = "subscription_cli" | "api"
+
+const MODEL_CAMP_OPTIONS: readonly { id: ModelCamp; label: string }[] = [
+  { id: "subscription_cli", label: "订阅 / 本机 CLI" },
+  { id: "api", label: "API 服务" },
 ]
 
 const RETRIEVAL_STRATEGY_OPTIONS: readonly { id: RetrievalStrategy; label: string }[] = [
@@ -939,6 +942,11 @@ export function ConversationThreadView({
   const [loadingProviders, setLoadingProviders] = useState(true)
   const [threadActions, setThreadActions] = useState(false)
   const [hubModelSearch, setHubModelSearch] = useState("")
+  const [pickerCampOverride, setPickerCampOverride] = useState<ModelCamp | null>(null)
+  const lastSubSelectionRef = useRef<
+    { kind: "responses" } | { kind: "hub"; providerId: string } | null
+  >(null)
+  const lastApiProviderIdRef = useRef<string | null>(null)
   const [selectedHubProviderId, setSelectedHubProviderId] = useState<string | null>(
     savedRecipient?.provider === "hub" ? savedRecipient.providerId : savedComposer?.providerId ?? globalPref?.providerId ?? null,
   )
@@ -2306,6 +2314,16 @@ export function ConversationThreadView({
     return () => window.removeEventListener("exam:model-restored", restored)
   }, [isRunningTurn, draftChannel, questionInput, pendingAttachments.length])
 
+  const subscriptionHubProviders = useMemo(
+    () => hubProviders.filter((p) => isSubscriptionOrCliProvider(p)),
+    [hubProviders],
+  )
+
+  const apiHubProviders = useMemo(
+    () => hubProviders.filter((p) => !isSubscriptionOrCliProvider(p)),
+    [hubProviders],
+  )
+
   const activeHubProvider = useMemo(
     () => selectedHubProviderId
       ? hubProviders.find((p) => p.id === selectedHubProviderId) ?? null
@@ -2313,20 +2331,47 @@ export function ConversationThreadView({
     [hubProviders, selectedHubProviderId, hubChatSlotProviderId],
   )
 
+  const activeCamp: ModelCamp =
+    provider === "responses" ||
+    (provider === "hub" && activeHubProvider !== null && isSubscriptionOrCliProvider(activeHubProvider))
+      ? "subscription_cli"
+      : "api"
+
+  const visibleCamp: ModelCamp = pickerCampOverride ?? activeCamp
+
+  useEffect(() => {
+    if (provider === "responses" && responsesAvailable) {
+      lastSubSelectionRef.current = { kind: "responses" }
+    } else if (provider === "hub" && activeHubProvider) {
+      if (isSubscriptionOrCliProvider(activeHubProvider)) {
+        lastSubSelectionRef.current = { kind: "hub", providerId: activeHubProvider.id }
+      } else {
+        lastApiProviderIdRef.current = activeHubProvider.id
+      }
+    }
+  }, [activeHubProvider, provider, responsesAvailable])
+
   const activeHubModels = useMemo(
     () => activeHubProvider?.models.filter((m) => isProviderChatModel(activeHubProvider, m)) ?? [],
     [activeHubProvider],
   )
 
+  const campHubProviders =
+    visibleCamp === "subscription_cli" ? subscriptionHubProviders : apiHubProviders
+
   const modelOptions = useMemo(() => {
     const term = hubModelSearch.trim().toLowerCase()
-    const providers = term ? hubProviders : activeHubProvider ? [activeHubProvider] : []
+    const activeInCamp =
+      activeHubProvider && campHubProviders.some((p) => p.id === activeHubProvider.id)
+        ? activeHubProvider
+        : null
+    const providers = term ? campHubProviders : activeInCamp ? [activeInCamp] : []
     return providers.flatMap(platform => platform.models.filter(model => {
       const vendor = model.vendor ? VENDOR_DISPLAY_LABELS[model.vendor] ?? model.vendor : ""
       return isProviderChatModel(platform, model) &&
         `${platform.name} ${vendor} ${model.id} ${model.display_name}`.toLowerCase().includes(term)
     }).map(model => ({ platform, model })))
-  }, [activeHubProvider, hubModelSearch, hubProviders])
+  }, [activeHubProvider, campHubProviders, hubModelSearch])
 
   const activeHubModelEntry = useMemo(() => {
     const explicitId = selectedModel ?? convDefaultModel
@@ -3896,7 +3941,10 @@ export function ConversationThreadView({
     : null
 
   useEffect(() => {
-    if (openMenu !== "model") setHubModelSearch("")
+    if (openMenu !== "model") {
+      setHubModelSearch("")
+      setPickerCampOverride(null)
+    }
     if (!openMenu) return
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
@@ -3952,6 +4000,123 @@ export function ConversationThreadView({
     visualStyleOverride !== "auto" ||
     turnExtraSkillIds.length > 0
 
+  const modelTriggerIdentity = useMemo(() => {
+    if (composerLoading || needsHubReload || !hasLiveProvider || recipientUnavailable) return null
+    if (provider === "responses") return { label: "订阅", kind: "sub" as const }
+    if (provider === "hub" && activeHubProvider) {
+      if (activeHubProvider.protocol === "local_cli") return { label: "CLI", kind: "cli" as const }
+      if (isSubscriptionOrCliProvider(activeHubProvider)) return { label: "套餐", kind: "plan" as const }
+    }
+    return null
+  }, [activeHubProvider, composerLoading, hasLiveProvider, needsHubReload, provider, recipientUnavailable])
+
+  const selectHubProviderInPicker = useCallback((target: ProviderConfig) => {
+    const enabledTextModels = target.models.filter((m) => isProviderChatModel(target, m))
+    const slotted =
+      hubChatSlotProviderId === target.id && hubChatSlotModelId
+        ? enabledTextModels.find((m) => m.id === hubChatSlotModelId)
+        : null
+    const firstModel = slotted?.id ?? enabledTextModels[0]?.id ?? null
+    userTouchedProviderRef.current = true
+    userTouchedModelRef.current = true
+    setPickerCampOverride(null)
+    setExplicitSubscription(false)
+    setPreferredProvider("hub")
+    setDraftChannel(undefined)
+    setSelectedHubProviderId(target.id)
+    setSelectedModel(firstModel)
+    setSelectedEffort(null)
+    setComposerError(null)
+    setHubModelSearch("")
+    persistGlobalProviderModel({
+      default_provider: "hub",
+      default_provider_id: target.id,
+      default_model: firstModel ?? "",
+      default_reasoning_effort: "",
+    })
+  }, [hubChatSlotModelId, hubChatSlotProviderId, persistGlobalProviderModel])
+
+  const selectCodexSubscriptionInPicker = useCallback(() => {
+    userTouchedProviderRef.current = true
+    setPickerCampOverride(null)
+    setExplicitSubscription(true)
+    setPreferredProvider("responses")
+    if (provider !== "responses") {
+      setDraftChannel(undefined)
+      userTouchedModelRef.current = true
+      setSelectedModel(null)
+      setSelectedEffort(null)
+    }
+    setHubModelSearch("")
+    setComposerError(null)
+    persistGlobalProviderModel({
+      default_provider: "responses",
+    })
+  }, [persistGlobalProviderModel, provider])
+
+  const handleSwitchModelCamp = useCallback((nextCamp: ModelCamp) => {
+    setHubModelSearch("")
+    setComposerError(null)
+    if (nextCamp === "subscription_cli") {
+      if (activeCamp === "subscription_cli") {
+        setPickerCampOverride(null)
+        return
+      }
+      const lastSub = lastSubSelectionRef.current
+      if (lastSub?.kind === "hub") {
+        const prev = subscriptionHubProviders.find((p) => p.id === lastSub.providerId)
+        if (prev) {
+          selectHubProviderInPicker(prev)
+          return
+        }
+      } else if (lastSub?.kind === "responses" && responsesAvailable) {
+        selectCodexSubscriptionInPicker()
+        return
+      }
+      if (responsesAvailable) {
+        selectCodexSubscriptionInPicker()
+        return
+      }
+      if (subscriptionHubProviders.length > 0) {
+        const target =
+          subscriptionHubProviders.find((p) => p.id === hubChatSlotProviderId) ??
+          subscriptionHubProviders[0]
+        selectHubProviderInPicker(target)
+        return
+      }
+      setPickerCampOverride("subscription_cli")
+      return
+    }
+
+    if (activeCamp === "api") {
+      setPickerCampOverride(null)
+      return
+    }
+    if (lastApiProviderIdRef.current) {
+      const prev = apiHubProviders.find((p) => p.id === lastApiProviderIdRef.current)
+      if (prev) {
+        selectHubProviderInPicker(prev)
+        return
+      }
+    }
+    if (apiHubProviders.length > 0) {
+      const target =
+        apiHubProviders.find((p) => p.id === hubChatSlotProviderId) ??
+        apiHubProviders[0]
+      selectHubProviderInPicker(target)
+      return
+    }
+    setPickerCampOverride("api")
+  }, [
+    activeCamp,
+    apiHubProviders,
+    hubChatSlotProviderId,
+    responsesAvailable,
+    selectCodexSubscriptionInPicker,
+    selectHubProviderInPicker,
+    subscriptionHubProviders,
+  ])
+
   const modelButton = (
     <button
       type="button"
@@ -3964,8 +4129,16 @@ export function ConversationThreadView({
       aria-controls={modelMenuId}
       disabled={isRunningTurn}
       title={provider === "hub" && activeHubModelEntry
-        ? [activeHubProvider?.name, activeHubModelEntry.id].join(" · ")
-        : provider === "responses" && activeModelSlug ? "订阅回答 · " + activeModelSlug
+        ? [
+            activeHubProvider?.protocol === "local_cli"
+              ? "本机 CLI"
+              : activeHubProvider && isSubscriptionOrCliProvider(activeHubProvider)
+                ? "订阅套餐"
+                : null,
+            activeHubProvider?.name,
+            activeHubModelEntry.id,
+          ].filter(Boolean).join(" · ")
+        : provider === "responses" && activeModelSlug ? "Codex 官方订阅 · " + activeModelSlug
         : "切换模型厂商或订阅回答，选择模型与推理强度"}
       onClick={() =>
         setOpenMenu((prev) => (prev === "model" ? null : "model"))
@@ -3985,6 +4158,14 @@ export function ConversationThreadView({
         size={14}
       />
       <span className="sn-composer-model-label">{modelTriggerLabel}</span>
+      {modelTriggerIdentity && (
+        <span
+          className={`sn-composer-model-badge is-${modelTriggerIdentity.kind}`}
+          data-testid="composer-model-identity"
+        >
+          {modelTriggerIdentity.label}
+        </span>
+      )}
       <IconChevronDown size={13} />
     </button>
   )
@@ -5761,45 +5942,18 @@ export function ConversationThreadView({
                     role="radiogroup"
                     aria-label="回答通道"
                   >
-                    {PROVIDER_OPTIONS.filter(option => !remote || option.id !== "responses" || responsesAvailable).map((option) => {
-                      const checked = provider === option.id
-                      const unavailable =
-                        (option.id === "responses" && !responsesAvailable) ||
-                        (option.id === "hub" && !hubAvailable)
+                    {MODEL_CAMP_OPTIONS.map((option) => {
+                      const checked = visibleCamp === option.id
                       return (
                         <button
                           key={option.id}
                           type="button"
                           role="radio"
                           aria-checked={checked}
-                          disabled={isRunningTurn || unavailable}
-                          title={
-                            unavailable
-                              ? option.id === "hub"
-                                ? "请先在「设置 → 模型与厂商」中添加并启用模型厂商"
-                                : "订阅回答当前不可用"
-                              : undefined
-                          }
+                          data-testid={`model-camp-${option.id}`}
+                          disabled={isRunningTurn}
                           className={`sn-journal-mode-btn${checked ? " is-active" : ""}`}
-                          onClick={() => {
-                            if (unavailable) return
-                            userTouchedProviderRef.current = true
-                            setExplicitSubscription(option.id === "responses")
-                            setPreferredProvider(option.id)
-                            if (option.id !== provider) {
-                              setDraftChannel(undefined)
-                              userTouchedModelRef.current = true
-                              setSelectedModel(null)
-                              setSelectedEffort(null)
-                            }
-                            persistGlobalProviderModel({
-                              default_provider: option.id,
-                              ...(option.id === "hub" && activeHubProvider
-                                ? { default_provider_id: activeHubProvider.id }
-                                : {}),
-                            })
-                            setComposerError(null)
-                          }}
+                          onClick={() => handleSwitchModelCamp(option.id)}
                         >
                           {option.label}
                         </button>
@@ -5808,335 +5962,389 @@ export function ConversationThreadView({
                   </div>
                 </div>
 
-                {provider === "hub" ? (
-                  <div className="sn-composer-popover-section">
-                    <div className="sn-hub-model-picker" data-testid="hub-model-picker">
-                      <div className="sn-hub-picker-group">
-                        <span className="sn-composer-popover-label">模型平台 / 智能体</span>
-                        <div className="sn-hub-provider-list" role="listbox" aria-label="选择模型厂商">
-                          {hubProviders.map((p) => {
-                            const active = activeHubProvider?.id === p.id
-                            const enabledTextModels = p.models.filter((m) => isProviderChatModel(p, m))
-                            return (
-                              <button
-                                key={p.id}
-                                type="button"
-                                role="option"
-                                aria-selected={active}
-                                disabled={isRunningTurn}
-                                className={`sn-hub-provider-opt${active ? " is-active" : ""}`}
-                                onClick={() => {
-                                  const nextId = p.id
-                                  userTouchedProviderRef.current = true
-                                  userTouchedModelRef.current = true
-                                  setPreferredProvider("hub")
-                                  setSelectedHubProviderId(nextId)
-                                  setComposerError(null)
-                                  setHubModelSearch("")
-                                  const firstModel = enabledTextModels[0]?.id ?? null
-                                  setSelectedModel(firstModel)
-                                  setSelectedEffort(null)
-                                  persistGlobalProviderModel({
-                                    default_provider: "hub",
-                                    default_provider_id: nextId,
-                                    default_model: firstModel ?? "",
-                                    default_reasoning_effort: "",
-                                  })
-                                }}
-                              >
-                                <ProviderBrandIcon presetId={p.preset_id} protocol={p.protocol} size={15} />
-                                <span className="sn-hub-provider-opt-name">{p.name}</span>
-                                <span className="sn-hub-provider-opt-count">{enabledTextModels.length}</span>
-                                {p.protocol === "local_cli" ? (
-                                  <span className="sn-hub-provider-opt-tag is-cli">CLI</span>
-                                ) : p.preset_id.endsWith("_coding") ? (
-                                  <span className="sn-hub-provider-opt-tag is-plan">Plan</span>
-                                ) : (
-                                  <span className="sn-hub-provider-opt-tag">API</span>
-                                )}
-                              </button>
-                            )
-                          })}
+                {(() => {
+                  const showCodexOption =
+                    visibleCamp === "subscription_cli" &&
+                    (responsesAvailable || provider === "responses")
+                  const hasCampProviders =
+                    showCodexOption || campHubProviders.length > 0
+                  const showingHubControls =
+                    provider === "hub" &&
+                    activeHubProvider !== null &&
+                    campHubProviders.some((p) => p.id === activeHubProvider.id)
+
+                  if (!hasCampProviders) {
+                    return (
+                      <div className="sn-composer-popover-section">
+                        <div className="sn-hub-empty-camp" data-testid="model-camp-empty" role="status">
+                          <p>
+                            {visibleCamp === "subscription_cli"
+                              ? remote
+                                ? "当前尚未配置订阅套餐（Coding Plan）。可前往「设置 → 模型与厂商」添加编程套餐，或切换至「API 服务」。"
+                                : "尚未接入本机 CLI、Codex 官方订阅或编程套餐。可前往「设置 → 模型与厂商」一键接入 Antigravity CLI (agy) 或完成 Codex 订阅授权。"
+                              : "尚未启用任何 API 服务商。可前往「设置 → 模型与厂商」添加 Google Gemini、OpenRouter、DeepSeek 等 API 服务。"}
+                          </p>
+                          {navigation && (
+                            <button
+                              type="button"
+                              className="sn-btn sn-btn-secondary"
+                              onClick={() => {
+                                setOpenMenu(null)
+                                navigation.manageModels()
+                              }}
+                            >
+                              前往模型与厂商设置
+                            </button>
+                          )}
                         </div>
                       </div>
+                    )
+                  }
 
-                      <div className="sn-hub-picker-group">
-                        <span className="sn-composer-popover-label">
-                          {hubModelSearch.trim() ? "跨平台搜索结果" : "已启用文本模型"}（{modelOptions.length}）
-                        </span>
-                        <div className="sn-hub-model-search">
-                          <Search size={16}/>
-                          <input type="search" value={hubModelSearch} onChange={e => setHubModelSearch(e.target.value)}
-                            placeholder="搜索模型或厂商" aria-label="搜索模型或厂商" />
-                        </div>
-                        {!modelOptions.length && <p role="status">没有匹配的已启用模型</p>}
-                        <div className="sn-hub-model-list" role="listbox" aria-label="选择厂商模型">
-                          {modelOptions.map(({ platform, model: m }) => {
-                              const isSelected = activeHubProvider?.id === platform.id && activeHubModelEntry?.id === m.id
+                  return (
+                    <div className="sn-composer-popover-section">
+                      <div className="sn-hub-model-picker" data-testid="hub-model-picker">
+                        <div className="sn-hub-picker-group">
+                          <span className="sn-composer-popover-label">
+                            {visibleCamp === "subscription_cli" ? "订阅与本机 CLI" : "API 模型服务商"}
+                          </span>
+                          <div
+                            className="sn-hub-provider-list"
+                            role="listbox"
+                            aria-label={visibleCamp === "subscription_cli" ? "选择订阅或本机 CLI" : "选择 API 模型厂商"}
+                          >
+                            {showCodexOption && (
+                              <button
+                                type="button"
+                                role="option"
+                                data-testid="sub-provider-codex"
+                                aria-selected={provider === "responses"}
+                                disabled={isRunningTurn || (!responsesAvailable && provider !== "responses")}
+                                className={`sn-hub-provider-opt${provider === "responses" ? " is-active" : ""}`}
+                                onClick={selectCodexSubscriptionInPicker}
+                              >
+                                <ProviderBrandIcon presetId="codex_siwc" size={15} />
+                                <span className="sn-hub-provider-opt-name">Codex 官方订阅</span>
+                                {modelCatalog?.models.length ? (
+                                  <span className="sn-hub-provider-opt-count">{modelCatalog.models.length}</span>
+                                ) : null}
+                                <span className="sn-hub-provider-opt-tag is-sub">
+                                  {responsesAvailable ? "官方订阅" : "未授权"}
+                                </span>
+                              </button>
+                            )}
+                            {campHubProviders.map((p) => {
+                              const active = provider === "hub" && activeHubProvider?.id === p.id
+                              const enabledTextModels = p.models.filter((m) => isProviderChatModel(p, m))
                               return (
                                 <button
-                                  key={JSON.stringify([platform.id, m.id])}
+                                  key={p.id}
                                   type="button"
                                   role="option"
-                                  aria-selected={isSelected}
+                                  data-testid={`hub-provider-opt-${p.id}`}
+                                  aria-selected={active}
                                   disabled={isRunningTurn}
-                                  className={`sn-hub-model-opt${isSelected ? " is-active" : ""}`}
-                                  onClick={() => {
-                                    userTouchedProviderRef.current = true
-                                    userTouchedModelRef.current = true
-                                    setPreferredProvider("hub")
-                                    setSelectedHubProviderId(platform.id)
-                                    setSelectedModel(m.id)
-                                    setComposerError(null)
-                                    const nextEff =
-                                      m.reasoning_efforts.length > 0
-                                        ? selectedEffort === "auto" ||
-                                          (selectedEffort && m.reasoning_efforts.includes(selectedEffort))
-                                          ? selectedEffort
-                                          : "auto"
-                                        : null
-                                    setSelectedEffort(nextEff)
-                                    persistGlobalProviderModel({
-                                      default_provider: "hub",
-                                      default_provider_id: platform.id,
-                                      default_model: m.id,
-                                      default_reasoning_effort: nextEff ?? "",
-                                    })
-                                    setOpenMenu(null)
-                                  }}
+                                  className={`sn-hub-provider-opt${active ? " is-active" : ""}`}
+                                  onClick={() => selectHubProviderInPicker(p)}
                                 >
-                                  <ModelOption model={m}
-                                    presetId={platform.preset_id}
-                                    protocol={platform.protocol}
-                                    vendor={m.vendor}
-                                    modelId={m.id}
-                                    size={20}
-                                  >
-                                  <span className="sn-hub-model-opt-name" title={m.id}>
-                                    {hubModelSearch.trim() && platform.name !== m.display_name && `${platform.name} / `}{modelLabel(m.display_name || m.id)}
-                                  </span>
-                                  </ModelOption>
-                                  {isSelected && <Check size={13} className="sn-hub-model-opt-check" />}
+                                  <ProviderBrandIcon presetId={p.preset_id} protocol={p.protocol} size={15} />
+                                  <span className="sn-hub-provider-opt-name">{p.name}</span>
+                                  <span className="sn-hub-provider-opt-count">{enabledTextModels.length}</span>
+                                  {p.protocol === "local_cli" ? (
+                                    <span className="sn-hub-provider-opt-tag is-cli">本机 CLI</span>
+                                  ) : isSubscriptionOrCliProvider(p) ? (
+                                    <span className="sn-hub-provider-opt-tag is-plan">订阅套餐</span>
+                                  ) : (
+                                    <span className="sn-hub-provider-opt-tag">API</span>
+                                  )}
                                 </button>
                               )
                             })}
+                          </div>
                         </div>
+
+                        {visibleCamp === "subscription_cli" && provider === "responses" ? (
+                          <ModelSelectorBar
+                            provider={provider}
+                            responsesAvailable={responsesAvailable}
+                            catalog={modelCatalog}
+                            loadingCatalog={loadingCatalog}
+                            conversationDefaultModel={convDefaultModel}
+                            conversationDefaultEffort={convDefaultEffort}
+                            selectedModel={selectedModel}
+                            selectedEffort={selectedEffort}
+                            savingDefault={savingModelDefault}
+                            disabled={isRunningTurn}
+                            variant="popover"
+                            onEnsureCatalog={() => loadModelCatalog(false)}
+                            onSelectModel={(slug) => {
+                              userTouchedModelRef.current = true
+                              const nextModel = slug || null
+                              setSelectedModel(nextModel)
+                              const target = modelCatalog?.models.find((m) => m.slug === slug)
+                              let nextEffort = selectedEffort
+                              if (
+                                target &&
+                                selectedEffort &&
+                                !target.reasoning_efforts.includes(selectedEffort)
+                              ) {
+                                nextEffort = "auto"
+                                setSelectedEffort(nextEffort)
+                              }
+                              persistGlobalProviderModel({
+                                default_provider: provider,
+                                default_model: nextModel ?? "",
+                                default_reasoning_effort: nextEffort ?? "",
+                              })
+                              setComposerError(null)
+                            }}
+                            onSelectEffort={(effort) => {
+                              userTouchedModelRef.current = true
+                              const nextEffort = effort || null
+                              setSelectedEffort(nextEffort)
+                              persistGlobalProviderModel({
+                                default_provider: provider,
+                                default_model: (selectedModel ?? convDefaultModel) ?? "",
+                                default_reasoning_effort: nextEffort ?? "",
+                              })
+                              setComposerError(null)
+                            }}
+                            onSaveAsConversationDefault={() =>
+                              void handleSaveConversationModelDefault()
+                            }
+                            onResetToConversationDefault={() => {
+                              setSelectedModel(null)
+                              setSelectedEffort(null)
+                            }}
+                            onRefreshCatalog={() => loadModelCatalog(true)}
+                          />
+                        ) : showingHubControls ? (
+                          <>
+                            <div className="sn-hub-picker-group">
+                              <span className="sn-composer-popover-label">
+                                {hubModelSearch.trim() ? "当前阵营搜索结果" : "已启用文本模型"}（{modelOptions.length}）
+                              </span>
+                              <div className="sn-hub-model-search">
+                                <Search size={16}/>
+                                <input type="search" value={hubModelSearch} onChange={e => setHubModelSearch(e.target.value)}
+                                  placeholder="搜索模型或厂商" aria-label="搜索模型或厂商" />
+                              </div>
+                              {!modelOptions.length && <p role="status">没有匹配的已启用模型</p>}
+                              <div className="sn-hub-model-list" role="listbox" aria-label="选择厂商模型">
+                                {modelOptions.map(({ platform, model: m }) => {
+                                    const isSelected = activeHubProvider?.id === platform.id && activeHubModelEntry?.id === m.id
+                                    return (
+                                      <button
+                                        key={JSON.stringify([platform.id, m.id])}
+                                        type="button"
+                                        role="option"
+                                        data-testid={`hub-model-opt-${m.id}`}
+                                        aria-selected={isSelected}
+                                        disabled={isRunningTurn}
+                                        className={`sn-hub-model-opt${isSelected ? " is-active" : ""}`}
+                                        onClick={() => {
+                                          userTouchedProviderRef.current = true
+                                          userTouchedModelRef.current = true
+                                          setPickerCampOverride(null)
+                                          setPreferredProvider("hub")
+                                          setSelectedHubProviderId(platform.id)
+                                          setSelectedModel(m.id)
+                                          setComposerError(null)
+                                          const nextEff =
+                                            m.reasoning_efforts.length > 0
+                                              ? selectedEffort === "auto" ||
+                                                (selectedEffort && m.reasoning_efforts.includes(selectedEffort))
+                                                ? selectedEffort
+                                                : "auto"
+                                              : null
+                                          setSelectedEffort(nextEff)
+                                          persistGlobalProviderModel({
+                                            default_provider: "hub",
+                                            default_provider_id: platform.id,
+                                            default_model: m.id,
+                                            default_reasoning_effort: nextEff ?? "",
+                                          })
+                                          setOpenMenu(null)
+                                        }}
+                                      >
+                                        <ModelOption model={m}
+                                          presetId={platform.preset_id}
+                                          protocol={platform.protocol}
+                                          vendor={m.vendor}
+                                          modelId={m.id}
+                                          size={20}
+                                        >
+                                        <span className="sn-hub-model-opt-name" title={m.id}>
+                                          {hubModelSearch.trim() && platform.name !== m.display_name && `${platform.name} / `}{modelLabel(m.display_name || m.id)}
+                                        </span>
+                                        </ModelOption>
+                                        {isSelected && <Check size={13} className="sn-hub-model-opt-check" />}
+                                      </button>
+                                    )
+                                  })}
+                              </div>
+                            </div>
+
+                            {activeHubModelEntry && activeHubModelEntry.reasoning_efforts.length > 0 && (() => {
+                              const rawEffs = activeHubModelEntry.reasoning_efforts
+                              const allowedEffs = ["auto", ...rawEffs.filter(e=>e!=="auto"&&e!=="default")]
+                              const currentEff = hubEffort==="default"?"auto":hubEffort??"auto"
+                              const effortOptions = allowedEffs.map((eff) => {
+                                const label = formatReasoningEffortLabel(eff)
+                                return { value: eff, label, shortLabel: label }
+                              })
+                              return (
+                                <div className="sn-hub-picker-group">
+                                  <span className="sn-composer-popover-label">
+                                    {effortTitle(activeHubProvider?.preset_id,activeHubModelEntry.id,rawEffs)}
+                                  </span>
+                                  <NotchSlider
+                                    compact
+                                    options={effortOptions}
+                                    value={currentEff}
+                                    disabled={isRunningTurn}
+                                    ariaLabel="选择模型推理强度"
+                                    testId="hub-reasoning-effort-group"
+                                    onChange={(eff) => {
+                                      setSelectedEffort(eff)
+                                      persistGlobalProviderModel({
+                                        default_provider: "hub",
+                                        default_provider_id: activeHubProvider?.id ?? "",
+                                        default_model: activeHubModelEntry.id,
+                                        default_reasoning_effort: eff,
+                                      })
+                                    }}
+                                  />
+                                </div>
+                              )
+                            })()}
+
+                            <details className="sn-hub-gen-params" data-testid="hub-generation-params">
+                              <summary>
+                                <span>高级参数</span>
+                                <span className="sn-hub-gen-tag">
+                                  {turnGenParams.preset === "balanced"
+                                    ? "均衡默认"
+                                    : turnGenParams.preset === "precise"
+                                      ? "严谨 0.2"
+                                      : turnGenParams.preset === "creative"
+                                        ? "启发 0.8"
+                                        : `自定义${turnGenParams.temperature != null ? ` T=${turnGenParams.temperature}` : ""}`}
+                                </span>
+                              </summary>
+                              <div className="sn-hub-gen-body">
+                                <div className="sn-journal-mode-group sn-composer-seg-full">
+                                  {(
+                                    [
+                                      { id: "balanced", label: "默认" },
+                                      { id: "precise", label: "严谨" },
+                                      { id: "creative", label: "启发" },
+                                      { id: "custom", label: "自定义" },
+                                    ] as Array<{ id: GenerationPreset; label: string }>
+                                  ).map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      className={`sn-journal-mode-btn${turnGenParams.preset === opt.id ? " is-active" : ""}`}
+                                      onClick={() =>
+                                        setTurnGenParams((prev) => ({
+                                          ...prev,
+                                          preset: opt.id,
+                                          ...(opt.id === "precise"
+                                            ? { temperature: 0.2, top_p: 0.9 }
+                                            : opt.id === "creative"
+                                              ? { temperature: 0.8, top_p: 0.95 }
+                                              : opt.id === "balanced"
+                                                ? { temperature: null, top_p: null, top_k: null }
+                                                : {}),
+                                        }))
+                                      }
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                                <div className="sn-hub-gen-grid">
+                                  <label>
+                                    <span>温度</span>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={2}
+                                      step={0.1}
+                                      placeholder="自动"
+                                      value={turnGenParams.temperature ?? ""}
+                                      onChange={(e) =>
+                                        setTurnGenParams((prev) => ({
+                                          ...prev,
+                                          preset: "custom",
+                                          temperature: e.target.value === "" ? null : Number(e.target.value),
+                                        }))
+                                      }
+                                    />
+                                  </label>
+                                  <label>
+                                    <span>Top-P</span>
+                                    <input
+                                      type="number"
+                                      min={0.05}
+                                      max={1}
+                                      step={0.05}
+                                      placeholder="自动"
+                                      value={turnGenParams.top_p ?? ""}
+                                      onChange={(e) =>
+                                        setTurnGenParams((prev) => ({
+                                          ...prev,
+                                          preset: "custom",
+                                          top_p: e.target.value === "" ? null : Number(e.target.value),
+                                        }))
+                                      }
+                                    />
+                                  </label>
+                                  <label>
+                                    <span>Top-K</span>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={200}
+                                      step={1}
+                                      placeholder="自动"
+                                      value={turnGenParams.top_k ?? ""}
+                                      onChange={(e) =>
+                                        setTurnGenParams((prev) => ({
+                                          ...prev,
+                                          preset: "custom",
+                                          top_k: e.target.value === "" ? null : Math.round(Number(e.target.value)),
+                                        }))
+                                      }
+                                    />
+                                  </label>
+                                  <label>
+                                    <span>Max Tok</span>
+                                    <input
+                                      type="number"
+                                      min={256}
+                                      max={65536}
+                                      step={256}
+                                      placeholder="自动"
+                                      value={turnGenParams.max_tokens ?? ""}
+                                      onChange={(e) =>
+                                        setTurnGenParams((prev) => ({
+                                          ...prev,
+                                          max_tokens: e.target.value === "" ? null : Math.round(Number(e.target.value)),
+                                        }))
+                                      }
+                                    />
+                                  </label>
+                                </div>
+                              </div>
+                            </details>
+                          </>
+                        ) : null}
                       </div>
-
-                      {activeHubModelEntry && activeHubModelEntry.reasoning_efforts.length > 0 && (() => {
-                        const rawEffs = activeHubModelEntry.reasoning_efforts
-                        const allowedEffs = ["auto", ...rawEffs.filter(e=>e!=="auto"&&e!=="default")]
-                        const currentEff = hubEffort==="default"?"auto":hubEffort??"auto"
-                        const effortOptions = allowedEffs.map((eff) => {
-                          const label = formatReasoningEffortLabel(eff)
-                          return { value: eff, label, shortLabel: label }
-                        })
-                        return (
-                          <div className="sn-hub-picker-group">
-                            <span className="sn-composer-popover-label">
-                              {effortTitle(activeHubProvider?.preset_id,activeHubModelEntry.id,rawEffs)}
-                            </span>
-                            <NotchSlider
-                              compact
-                              options={effortOptions}
-                              value={currentEff}
-                              disabled={isRunningTurn}
-                              ariaLabel="选择 API 模型推理强度"
-                              testId="hub-reasoning-effort-group"
-                              onChange={(eff) => {
-                                setSelectedEffort(eff)
-                                persistGlobalProviderModel({
-                                  default_provider: "hub",
-                                  default_provider_id: activeHubProvider?.id ?? "",
-                                  default_model: activeHubModelEntry.id,
-                                  default_reasoning_effort: eff,
-                                })
-                              }}
-                            />
-                          </div>
-                        )
-                      })()}
-
-                      <details className="sn-hub-gen-params" data-testid="hub-generation-params">
-                        <summary>
-                          <span>高级参数</span>
-                          <span className="sn-hub-gen-tag">
-                            {turnGenParams.preset === "balanced"
-                              ? "均衡默认"
-                              : turnGenParams.preset === "precise"
-                                ? "严谨 0.2"
-                                : turnGenParams.preset === "creative"
-                                  ? "启发 0.8"
-                                  : `自定义${turnGenParams.temperature != null ? ` T=${turnGenParams.temperature}` : ""}`}
-                          </span>
-                        </summary>
-                        <div className="sn-hub-gen-body">
-                          <div className="sn-journal-mode-group sn-composer-seg-full">
-                            {(
-                              [
-                                { id: "balanced", label: "默认" },
-                                { id: "precise", label: "严谨" },
-                                { id: "creative", label: "启发" },
-                                { id: "custom", label: "自定义" },
-                              ] as Array<{ id: GenerationPreset; label: string }>
-                            ).map((opt) => (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                className={`sn-journal-mode-btn${turnGenParams.preset === opt.id ? " is-active" : ""}`}
-                                onClick={() =>
-                                  setTurnGenParams((prev) => ({
-                                    ...prev,
-                                    preset: opt.id,
-                                    ...(opt.id === "precise"
-                                      ? { temperature: 0.2, top_p: 0.9 }
-                                      : opt.id === "creative"
-                                        ? { temperature: 0.8, top_p: 0.95 }
-                                        : opt.id === "balanced"
-                                          ? { temperature: null, top_p: null, top_k: null }
-                                          : {}),
-                                  }))
-                                }
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
-                          <div className="sn-hub-gen-grid">
-                            <label>
-                              <span>温度</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={2}
-                                step={0.1}
-                                placeholder="自动"
-                                value={turnGenParams.temperature ?? ""}
-                                onChange={(e) =>
-                                  setTurnGenParams((prev) => ({
-                                    ...prev,
-                                    preset: "custom",
-                                    temperature: e.target.value === "" ? null : Number(e.target.value),
-                                  }))
-                                }
-                              />
-                            </label>
-                            <label>
-                              <span>Top-P</span>
-                              <input
-                                type="number"
-                                min={0.05}
-                                max={1}
-                                step={0.05}
-                                placeholder="自动"
-                                value={turnGenParams.top_p ?? ""}
-                                onChange={(e) =>
-                                  setTurnGenParams((prev) => ({
-                                    ...prev,
-                                    preset: "custom",
-                                    top_p: e.target.value === "" ? null : Number(e.target.value),
-                                  }))
-                                }
-                              />
-                            </label>
-                            <label>
-                              <span>Top-K</span>
-                              <input
-                                type="number"
-                                min={1}
-                                max={200}
-                                step={1}
-                                placeholder="自动"
-                                value={turnGenParams.top_k ?? ""}
-                                onChange={(e) =>
-                                  setTurnGenParams((prev) => ({
-                                    ...prev,
-                                    preset: "custom",
-                                    top_k: e.target.value === "" ? null : Math.round(Number(e.target.value)),
-                                  }))
-                                }
-                              />
-                            </label>
-                            <label>
-                              <span>Max Tok</span>
-                              <input
-                                type="number"
-                                min={256}
-                                max={65536}
-                                step={256}
-                                placeholder="自动"
-                                value={turnGenParams.max_tokens ?? ""}
-                                onChange={(e) =>
-                                  setTurnGenParams((prev) => ({
-                                    ...prev,
-                                    max_tokens: e.target.value === "" ? null : Math.round(Number(e.target.value)),
-                                  }))
-                                }
-                              />
-                            </label>
-                          </div>
-                        </div>
-                      </details>
                     </div>
-                  </div>
-                ) : (
-                  <div className="sn-composer-popover-section">
-                    <ModelSelectorBar
-                    provider={provider}
-                    responsesAvailable={responsesAvailable}
-                    catalog={modelCatalog}
-                    loadingCatalog={loadingCatalog}
-                    conversationDefaultModel={convDefaultModel}
-                    conversationDefaultEffort={convDefaultEffort}
-                    selectedModel={selectedModel}
-                    selectedEffort={selectedEffort}
-                    savingDefault={savingModelDefault}
-                    disabled={isRunningTurn}
-                    variant="popover"
-                    onEnsureCatalog={() => loadModelCatalog(false)}
-                    onSelectModel={(slug) => {
-                      userTouchedModelRef.current = true
-                      const nextModel = slug || null
-                      setSelectedModel(nextModel)
-                      const target = modelCatalog?.models.find((m) => m.slug === slug)
-                      let nextEffort = selectedEffort
-                      if (
-                        target &&
-                        selectedEffort &&
-                        !target.reasoning_efforts.includes(selectedEffort)
-                      ) {
-                        nextEffort = "auto"
-                        setSelectedEffort(nextEffort)
-                      }
-                      persistGlobalProviderModel({
-                        default_provider: provider,
-                        default_model: nextModel ?? "",
-                        default_reasoning_effort: nextEffort ?? "",
-                      })
-                      setComposerError(null)
-                    }}
-                    onSelectEffort={(effort) => {
-                      userTouchedModelRef.current = true
-                      const nextEffort = effort || null
-                      setSelectedEffort(nextEffort)
-                      persistGlobalProviderModel({
-                        default_provider: provider,
-                        default_model: (selectedModel ?? convDefaultModel) ?? "",
-                        default_reasoning_effort: nextEffort ?? "",
-                      })
-                      setComposerError(null)
-                    }}
-                    onSaveAsConversationDefault={() =>
-                      void handleSaveConversationModelDefault()
-                    }
-                    onResetToConversationDefault={() => {
-                      setSelectedModel(null)
-                      setSelectedEffort(null)
-                    }}
-                    onRefreshCatalog={() => loadModelCatalog(true)}
-                  />
-                  </div>
-                )}
+                  )
+                })()}
                 <footer className="sn-model-foot">
                   {navigation && <button type="button" className="sn-home-action" onClick={() => {
                     setOpenMenu(null)

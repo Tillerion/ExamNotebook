@@ -1851,13 +1851,20 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
           for (const prov of allProviders) {
             if (!prov.enabled || prov.protocol === "codex_siwc") continue
             const agent = isAgentOrPlanProvider(prov, presetById)
+            const groupSuffix =
+              prov.protocol === "local_cli"
+                ? " · 本机 CLI"
+                : agent
+                  ? " · 订阅套餐"
+                  : ""
+            const groupLabel = `${prov.name}${groupSuffix}`
             for (const m of prov.models) {
               if (!modelMatchesSlot(m, slotKey, agent)) continue
               candidates.push({
                 value: `${prov.id}::${m.id}`,
                 providerId: prov.id,
                 modelId: m.id,
-                groupLabel: prov.name,
+                groupLabel,
                 label: `${prov.name} · ${m.display_name}${m.id===m.display_name?"":" · "+m.id}`,
               })
             }

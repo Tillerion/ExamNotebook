@@ -583,16 +583,32 @@ export function ForgeModelPicker({
             </div>
 
             <div className="sn-forge-model-popover-body">
-              <div className="sn-forge-model-cat">
-                <div className="sn-forge-model-cat-title">智能体与订阅套餐</div>
-                <div className="sn-forge-model-status" role="status">
-                  {loading
-                    ? "正在刷新 Codex 订阅目录…"
-                    : (catalog.codex_notice ??
-                      ("Codex 订阅 · " + (CODEX_CATALOG_STATUS_LABELS[catalog.codex_status] ?? "目录状态未知")))}
+              {(groupedSections.agentGroups.length > 0 || !searchQuery.trim()) && (
+                <div className="sn-forge-model-cat">
+                  <div className="sn-forge-model-cat-title">智能体与订阅套餐</div>
+                  <div className="sn-forge-model-status" role="status">
+                    {(() => {
+                      const hasLocalOrPlan = groupedSections.agentGroups.some(
+                        (g) => g.presetId !== "codex_siwc",
+                      )
+                      if (loading) {
+                        return hasLocalOrPlan
+                          ? "正在刷新本机 CLI 与订阅目录…"
+                          : "正在刷新订阅与本机 CLI 目录…"
+                      }
+                      const codexStatusLabel =
+                        CODEX_CATALOG_STATUS_LABELS[catalog.codex_status] ?? "目录状态未知"
+                      if (hasLocalOrPlan) {
+                        return catalog.codex_status === "ready"
+                          ? "本机 CLI / 订阅套餐已就绪 · Codex 订阅已连接"
+                          : `本机 CLI / 订阅套餐已就绪 · Codex ${codexStatusLabel}`
+                      }
+                      return catalog.codex_notice ?? `Codex 订阅 · ${codexStatusLabel}`
+                    })()}
+                  </div>
+                  {renderGroupList(groupedSections.agentGroups)}
                 </div>
-                {renderGroupList(groupedSections.agentGroups)}
-              </div>
+              )}
               {groupedSections.apiGroups.length > 0 && (
                 <div className="sn-forge-model-cat">
                   <div className="sn-forge-model-cat-title">API 模型服务</div>
@@ -605,7 +621,7 @@ export function ForgeModelPicker({
             </div>
 
               <div className="sn-forge-model-popover-foot">
-                API 列表仅显示已启用的文本生成模型。订阅模型由各订阅目录提供。
+                API 列表仅显示已启用的文本生成模型。订阅与本机 CLI 模型由对应目录提供。
               </div>
             </div>
             </ActionPanel>

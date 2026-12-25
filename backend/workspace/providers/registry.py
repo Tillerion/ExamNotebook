@@ -284,11 +284,26 @@ def infer_reasoning_efforts(
         default_eff = entry.default_reasoning_effort if entry.default_reasoning_effort in ("off", "on") else "on"
         return ["off", "on"], default_eff
 
-    # Antigravity CLI models already pin effort tiers in model slugs (e.g. gemini-4-neon-high).
+    # Antigravity CLI folded base models carry exact per-model discovered effort tiers;
+    # legacy suffixed slugs and standalone models (e.g. Orchestrators) expose no slider.
     if pid == "agy_cli":
         if re.search(r"-(?:none|low|medium|high|xhigh|max)$", entry.id, re.IGNORECASE):
             return [], None
-        return ["low", "medium", "high"], "medium"
+        valid_order = ("none", "low", "medium", "high", "xhigh", "max")
+        present = {str(e).strip().lower() for e in (entry.reasoning_efforts or []) if str(e).strip()}
+        ordered = [e for e in valid_order if e in present]
+        if not ordered:
+            return [], None
+        default_eff = (
+            entry.default_reasoning_effort
+            if entry.default_reasoning_effort in ordered
+            else (
+                "medium"
+                if "medium" in ordered
+                else ("high" if "high" in ordered else ("low" if "low" in ordered else ordered[0]))
+            )
+        )
+        return ordered, default_eff
 
     # Direct Gemini: match Google's exact per-model thinkingLevel / thinkingBudget rules
     if pid == "gemini":
@@ -703,13 +718,86 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
             "看图或手机个人联网请使用 Google Gemini API 等 API 服务商。"
         ),
         default_models=[
-            _m("gemini-4-neon-high", "Gemini Neon (High)", vision=False, reasoning=True, tools=False, ctx=1_000_000),
-            _m("gemini-4-neon-medium", "Gemini Neon (Medium)", vision=False, reasoning=True, tools=False, ctx=1_000_000),
-            _m("gemini-helium-high", "Gemini Helium (High)", vision=False, reasoning=True, tools=False, ctx=1_000_000),
-            _m("gemini-4-carbon-high", "Gemini Carbon (High)", vision=False, reasoning=True, tools=False, ctx=1_000_000),
-            _m("gemini-4-hydrogen-high", "Gemini Hydrogen (High)", vision=False, reasoning=True, tools=False, ctx=1_000_000),
-            _m("claude-opus-5-5-high", "Claude Opus 5.5 (High)", vision=False, reasoning=True, tools=False, ctx=200_000),
-            _m("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", vision=False, reasoning=True, tools=False, ctx=200_000),
+            _m(
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high", "xhigh"],
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _m(
+                "gemini-helium",
+                "Gemini Helium",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high", "xhigh"],
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _m(
+                "gemini-4-hydrogen",
+                "Gemini 4 Hydrogen",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high", "xhigh"],
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _m(
+                "gemini-4-carbon",
+                "Gemini 4 Carbon",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high"],
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _m(
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high"],
+                default_effort="medium",
+                ctx=200_000,
+            ),
+            _m(
+                "claude-sonnet-5-5",
+                "Claude Sonnet 5.5",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high"],
+                default_effort="medium",
+                ctx=200_000,
+            ),
+            _m(
+                "gemini-pro-orchestrator-neon",
+                "Orchestrator (Neon)",
+                vision=False,
+                reasoning=False,
+                tools=False,
+                efforts=[],
+                default_effort=None,
+                ctx=1_000_000,
+            ),
+            _m(
+                "gemini-pro-orchestrator",
+                "Orchestrator (Carbon)",
+                vision=False,
+                reasoning=False,
+                tools=False,
+                efforts=[],
+                default_effort=None,
+                ctx=1_000_000,
+            ),
         ],
     ),
     ProviderPreset(
@@ -1369,9 +1457,14 @@ def _parse_models_json(raw: str | None, preset_id: str) -> list[ProviderModelEnt
         try:
             data = json.loads(raw)
             if isinstance(data, list):
+                parsed = [ProviderModelEntry.model_validate(item) for item in data]
+                if preset_id == "agy_cli":
+                    from .local_cli import fold_agy_cli_models
+
+                    parsed = fold_agy_cli_models(parsed)
                 return [
-                    enrich_model_entry(ProviderModelEntry.model_validate(item), provider_preset_id=preset_id)
-                    for item in data
+                    enrich_model_entry(entry, provider_preset_id=preset_id)
+                    for entry in parsed
                 ]
         except Exception:
             pass
@@ -1561,6 +1654,10 @@ def create_provider(
         else (list(preset.default_models) if preset is not None else [])
     )
     policy.provider(protocol, base_url)
+    if payload.preset_id == "agy_cli":
+        from .local_cli import fold_agy_cli_models
+
+        models = fold_agy_cli_models(models)
     if payload.preset_id in DIRECT_SEARCH_MODELS:
         models = [enrich_model_entry(m, provider_preset_id=payload.preset_id) for m in models]
     encrypted_key = encrypt_secret(payload.api_key) if payload.api_key.strip() else ""
@@ -1658,6 +1755,10 @@ def update_provider(
     next_models_json = str(existing["models_json"])
     if payload.models is not None:
         models = payload.models
+        if existing["preset_id"] == "agy_cli":
+            from .local_cli import fold_agy_cli_models
+
+            models = fold_agy_cli_models(models)
         if existing["preset_id"] in DIRECT_SEARCH_MODELS:
             models = [enrich_model_entry(m, provider_preset_id=existing["preset_id"]) for m in models]
         next_models_json = json.dumps([m.model_dump(mode="json") for m in models], ensure_ascii=False)
