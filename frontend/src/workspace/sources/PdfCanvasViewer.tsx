@@ -3,11 +3,13 @@ import { flushSync } from "react-dom"
 import { HotPreview } from "../HotPreview"
 import { HeaderFold } from "../HeaderFold"
 import { Choice } from "./../Choice"
-import { MAX_READING_SIZE, MIN_READING_SIZE } from "../preferences"
+import { clampPdfFlowSize, DEFAULT_PDF_FLOW_SIZE, MAX_READING_SIZE, MIN_READING_SIZE } from "../preferences"
+import { PdfFlowPrefContext } from "../useWorkspacePreferences"
 import { TypographyRangeControl } from "../TypographyRangeControl"
 import { WorkspaceLink } from "../../cloud/Media"
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -1566,7 +1568,14 @@ export default function PdfCanvasViewer({
     })
   },[pdfDoc,rememberZoomAnchor,applyProgrammaticScroll])
   const [flow,setFlow]=useState(false)
-  const [flowSize,setFlowSize]=useState(19)
+  const pdfFlowPref = useContext(PdfFlowPrefContext)
+  const [localFlowSize,setLocalFlowSize]=useState(DEFAULT_PDF_FLOW_SIZE)
+  const flowSize = pdfFlowPref ? pdfFlowPref.flowSize : localFlowSize
+  const setFlowSize = useCallback((next: number) => {
+    const clamped = clampPdfFlowSize(next)
+    if (pdfFlowPref) pdfFlowPref.setFlowSize(clamped)
+    else setLocalFlowSize(clamped)
+  }, [pdfFlowPref])
   const [pageText,setPageText]=useState("")
   useEffect(()=>{
     if (!flow || !pdfDoc) return

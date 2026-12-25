@@ -15,6 +15,12 @@ import {
 } from "./fonts/fontCatalog"
 
 export type ThemeMode = "light" | "dark" | "system"
+export type DeviceProfile = "desktop" | "tablet" | "mobile"
+export const DEVICE_PROFILE_LABELS: Record<DeviceProfile, string> = {
+  desktop: "电脑端",
+  tablet: "平板端",
+  mobile: "手机端",
+}
 export type AccentColor = "green" | "blue" | "purple" | keyof typeof EXTRA_ACCENTS | "custom"
 export const EXTRA_ACCENTS = {
   sea: { label: "深海蓝", swatch: "#315f91" },
@@ -44,6 +50,8 @@ export const READING_SPACING_LARGE_STEP = 0.1
 export const READING_SPACING_FINE_STEP = 0.01
 export const READING_SPACING_DECIMALS = 2
 
+export const DEFAULT_PDF_FLOW_SIZE = 19
+
 export const STUDY_DEFAULTS = {
   readingPaper: "white" as ReadingPaper,
   readingSize: 17.5,
@@ -54,6 +62,12 @@ export const STUDY_DEFAULTS = {
 
 export function clampReadingSize(value: number): number {
   if (!Number.isFinite(value)) return STUDY_DEFAULTS.readingSize
+  const clamped = Math.min(MAX_READING_SIZE, Math.max(MIN_READING_SIZE, value))
+  return Number(clamped.toFixed(READING_SIZE_DECIMALS))
+}
+
+export function clampPdfFlowSize(value: number, fallback = DEFAULT_PDF_FLOW_SIZE): number {
+  if (!Number.isFinite(value)) return fallback
   const clamped = Math.min(MAX_READING_SIZE, Math.max(MIN_READING_SIZE, value))
   return Number(clamped.toFixed(READING_SIZE_DECIMALS))
 }
@@ -114,6 +128,7 @@ export interface WorkspacePreferences {
   readingPaper: ReadingPaper
   readingSize: number
   readingSpacing: number
+  pdfFlowSize: number
   readingZhFont: ReadingZhFontId
   readingLatinFont: ReadingLatinFontId
   uiZhFont: UiZhFontId
@@ -157,12 +172,120 @@ export const DEFAULT_PREFERENCES: WorkspacePreferences = {
   accentColor: "green",
   shortcuts: {},
   ...STUDY_DEFAULTS,
+  pdfFlowSize: DEFAULT_PDF_FLOW_SIZE,
   customAccentHex: DEFAULT_CUSTOM_ACCENT_HEX,
   uiScale: DEFAULT_UI_SCALE,
   readingWidth: DEFAULT_READING_WIDTH,
   courseArt: true,
   forgeTools: ["study-book", "exam-paper", "flashcards", "quiz"],
   forgeNewTab: true,
+}
+
+export const DEVICE_APPEARANCE_KEYS = [
+  "themeMode",
+  "accentColor",
+  "customAccentHex",
+  "uiScale",
+  "readingPaper",
+  "readingSize",
+  "readingSpacing",
+  "readingWidth",
+  "readingZhFont",
+  "readingLatinFont",
+  "uiZhFont",
+  "uiLatinFont",
+  "courseArt",
+  "pdfFlowSize",
+] as const
+
+export type DeviceAppearanceKey = typeof DEVICE_APPEARANCE_KEYS[number]
+export type DeviceAppearance = Pick<WorkspacePreferences, DeviceAppearanceKey>
+
+export const PROFILE_LAYOUT_DEFAULTS: Record<
+  DeviceProfile,
+  Pick<WorkspacePreferences, "readingSize" | "readingSpacing" | "uiScale" | "readingWidth" | "pdfFlowSize">
+> = {
+  desktop: {
+    readingSize: 17.5,
+    readingSpacing: 1.8,
+    uiScale: 1,
+    readingWidth: "standard",
+    pdfFlowSize: 19,
+  },
+  tablet: {
+    readingSize: 16.5,
+    readingSpacing: 1.75,
+    uiScale: 1,
+    readingWidth: "standard",
+    pdfFlowSize: 18,
+  },
+  mobile: {
+    readingSize: 15.5,
+    readingSpacing: 1.7,
+    uiScale: 1,
+    readingWidth: "standard",
+    pdfFlowSize: 17,
+  },
+}
+
+export function getProfileDefaults(profile: DeviceProfile): WorkspacePreferences {
+  return {
+    ...DEFAULT_PREFERENCES,
+    ...PROFILE_LAYOUT_DEFAULTS[profile],
+  }
+}
+
+export function getProfileAppearanceDefaults(profile: DeviceProfile): DeviceAppearance {
+  const full = getProfileDefaults(profile)
+  return Object.fromEntries(
+    DEVICE_APPEARANCE_KEYS.map((key) => [key, full[key]]),
+  ) as DeviceAppearance
+}
+
+export function pickDeviceAppearance(prefs: Partial<WorkspacePreferences>, fallbackProfile: DeviceProfile = "desktop"): DeviceAppearance {
+  const clean = sanitizePreferences({ ...getProfileDefaults(fallbackProfile), ...prefs }, fallbackProfile)
+  return Object.fromEntries(
+    DEVICE_APPEARANCE_KEYS.map((key) => [key, clean[key]]),
+  ) as DeviceAppearance
+}
+
+export function getPreferencesStorageKey(profile: DeviceProfile = "desktop"): string {
+  return profile === "desktop" ? PREFERENCES_STORAGE_KEY : `${PREFERENCES_STORAGE_KEY}:${profile}`
+}
+
+/**
+ * Stable device profile detection based strictly on window/screen width and pointer/shell hints.
+ * Deliberately avoids innerHeight / visualViewport.height so virtual keyboard toggles never
+ * jitter between mobile and tablet profiles.
+ */
+export function detectDeviceProfile(): DeviceProfile {
+  if (typeof window === "undefined") return "desktop"
+  if ("__examNotebookDesktop" in window) return "desktop"
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : ""
+  const maxTouch = typeof navigator !== "undefined" ? navigator.maxTouchPoints || 0 : 0
+  const coarse =
+    typeof window.matchMedia === "function"
+      ? window.matchMedia("(pointer: coarse)").matches
+      : false
+  const isTouch = maxTouch > 0 && (coarse || /Android|iPhone|iPad/i.test(ua))
+  const isPreview =
+    (typeof location !== "undefined" &&
+      new URLSearchParams(location.search).get("preview") === "fusion") ||
+    "__examDevPreview" in window
+  const width = window.innerWidth || (typeof screen !== "undefined" ? screen.width : 1280)
+  const screenShort =
+    typeof screen !== "undefined" && screen.width > 0 && screen.height > 0
+      ? Math.min(screen.width, screen.height)
+      : width
+  if (isTouch || isPreview) {
+    if (width < 640) return "mobile"
+    if (isTouch && !isPreview && screenShort < 600 && /Mobile|iPhone/i.test(ua)) {
+      return "mobile"
+    }
+    return "tablet"
+  }
+  if (width < 640) return "mobile"
+  return "desktop"
 }
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -216,19 +339,23 @@ export function normalizeUiScale(value: unknown): UiScale {
   return Math.round(value * 100) / 100
 }
 
-export function sanitizePreferences(raw: unknown): WorkspacePreferences {
+export function sanitizePreferences(
+  raw: unknown,
+  profile: DeviceProfile = "desktop",
+): WorkspacePreferences {
+  const defaults = getProfileDefaults(profile)
   if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_PREFERENCES }
+    return { ...defaults }
   }
   const obj = raw as Record<string, unknown>
   const normalizedHex = normalizeHexColor(obj.customAccentHex)
   const rawAccent = isAccentColor(obj.accentColor)
     ? obj.accentColor
-    : DEFAULT_PREFERENCES.accentColor
+    : defaults.accentColor
   // If custom accent was saved with a corrupted hex value, fall back safely to green
   const safeAccent =
     rawAccent === "custom" && !normalizedHex
-      ? DEFAULT_PREFERENCES.accentColor
+      ? defaults.accentColor
       : rawAccent
 
   return {
@@ -243,49 +370,52 @@ export function sanitizePreferences(raw: unknown): WorkspacePreferences {
     leftCollapsed:
       typeof obj.leftCollapsed === "boolean"
         ? obj.leftCollapsed
-        : DEFAULT_PREFERENCES.leftCollapsed,
+        : defaults.leftCollapsed,
     rightCollapsed:
       typeof obj.rightCollapsed === "boolean"
         ? obj.rightCollapsed
-        : DEFAULT_PREFERENCES.rightCollapsed,
+        : defaults.rightCollapsed,
     themeMode: isThemeMode(obj.themeMode)
       ? obj.themeMode
-      : DEFAULT_PREFERENCES.themeMode,
+      : defaults.themeMode,
     accentColor: safeAccent,
     ...cleanModels(obj),
     readingPaper: typeof obj.readingPaper === "string" && Object.hasOwn(READING_PAPERS, obj.readingPaper)
-      ? obj.readingPaper as ReadingPaper : STUDY_DEFAULTS.readingPaper,
+      ? obj.readingPaper as ReadingPaper : defaults.readingPaper,
     readingSize: typeof obj.readingSize === "number" && Number.isFinite(obj.readingSize) && obj.readingSize >= MIN_READING_SIZE && obj.readingSize <= MAX_READING_SIZE
-      ? Number(obj.readingSize.toFixed(READING_SIZE_DECIMALS)) : STUDY_DEFAULTS.readingSize,
+      ? Number(obj.readingSize.toFixed(READING_SIZE_DECIMALS)) : defaults.readingSize,
     readingSpacing: typeof obj.readingSpacing === "number" && Number.isFinite(obj.readingSpacing) && obj.readingSpacing >= MIN_READING_SPACING && obj.readingSpacing <= MAX_READING_SPACING
-      ? Number(obj.readingSpacing.toFixed(READING_SPACING_DECIMALS)) : STUDY_DEFAULTS.readingSpacing,
+      ? Number(obj.readingSpacing.toFixed(READING_SPACING_DECIMALS)) : defaults.readingSpacing,
+    pdfFlowSize: typeof obj.pdfFlowSize === "number" && Number.isFinite(obj.pdfFlowSize) && obj.pdfFlowSize >= MIN_READING_SIZE && obj.pdfFlowSize <= MAX_READING_SIZE
+      ? Number(obj.pdfFlowSize.toFixed(READING_SIZE_DECIMALS)) : defaults.pdfFlowSize,
     readingZhFont: isReadingZhFont(obj.readingZhFont) ? obj.readingZhFont : FONT_DEFAULTS.readingZhFont,
     readingLatinFont: isReadingLatinFont(obj.readingLatinFont) ? obj.readingLatinFont : FONT_DEFAULTS.readingLatinFont,
     uiZhFont: isUiZhFont(obj.uiZhFont) ? obj.uiZhFont : FONT_DEFAULTS.uiZhFont,
     uiLatinFont: isUiLatinFont(obj.uiLatinFont) ? obj.uiLatinFont : FONT_DEFAULTS.uiLatinFont,
-    instantGrade: typeof obj.instantGrade === "boolean" ? obj.instantGrade : STUDY_DEFAULTS.instantGrade,
+    instantGrade: typeof obj.instantGrade === "boolean" ? obj.instantGrade : defaults.instantGrade,
     customAccentHex: normalizedHex ?? DEFAULT_CUSTOM_ACCENT_HEX,
     uiScale: normalizeUiScale(obj.uiScale),
     shortcuts: obj.shortcuts && typeof obj.shortcuts==="object" && Object.keys(obj.shortcuts).length
       ? Object.fromEntries(actions.flatMap(a=>{const k=(obj.shortcuts as Keys)[a];return k&&validKey(k)?[[a,k]]:[]}))
-      : DEFAULT_PREFERENCES.shortcuts,
+      : defaults.shortcuts,
     readingWidth: isReadingWidth(obj.readingWidth)
       ? obj.readingWidth
-      : DEFAULT_READING_WIDTH,
+      : defaults.readingWidth,
     courseArt: obj.courseArt !== false,
     forgeTools: Array.isArray(obj.forgeTools) && obj.forgeTools.every(id => typeof id === "string" && /^[a-z0-9-]+$/.test(id))
-      ? [...new Set(obj.forgeTools)] : DEFAULT_PREFERENCES.forgeTools,
+      ? [...new Set(obj.forgeTools)] : defaults.forgeTools,
     forgeNewTab:
       obj.forgeNewTabV2 === true
         ? typeof obj.forgeNewTab === "boolean"
           ? obj.forgeNewTab
-          : DEFAULT_PREFERENCES.forgeNewTab
-        : DEFAULT_PREFERENCES.forgeNewTab,
+          : defaults.forgeNewTab
+        : defaults.forgeNewTab,
   }
 }
 
 export function loadPreferences(
   storage?: Pick<Storage, "getItem"> | null,
+  profile: DeviceProfile = "desktop",
 ): WorkspacePreferences {
   try {
     const store =
@@ -294,12 +424,12 @@ export function loadPreferences(
         : typeof window !== "undefined"
           ? scopedStorage("localStorage")
           : null
-    if (!store) return { ...DEFAULT_PREFERENCES }
-    const raw = store.getItem(PREFERENCES_STORAGE_KEY)
-    if (!raw) return { ...DEFAULT_PREFERENCES }
-    return sanitizePreferences(JSON.parse(raw))
+    if (!store) return getProfileDefaults(profile)
+    const raw = store.getItem(getPreferencesStorageKey(profile))
+    if (!raw) return getProfileDefaults(profile)
+    return sanitizePreferences(JSON.parse(raw), profile)
   } catch {
-    return { ...DEFAULT_PREFERENCES }
+    return getProfileDefaults(profile)
   }
 }
 
@@ -310,6 +440,7 @@ export function savePreferences(
     scope: string; revision: number; pending: boolean
     basedOnReceipt?: boolean; submitted?: Partial<WorkspacePreferences>
   },
+  profile: DeviceProfile = "desktop",
 ): boolean {
   try {
     const store =
@@ -320,9 +451,9 @@ export function savePreferences(
           : null
     if (!store) return false
     store.setItem(
-      PREFERENCES_STORAGE_KEY,
+      getPreferencesStorageKey(profile),
       JSON.stringify({
-        ...sanitizePreferences({ ...prefs, forgeNewTabV2: true }),
+        ...sanitizePreferences({ ...prefs, forgeNewTabV2: true }, profile),
         forgeNewTabV2: true,
         desktopSync,
       }),

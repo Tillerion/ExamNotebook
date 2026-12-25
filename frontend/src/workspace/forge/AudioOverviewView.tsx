@@ -1,5 +1,6 @@
 import { CustomOptions } from "./CustomOptions"
-import { LayoutTemplate, Settings2 } from "lucide-react"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
+import { ChevronDown, ChevronUp, LayoutTemplate, Settings2 } from "lucide-react"
 import {ReaderDelete, ReaderSlot} from "../ReaderBar"
 import { useTabWork } from "../tabs/tabProtection"
 import { Choice } from "./../Choice"
@@ -141,6 +142,9 @@ export function AudioOverviewView({
 
   // Builder form state
   const [title, setTitle] = useState("")
+  const [modelsExpanded, setModelsExpanded] = useState(() =>
+    typeof window === "undefined" ? true : window.innerWidth > 640,
+  )
   const [formatMode, setFormatMode] = useState<AudioFormatMode>("duo_podcast")
   const [styleTone, setStyleTone] = useState<AudioStyleTone>("conversational")
   const [targetMinutes, setTargetMinutes] = useState(3)
@@ -567,27 +571,47 @@ export function AudioOverviewView({
                 <p className="sn-plan-card" key={i}>{i ? "嘉宾" : "主持人"} · {selectedTtsModel?.voices.find(item => item.id === v)?.label || "待选音色"}</p>)}
               {scriptDraft ? scriptDraft.slice(0,4).map((t,i) => <p key={i}>{t.text}</p>) : <small>讲稿结构示意 · 引入 → 讲解 → 回顾</small>}
             </CreationPlan>
-            <h3 className="sn-forge-group-title">脚本模型</h3>
-            <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
-            <div className="sn-forge-form-group" data-testid="audio-tts-panel">
-              <div className="sn-forge-group-head">
-                <h3 className="sn-forge-group-title">配音与试听</h3>
+            <section className="sn-core-option sn-audio-models-option" data-testid="audio-tts-panel">
+              <button
+                type="button"
+                className="sn-audio-models-summary"
+                aria-expanded={modelsExpanded}
+                data-testid="audio-models-toggle"
+                onClick={() => setModelsExpanded((v) => !v)}
+              >
+                <span className="sn-audio-models-summary-title">
+                  <Volume2 size={16} aria-hidden="true" />
+                  <strong>脚本与配音模型</strong>
+                </span>
+                <span className="sn-audio-models-summary-meta">
+                  <span>{selectedTtsModel?.display_name || "默认语音"}</span>
+                  {modelsExpanded ? <ChevronUp size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
+                </span>
+              </button>
+              <div className="sn-audio-models-body" hidden={!modelsExpanded}>
+                <div className="sn-forge-field">
+                  <span>脚本模型</span>
+                  <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
+                </div>
+                <div className="sn-forge-field">
+                  <span>配音模型</span>
+                  <ForgeTtsModelPicker
+                    models={ttsModels}
+                    selectedKey={selectedTtsKey}
+                    disabled={busy}
+                    refreshing={refreshingTts}
+                    onSelect={handleSelectTtsModel}
+                    onRefresh={() => void loadTtsOptions(true)}
+                  />
+                  {ttsNotice && <small className="sn-forge-field-hint" role="status">{ttsNotice}</small>}
+                  {ttsModels.length === 1 && ttsModels[0].engine === "edge_tts" && (
+                    <small className="sn-forge-field-hint">
+                      如需其他语音模型，请在「设置 → 模型与厂商」启用。
+                    </small>
+                  )}
+                </div>
               </div>
-              <ForgeTtsModelPicker
-                models={ttsModels}
-                selectedKey={selectedTtsKey}
-                disabled={busy}
-                refreshing={refreshingTts}
-                onSelect={handleSelectTtsModel}
-                onRefresh={() => void loadTtsOptions(true)}
-              />
-              {ttsNotice && <small className="sn-forge-field-hint" role="status">{ttsNotice}</small>}
-              {ttsModels.length === 1 && ttsModels[0].engine === "edge_tts" && (
-                <small className="sn-forge-field-hint">
-                  如需其他语音模型，请在「设置 → 模型与厂商」启用。
-                </small>
-              )}
-            </div>
+            </section>
             <ForgeSourcePicker compact
                 notebookId={notebookId}
                 label="串讲依据来源"
@@ -720,9 +744,11 @@ export function AudioOverviewView({
               </div>
                 <label className="sn-forge-field">
                   <span>播客标题（可选）</span>
-                  <input
-                    type="text"
+                  <AutoGrowTextarea
                     className="sn-forge-input"
+                    minRows={1}
+                    maxRows={2}
+                    allowNewlines={false}
                     placeholder={`${notebookTitle} · 双人播客精讲`}
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}

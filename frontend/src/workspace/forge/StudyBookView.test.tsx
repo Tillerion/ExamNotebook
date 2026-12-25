@@ -1307,4 +1307,92 @@ describe("StudyBookView editorial redesign & entry-bug regressions", () => {
     )
     expect(container.querySelector('[data-testid="book-widget-ready-w-merge"]')).not.toBeNull()
   })
+
+  it("collapses outline chapters by default on narrow mobile screens and supports single-row & expand-all toggles", async () => {
+    const origInnerWidth = window.innerWidth
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 })
+    try {
+      const draftBook: BookDetailItem = {
+        ...mockDetail,
+        id: "book-mobile-outline",
+        status: "outline_draft",
+        subtitle: "专为期末总复习打造的系统化长篇教材导览说明文字",
+        chapters: [
+          {
+            ...mockDetail.chapters[0],
+            id: "m-ch-1",
+            chapter_index: 1,
+            title: "关系代数与查询优化核心原理",
+            goal: "掌握选择、投影、连接算子的等价变换与代价估算方法",
+            priority_flag: "focus",
+            status: "pending",
+            blocks: [],
+          },
+          {
+            ...mockDetail.chapters[0],
+            id: "m-ch-2",
+            chapter_index: 2,
+            title: "事务隔离级别与并发控制协议",
+            goal: "辨析脏读、不可重复读、幻读与 MVCC 实现",
+            priority_flag: "normal",
+            status: "pending",
+            blocks: [],
+          },
+        ],
+      }
+      vi.mocked(forgeApi.listStudyBooks).mockResolvedValueOnce([
+        { ...mockSummary, id: draftBook.id, status: "outline_draft" },
+      ])
+      vi.mocked(forgeApi.getStudyBook).mockResolvedValueOnce(draftBook)
+
+      await act(async () => {
+        root.render(
+          <StudyBookView
+            notebookId="nb-1"
+            notebookTitle="数据库原理"
+            focusMode="view"
+            focusAssetId={draftBook.id}
+            focusNonce={1}
+          />,
+        )
+      })
+
+      // Outer outline card uses .sn-plan-form and sticky submit bar uses .sn-plan-submit
+      expect(container.querySelector(".sn-plan-form.sn-book-outline-card")).not.toBeNull()
+      expect(container.querySelector('[data-testid="book-outline-submit-bar"].sn-plan-submit')).not.toBeNull()
+
+      // Both chapters start collapsed on 390px mobile
+      expect(container.querySelector('[data-testid="book-outline-row-0"]')?.getAttribute("data-expanded")).toBe("false")
+      expect(container.querySelector('[data-testid="book-outline-row-1"]')?.getAttribute("data-expanded")).toBe("false")
+      expect(container.querySelector('[data-testid="book-outline-row-goal-0"]')).toBeNull()
+
+      // Tap chapter 1 toggle -> expands chapter 1 with AutoGrowTextarea goal & AI 补目标 button
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-testid="book-outline-toggle-0"]')?.click()
+      })
+      expect(container.querySelector('[data-testid="book-outline-row-0"]')?.getAttribute("data-expanded")).toBe("true")
+      expect(container.querySelector('[data-testid="book-outline-row-1"]')?.getAttribute("data-expanded")).toBe("false")
+      const goalArea = container.querySelector<HTMLTextAreaElement>('[data-testid="book-outline-row-goal-0"]')
+      expect(goalArea?.tagName).toBe("TEXTAREA")
+      expect(container.querySelector('[data-testid="book-outline-suggest-row-0"]')).not.toBeNull()
+
+      // Click 展开全部 -> expands all chapters; click again -> 收起全部
+      const expandAllBtn = container.querySelector<HTMLButtonElement>('[data-testid="book-outline-expand-all-btn"]')
+      expect(expandAllBtn?.textContent).toBe("展开全部")
+      await act(async () => {
+        expandAllBtn?.click()
+      })
+      expect(container.querySelector('[data-testid="book-outline-row-0"]')?.getAttribute("data-expanded")).toBe("true")
+      expect(container.querySelector('[data-testid="book-outline-row-1"]')?.getAttribute("data-expanded")).toBe("true")
+      expect(expandAllBtn?.textContent).toBe("收起全部")
+
+      await act(async () => {
+        expandAllBtn?.click()
+      })
+      expect(container.querySelector('[data-testid="book-outline-row-0"]')?.getAttribute("data-expanded")).toBe("false")
+      expect(container.querySelector('[data-testid="book-outline-row-1"]')?.getAttribute("data-expanded")).toBe("false")
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: origInnerWidth })
+    }
+  })
 })

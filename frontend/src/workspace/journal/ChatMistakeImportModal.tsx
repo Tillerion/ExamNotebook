@@ -1,4 +1,5 @@
 import { Choice } from "./../Choice"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { WorkspaceImage } from "../../cloud/Media"
 import { useEffect, useState } from "react"
 import { createPortal } from "react-dom"
@@ -430,8 +431,10 @@ export function ChatMistakeImportModal({
 
                         <label className="sn-chat-mistake-input-field">
                           <span>一句话思路提示（可选）</span>
-                          <input
-                            type="text"
+                          <AutoGrowTextarea
+                            minRows={1}
+                            maxRows={3}
+                            allowNewlines={false}
                             value={draft.hint}
                             placeholder="如：先求闭包确认候选码，再逐一核对非主属性依赖"
                             onChange={(e) => updateDraft(idx, { hint: e.target.value })}

@@ -1,4 +1,5 @@
 import { HeaderFold } from "../HeaderFold"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { Choice } from "./../Choice"
 import { storage as scopedStorage } from "../../cloud/client"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -886,9 +887,10 @@ export function CourseMemoriesView({
             />
           </div>
           <div className="sn-lp-form-row">
-            <input
-              type="text"
+            <AutoGrowTextarea
               className="sn-lp-input"
+              minRows={1}
+              maxRows={4}
               placeholder="补充要求（可选，如：第 4 章必考大题，请重点写明前提假设）"
               value={aiEnrichHint}
               onChange={(e) => setAiEnrichHint(e.target.value)}
@@ -921,9 +923,11 @@ export function CourseMemoriesView({
       ) : (
         <>
           <div className="sn-lp-form-row">
-            <input
-              type="text"
+            <AutoGrowTextarea
               className="sn-lp-input"
+              minRows={1}
+              maxRows={2}
+              allowNewlines={false}
               placeholder="概念或复习任务名称（如：相似对角化 / 期权平价公式）"
               disabled={Boolean(busyMessage)}
               value={newNodeTitle}
@@ -984,17 +988,19 @@ export function CourseMemoriesView({
               </Choice>
             </div>
           )}
-          <input
-            type="text"
+          <AutoGrowTextarea
             className="sn-lp-input"
+            minRows={2}
+            maxRows={4}
             placeholder="核心说明（可选，支持 $LaTeX$ 公式）"
             disabled={Boolean(busyMessage)}
             value={newNodeSummary}
             onChange={(e) => setNewNodeSummary(e.target.value)}
           />
-          <input
-            type="text"
+          <AutoGrowTextarea
             className="sn-lp-input"
+            minRows={1}
+            maxRows={4}
             placeholder="适用条件 / 易混边界（可选）"
             disabled={Boolean(busyMessage)}
             value={newNodeAppNotes}
@@ -2686,9 +2692,11 @@ export function CourseMemoriesView({
                                         </option>
                                       ))}
                                   </Choice>
-                                  <input
-                                    type="text"
+                                  <AutoGrowTextarea
                                     className="sn-lp-input"
+                                    minRows={1}
+                                    maxRows={3}
+                                    allowNewlines={false}
                                     placeholder="简短说明（可选）"
                                     value={newEdgeNote}
                                     onChange={(e) => setNewEdgeNote(e.target.value)}

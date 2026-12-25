@@ -1,4 +1,5 @@
 import { DIRECTORY_READY } from "./forgeModelCatalog"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { Choice } from "./../Choice"
 import { useEffect, useState } from "react"
 import { ListChecks, Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react"
@@ -334,9 +335,11 @@ export function PropositionQualityPanel({
                 <span className="sn-forge-blueprint-sec" title={item.section_label || item.question_type}>
                   {item.section_label || item.question_type}
                 </span>
-                <input
-                  type="text"
+                <AutoGrowTextarea
                   className="sn-forge-input sn-forge-blueprint-kp"
+                  minRows={1}
+                  maxRows={3}
+                  allowNewlines={false}
                   value={item.knowledge_point}
                   placeholder="输入具体考查知识点…"
                   aria-label={`第 ${item.number} 题考点`}

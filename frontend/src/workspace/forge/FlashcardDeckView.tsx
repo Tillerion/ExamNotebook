@@ -1,4 +1,5 @@
 import { CustomOptions } from "./CustomOptions"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { LayoutTemplate } from "lucide-react"
 import { HotPreview } from "../HotPreview"
 import {ReaderSlot} from "../ReaderBar"
@@ -968,7 +969,8 @@ export function FlashcardDeckView({
               value={manualBack}
               onChange={(e) => setManualBack(e.target.value)}
             />
-            <input className="sn-forge-input" maxLength={100} value={manualHint}
+            <AutoGrowTextarea className="sn-forge-input" minRows={1} maxRows={3} allowNewlines={false}
+              maxLength={100} value={manualHint}
               aria-label="闪卡提示（可选）" placeholder="提示（可选，写一句思考线索）"
               onChange={(event) => setManualHint(event.target.value)} />
             <div className="sn-forge-form-footer">
@@ -1062,7 +1064,8 @@ export function FlashcardDeckView({
       {editingHint && <ForgeActionDialog title="编辑闪卡提示" onClose={() => { if (!busy) setEditingHint(null) }}>
         <label className="sn-forge-action-choice">
           <span>提示（可选）</span>
-          <input className="sn-forge-input" maxLength={100} value={editingHint.hint} disabled={busy}
+          <AutoGrowTextarea className="sn-forge-input" minRows={1} maxRows={3} allowNewlines={false}
+            maxLength={100} value={editingHint.hint} disabled={busy}
             onChange={(event) => setEditingHint({ ...editingHint, hint: event.target.value })} />
         </label>
         {hintError && <p role="alert">{hintError}</p>}

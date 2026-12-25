@@ -1,4 +1,5 @@
 import { CustomOptions } from "./CustomOptions"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { LayoutTemplate, Settings2 } from "lucide-react"
 import {ReaderSlot} from "../ReaderBar"
 import {ActionPanel} from "../TouchOptions"
@@ -721,7 +722,7 @@ export function ExamPaperView({
                           placeholder="大题名称（如：翻译题、论述题）"
                           onChange={(e) => updateSection(idx, { label: e.target.value })}
                         />
-                        <div className="sn-forge-inline-num">
+                        <div className="sn-forge-inline-num sn-forge-section-count">
                           <span>题数</span>
                           <NumberStepper
                             compact
@@ -733,7 +734,7 @@ export function ExamPaperView({
                             ariaLabel={`${sec.label}题数`}
                           />
                         </div>
-                        <div className="sn-forge-inline-num">
+                        <div className="sn-forge-inline-num sn-forge-section-points">
                           <span>每题</span>
                           <NumberStepper
                             compact
@@ -748,7 +749,7 @@ export function ExamPaperView({
                         </div>
                         <button
                           type="button"
-                          className="sn-forge-icon-btn"
+                          className="sn-forge-icon-btn sn-forge-section-del"
                           aria-label="删除此大题"
                           onClick={() => removeSection(idx)}
                         >
@@ -817,9 +818,11 @@ export function ExamPaperView({
               </label>
                 <label className="sn-forge-field" style={{gridColumn:"1 / -1"}}>
                   <span>试卷标题（可选）</span>
-                  <input
-                    type="text"
+                  <AutoGrowTextarea
                     className="sn-forge-input"
+                    minRows={1}
+                    maxRows={2}
+                    allowNewlines={false}
                     placeholder={`${notebookTitle} · 期末全真模拟卷`}
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
@@ -1282,18 +1285,19 @@ export function ExamPaperView({
               </Choice>
             </div>
             <div className="sn-forge-refine-input-row">
-              <input
-                type="text"
+              <AutoGrowTextarea
                 className="sn-forge-input"
-                placeholder="输入微调要求（例如：把第 2 道计算题换成更难的证明题，或改成教师解析版）…"
-                value={refineText}
-                onChange={(e) => setRefineText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault()
+                minRows={1}
+                maxRows={4}
+                submitOnEnter
+                onSubmit={() => {
+                  if (!refining && modelAvailable && refineText.trim()) {
                     void handleRefine()
                   }
                 }}
+                placeholder="输入微调要求（例如：把第 2 道计算题换成更难的证明题，或改成教师解析版）…"
+                value={refineText}
+                onChange={(e) => setRefineText(e.target.value)}
                 data-testid="exam-refine-input"
               />
               <Button

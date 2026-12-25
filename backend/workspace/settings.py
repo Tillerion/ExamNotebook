@@ -203,6 +203,10 @@ def save_forge_tools(payload: ForgeTools, request: Request) -> ForgeTools:
 
 
 _DESKTOP_PREFS_KEY = "desktop_preferences_v1"
+_DEVICE_PREFS_KEY = "device_preferences_v1"
+
+DeviceProfile = Literal["desktop", "tablet", "mobile"]
+VALID_DEVICE_PROFILES: tuple[DeviceProfile, ...] = ("desktop", "tablet", "mobile")
 
 
 class ComposerChoice(BaseModel):
@@ -260,6 +264,94 @@ FONT_PREFERENCE_DEFAULTS: dict[str, str] = {
     "uiLatinFont": "google-sans",
 }
 
+DEVICE_PREF_FIELDS: frozenset[str] = frozenset({
+    "themeMode",
+    "accentColor",
+    "customAccentHex",
+    "uiScale",
+    "readingPaper",
+    "readingSize",
+    "readingSpacing",
+    "readingWidth",
+    "readingZhFont",
+    "readingLatinFont",
+    "uiZhFont",
+    "uiLatinFont",
+    "courseArt",
+    "leftWidth",
+    "rightWidth",
+    "leftCollapsed",
+    "rightCollapsed",
+    "pdfFlowSize",
+})
+
+GLOBAL_PREF_FIELDS: frozenset[str] = frozenset({
+    "instantGrade",
+    "forgeNewTab",
+    "composerModel",
+    "forgeModel",
+})
+
+_INHERITED_STYLE_FIELDS: tuple[str, ...] = (
+    "themeMode",
+    "accentColor",
+    "customAccentHex",
+    "readingPaper",
+    "readingZhFont",
+    "readingLatinFont",
+    "uiZhFont",
+    "uiLatinFont",
+    "courseArt",
+)
+
+_BASE_DEVICE_DEFAULTS: dict[str, object] = {
+    "themeMode": "light",
+    "accentColor": "green",
+    "customAccentHex": "#2643e6",
+    "uiScale": 1.0,
+    "readingPaper": "white",
+    "readingSize": 17.5,
+    "readingSpacing": 1.8,
+    "readingWidth": "standard",
+    **FONT_PREFERENCE_DEFAULTS,
+    "courseArt": True,
+    "leftWidth": 271,
+    "rightWidth": 317,
+    "leftCollapsed": False,
+    "rightCollapsed": False,
+    "pdfFlowSize": 19.0,
+}
+
+_PROFILE_LAYOUT_DEFAULTS: dict[DeviceProfile, dict[str, object]] = {
+    "desktop": {
+        "readingSize": 17.5,
+        "readingSpacing": 1.8,
+        "uiScale": 1.0,
+        "readingWidth": "standard",
+        "pdfFlowSize": 19.0,
+    },
+    "tablet": {
+        "readingSize": 16.5,
+        "readingSpacing": 1.75,
+        "uiScale": 1.0,
+        "readingWidth": "standard",
+        "pdfFlowSize": 18.0,
+    },
+    "mobile": {
+        "readingSize": 15.5,
+        "readingSpacing": 1.7,
+        "uiScale": 1.0,
+        "readingWidth": "standard",
+        "pdfFlowSize": 17.0,
+    },
+}
+
+_BASE_GLOBAL_DEFAULTS: dict[str, object] = {
+    "instantGrade": True,
+    "forgeNewTab": True,
+    "shortcuts": {},
+}
+
 
 class DesktopPreferences(BaseModel):
     """Only non-sensitive UI choices. Forge ordering has a separate endpoint."""
@@ -294,6 +386,7 @@ class DesktopPreferences(BaseModel):
 
     readingSize: float = Field(ge=MIN_READING_SIZE, le=MAX_READING_SIZE, multiple_of=0.1)
     readingSpacing: float = Field(ge=MIN_READING_SPACING, le=MAX_READING_SPACING, multiple_of=0.01)
+    pdfFlowSize: float | None = Field(default=None, ge=MIN_READING_SIZE, le=MAX_READING_SIZE, multiple_of=0.1)
     instantGrade: bool
     uiScale: float = Field(ge=0.5, le=2)
     leftWidth: int = Field(ge=200, le=420)
@@ -311,35 +404,203 @@ class DesktopPreferenceWrite(BaseModel):
     preferences: DesktopPreferences
 
 
-def _dump_desktop_preferences(record: DesktopPreferenceWrite) -> dict:
+def _parse_device_profile(profile: str | None) -> tuple[DeviceProfile, bool]:
+    if profile is None:
+        return "desktop", False
+    if profile not in VALID_DEVICE_PROFILES:
+        raise WorkspaceError(
+            422,
+            "invalid_device_profile",
+            "无效的设备档位，仅支持 desktop、tablet 或 mobile。",
+        )
+    return profile, True  # type: ignore[return-value]
+
+
+def _dump_desktop_preferences(
+    record: DesktopPreferenceWrite,
+    *,
+    include_default_pdf_flow: bool = False,
+    profile: DeviceProfile = "desktop",
+) -> dict:
     dumped = record.model_dump(exclude_unset=True)
     prefs = dumped.get("preferences")
     if isinstance(prefs, dict):
         for field, default in FONT_PREFERENCE_DEFAULTS.items():
             prefs.setdefault(field, default)
+        if prefs.get("pdfFlowSize") is None:
+            if include_default_pdf_flow:
+                prefs["pdfFlowSize"] = _PROFILE_LAYOUT_DEFAULTS[profile]["pdfFlowSize"]
+            else:
+                prefs.pop("pdfFlowSize", None)
     return dumped
 
 
-def _desktop_preferences(root: Path, conn) -> dict:
+def _read_raw_preference_rows(conn) -> tuple[dict | None, dict[str, dict]]:
+    row = conn.execute(
+        "SELECT value_json FROM workspace_settings WHERE key=?",
+        (_DESKTOP_PREFS_KEY,),
+    ).fetchone()
+    desktop_row = json.loads(row[0]) if row else None
+    dev_row = conn.execute(
+        "SELECT value_json FROM workspace_settings WHERE key=?",
+        (_DEVICE_PREFS_KEY,),
+    ).fetchone()
+    raw_devices = json.loads(dev_row[0]) if dev_row else {}
+    device_buckets: dict[str, dict] = {}
+    if isinstance(raw_devices, dict):
+        for prof in VALID_DEVICE_PROFILES:
+            bucket = raw_devices.get(prof)
+            if isinstance(bucket, dict):
+                device_buckets[prof] = {
+                    k: v for k, v in bucket.items() if k in DEVICE_PREF_FIELDS
+                }
+    return desktop_row, device_buckets
+
+
+def _resolve_desktop_device_bucket(
+    desktop_row: dict | None,
+    device_buckets: dict[str, dict],
+) -> dict[str, object]:
+    desktop_prefs = (
+        desktop_row.get("preferences")
+        if isinstance(desktop_row, dict) and isinstance(desktop_row.get("preferences"), dict)
+        else {}
+    )
+    bucket: dict[str, object] = {
+        k: v for k, v in _BASE_DEVICE_DEFAULTS.items() if k != "pdfFlowSize"
+    }
+    for k, v in desktop_prefs.items():
+        if k in DEVICE_PREF_FIELDS and v is not None:
+            bucket[k] = v
+    for k, v in device_buckets.get("desktop", {}).items():
+        if k in DEVICE_PREF_FIELDS and v is not None:
+            bucket[k] = v
+    return bucket
+
+
+def _resolve_profile_device_bucket(
+    profile: DeviceProfile,
+    desktop_row: dict | None,
+    device_buckets: dict[str, dict],
+    *,
+    explicit_profile: bool,
+) -> dict[str, object]:
+    desktop_bucket = _resolve_desktop_device_bucket(desktop_row, device_buckets)
+    if profile == "desktop":
+        bucket = dict(desktop_bucket)
+        if explicit_profile and "pdfFlowSize" not in bucket:
+            bucket["pdfFlowSize"] = _PROFILE_LAYOUT_DEFAULTS["desktop"]["pdfFlowSize"]
+        return bucket
+
+    if profile in device_buckets:
+        bucket = {**_BASE_DEVICE_DEFAULTS, **_PROFILE_LAYOUT_DEFAULTS[profile]}
+        for k, v in device_buckets[profile].items():
+            if k in DEVICE_PREF_FIELDS and v is not None:
+                bucket[k] = v
+        return bucket
+
+    # Lazy migration for first read on mobile/tablet: inherit theme/colors/fonts from
+    # desktop so dark-mode users don't get flashed, while keeping device-friendly typography.
+    bucket = {**_BASE_DEVICE_DEFAULTS, **_PROFILE_LAYOUT_DEFAULTS[profile]}
+    has_desktop_source = bool(desktop_row) or ("desktop" in device_buckets)
+    if has_desktop_source:
+        for field in _INHERITED_STYLE_FIELDS:
+            if field in desktop_bucket:
+                bucket[field] = desktop_bucket[field]
+    return bucket
+
+
+def _desktop_preferences(
+    root: Path,
+    conn,
+    *,
+    profile: DeviceProfile = "desktop",
+    explicit_profile: bool = False,
+) -> dict:
     # Bind in-flight requests to their original root. Migration copies the row,
     # but the destination gets its own scope without a schema change.
     scope = hashlib.sha256(os.fsencode(os.path.normcase(root))).hexdigest()
-    row = conn.execute("SELECT value_json FROM workspace_settings WHERE key=?", (_DESKTOP_PREFS_KEY,)).fetchone()
-    if not row:
+    desktop_row, device_buckets = _read_raw_preference_rows(conn)
+    if not desktop_row and not device_buckets:
         return {"scope": scope, "revision": 0, "preferences": None}
-    return _dump_desktop_preferences(DesktopPreferenceWrite(**json.loads(row[0]), scope=scope))
+
+    revision = int(desktop_row.get("revision", 0)) if isinstance(desktop_row, dict) else 0
+    if revision < 1:
+        return {"scope": scope, "revision": 0, "preferences": None}
+
+    desktop_prefs = (
+        desktop_row.get("preferences")
+        if isinstance(desktop_row, dict) and isinstance(desktop_row.get("preferences"), dict)
+        else {}
+    )
+    bucket = _resolve_profile_device_bucket(
+        profile,
+        desktop_row,
+        device_buckets,
+        explicit_profile=explicit_profile,
+    )
+    merged: dict[str, object] = {
+        **_BASE_GLOBAL_DEFAULTS,
+        **bucket,
+    }
+    for field in GLOBAL_PREF_FIELDS:
+        if field in desktop_prefs:
+            merged[field] = desktop_prefs[field]
+    if "shortcuts" in desktop_prefs and isinstance(desktop_prefs["shortcuts"], dict):
+        merged["shortcuts"] = desktop_prefs["shortcuts"]
+
+    record = DesktopPreferenceWrite(
+        scope=scope,
+        revision=revision,
+        preferences=DesktopPreferences(**merged),
+    )
+    return _dump_desktop_preferences(
+        record,
+        include_default_pdf_flow=explicit_profile,
+        profile=profile,
+    )
+
+
+def _extract_device_profile(request: Request) -> tuple[DeviceProfile, bool]:
+    values = request.query_params.getlist("device_profile")
+    if len(values) > 1:
+        raise WorkspaceError(
+            422,
+            "invalid_device_profile",
+            "不允许重复传递 device_profile 参数。",
+        )
+    return _parse_device_profile(values[0] if values else None)
 
 
 @router.get("/settings/desktop-preferences")
-def desktop_preferences(request: Request) -> dict:
+def desktop_preferences(request: Request, device_profile: str | None = None) -> dict:
+    _ = device_profile
+    effective_profile, explicit_profile = _extract_device_profile(request)
     with get_workspace_manager(request).lease() as store, store.transaction(write=False) as conn:
-        return _desktop_preferences(store.root, conn)
+        return _desktop_preferences(
+            store.root,
+            conn,
+            profile=effective_profile,
+            explicit_profile=explicit_profile,
+        )
 
 
 @router.put("/settings/desktop-preferences", dependencies=[Depends(verify_workspace_action)])
-def save_desktop_preferences(payload: DesktopPreferenceWrite, request: Request) -> dict:
+def save_desktop_preferences(
+    payload: DesktopPreferenceWrite,
+    request: Request,
+    device_profile: str | None = None,
+) -> dict:
+    _ = device_profile
+    effective_profile, explicit_profile = _extract_device_profile(request)
     with get_workspace_manager(request).lease() as store, store.transaction(write=True) as conn:
-        current = _desktop_preferences(store.root, conn)
+        desktop_row, device_buckets = _read_raw_preference_rows(conn)
+        current = _desktop_preferences(
+            store.root,
+            conn,
+            profile=effective_profile,
+            explicit_profile=explicit_profile,
+        )
         # Old desktop clients omit newer optional fields. Preserve a newer device's choices
         # and normalize missing font fields to defaults seamlessly.
         previous = current["preferences"] or {}
@@ -350,21 +611,90 @@ def save_desktop_preferences(payload: DesktopPreferenceWrite, request: Request) 
         for field, default in FONT_PREFERENCE_DEFAULTS.items():
             if field not in payload.preferences.model_fields_set:
                 merged[field] = previous.get(field, default)
-        payload = DesktopPreferenceWrite(
+        if "pdfFlowSize" not in payload.preferences.model_fields_set:
+            if "pdfFlowSize" in previous and previous["pdfFlowSize"] is not None:
+                merged["pdfFlowSize"] = previous["pdfFlowSize"]
+            elif explicit_profile:
+                merged["pdfFlowSize"] = _PROFILE_LAYOUT_DEFAULTS[effective_profile]["pdfFlowSize"]
+        elif merged.get("pdfFlowSize") is None:
+            merged.pop("pdfFlowSize", None)
+            if explicit_profile:
+                merged["pdfFlowSize"] = _PROFILE_LAYOUT_DEFAULTS[effective_profile]["pdfFlowSize"]
+
+        # Desktop-only shortcuts must never be clobbered by mobile/tablet writes.
+        if effective_profile != "desktop":
+            existing_shortcuts = (
+                previous.get("shortcuts")
+                if isinstance(previous.get("shortcuts"), dict)
+                else {}
+            )
+            merged["shortcuts"] = existing_shortcuts
+
+        validated = DesktopPreferenceWrite(
             scope=payload.scope,
             revision=payload.revision,
             preferences=DesktopPreferences(**merged),
         )
-        normalized = _dump_desktop_preferences(payload)
+        normalized = _dump_desktop_preferences(
+            validated,
+            include_default_pdf_flow=explicit_profile,
+            profile=effective_profile,
+        )
         if payload.scope == current["scope"] and normalized["preferences"] == current["preferences"]:
             # A lost receipt or redundant save must acknowledge the stored revision.
             return current
         if payload.scope != current["scope"] or payload.revision != current["revision"] + 1:
             raise WorkspaceError(409, "stale_preferences", "工作区或偏好已改变，请重新读取。")
+
+        now = utc_now()
+        new_device_bucket = {
+            k: v
+            for k, v in normalized["preferences"].items()
+            if k in DEVICE_PREF_FIELDS and v is not None
+        }
+        updated_buckets = dict(device_buckets)
+        updated_buckets[effective_profile] = new_device_bucket
+
+        # Preserve desktop appearance untouched when saving from mobile/tablet;
+        # mirror desktop appearance + latest global fields into desktop_preferences_v1
+        # for seamless backward compatibility and rollback safety.
+        if effective_profile == "desktop":
+            desktop_mirror = dict(normalized["preferences"])
+        else:
+            existing_desktop_device = _resolve_desktop_device_bucket(desktop_row, device_buckets)
+            existing_desktop_prefs = (
+                desktop_row.get("preferences")
+                if isinstance(desktop_row, dict) and isinstance(desktop_row.get("preferences"), dict)
+                else {}
+            )
+            desktop_mirror = {
+                **_BASE_GLOBAL_DEFAULTS,
+                **existing_desktop_device,
+            }
+            if isinstance(existing_desktop_prefs.get("shortcuts"), dict):
+                desktop_mirror["shortcuts"] = existing_desktop_prefs["shortcuts"]
+            for field in GLOBAL_PREF_FIELDS:
+                if field in normalized["preferences"]:
+                    desktop_mirror[field] = normalized["preferences"][field]
+                elif field in existing_desktop_prefs and field not in payload.preferences.model_fields_set:
+                    desktop_mirror[field] = existing_desktop_prefs[field]
+
         conn.execute(
             """INSERT INTO workspace_settings(key,value_json,updated_at) VALUES(?,?,?)
                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
-            (_DESKTOP_PREFS_KEY, json.dumps({k: v for k, v in normalized.items() if k != "scope"}), utc_now()),
+            (_DEVICE_PREFS_KEY, json.dumps(updated_buckets), now),
+        )
+        # Strip newer device-only fields (like pdfFlowSize) from desktop_preferences_v1
+        # so rolling back to v1.0.5 (which enforces extra="forbid") succeeds cleanly.
+        desktop_mirror.pop("pdfFlowSize", None)
+        conn.execute(
+            """INSERT INTO workspace_settings(key,value_json,updated_at) VALUES(?,?,?)
+               ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
+            (
+                _DESKTOP_PREFS_KEY,
+                json.dumps({"revision": payload.revision, "preferences": desktop_mirror}),
+                now,
+            ),
         )
     return normalized
 

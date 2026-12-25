@@ -1,4 +1,5 @@
 import { SheetGrip } from "../journal/ChatSheet"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { useEffect, useRef, useState } from "react"
 import { BookMarked, ExternalLink, Loader2, Send, Sparkles, X } from "lucide-react"
 import { SafeMarkdownContent } from "../markdown"
@@ -103,12 +104,16 @@ export function BookSideCompanion({
     }
   }, [turns, loading])
 
-  const handleSubmitFollowup = (e: React.FormEvent) => {
-    e.preventDefault()
+  const submitFollowup = () => {
     if (loading || !input.trim()) return
     const q = input.trim()
     setInput("")
     void sendQuestion(q, turns)
+  }
+
+  const handleSubmitFollowup = (e: React.FormEvent) => {
+    e.preventDefault()
+    submitFollowup()
   }
 
   const lastAssistant = [...turns].reverse().find((t) => t.role === "assistant")
@@ -181,9 +186,12 @@ export function BookSideCompanion({
 
       <form className="sn-book-qa-foot" onSubmit={handleSubmitFollowup}>
         <div className="sn-book-qa-input-row">
-          <input
-            type="text"
+          <AutoGrowTextarea
             className="sn-book-qa-input"
+            minRows={1}
+            maxRows={4}
+            submitOnEnter
+            onSubmit={submitFollowup}
             placeholder="围绕这轮继续追问一句…"
             value={input}
             disabled={loading}

@@ -1,56 +1,82 @@
 import { isPersonalCloud, remote, apiFetch as fetch, storage as scopedStorage } from "../cloud/client"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { createContext, useCallback, useEffect, useRef, useState } from "react"
 import {
-  DEFAULT_PREFERENCES, loadPreferences, PREFERENCES_STORAGE_KEY, sanitizePreferences,
-  savePreferences, type WorkspacePreferences,
+  DEFAULT_PREFERENCES,
+  detectDeviceProfile,
+  getPreferencesStorageKey,
+  getProfileAppearanceDefaults,
+  getProfileDefaults,
+  loadPreferences,
+  pickDeviceAppearance,
+  sanitizePreferences,
+  savePreferences,
+  type DeviceProfile,
+  type WorkspacePreferences,
 } from "./preferences"
 
 import { publishModels, readModels } from "./modelPreferences"
 
+export interface PdfFlowPrefContextValue {
+  flowSize: number
+  setFlowSize: (next: number) => void
+}
+
+export const PdfFlowPrefContext = createContext<PdfFlowPrefContextValue | null>(null)
+
 const endpoint = "/api/v1/settings/desktop-preferences"
+
+function endpointForProfile(profile: DeviceProfile): string {
+  return profile === "desktop" ? endpoint : `${endpoint}?device_profile=${profile}`
+}
 
 const keys = [
   "composerModel", "forgeModel", "themeMode", "accentColor", "customAccentHex", "readingWidth", "readingSize",
-  "shortcuts", "readingSpacing", "readingPaper", "readingZhFont", "readingLatinFont", "uiZhFont", "uiLatinFont",
+  "shortcuts", "readingSpacing", "readingPaper", "pdfFlowSize", "readingZhFont", "readingLatinFont", "uiZhFont", "uiLatinFont",
   "instantGrade", "uiScale", "courseArt", "forgeNewTab",
   "leftWidth", "rightWidth", "leftCollapsed", "rightCollapsed",
 ] as const
 type Choices = Pick<WorkspacePreferences, typeof keys[number]>
 type RecordVersion = { scope: string; revision: number }
-type Write = RecordVersion & { preferences: Choices }
+type Write = RecordVersion & { preferences: Choices; profile: DeviceProfile }
 type Status = "local" | "local-error" | "loading" | "saving" | "saved" | "error"
 type Change = Partial<WorkspacePreferences> | ((prev: WorkspacePreferences) => WorkspacePreferences)
 
-function choices(prefs: Choices): Choices {
-  const clean = sanitizePreferences({ ...prefs, forgeNewTabV2: true })
+function choices(prefs: Partial<Choices>, profile: DeviceProfile = "desktop"): Choices {
+  const clean = sanitizePreferences({ ...getProfileDefaults(profile), ...prefs, forgeNewTabV2: true }, profile)
   return Object.fromEntries(keys.map(key => [key, clean[key]])) as Choices
 }
 
-function cachedVersion(): (RecordVersion & { pending: boolean; basedOnReceipt?: boolean; submitted?: Choices }) | undefined {
+function cachedVersion(profile: DeviceProfile): (RecordVersion & { pending: boolean; basedOnReceipt?: boolean; submitted?: Choices }) | undefined {
   try {
-    return JSON.parse(scopedStorage("localStorage").getItem(PREFERENCES_STORAGE_KEY) || "{}").desktopSync
+    return JSON.parse(scopedStorage("localStorage").getItem(getPreferencesStorageKey(profile)) || "{}").desktopSync
   } catch { return undefined }
 }
 
 async function send(write: Write) {
-  const response = await fetch(endpoint, {
+  const { scope, revision, preferences, profile } = write
+  const response = await fetch(endpointForProfile(profile), {
     method: "PUT", keepalive: true,
     headers: { "Content-Type": "application/json", "X-ExamNotebook-Action": "workspace" },
-    body: JSON.stringify(write),
+    body: JSON.stringify({ scope, revision, preferences }),
   })
   if (response.status === 409) return null
   if (!response.ok) throw new Error("Preference write failed")
-  const { scope, revision }: RecordVersion = await response.json()
-  if (scope !== write.scope || !Number.isSafeInteger(revision) || revision < 1) {
+  const receipt: RecordVersion = await response.json()
+  if (receipt.scope !== write.scope || !Number.isSafeInteger(receipt.revision) || receipt.revision < 1) {
     throw new Error("Invalid preference receipt")
   }
-  return { scope, revision }
+  return { scope: receipt.scope, revision: receipt.revision }
 }
 
 export function useWorkspacePreferences() {
-  const [prefs, setPrefs] = useState(loadPreferences)
+  const [deviceProfile, setDeviceProfile] = useState<DeviceProfile>(detectDeviceProfile)
+  const profileRef = useRef<DeviceProfile>(deviceProfile)
+  profileRef.current = deviceProfile
+  const lastLoadedProfileRef = useRef<DeviceProfile>(deviceProfile)
+
+  const [prefs, setPrefs] = useState<WorkspacePreferences>(() => loadPreferences(undefined, deviceProfile))
   const desktop = remote ? isPersonalCloud() : typeof window !== "undefined" && "__examNotebookDesktop" in window
-  const legacyProfile = useRef(!remote)
+  const legacyProfile = useRef(!remote && deviceProfile === "desktop")
   const [preferenceStatus, status] = useState<Status>(desktop ? "loading" : "local")
   const [generation, refresh] = useState(0)
   const current = useRef(prefs)
@@ -62,6 +88,22 @@ export function useWorkspacePreferences() {
   const recovering = useRef(false)
   const reading = useRef(false)
   const epoch = useRef(0)
+
+  // Re-evaluate deviceProfile ONLY when window.innerWidth actually changes (never on
+  // virtual-keyboard height changes) and never inside the desktop WebView shell.
+  useEffect(() => {
+    if (typeof window === "undefined" || "__examNotebookDesktop" in window) return
+    let lastWidth = window.innerWidth
+    const onResize = () => {
+      const nextWidth = window.innerWidth
+      if (nextWidth === lastWidth) return
+      lastWidth = nextWidth
+      const nextProfile = detectDeviceProfile()
+      setDeviceProfile(prev => (prev === nextProfile ? prev : nextProfile))
+    }
+    window.addEventListener("resize", onResize)
+    return () => window.removeEventListener("resize", onResize)
+  }, [])
 
   const reloadPreferences = useCallback((workspaceChanged = false) => {
     if (!desktop) return
@@ -80,14 +122,20 @@ export function useWorkspacePreferences() {
   }, [desktop])
 
   const queue = useCallback((base: RecordVersion) => {
+    const profile = profileRef.current
     const { scope, revision } = base
-    pending.current = { scope, revision: revision + 1, preferences: choices(current.current) }
+    pending.current = {
+      scope,
+      revision: revision + 1,
+      preferences: choices(current.current, profile),
+      profile,
+    }
     // Keep a receipt candidate for reloads during a burst. Only replay the
     // newer edits if the server still has our base or this exact first write.
     submittedBeforePending.current = writing.current?.preferences
     savePreferences(current.current, undefined, {
       scope, revision, pending: true, submitted: submittedBeforePending.current, basedOnReceipt: true,
-    })
+    }, profile)
     status("saving")
   }, [])
 
@@ -106,7 +154,7 @@ export function useWorkspacePreferences() {
           submittedBeforePending.current = undefined
           recovering.current = true
           edits.current = {}
-          savePreferences(current.current, undefined, { ...version.current!, pending: false })
+          savePreferences(current.current, undefined, { ...version.current!, pending: false }, write.profile)
           reloadPreferences()
           return
         }
@@ -116,7 +164,7 @@ export function useWorkspacePreferences() {
           continue
         }
         pending.current = null
-        savePreferences(current.current, undefined, { ...receipt, pending: false })
+        savePreferences(current.current, undefined, { ...receipt, pending: false }, write.profile)
         status("saved")
       } catch {
         if (writing.current !== write) return
@@ -136,12 +184,13 @@ export function useWorkspacePreferences() {
   const updatePrefs = useCallback((change: Change) => {
     // While resolving a conflict even a second click may carry the old full snapshot.
     if (recovering.current) return
+    const profile = profileRef.current
     const prev = current.current
     const next = typeof change === "function" ? change(prev) : { ...prev, ...change }
     current.current = next
     setPrefs(next)
     if (!desktop) {
-      status(savePreferences(next) ? "local" : "local-error")
+      status(savePreferences(next, undefined, undefined, profile) ? "local" : "local-error")
       return
     }
     if (!version.current) {
@@ -156,6 +205,29 @@ export function useWorkspacePreferences() {
       persist()
     }
   }, [desktop, persist])
+
+  const copyDesktopAppearance = useCallback(async (): Promise<boolean> => {
+    if (recovering.current) return false
+    if (!desktop) {
+      const desktopLocal = loadPreferences(undefined, "desktop")
+      updatePrefs(pickDeviceAppearance(desktopLocal, "desktop"))
+      return true
+    }
+    try {
+      const response = await fetch(`${endpoint}?device_profile=desktop`, { cache: "no-store" })
+      if (!response.ok) return false
+      const payload: { preferences: Partial<WorkspacePreferences> | null } = await response.json()
+      const source = payload.preferences ?? getProfileDefaults("desktop")
+      updatePrefs(pickDeviceAppearance(source, "desktop"))
+      return true
+    } catch {
+      return false
+    }
+  }, [desktop, updatePrefs])
+
+  const resetDeviceAppearance = useCallback(() => {
+    updatePrefs(getProfileAppearanceDefaults(profileRef.current))
+  }, [updatePrefs])
 
   useEffect(() => {
     if (!desktop) return
@@ -174,44 +246,63 @@ export function useWorkspacePreferences() {
   }, [desktop, updatePrefs])
 
   useEffect(() => {
+    const activeProfile = deviceProfile
+    const profileSwitched = lastLoadedProfileRef.current !== activeProfile
+    if (profileSwitched) {
+      lastLoadedProfileRef.current = activeProfile
+      // Clear uncommitted edits/pending writes from the previous device profile so
+      // crossing the 640px boundary never bleeds old-bucket edits into the new bucket.
+      edits.current = {}
+      pending.current = null
+      submittedBeforePending.current = undefined
+      recovering.current = false
+    }
     if (!desktop) {
-      if (!savePreferences(current.current)) status("local-error")
+      const loaded = loadPreferences(undefined, activeProfile)
+      current.current = loaded
+      setPrefs(loaded)
+      if (!savePreferences(loaded, undefined, undefined, activeProfile)) status("local-error")
+      else status("local")
       return
     }
-    const started = epoch.current
+    const started = ++epoch.current
     reading.current = true
+    writing.current = null
+    version.current = null
     const controller = new AbortController()
     const { signal } = controller
     async function read() {
       try {
-        const response = await fetch(endpoint, { signal, cache: "no-store" })
+        const response = await fetch(endpointForProfile(activeProfile), { signal, cache: "no-store" })
         if (!response.ok) throw new Error()
         const { scope, revision, preferences }: RecordVersion & { preferences: Choices | null } = await response.json()
         if (signal.aborted || started !== epoch.current) return
         if (!scope || !Number.isSafeInteger(revision) || revision < 0 ||
             (revision === 0 ? preferences !== null : !preferences)) throw new Error("Invalid preference record")
-        const cache = cachedVersion()
-        const retry = pending.current?.scope === scope ? pending.current : null
+        const cache = cachedVersion(activeProfile)
+        const retry = pending.current?.scope === scope && pending.current.profile === activeProfile
+          ? pending.current : null
         // Previous builds cached speculative revision numbers. They are not
         // safe replay bases, even if one happens to be the next revision.
         const cached = cache?.scope === scope && cache.pending && cache.basedOnReceipt && Number.isSafeInteger(cache.revision)
-          ? { revision: cache.revision + 1, preferences: choices(loadPreferences()) } : null
+          ? { revision: cache.revision + 1, preferences: choices(loadPreferences(undefined, activeProfile), activeProfile) } : null
         const replay = recovering.current ? null : retry ?? cached
         // Another tab may have replaced localStorage while this tab was offline.
         const submitted = retry ? submittedBeforePending.current : cache?.submitted
         const receivedFirst = replay?.revision === revision && submitted && preferences &&
           keys.every(key => JSON.stringify(submitted[key]) === JSON.stringify(preferences[key]))
         const unsaved = replay && (replay.revision === revision + 1 || receivedFirst) ? replay : null
-        // Only an unclaimed WebView profile may seed a legacy browser value.
-        const legacy = legacyProfile.current && !preferences && !cache && !pending.current
+        // Only an unclaimed WebView desktop profile may seed a legacy browser value.
+        const legacy = legacyProfile.current && activeProfile === "desktop" && !preferences && !cache && !pending.current
         const seed = legacyProfile.current && (!cache || cache.scope === scope) ? readModels() : {}
         legacyProfile.current = false
-        const base = unsaved?.preferences ?? preferences ?? (legacy ? loadPreferences() : DEFAULT_PREFERENCES)
+        const profileDefaults = getProfileDefaults(activeProfile)
+        const base = unsaved?.preferences ?? preferences ?? (legacy ? loadPreferences(undefined, "desktop") : profileDefaults)
         const migrated = {
           ...(!base.composerModel && seed.composerModel ? {composerModel: seed.composerModel} : {}),
           ...(!base.forgeModel && seed.forgeModel ? {forgeModel: seed.forgeModel} : {}),
         }
-        const next = { ...current.current, ...choices({ ...base, ...migrated, ...edits.current }) }
+        const next = { ...current.current, ...choices({ ...base, ...migrated, ...edits.current }, activeProfile) }
         publishModels(next)
         const changed = Object.keys(edits.current).length > 0 || Object.keys(migrated).length > 0 ||
           (legacy && keys.some(key => next[key] !== DEFAULT_PREFERENCES[key]))
@@ -224,7 +315,7 @@ export function useWorkspacePreferences() {
         version.current = { scope, revision }
         if (changed || unsaved) persist()
         else {
-          savePreferences(next, undefined, { scope, revision, pending: false })
+          savePreferences(next, undefined, { scope, revision, pending: false }, activeProfile)
           status("saved")
         }
       } catch {
@@ -243,7 +334,7 @@ export function useWorkspacePreferences() {
       writing.current = null
       window.removeEventListener("pagehide", onHide)
     }
-  }, [desktop, generation, persist])
+  }, [desktop, deviceProfile, generation, persist])
 
   useEffect(() => {
     if (!desktop) return
@@ -257,5 +348,14 @@ export function useWorkspacePreferences() {
       document.removeEventListener("visibilitychange", resume)
     }
   }, [desktop, reloadPreferences])
-  return { prefs, updatePrefs, preferenceStatus, reloadPreferences }
+
+  return {
+    prefs,
+    updatePrefs,
+    preferenceStatus,
+    reloadPreferences,
+    deviceProfile,
+    copyDesktopAppearance,
+    resetDeviceAppearance,
+  }
 }

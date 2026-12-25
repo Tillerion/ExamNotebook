@@ -423,10 +423,10 @@ dialog.photo-studio[open]{margin:0;padding:max(12px,env(safe-area-inset-top)) 12
  & .sn-studio-tab-scroll:has(.sn-plan-form){padding:0}
  & .sn-forge-view:has(.sn-plan-form)>.sn-forge-header{display:none}
  & .sn-forge-view:has(.sn-plan-form) :is(.sn-forge-body,.sn-html-create-shell){padding:10px 8px 0}
- & .sn-forge-view .sn-plan-form:is(.sn-forge-form-card,.sn-html-form-card){padding:12px 10px;gap:14px}
+ & .sn-forge-view .sn-plan-form:is(.sn-forge-form-card,.sn-html-form-card){padding:12px 10px 0;gap:14px}
  & .sn-plan-form .sn-forge-model-trigger-wrap {min-width:0}
  & .sn-plan-form .sn-forge-model-trigger {box-sizing:border-box}
- & .sn-plan-form .sn-plan-submit{padding-block:8px;gap:6px;background:var(--sn-surface-elevated);box-shadow:0 16px 0 14px var(--sn-surface-elevated)}
+ & .sn-plan-form .sn-plan-submit{padding:10px 0 max(10px, env(safe-area-inset-bottom, 0px));gap:8px;background:var(--sn-surface-elevated);border-top:1px solid var(--sn-border);box-shadow:none}
  & .sn-plan-form .sn-plan-submit button{min-height:44px}
  & .sn-forge-sources-box{padding:8px;gap:6px}
  & .sn-forge-sources-head{flex-wrap:wrap;gap:6px}
@@ -528,6 +528,8 @@ dialog.photo-studio[open]{margin:0;padding:max(12px,env(safe-area-inset-top)) 12
  & .sn-appearance-row input[type=checkbox]:checked {background:var(--sn-accent)}
  & .sn-appearance-row input[type=checkbox]::after {content:"";display:block;width:24px;height:24px;background:white;border-radius:50%;box-shadow:0 1px 4px #0003}
  & .sn-appearance-row input[type=checkbox]:checked::after {translate:20px}
+ & .sn-appearance-device-actions {width:100%;display:flex;flex-wrap:wrap;gap:8px}
+ & .sn-appearance-device-actions button {flex:1 1 auto;min-height:44px;padding:8px 14px;font-size:14.5px;justify-content:center;border:1px solid var(--sn-border);background:var(--sn-surface-elevated);border-radius:10px;white-space:nowrap}
 }
 
 .sn-workspace[data-fusion] dialog.reader-actions[open] {
@@ -595,7 +597,7 @@ dialog.photo-studio[open]{margin:0;padding:max(12px,env(safe-area-inset-top)) 12
 
 .sn-workspace[data-fusion] dialog.reader-actions[open] {
  & [data-group=edit] :is(.sn-forge-refine-input-row,.sn-ppt-refine-top,.sn-forge-refine-options) {display:flex;flex-direction:column;align-items:stretch;gap:8px;width:100%}
- & [data-group=edit] input[type=text] {height:54px;width:100%;flex:none;border:1px solid var(--sn-border);font-size:16px;padding:10px}
+ & [data-group=edit] :is(input[type=text],textarea.sn-autogrow-textarea) {min-height:48px;height:auto;width:100%;flex:none;border:1px solid var(--sn-border);font-size:16px;padding:10px}
  & [data-group=edit] button[data-testid$=refine-btn] {justify-content:center;background:var(--sn-accent);color:white}
  & .sn-ppt-mini-thumb {font-size:14px}
 }

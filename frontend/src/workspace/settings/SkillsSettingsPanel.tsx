@@ -1,4 +1,5 @@
 import { SafeMarkdownContent } from "../markdown/SafeMarkdownContent"
+import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { BookOpen, PencilLine, Sparkles, Calculator, BrainCircuit, BriefcaseBusiness, FlaskConical, CodeXml, TrendingUp, Cpu, Landmark, Languages, Scale, Workflow, Sigma, Stethoscope, Atom, ChartColumn, type LucideIcon } from "lucide-react"
 import { Choice } from "./../Choice"
 import { isPersonalCloud, remote } from "../../cloud/client"
@@ -508,8 +509,10 @@ export function SkillsSettingsPanel() {
 
               <label className="sn-skill-field">
                 <span>简介</span>
-                <input
-                  type="text"
+                <AutoGrowTextarea
+                  minRows={2}
+                  maxRows={4}
+                  allowNewlines={false}
                   value={editing.description}
                   maxLength={280}
                   onChange={(e) => setEditing({ ...editing, description: e.target.value })}
