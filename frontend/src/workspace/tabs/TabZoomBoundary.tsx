@@ -536,6 +536,7 @@ export function TabZoomBoundary({
     <div
       ref={hostRef}
       className="sn-tab-zoom-boundary"
+      data-tab-zoom-boundary="true"
       data-tab-zoom-id={tabId}
       data-tab-zoom-enabled={enabled ? "true" : "false"}
       data-tab-zoom-mode={isNativeMode ? "native" : "generic"}

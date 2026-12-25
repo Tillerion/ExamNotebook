@@ -389,7 +389,7 @@ dialog.photo-studio[open]{margin:0;padding:max(12px,env(safe-area-inset-top)) 12
 .sn-workspace:not([data-fusion=desktop]){
  & .sn-math-copy-btn{display:none}
  & :is(.sn-math-block,.sn-math-block-wrap,.katex-display,.sn-v4-mermaid-stage,.sn-markdown-table-scroll,pre){height:auto!important;max-height:none!important;min-width:0;max-width:100%}
- & :is(.sn-math-block,.sn-v4-mermaid-stage,.sn-markdown-table-scroll,pre){overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;padding-block:.5em;touch-action:pan-x pan-y pinch-zoom}
+ & :is(.sn-math-block,.sn-v4-mermaid-stage,.sn-markdown-table-scroll,pre){overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;padding-block:.5em;touch-action:pan-x pan-y}
  & .sn-math-inline:has(.mtable){display:inline-block;overflow-x:auto;overflow-y:hidden;vertical-align:middle;padding-block:.5em}
  & .sn-math-block .katex-display{overflow:visible!important}
  & .sn-math-block .katex{font-size:max(15px,calc(1em * var(--sn-katex-scale, 1.07)))}
@@ -631,7 +631,7 @@ dialog.photo-studio[open]{margin:0;padding:max(12px,env(safe-area-inset-top)) 12
 
   & :is(.sn-math-block,.sn-math-inline.fusion-long) {
     max-width:100%; padding-block:.55em; scrollbar-width:none;
-    overflow-x:auto; overflow-y:hidden; touch-action:pan-x pan-y pinch-zoom;
+    overflow-x:auto; overflow-y:hidden; touch-action:pan-x pan-y;
   }
   & .sn-math-inline.fusion-long { display:inline-block; vertical-align:middle }
   & .sn-math-block .katex-display {

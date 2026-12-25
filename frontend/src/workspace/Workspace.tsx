@@ -113,6 +113,7 @@ import {
 import { PdfFlowPrefContext, useWorkspacePreferences } from "./useWorkspacePreferences"
 import { useForgeTools } from "./studio/useForgeTools"
 import { WorkspaceScaleControl } from "./WorkspaceScaleControl"
+import { useGlobalUiZoom } from "./useGlobalUiZoom"
 import { CourseCache } from "./CourseCache"
 import { CourseStartHub, type ForgeCourseSummary, type ForgeModuleShortcut } from "./CourseStartHub"
 import {
@@ -5527,6 +5528,12 @@ export function Workspace({
     }
   }
 
+  const { hudPercent: uiScaleHudPercent, hudVisible: uiScaleHudVisible } =
+    useGlobalUiZoom({
+      uiScale: prefs.uiScale,
+      onScaleChange: (uiScale) => updatePrefs({ uiScale }),
+    })
+
   return (
     <ConversationSync.Provider value={sync}>
     <GradingContext.Provider value={{ instant: prefs.instantGrade, setInstant: instantGrade => updatePrefs({ instantGrade }) }}>
@@ -8273,6 +8280,20 @@ export function Workspace({
               setSettingsOpen(true)
             }}
           />
+        )}
+        {uiScaleHudPercent !== null && (
+          <div
+            className="sn-ui-scale-hud"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            data-testid="ui-scale-hud"
+            data-visible={uiScaleHudVisible ? "true" : "false"}
+          >
+            <span className="sn-ui-scale-hud-dot" aria-hidden="true" />
+            <span className="sn-ui-scale-hud-label">界面缩放</span>
+            <span className="sn-ui-scale-hud-value sn-mono">{uiScaleHudPercent}%</span>
+          </div>
         )}
       </div>
       </CodePaletteProvider>

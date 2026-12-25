@@ -186,6 +186,11 @@ internal sealed partial class MainWindow : Form
         core.Settings.AreHostObjectsAllowed = false;
         core.Settings.IsPasswordAutosaveEnabled = false;
         core.Settings.IsWebMessageEnabled = managed;
+        ZoomPolicy.Apply(core.Settings);
+        ZoomPolicy.ResetIfDrifted(view);
+        view.ZoomFactorChanged += (_, _) => { if (!closing) ZoomPolicy.ResetIfDrifted(view); };
+        core.ContentLoading += (_, _) => { if (!closing) ZoomPolicy.ResetIfDrifted(view); };
+        core.NavigationCompleted += (_, _) => { if (!closing) ZoomPolicy.ResetIfDrifted(view); };
         core.WebMessageReceived += Receive;
         core.NavigationCompleted += DocumentReady;
         core.Settings.AreDevToolsEnabled = false;
