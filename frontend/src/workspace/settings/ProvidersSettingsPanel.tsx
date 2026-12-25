@@ -1348,13 +1348,16 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
 
   const allProviders = overview?.providers ?? []
   const localClis = overview?.local_clis ?? []
+  const detectedClis = localClis.filter((c) => c.detected)
+  const undetectedClis = localClis.filter((c) => !c.detected)
   const renderCli = (cli: typeof localClis[number]) => {
     const isReady = Boolean(cli.launchable ?? cli.detected)
     const isConnected = Boolean(cli.configured_provider_id)
     return (
       <div
         key={cli.preset_id}
-        className={`sn-mhub-cli-card${isConnected ? " is-connected" : ""}`}
+        data-testid={`local-cli-card-${cli.preset_id}`}
+        className={`sn-mhub-cli-card${isConnected ? " is-connected" : ""}${!isReady ? " is-unavailable" : ""}`}
       >
         <div className="sn-mhub-cli-head">
           <span className="sn-v2-heading-with-icon">
@@ -1364,10 +1367,16 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
           <span
             className={`sn-v2-pill${isReady ? " is-ok" : cli.detected ? " is-warn" : ""}`}
           >
-            {isReady ? (isConnected ? "已接入" : "已安装") : cli.detected ? "已检测到" : "未安装"}
+            {isReady ? (isConnected ? "已接入" : "已检测到") : cli.detected ? "待配置" : "未安装"}
           </span>
         </div>
         <p className="sn-v2-cli-muted">{cli.description}</p>
+        {cli.usage_summary?.summary_text && (
+          <div className="sn-mhub-cli-usage" data-testid={`cli-usage-${cli.preset_id}`}>
+            <span>只读剩余额度：</span>
+            <strong>{cli.usage_summary.summary_text}</strong>
+          </div>
+        )}
         {cli.binary_path && (
           <code className="sn-mhub-cli-path" title={cli.binary_path}>
             {cli.binary_path}
@@ -1380,11 +1389,12 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
               className={`sn-v2-btn${isConnected ? "" : " is-primary"}`}
               disabled={enablingCliId === cli.preset_id}
               onClick={() => void handleEnableLocalCli(cli)}
+              data-testid={`enable-cli-btn-${cli.preset_id}`}
             >
               {enablingCliId === cli.preset_id
                 ? "同步中…"
                 : isConnected
-                  ? "同步最新模型"
+                  ? "刷新模型目录"
                   : "一键接入"}
             </button>
           ) : (
@@ -1632,20 +1642,31 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             <CodexLogin />
           </section>
 
-          {/* 2. Local Coding CLI Agents (Cherry Studio style) */}
-          <section className="sn-v2-section">
+          {/* 2. Local Coding CLI Agents (only genuinely usable entries) */}
+          <section className="sn-v2-section" data-testid="local-cli-section">
             <div className="sn-v2-section-head">
-              <h4>本机智能体服务（复用本机 CLI 登录态）</h4>
+              <h4>本机订阅 / CLI（单机纯文本通道）</h4>
               <span className="sn-v2-pill">
-                已安装 {localClis.filter((c) => c.detected).length} / {localClis.length}
+                可用 {localClis.filter((c) => Boolean(c.launchable ?? c.detected)).length} / {localClis.length}
               </span>
             </div>
-            {localClis.filter(cli => cli.detected).length > 0 &&
-              <div className="sn-mhub-cli-grid">{localClis.filter(cli => cli.detected).map(renderCli)}</div>}
-            {localClis.some(cli => !cli.detected) && <details>
-              <summary>未安装的 CLI（{localClis.filter(cli => !cli.detected).length}）</summary>
-              <div className="sn-mhub-cli-grid">{localClis.filter(cli => !cli.detected).map(renderCli)}</div>
-            </details>}
+            {localClis.length === 0 ? (
+              <p className="sn-v2-cli-muted">
+                当前未检测到可用的本机订阅 CLI；如需稳定全功能体验，请在左侧「模型服务（纯 API）」中添加 Google Gemini 等 API 服务商。
+              </p>
+            ) : detectedClis.length === 0 ? (
+              <div className="sn-mhub-cli-grid">{undetectedClis.map(renderCli)}</div>
+            ) : (
+              <>
+                <div className="sn-mhub-cli-grid">{detectedClis.map(renderCli)}</div>
+                {undetectedClis.length > 0 && (
+                  <details>
+                    <summary>未安装的 CLI（{undetectedClis.length}）</summary>
+                    <div className="sn-mhub-cli-grid">{undetectedClis.map(renderCli)}</div>
+                  </details>
+                )}
+              </>
+            )}
           </section>
 
           </>}

@@ -1,0 +1,236 @@
+// @vitest-environment jsdom
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+import { afterEach, describe, expect, test, vi } from "vitest"
+import type { LocalCliStatus, ProviderPreset } from "./providerHubApi"
+
+const roots: Root[] = []
+;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+
+afterEach(() => {
+  while (roots.length) {
+    const r = roots.pop()
+    act(() => r?.unmount())
+  }
+  document.body.innerHTML = ""
+  vi.resetModules()
+  vi.restoreAllMocks()
+})
+
+function mount(node: React.ReactNode): HTMLDivElement {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  roots.push(root)
+  act(() => {
+    root.render(node)
+  })
+  return host
+}
+
+async function flushPromises() {
+  for (let i = 0; i < 6; i++) {
+    await act(async () => {
+      await Promise.resolve()
+    })
+  }
+}
+
+const samplePresets: ProviderPreset[] = [
+  {
+    id: "agy_cli",
+    name: "Antigravity CLI (agy)",
+    protocol: "local_cli",
+    default_base_url: "",
+    requires_api_key: false,
+    supported_slots: ["chat", "reasoning"],
+    default_models: [],
+    category: "local_cli",
+    description: "仅限电脑单机纯文本对话与 Forge 编排，已强制隔离目录并拦截本地工具调用；看图或手机个人联网请使用 Google Gemini API 等 API 服务商。",
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    protocol: "openai_compat",
+    default_base_url: "https://openrouter.ai/api/v1",
+    requires_api_key: true,
+    supported_slots: ["chat", "reasoning", "vision"],
+    default_models: [],
+    category: "aggregator",
+    description: "聚合平台",
+  },
+  {
+    id: "gemini",
+    name: "Google Gemini",
+    protocol: "gemini",
+    default_base_url: "https://generativelanguage.googleapis.com/v1beta",
+    requires_api_key: true,
+    supported_slots: ["chat", "reasoning", "vision", "embedding", "web_search"],
+    default_models: [],
+    category: "global",
+    description:
+      "支持 Google AI Studio 免费层及 Google AI Pro 每月赠送的 $10 API Credits；支持流式对话、视觉看图、联网搜索、Forge 全工具及个人联网跨端同步。",
+  },
+  {
+    id: "zhipu_coding",
+    name: "智谱 GLM Coding Plan",
+    protocol: "openai_compat",
+    default_base_url: "https://open.bigmodel.cn/api/coding/paas/v4",
+    requires_api_key: true,
+    supported_slots: ["chat", "reasoning"],
+    default_models: [],
+    category: "coding_plan",
+    description: "智谱官方包月 Coding Plan",
+  },
+]
+
+function setupLocalMocks(localClis: LocalCliStatus[]) {
+  vi.doMock("../../cloud/client", () => ({
+    remote: false,
+    gateway: false,
+    isPersonalCloud: () => false,
+    supports: () => true,
+    canSearch: () => true,
+    subscribe: () => () => {},
+    account: () => null,
+    apiFetch: vi.fn(),
+  }))
+  vi.doMock("./CodexLogin", () => ({
+    CodexLogin: () => <div data-testid="mock-codex-login">Codex 订阅</div>,
+  }))
+  vi.doMock("./providerHubApi", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("./providerHubApi")>()
+    return {
+      ...actual,
+      fetchProviderPresets: vi.fn(async () => samplePresets),
+      fetchProvidersOverview: vi.fn(async () => ({
+        providers: [],
+        codex_siwc: { enabled: false, authorized: false, available: false },
+        local_clis: localClis,
+        slots: [],
+        slot_metadata: {},
+      })),
+    }
+  })
+  vi.doMock("./learningPersonalizationApi", () => ({
+    DEFAULT_GENERATION_PARAMS: {
+      preset: "balanced",
+      temperature: null,
+      top_p: null,
+      top_k: null,
+      max_tokens: null,
+    },
+    fetchGlobalLearningSettings: vi.fn(async () => ({
+      default_reasoning_effort: "auto",
+      generation_params: {
+        preset: "balanced",
+        temperature: null,
+        top_p: null,
+        top_k: null,
+        max_tokens: null,
+      },
+    })),
+    updateGlobalLearningSettings: vi.fn(),
+  }))
+  vi.doMock("../forge/forgeModelCatalog", () => ({
+    getSharedForgeModels: vi.fn(async () => null),
+  }))
+}
+
+describe("Issue #5 Plan A ProvidersSettingsPanel UI", () => {
+  test("renders clean Antigravity CLI card with usage summary and hides unimplemented CLIs", async () => {
+    setupLocalMocks([
+      {
+        preset_id: "agy_cli",
+        name: "Antigravity CLI (agy)",
+        binary: "agy",
+        detected: true,
+        launchable: true,
+        binary_path: "C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe",
+        description:
+          "仅限电脑单机纯文本对话与 Forge 编排，已强制隔离目录并拦截本地工具调用；看图或手机个人联网请使用 Google Gemini API 等 API 服务商。",
+        primary: true,
+        configured_provider_id: null,
+        configured_enabled: false,
+        status_message: "已检测到本机 agy，可一键接入并同步模型目录。",
+        usage_summary: {
+          summary_text: "Gemini 5h 剩 84% · 周剩 96%｜Claude/GPT 5h 剩 100%",
+          buckets: [],
+        },
+      },
+    ])
+
+    const { ProvidersSettingsPanel } = await import("./ProvidersSettingsPanel")
+    const el = mount(<ProvidersSettingsPanel initialTab="agents" />)
+    await flushPromises()
+
+    expect(el.querySelector('[data-testid="local-cli-card-agy_cli"]')).not.toBeNull()
+    expect(el.querySelector('[data-testid="cli-usage-agy_cli"]')?.textContent).toContain(
+      "Gemini 5h 剩 84% · 周剩 96%",
+    )
+    expect(el.textContent).toContain("仅限电脑单机纯文本对话与 Forge 编排")
+    expect(el.querySelector('[data-testid="enable-cli-btn-agy_cli"]')?.textContent).toContain("一键接入")
+
+    // Unimplemented CLIs and unconfigured claude_cli are completely absent
+    for (const hidden of ["gemini_cli", "codex_cli", "qwen_cli", "kimi_cli", "opencode_cli", "claude_cli"]) {
+      expect(el.querySelector(`[data-testid="local-cli-card-${hidden}"]`)).toBeNull()
+    }
+  })
+
+  test("renders friendly gray agy_cli card directly when agy is not installed", async () => {
+    setupLocalMocks([
+      {
+        preset_id: "agy_cli",
+        name: "Antigravity CLI (agy)",
+        binary: "agy",
+        detected: false,
+        launchable: false,
+        binary_path: "",
+        description:
+          "仅限电脑单机纯文本对话与 Forge 编排，已强制隔离目录并拦截本地工具调用；看图或手机个人联网请使用 Google Gemini API 等 API 服务商。",
+        primary: true,
+        configured_provider_id: null,
+        configured_enabled: false,
+        status_message: "未检测到本机 agy，请先安装 Antigravity CLI 并运行 agy login 登录后接入。",
+      },
+    ])
+
+    const { ProvidersSettingsPanel } = await import("./ProvidersSettingsPanel")
+    const el = mount(<ProvidersSettingsPanel initialTab="agents" />)
+    await flushPromises()
+
+    const card = el.querySelector('[data-testid="local-cli-card-agy_cli"]')
+    expect(card).not.toBeNull()
+    expect(card?.className).toContain("is-unavailable")
+    expect(card?.textContent).toContain("未安装")
+    expect(card?.textContent).toContain("agy login")
+    expect(el.querySelector('[data-testid="enable-cli-btn-agy_cli"]')).toBeNull()
+  })
+
+  test("add provider modal omits antigravity_coding and displays Gemini API free tier & $10 credits guidance", async () => {
+    setupLocalMocks([])
+
+    const { ProvidersSettingsPanel } = await import("./ProvidersSettingsPanel")
+    const el = mount(<ProvidersSettingsPanel initialTab="api" />)
+    await flushPromises()
+
+    const addBtn = el.querySelector('[data-testid="add-api-provider-btn"]') as HTMLButtonElement
+    act(() => addBtn.click())
+    await flushPromises()
+
+    const form = el.querySelector('[data-testid="add-provider-form"]')!
+    expect(form).not.toBeNull()
+    expect(form.textContent).not.toContain("Google Antigravity")
+
+    const geminiBtn = Array.from(form.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Google Gemini"),
+    ) as HTMLButtonElement
+    expect(geminiBtn).toBeDefined()
+    act(() => geminiBtn.click())
+    await flushPromises()
+
+    expect(form.textContent).toContain("Google AI Studio 免费层")
+    expect(form.textContent).toContain("$10 API Credits")
+    expect(form.textContent).toContain("个人联网跨端同步")
+  })
+})

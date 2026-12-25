@@ -1119,6 +1119,26 @@
   border-color: color-mix(in srgb, var(--sn-accent) 45%, var(--sn-border));
 }
 
+.sn-mhub-cli-card.is-unavailable {
+  opacity: 0.85;
+  border-style: dashed;
+}
+
+.sn-mhub-cli-usage {
+  font-size: var(--sn-type-fine, 11.5px);
+  color: var(--sn-ink-soft, var(--sn-ink-muted));
+  background: color-mix(in srgb, var(--sn-accent) 7%, var(--sn-surface-rail));
+  border: 1px solid color-mix(in srgb, var(--sn-accent) 18%, var(--sn-border));
+  border-radius: 6px;
+  padding: 4px 8px;
+  line-height: 1.4;
+}
+
+.sn-mhub-cli-usage strong {
+  color: var(--sn-ink);
+  font-weight: 600;
+}
+
 .sn-mhub-cli-head {
   display: flex;
   align-items: center;

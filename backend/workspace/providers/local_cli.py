@@ -1,10 +1,12 @@
-"""Local Coding CLI inventory and the supported restricted Claude adapter."""
+"""Local Coding CLI inventory and isolated text-only adapters (agy_cli & claude_cli)."""
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -17,22 +19,84 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import WorkspaceError
 from ..knowledge.contracts import ProviderVisualAttachment
 from .public_network import public_egress_enabled
-from .registry import ProviderModelEntry, ProviderRuntimeConfig
+from .registry import ProviderModelEntry, ProviderRuntimeConfig, infer_model_vendor
 
 DEFAULT_CLI_TIMEOUT_SECONDS = 120.0
 MAX_CLI_OUTPUT_BYTES = 2 * 1024 * 1024
+_USAGE_CACHE_TTL_SECONDS = 60.0
 
-# Optional test hook replacing real subprocess execution with an async mock callable:
-# (cfg, model, instructions, user_prompt, history_messages, json_schema, on_text_delta) -> dict
+# Optional test hook replacing real subprocess execution with an async mock callable.
 DEFAULT_LOCAL_CLI_RUNNER: Callable[..., Awaitable[dict[str, Any]]] | None = None
 
 # Optional test hook replacing binary path detection: (binary_name) -> str | None
 DEFAULT_CLI_WHICH: Callable[[str], str | None] | None = None
+
+# Optional test hook replacing read-only agy usage lookup: (binary_path) -> LocalCliUsageSummary | None
+DEFAULT_AGY_USAGE_FETCHER: Callable[[Path], LocalCliUsageSummary | None] | None = None
+
+_SAFE_MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(?:none|low|medium|high|xhigh|max)$", re.IGNORECASE)
+
+_AGY_OS_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    "systemroot",
+    "windir",
+    "comspec",
+    "path",
+    "pathext",
+    "userprofile",
+    "localappdata",
+    "appdata",
+    "homedrive",
+    "homepath",
+    "home",
+    "lang",
+    "lc_all",
+})
+
+_AGY_STRICT_SETTINGS: dict[str, Any] = {
+    "agentMode": "",
+    "toolPermission": "strict",
+    "allowNonWorkspaceAccess": False,
+    "enableTerminalSandbox": True,
+    "disableSlashCommands": True,
+    "permissions": {
+        "allow": [],
+        "ask": [],
+        "deny": [
+            "command(*)",
+            "read_file(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "mcp(*)",
+        ],
+    },
+}
+
+_AGY_NO_TOOL_GUARDRAIL = (
+    "【安全约束】当前为 ExamNotebook 单机纯文本问答与结构化输出通道。"
+    "严禁调用任何工具、终端命令、文件读写、浏览器、联网搜索或子代理，"
+    "请仅基于以下提供的上下文直接输出纯文本或符合要求的 JSON。"
+)
+
+_AUTH_ERROR_KEYWORDS = (
+    "auth",
+    "login",
+    "unauthenticated",
+    "unauthorized",
+    "not logged in",
+    "sign in",
+    "credential",
+    "agy login",
+)
+
+_usage_cache: dict[str, tuple[float, LocalCliUsageSummary | None]] = {}
+
 
 @dataclass(frozen=True, slots=True)
 class LocalCliSpec:
@@ -48,6 +112,7 @@ def _cm(
     mid: str,
     label: str,
     *,
+    preset_id: str = "",
     reasoning: bool = False,
     ctx: int | None = 200_000,
 ) -> ProviderModelEntry:
@@ -57,8 +122,12 @@ def _cm(
     return ProviderModelEntry(
         id=mid,
         display_name=label,
+        vendor=infer_model_vendor(mid, preset_id),
+        input_modalities=["text"],
+        output_modalities=["text"],
         supports_vision=False,
         supports_reasoning=reasoning,
+        supports_tools=False,
         supports_structured_outputs=True,
         context_window=ctx,
         slots=slots,
@@ -68,86 +137,56 @@ def _cm(
 LOCAL_CLI_SPECS: tuple[LocalCliSpec, ...] = (
     LocalCliSpec(
         preset_id="agy_cli",
-        name="Google Antigravity (本机额度)",
+        name="Antigravity CLI (agy)",
         binary_names=("agy",),
-        description="本机 Coding CLI",
+        description=(
+            "仅限电脑单机纯文本对话与 Forge 编排，已强制隔离目录并拦截本地工具调用；"
+            "看图或手机个人联网请使用 Google Gemini API 等 API 服务商。"
+        ),
         primary=True,
         default_models=(
-            _cm("gemini-4-neon-high", "Gemini 4 Neon (High)", reasoning=True, ctx=1_000_000),
-            _cm("gemini-4-neon-medium", "Gemini 4 Neon (Medium)", reasoning=True, ctx=1_000_000),
-            _cm("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", reasoning=True, ctx=1_000_000),
-            _cm("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)", reasoning=True, ctx=1_000_000),
-            _cm("claude-opus-5-5-high", "Claude Opus 5.5 (High)", reasoning=True, ctx=200_000),
-            _cm("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", reasoning=True, ctx=200_000),
+            _cm("gemini-4-neon-high", "Gemini Neon (High)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
+            _cm("gemini-4-neon-medium", "Gemini Neon (Medium)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
+            _cm("gemini-helium-high", "Gemini Helium (High)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
+            _cm("gemini-4-carbon-high", "Gemini Carbon (High)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
+            _cm("gemini-4-hydrogen-high", "Gemini Hydrogen (High)", preset_id="agy_cli", reasoning=True, ctx=1_000_000),
+            _cm("claude-opus-5-5-high", "Claude Opus 5.5 (High)", preset_id="agy_cli", reasoning=True, ctx=200_000),
+            _cm("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", preset_id="agy_cli", reasoning=True, ctx=200_000),
         ),
     ),
     LocalCliSpec(
         preset_id="claude_cli",
         name="Claude Code (本机订阅)",
         binary_names=("claude",),
-        description="本机 Coding CLI",
+        description=(
+            "仅限电脑单机纯文本对话，需配置受信二进制与独立 OAuth（--tools \"\" 无工具隔离模式）。"
+        ),
         primary=True,
         default_models=(
-            _cm("sonnet", "Claude Sonnet (默认最新)", reasoning=True, ctx=200_000),
-            _cm("opus", "Claude Opus (旗舰推理)", reasoning=True, ctx=200_000),
-            _cm("haiku", "Claude Haiku (快速轻量)", reasoning=False, ctx=200_000),
-        ),
-    ),
-    LocalCliSpec(
-        preset_id="gemini_cli",
-        name="Google Gemini CLI (Code Assist)",
-        binary_names=("gemini",),
-        description="本机 Coding CLI",
-        primary=False,
-        default_models=(
-            _cm("gemini-2.5-pro", "Gemini 2.5 Pro", reasoning=True, ctx=1_000_000),
-            _cm("gemini-2.5-flash", "Gemini 2.5 Flash", reasoning=True, ctx=1_000_000),
-        ),
-    ),
-    LocalCliSpec(
-        preset_id="codex_cli",
-        name="OpenAI Codex CLI (本机命令行)",
-        binary_names=("codex",),
-        description="本机 Coding CLI",
-        primary=False,
-        default_models=(
-            _cm("gpt-5-codex", "GPT-5 Codex", reasoning=True, ctx=200_000),
-            _cm("o4-mini", "o4-mini", reasoning=True, ctx=200_000),
-        ),
-    ),
-    LocalCliSpec(
-        preset_id="qwen_cli",
-        name="Qwen Code CLI (本机)",
-        binary_names=("qwen", "qwen-code"),
-        description="本机 Coding CLI",
-        primary=False,
-        default_models=(
-            _cm("qwen3-coder-plus", "Qwen3 Coder Plus", reasoning=True, ctx=262_144),
-        ),
-    ),
-    LocalCliSpec(
-        preset_id="kimi_cli",
-        name="Kimi CLI (本机)",
-        binary_names=("kimi",),
-        description="本机 Coding CLI",
-        primary=False,
-        default_models=(
-            _cm("kimi-k2", "Kimi K2", reasoning=True, ctx=128_000),
-        ),
-    ),
-    LocalCliSpec(
-        preset_id="opencode_cli",
-        name="OpenCode CLI (本机)",
-        binary_names=("opencode",),
-        description="本机 Coding CLI",
-        primary=False,
-        default_models=(
-            _cm("default", "OpenCode 默认模型", reasoning=True, ctx=128_000),
+            _cm("sonnet", "Claude Sonnet (默认最新)", preset_id="claude_cli", reasoning=True, ctx=200_000),
+            _cm("opus", "Claude Opus (旗舰推理)", preset_id="claude_cli", reasoning=True, ctx=200_000),
+            _cm("haiku", "Claude Haiku (快速轻量)", preset_id="claude_cli", reasoning=False, ctx=200_000),
         ),
     ),
 )
 
 LOCAL_CLI_BY_PRESET: dict[str, LocalCliSpec] = {spec.preset_id: spec for spec in LOCAL_CLI_SPECS}
+
+
+class LocalCliUsageBucket(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    group: str
+    window: str
+    remaining_percent: int
+    reset_time: str | None = None
+
+
+class LocalCliUsageSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary_text: str = ""
+    buckets: list[LocalCliUsageBucket] = Field(default_factory=list)
 
 
 class LocalCliStatus(BaseModel):
@@ -165,21 +204,28 @@ class LocalCliStatus(BaseModel):
     launchable: bool = False
     status_message: str = "待验证"
     model_source: str = "preset"
+    usage_summary: LocalCliUsageSummary | None = None
 
 
-def local_cli_launch_path(preset_id: str) -> Path | None:
-    """Keep PATH detection informational. Only a locally configured native binary can execute."""
-    if (
-        public_egress_enabled()
-        or preset_id != "claude_cli"
-        or not os.environ.get("EXAMNOTEBOOK_CLAUDE_CLI_OAUTH_TOKEN", "").strip()
-    ):
+def _is_unc_path(raw: str) -> bool:
+    return raw.strip().replace("/", "\\").startswith("\\\\")
+
+
+def _cloud_blocked() -> bool:
+    from ...cloud import policy
+
+    return bool(policy.CLOUD or public_egress_enabled())
+
+
+def _validate_local_executable(raw: str) -> Path | None:
+    """Validate that raw points to an existing, non-UNC, local executable file."""
+    cleaned = (raw or "").strip()
+    if not cleaned or _is_unc_path(cleaned):
         return None
-    raw = os.environ.get("EXAMNOTEBOOK_CLAUDE_CLI_PATH", "").strip()
-    path = Path(raw)
+    path = Path(cleaned)
     if not path.is_absolute() or not path.is_file():
         return None
-    if sys.platform == "win32" and (path.suffix.lower() != ".exe" or raw.startswith("\\\\")):
+    if sys.platform == "win32" and path.suffix.lower() != ".exe":
         return None
     if not os.access(path, os.X_OK):
         return None
@@ -187,63 +233,77 @@ def local_cli_launch_path(preset_id: str) -> Path | None:
         resolved = path.resolve(strict=True)
     except OSError:
         return None
+    if _is_unc_path(str(resolved)):
+        return None
     if sys.platform == "win32" and resolved.suffix.lower() != ".exe":
         return None
     return resolved
 
 
+def local_cli_launch_path(preset_id: str) -> Path | None:
+    """Resolve an approved local native CLI binary. Disabled in cloud/public-egress modes."""
+    if _cloud_blocked():
+        return None
+
+    if preset_id == "agy_cli":
+        explicit = os.environ.get("EXAMNOTEBOOK_AGY_CLI_PATH", "").strip()
+        if explicit:
+            # Fail closed when an explicit override is invalid (e.g. UNC or relative path).
+            return _validate_local_executable(explicit)
+        if DEFAULT_CLI_WHICH is not None:
+            found = DEFAULT_CLI_WHICH("agy")
+            return _validate_local_executable(found) if found else None
+        if sys.platform == "win32":
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app_data and not _is_unc_path(local_app_data):
+                candidate = Path(local_app_data) / "agy" / "bin" / "agy.exe"
+                validated = _validate_local_executable(str(candidate))
+                if validated is not None:
+                    return validated
+        found = shutil.which("agy")
+        return _validate_local_executable(found) if found else None
+
+    if preset_id == "claude_cli":
+        if not os.environ.get("EXAMNOTEBOOK_CLAUDE_CLI_OAUTH_TOKEN", "").strip():
+            return None
+        raw = os.environ.get("EXAMNOTEBOOK_CLAUDE_CLI_PATH", "").strip()
+        return _validate_local_executable(raw) if raw else None
+
+    return None
+
+
 def _require_launch_path(preset_id: str) -> Path:
+    from ...cloud import policy
+
+    if policy.CLOUD:
+        policy.forbidden()
     path = local_cli_launch_path(preset_id)
     if path is None:
+        if preset_id == "agy_cli" and not public_egress_enabled():
+            raise WorkspaceError(
+                503,
+                "provider_unavailable",
+                "未检测到可用的本机 Antigravity CLI (agy)，请先安装 agy 并运行 agy login 登录后重试。",
+            )
         raise WorkspaceError(503, "provider_unavailable", "此本机 CLI 执行配置待验证。请使用已接入的模型通道。")
     return path
 
 
-def detect_local_clis(
-    configured_by_preset: Mapping[str, tuple[str, bool]] | None = None,
-) -> list[LocalCliStatus]:
-    configured = configured_by_preset or {}
-    out: list[LocalCliStatus] = []
-    which = DEFAULT_CLI_WHICH or shutil.which
-    for spec in LOCAL_CLI_SPECS:
-        binary = spec.binary_names[0]
-        detected = ""
-        for candidate in spec.binary_names:
-            if found := which(candidate):
-                binary, detected = candidate, found
-                break
-        approved = local_cli_launch_path(spec.preset_id)
-        provider_id, enabled = configured.get(spec.preset_id, (None, False))
-        if approved:
-            status_message = "独立 OAuth 已配置，模型来自预设，登录状态以首次请求为准。"
-        elif spec.preset_id == "claude_cli":
-            status_message = "需配置受信二进制与独立 OAuth，详见 README。"
-        else:
-            status_message = "执行配置待验证，当前可查看安装状态。"
-        out.append(LocalCliStatus(
-            preset_id=spec.preset_id,
-            name=spec.name,
-            binary=binary,
-            detected=bool(detected or approved),
-            binary_path=str(approved or detected),
-            description=spec.description,
-            primary=spec.primary,
-            configured_provider_id=provider_id,
-            configured_enabled=bool(approved and enabled),
-            launchable=approved is not None,
-            status_message=status_message,
-        ))
-    return out
-
-
-async def fetch_local_cli_models(
-    preset_id: str, *, force_refresh: bool = False, timeout_seconds: float = 15.0
-) -> list[ProviderModelEntry]:
-    _require_launch_path(preset_id)
-    return list(LOCAL_CLI_BY_PRESET[preset_id].default_models)
+def _agy_isolated_env(temp_dir: str) -> dict[str, str]:
+    """Build minimal OS env whitelist for agy_cli: keep login paths, strip all keys & host vars."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.lower() in _AGY_OS_ENV_ALLOWLIST
+    }
+    env["TEMP"] = temp_dir
+    env["TMP"] = temp_dir
+    env["TMPDIR"] = temp_dir
+    return env
 
 
 def _isolated_env(workdir: str) -> dict[str, str]:
+    """Strict isolated env for claude_cli using explicit OAuth token."""
     allowed = {"systemroot", "windir", "comspec", "path", "pathext", "lang", "lc_all"}
     env = {key: value for key, value in os.environ.items() if key.lower() in allowed}
     env.update({
@@ -258,6 +318,223 @@ def _isolated_env(workdir: str) -> dict[str, str]:
         "CLAUDE_CODE_OAUTH_TOKEN": os.environ["EXAMNOTEBOOK_CLAUDE_CLI_OAUTH_TOKEN"],
     })
     return env
+
+
+def _shorten_usage_group(name: str) -> str:
+    lower = name.strip().lower()
+    if "gemini" in lower:
+        return "Gemini"
+    if "claude" in lower or "gpt" in lower:
+        return "Claude/GPT"
+    return name.strip()[:24] or "Quota"
+
+
+def parse_agy_usage_output(raw_text: str) -> LocalCliUsageSummary | None:
+    """Parse sanitized remaining quota percentages and reset times from `agy usage --json`."""
+    if not raw_text or not raw_text.strip():
+        return None
+    try:
+        payload = json.loads(raw_text)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+        return None
+    command = payload.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return None
+
+    buckets: list[LocalCliUsageBucket] = []
+    group_parts: list[str] = []
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        grp_label = _shorten_usage_group(str(grp.get("name") or ""))
+        raw_buckets = grp.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        per_group_texts: list[str] = []
+        for item in raw_buckets:
+            if not isinstance(item, dict):
+                continue
+            frac = item.get("remaining_fraction")
+            if not isinstance(frac, (int, float)):
+                continue
+            pct = max(0, min(100, round(float(frac) * 100)))
+            window = str(item.get("window") or item.get("id") or "").strip()[:24]
+            if not window:
+                continue
+            reset_raw = item.get("reset_time")
+            reset_time = str(reset_raw).strip()[:40] if isinstance(reset_raw, str) and reset_raw.strip() else None
+            buckets.append(
+                LocalCliUsageBucket(
+                    group=grp_label,
+                    window=window,
+                    remaining_percent=pct,
+                    reset_time=reset_time,
+                )
+            )
+            if window == "5h":
+                per_group_texts.append(f"5h 剩 {pct}%")
+            elif window == "weekly":
+                per_group_texts.append(f"周剩 {pct}%")
+            else:
+                per_group_texts.append(f"{window} 剩 {pct}%")
+        if per_group_texts:
+            # Prefer showing 5h before weekly for quick scanning.
+            per_group_texts.sort(key=lambda s: 0 if s.startswith("5h") else 1)
+            group_parts.append(f"{grp_label} {' · '.join(per_group_texts)}")
+
+    if not buckets:
+        return None
+    return LocalCliUsageSummary(
+        summary_text="｜".join(group_parts),
+        buckets=buckets,
+    )
+
+
+def fetch_agy_usage(
+    path: Path,
+    *,
+    timeout_seconds: float = 4.0,
+) -> LocalCliUsageSummary | None:
+    """Best-effort read-only `agy usage --json` query; silently returns None on failure."""
+    if _cloud_blocked():
+        return None
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        with tempfile.TemporaryDirectory(prefix="examnb-agy-usage-") as root_dir:
+            empty_cwd = Path(root_dir) / "cwd"
+            tmp_dir = Path(root_dir) / "tmp"
+            empty_cwd.mkdir()
+            tmp_dir.mkdir()
+            proc = subprocess.run(
+                [str(path), "usage", "--json"],
+                cwd=str(empty_cwd),
+                env=_agy_isolated_env(str(tmp_dir)),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                creationflags=flags,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_agy_usage_output(proc.stdout)
+
+
+def _get_cached_agy_usage(path: Path) -> LocalCliUsageSummary | None:
+    if DEFAULT_AGY_USAGE_FETCHER is not None:
+        try:
+            return DEFAULT_AGY_USAGE_FETCHER(path)
+        except Exception:
+            return None
+    # Avoid spawning the real host agy binary during isolated automated test suites.
+    if (
+        os.environ.get("EXAMNOTEBOOK_TEST_MODE") == "1"
+        and not os.environ.get("EXAMNOTEBOOK_AGY_CLI_PATH", "").strip()
+    ):
+        return None
+    cache_key = str(path)
+    now = time.monotonic()
+    cached = _usage_cache.get(cache_key)
+    if cached is not None and (now - cached[0]) < _USAGE_CACHE_TTL_SECONDS:
+        return cached[1]
+    summary = fetch_agy_usage(path)
+    _usage_cache[cache_key] = (now, summary)
+    return summary
+
+
+def detect_local_clis(
+    configured_by_preset: Mapping[str, tuple[str, bool]] | None = None,
+) -> list[LocalCliStatus]:
+    """Return only genuinely usable local CLI entries (agy_cli, plus claude_cli only when unlocked/enabled)."""
+    if _cloud_blocked():
+        return []
+    configured = configured_by_preset or {}
+    out: list[LocalCliStatus] = []
+
+    # 1. Always expose Antigravity CLI (agy) in local desktop mode.
+    agy_spec = LOCAL_CLI_BY_PRESET["agy_cli"]
+    agy_path = local_cli_launch_path("agy_cli")
+    agy_pid, agy_enabled = configured.get("agy_cli", (None, False))
+    agy_usage = _get_cached_agy_usage(agy_path) if agy_path is not None else None
+    if agy_path is not None:
+        agy_status = "已检测到本机 agy，可一键接入并同步模型目录（首次使用请先运行 agy login 登录）。"
+    else:
+        agy_status = "未检测到本机 agy，请先安装 Antigravity CLI 并运行 agy login 登录后接入。"
+    out.append(LocalCliStatus(
+        preset_id=agy_spec.preset_id,
+        name=agy_spec.name,
+        binary=agy_spec.binary_names[0],
+        detected=agy_path is not None,
+        binary_path=str(agy_path) if agy_path is not None else "",
+        description=agy_spec.description,
+        primary=agy_spec.primary,
+        configured_provider_id=agy_pid,
+        configured_enabled=bool(agy_path is not None and agy_enabled),
+        launchable=agy_path is not None,
+        status_message=agy_status,
+        model_source="live" if agy_path is not None else "preset",
+        usage_summary=agy_usage,
+    ))
+
+    # 2. Only expose Claude Code when explicitly unlocked via env vars or already enabled in DB.
+    claude_spec = LOCAL_CLI_BY_PRESET["claude_cli"]
+    claude_path = local_cli_launch_path("claude_cli")
+    claude_pid, claude_enabled = configured.get("claude_cli", (None, False))
+    if claude_path is not None or claude_enabled:
+        if claude_path is not None:
+            claude_status = "独立 OAuth 已配置，模型来自预设，登录状态以首次请求为准。"
+        else:
+            claude_status = "需配置受信二进制与独立 OAuth，详见 README。"
+        out.append(LocalCliStatus(
+            preset_id=claude_spec.preset_id,
+            name=claude_spec.name,
+            binary=claude_spec.binary_names[0],
+            detected=claude_path is not None,
+            binary_path=str(claude_path) if claude_path is not None else "",
+            description=claude_spec.description,
+            primary=claude_spec.primary,
+            configured_provider_id=claude_pid,
+            configured_enabled=bool(claude_path is not None and claude_enabled),
+            launchable=claude_path is not None,
+            status_message=claude_status,
+            model_source="preset",
+        ))
+
+    return out
+
+
+def parse_agy_models_output(raw_text: str) -> list[ProviderModelEntry]:
+    """Parse tab-separated `agy models` output into text-only ProviderModelEntry items."""
+    entries: list[ProviderModelEntry] = []
+    seen: set[str] = set()
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith("fetching"):
+            continue
+        if "\t" in line:
+            slug, label = line.split("\t", 1)
+        else:
+            parts = re.split(r"\s{2,}", line, maxsplit=1)
+            if len(parts) != 2:
+                continue
+            slug, label = parts
+        mid = slug.strip()
+        display = label.strip() or mid
+        if not _SAFE_MODEL_SLUG_RE.fullmatch(mid) or mid in seen:
+            continue
+        seen.add(mid)
+        lower = mid.lower()
+        ctx = 200_000 if "claude" in lower else (1_000_000 if "gemini" in lower else 200_000)
+        reasoning = not lower.endswith("-none")
+        entries.append(_cm(mid, display, preset_id="agy_cli", reasoning=reasoning, ctx=ctx))
+    return entries
 
 
 async def _reap_process(proc: asyncio.subprocess.Process) -> None:
@@ -283,7 +560,7 @@ async def _reap_process(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is None:
         with suppress(ProcessLookupError):
             proc.kill()
-    # Resume draining paused readers so Windows can release the pipes and working directory.
+
     async def discard(stream: asyncio.StreamReader | None) -> None:
         while stream is not None and await stream.read(32768):
             pass
@@ -292,30 +569,360 @@ async def _reap_process(proc: asyncio.subprocess.Process) -> None:
         await asyncio.wait_for(asyncio.gather(discard(proc.stdout), discard(proc.stderr), proc.wait()), 5)
 
 
-async def run_local_cli_completion(
-    cfg: ProviderRuntimeConfig,
+def _looks_like_auth_error(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(tok in lower for tok in _AUTH_ERROR_KEYWORDS)
+
+
+async def detect_agy_models(
+    *,
+    timeout_seconds: float = 12.0,
+) -> list[ProviderModelEntry]:
+    """Read-only `agy models` discovery using minimal OS env whitelist and empty cwd."""
+    path = _require_launch_path("agy_cli")
+    flags = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if sys.platform == "win32" else {"start_new_session": True}
+    )
+    with tempfile.TemporaryDirectory(prefix="examnb-agy-models-") as root_dir:
+        empty_cwd = Path(root_dir) / "cwd"
+        tmp_dir = Path(root_dir) / "tmp"
+        empty_cwd.mkdir()
+        tmp_dir.mkdir()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(path), "models",
+                cwd=str(empty_cwd),
+                env=_agy_isolated_env(str(tmp_dir)),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **flags,
+            )
+        except OSError:
+            raise WorkspaceError(503, "provider_unavailable", "无法启动本机 Antigravity CLI (agy)。") from None
+
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=min(timeout_seconds, 15.0),
+            )
+        except BaseException:
+            await _reap_process(proc)
+            if isinstance(sys.exc_info()[1], TimeoutError):
+                return list(LOCAL_CLI_BY_PRESET["agy_cli"].default_models)
+            raise
+
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        if _looks_like_auth_error(f"{stderr_text}\n{stdout_text}"):
+            raise WorkspaceError(
+                401,
+                "provider_authorization_required",
+                "请先在本机终端运行 `agy login` 完成 Google Antigravity 登录后再重试。",
+            )
+        return list(LOCAL_CLI_BY_PRESET["agy_cli"].default_models)
+
+    parsed = parse_agy_models_output(stdout_text)
+    if parsed:
+        return parsed
+    return list(LOCAL_CLI_BY_PRESET["agy_cli"].default_models)
+
+
+async def fetch_local_cli_models(
+    preset_id: str, *, force_refresh: bool = False, timeout_seconds: float = 15.0
+) -> list[ProviderModelEntry]:
+    _require_launch_path(preset_id)
+    if preset_id == "agy_cli":
+        return await detect_agy_models(timeout_seconds=timeout_seconds)
+    return list(LOCAL_CLI_BY_PRESET[preset_id].default_models)
+
+
+def _resolve_agy_effort(model: str, reasoning_effort: str | None) -> str | None:
+    """Return --effort value only when the model slug does not already pin an effort suffix."""
+    if not reasoning_effort:
+        return None
+    if model and _AGY_EFFORT_SUFFIX_RE.search(model):
+        return None
+    normalized = reasoning_effort.strip().lower()
+    if normalized in ("", "auto", "default"):
+        return None
+    if normalized == "off":
+        return "none"
+    if normalized == "on":
+        return "high"
+    if normalized in ("none", "low", "medium", "high", "xhigh", "max"):
+        return normalized
+    return None
+
+
+_AGY_TOOL_EVENT_TOKENS: frozenset[str] = frozenset({
+    "tool",
+    "tool_call",
+    "tool_use",
+    "tool_result",
+    "step_type_tool",
+})
+
+
+def _has_agy_tool_or_subagent(payload: Any, *, _depth: int = 0) -> bool:
+    """Bounded recursive scan for any tool execution or subagent activity (case-insensitive)."""
+    if _depth > 4:
+        return False
+    if isinstance(payload, Mapping):
+        if payload.get("subagent_info") is not None:
+            return True
+        for key in ("step_type", "event", "type"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip().lower() in _AGY_TOOL_EVENT_TOKENS:
+                return True
+        for val in payload.values():
+            if isinstance(val, (Mapping, list, tuple)) and _has_agy_tool_or_subagent(val, _depth=_depth + 1):
+                return True
+    elif isinstance(payload, (list, tuple)):
+        for item in payload:
+            if isinstance(item, (Mapping, list, tuple)) and _has_agy_tool_or_subagent(item, _depth=_depth + 1):
+                return True
+    return False
+
+
+def _is_agy_result_event(event: Mapping[str, Any]) -> bool:
+    ev_kind = event.get("event") or event.get("type")
+    if ev_kind == "result":
+        return True
+    return "status" in event and any(k in event for k in ("response", "structured_output", "error"))
+
+
+async def _run_agy_cli_completion(
+    path: Path,
     *,
     model: str,
     instructions: str,
     user_prompt: str,
     history_messages: Sequence[Mapping[str, str]] = (),
     json_schema: Mapping[str, Any] | None = None,
-    visual_attachments: Sequence[ProviderVisualAttachment] = (),
+    reasoning_effort: str | None = None,
+    timeout_seconds: float = DEFAULT_CLI_TIMEOUT_SECONDS,
+    on_text_delta: Callable[[str], None] | None = None,
+    on_thinking_delta: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run Antigravity CLI (agy) with four-layer isolation and real-time tool kill-switch."""
+    if model and not _SAFE_MODEL_SLUG_RE.fullmatch(model):
+        raise WorkspaceError(422, "model_unavailable", "本机 Antigravity CLI 模型标识格式无效。")
+
+    sections = ["【系统指令】", f"{_AGY_NO_TOOL_GUARDRAIL}\n\n{instructions}".strip()]
+    if history_messages:
+        sections.append("【近期对话历史】")
+        sections.extend(
+            ("用户：" if item.get("role") == "user" else "助手：") + str(item.get("content") or "")
+            for item in history_messages
+        )
+    sections.extend(["【当前任务】", user_prompt])
+    full_prompt = "\n\n".join(sections)
+    ndjson_payload = (
+        json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="examnb-agy-") as root_dir:
+        empty_cwd = Path(root_dir) / "cwd"
+        tmp_dir = Path(root_dir) / "tmp"
+        cfg_dir = Path(root_dir) / "cfg"
+        empty_cwd.mkdir()
+        tmp_dir.mkdir()
+        cfg_dir.mkdir()
+
+        settings_path = cfg_dir / "strict_settings.json"
+        settings_path.write_text(
+            json.dumps(_AGY_STRICT_SETTINGS, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        schema_path: Path | None = None
+        if json_schema:
+            schema_path = cfg_dir / "schema.json"
+            schema_path.write_text(
+                json.dumps(json_schema, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+        args = [
+            str(path),
+            "--no-server",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--settings", str(settings_path),
+            "--print-timeout", f"{max(5, int(timeout_seconds))}s",
+        ]
+        if model:
+            args.extend(["--model", model])
+        effort_flag = _resolve_agy_effort(model, reasoning_effort)
+        if effort_flag:
+            args.extend(["--effort", effort_flag])
+        if schema_path is not None:
+            args.extend(["--json-schema", str(schema_path)])
+
+        flags = (
+            {"creationflags": subprocess.CREATE_NO_WINDOW}
+            if sys.platform == "win32" else {"start_new_session": True}
+        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=str(empty_cwd),
+                env=_agy_isolated_env(str(tmp_dir)),
+                limit=MAX_CLI_OUTPUT_BYTES,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **flags,
+            )
+        except OSError:
+            raise WorkspaceError(503, "provider_unavailable", "无法启动本机 Antigravity CLI (agy)。") from None
+        assert proc.stdin and proc.stdout and proc.stderr
+
+        async def send() -> None:
+            try:
+                proc.stdin.write(ndjson_payload)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                proc.stdin.close()
+
+        async def read_stderr() -> str:
+            chunks: list[bytes] = []
+            size = 0
+            while chunk := await proc.stderr.read(32768):
+                size += len(chunk)
+                if size > MAX_CLI_OUTPUT_BYTES:
+                    raise WorkspaceError(502, "invalid_provider_answer", "本机 CLI 错误输出超出上限。")
+                chunks.append(chunk)
+            return b"".join(chunks).decode("utf-8", errors="replace")
+
+        async def read_stdout() -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            size = 0
+            try:
+                while line := await proc.stdout.readline():
+                    size += len(line)
+                    if size > MAX_CLI_OUTPUT_BYTES:
+                        raise ValueError("output budget exceeded")
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        continue
+                    # Layer 4: real-time hard kill-switch on any tool or subagent event.
+                    # Kill non-blockingly here and let the outer exception handler cancel
+                    # read_stderr before calling _reap_process (avoids concurrent stderr read race).
+                    if _has_agy_tool_or_subagent(event):
+                        with suppress(ProcessLookupError):
+                            proc.kill()
+                        raise WorkspaceError(
+                            403,
+                            "local_cli_tool_blocked",
+                            "已拦截本机 CLI 工具调用请求，未执行任何本地操作，请重试或改用 API 模型。",
+                        )
+                    if _is_agy_result_event(event):
+                        result = event
+                    if on_thinking_delta is not None:
+                        thinking = (
+                            event.get("thinking_delta")
+                            or event.get("thought_delta")
+                            or event.get("reasoning_delta")
+                        )
+                        if isinstance(thinking, str) and thinking:
+                            on_thinking_delta(thinking)
+                    if on_text_delta is not None:
+                        delta = event.get("text_delta")
+                        if isinstance(delta, str) and delta:
+                            on_text_delta(delta)
+            except WorkspaceError:
+                raise
+            except (ValueError, UnicodeError):
+                raise WorkspaceError(502, "invalid_provider_answer", "本机 CLI 的流格式无效或输出超出上限。") from None
+            return result
+
+        tasks = [asyncio.create_task(action()) for action in (send, read_stdout, read_stderr, proc.wait)]
+        try:
+            _, result, stderr_text, returncode = await asyncio.wait_for(asyncio.gather(*tasks), timeout_seconds)
+        except BaseException as exc:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await _reap_process(proc)
+            if isinstance(exc, TimeoutError):
+                raise WorkspaceError(504, "turn_timeout", "本机 Antigravity CLI 响应超时。") from None
+            raise
+
+        status = str(result.get("status") or "").upper()
+        if returncode != 0 or status != "SUCCESS":
+            diag = "\n".join(
+                part
+                for part in (
+                    stderr_text,
+                    str(result.get("error") or ""),
+                    str(result.get("message") or ""),
+                    str(result.get("response") or ""),
+                )
+                if part
+            )
+            if _looks_like_auth_error(diag):
+                raise WorkspaceError(
+                    401,
+                    "provider_authorization_required",
+                    "请先在本机终端运行 `agy login` 完成 Google Antigravity 登录后再重试。",
+                )
+            raise WorkspaceError(
+                503,
+                "provider_unavailable",
+                "本机 Antigravity CLI 未完成请求，请稍后重试或改用 API 模型。",
+            )
+
+        structured = result.get("structured_output")
+        if json_schema and structured is not None:
+            text = structured if isinstance(structured, str) else json.dumps(structured, ensure_ascii=False)
+        else:
+            raw_resp = result.get("response")
+            if isinstance(raw_resp, str) and raw_resp.strip():
+                text = raw_resp
+            elif structured is not None:
+                text = structured if isinstance(structured, str) else json.dumps(structured, ensure_ascii=False)
+            else:
+                text = ""
+
+        if not isinstance(text, str) or not text.strip():
+            raise WorkspaceError(502, "invalid_provider_answer", "本机 Antigravity CLI 未返回有效回答。")
+
+        usage = result.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        return {
+            "output_text": text,
+            "model": model,
+            "input_tokens": usage.get("input_tokens"),
+            "output_tokens": usage.get("output_tokens"),
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+
+
+async def _run_claude_cli_completion(
+    path: Path,
+    *,
+    preset_id: str,
+    model: str,
+    instructions: str,
+    user_prompt: str,
+    history_messages: Sequence[Mapping[str, str]] = (),
+    json_schema: Mapping[str, Any] | None = None,
     timeout_seconds: float = DEFAULT_CLI_TIMEOUT_SECONDS,
     on_text_delta: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run the explicitly configured, text-only Claude CLI profile."""
-    path = _require_launch_path(cfg.preset_id)
-    if visual_attachments:
-        raise WorkspaceError(422, "visual_review_unavailable", "本机 CLI 当前仅支持文本。")
-    if DEFAULT_LOCAL_CLI_RUNNER is not None:
-        return await DEFAULT_LOCAL_CLI_RUNNER(
-            cfg=cfg, model=model, instructions=instructions, user_prompt=user_prompt,
-            history_messages=history_messages, json_schema=json_schema,
-            visual_attachments=visual_attachments, timeout_seconds=timeout_seconds,
-            on_text_delta=on_text_delta,
-        )
-    if model and model not in {entry.id for entry in LOCAL_CLI_BY_PRESET[cfg.preset_id].default_models}:
+    if model and model not in {entry.id for entry in LOCAL_CLI_BY_PRESET[preset_id].default_models}:
         raise WorkspaceError(422, "model_unavailable", "请选择本机 CLI 预设列表中的模型。")
 
     args = [
@@ -327,7 +934,6 @@ async def run_local_cli_completion(
     if model:
         args.extend(["--model", model])
     schema = json.dumps(json_schema, ensure_ascii=False, separators=(",", ":")) if json_schema else ""
-    # Keep all unbounded payloads off argv. Use structured output where its schema fits.
     if schema and len(schema.encode("utf-8")) <= 4096:
         args.extend(["--json-schema", schema])
     elif schema:
@@ -435,3 +1041,73 @@ async def run_local_cli_completion(
             "output_tokens": usage.get("output_tokens"),
             "latency_ms": int((time.monotonic() - started) * 1000),
         }
+
+
+async def run_local_cli_completion(
+    cfg: ProviderRuntimeConfig,
+    *,
+    model: str,
+    instructions: str,
+    user_prompt: str,
+    history_messages: Sequence[Mapping[str, str]] = (),
+    json_schema: Mapping[str, Any] | None = None,
+    reasoning_effort: str | None = None,
+    visual_attachments: Sequence[ProviderVisualAttachment] = (),
+    timeout_seconds: float = DEFAULT_CLI_TIMEOUT_SECONDS,
+    on_text_delta: Callable[[str], None] | None = None,
+    on_thinking_delta: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run an approved, isolated, text-only local CLI adapter (agy_cli or claude_cli)."""
+    path = _require_launch_path(cfg.preset_id)
+    if visual_attachments:
+        raise WorkspaceError(
+            422,
+            "visual_review_unavailable",
+            "本机 CLI 当前仅支持纯文本，请切换至支持看图的 API 视觉模型（如 Google Gemini API）。",
+        )
+    if DEFAULT_LOCAL_CLI_RUNNER is not None:
+        runner_kwargs: dict[str, Any] = {
+            "cfg": cfg,
+            "model": model,
+            "instructions": instructions,
+            "user_prompt": user_prompt,
+            "history_messages": history_messages,
+            "json_schema": json_schema,
+            "visual_attachments": visual_attachments,
+            "timeout_seconds": timeout_seconds,
+            "on_text_delta": on_text_delta,
+        }
+        sig = inspect.signature(DEFAULT_LOCAL_CLI_RUNNER)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_varkw or "reasoning_effort" in sig.parameters:
+            runner_kwargs["reasoning_effort"] = reasoning_effort
+        if has_varkw or "on_thinking_delta" in sig.parameters:
+            runner_kwargs["on_thinking_delta"] = on_thinking_delta
+        return await DEFAULT_LOCAL_CLI_RUNNER(**runner_kwargs)
+
+    if cfg.preset_id == "agy_cli":
+        return await _run_agy_cli_completion(
+            path,
+            model=model,
+            instructions=instructions,
+            user_prompt=user_prompt,
+            history_messages=history_messages,
+            json_schema=json_schema,
+            reasoning_effort=reasoning_effort,
+            timeout_seconds=timeout_seconds,
+            on_text_delta=on_text_delta,
+            on_thinking_delta=on_thinking_delta,
+        )
+    if cfg.preset_id == "claude_cli":
+        return await _run_claude_cli_completion(
+            path,
+            preset_id=cfg.preset_id,
+            model=model,
+            instructions=instructions,
+            user_prompt=user_prompt,
+            history_messages=history_messages,
+            json_schema=json_schema,
+            timeout_seconds=timeout_seconds,
+            on_text_delta=on_text_delta,
+        )
+    raise WorkspaceError(503, "provider_unavailable", "此本机 CLI 执行配置待验证。请使用已接入的模型通道。")

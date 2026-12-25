@@ -145,11 +145,17 @@ def get_provider_presets() -> ProviderPresetsResponse:
 
 
 @router.get("/providers", response_model=ProviderListResponse)
-def get_providers(store: WorkspaceStore = Depends(get_workspace)) -> ProviderListResponse:
+async def get_providers(store: WorkspaceStore = Depends(get_workspace)) -> ProviderListResponse:
     """List configured providers (keys masked), capability slots, and local Codex SIWC status."""
     with store.transaction(write=False) as conn:
         providers = list_providers(conn)
         slots = list_capability_slots(conn)
+        try:
+            raw_cli_rows = conn.execute(
+                "SELECT id, preset_id, enabled FROM provider_configs WHERE protocol = 'local_cli'"
+            ).fetchall()
+        except Exception:
+            raw_cli_rows = []
 
     from ..knowledge.provider import is_workspace_responses_enabled
 
@@ -157,8 +163,10 @@ def get_providers(store: WorkspaceStore = Depends(get_workspace)) -> ProviderLis
     codex_enabled = is_workspace_responses_enabled()
     codex_auth = subscription.has_usable_grant(subscription.grant())
     configured_cli_map = {
-        p.preset_id: (p.id, p.enabled) for p in providers if p.protocol == "local_cli"
+        str(row["preset_id"]): (str(row["id"]), bool(row["enabled"]))
+        for row in raw_cli_rows
     }
+    local_clis = [] if CLOUD else await asyncio.to_thread(detect_local_clis, configured_cli_map)
     return ProviderListResponse(
         providers=providers,
         codex_siwc=CodexStatusSummary(
@@ -166,7 +174,7 @@ def get_providers(store: WorkspaceStore = Depends(get_workspace)) -> ProviderLis
             authorized=codex_auth,
             available=is_responses_available(),
         ),
-        local_clis=[] if CLOUD else detect_local_clis(configured_cli_map),
+        local_clis=local_clis,
         slots=slots,
         slot_metadata=SLOT_METADATA,
     )
@@ -182,9 +190,12 @@ async def enable_local_cli_provider(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ProviderConfigResponse:
     """One-click detect, sync real models, and enable an official local Coding CLI provider."""
+    from ...cloud import policy
+    if policy.CLOUD:
+        policy.forbidden()
     spec = LOCAL_CLI_BY_PRESET.get(preset_id)
     if spec is None:
-        raise WorkspaceError(422, "invalid_input", "未知的本机 CLI。")
+        raise WorkspaceError(422, "invalid_input", "未知或暂不支持的本机 CLI。")
     models = await fetch_local_cli_models(preset_id, force_refresh=True)
     with store.transaction(write=True) as conn:
         existing = [

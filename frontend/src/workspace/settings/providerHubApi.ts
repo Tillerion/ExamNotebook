@@ -118,9 +118,23 @@ export interface ProviderPreset {
   description: string
 }
 
+export interface LocalCliUsageBucket {
+  group: string
+  window: string
+  remaining_percent: number
+  reset_time?: string | null
+}
+
+export interface LocalCliUsageSummary {
+  summary_text: string
+  buckets: LocalCliUsageBucket[]
+}
+
 export interface LocalCliStatus {
   launchable?: boolean
   status_message?: string
+  model_source?: string
+  usage_summary?: LocalCliUsageSummary | null
   preset_id: string
   name: string
   binary: string
