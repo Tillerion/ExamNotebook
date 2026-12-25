@@ -46,7 +46,7 @@
 .fusion-create>div button:nth-child(3n+1) svg {color:#3674b8}
 [data-theme=dark] :is(.fusion-create,.fusion-attach) {color-scheme:dark}
 [data-fusion]:not([data-fusion=desktop])[data-theme=light] :is(.sn-pane,.sn-pane-inner,.sn-mobile-nav) {background:#fff}
-[data-fusion]:not([data-fusion=desktop]) :is(.sn-study-text,.sn-study-option,.sn-forge-explanation,.sn-book-quiz-stem,.sn-exam-q-stem,.sn-mistake-option) {font-family:"Times New Roman","Source Han Serif SC","Noto Serif SC",SimSun,serif}
+[data-fusion]:not([data-fusion=desktop]) :is(.sn-study-text,.sn-study-option,.sn-forge-explanation,.sn-book-quiz-stem,.sn-exam-q-stem,.sn-mistake-option) {font-family:var(--sn-font-serif);font-synthesis-weight:var(--sn-reading-font-synthesis,none)}
 [data-fusion]:not([data-fusion=desktop]) :is(.sn-study-option,.sn-forge-tool-tile,.sn-settings-nav-btn) {min-height:44px}
 [data-fusion]:not([data-fusion=desktop]) .sn-reader-canvas-stage {touch-action:pan-x pan-y}
 
@@ -71,7 +71,7 @@
 }
 [data-fusion]:not([data-fusion=desktop]) .fusion-pdf-text {
   display:block;position:absolute;inset:0;overflow:auto;z-index:4;background:Canvas;color:CanvasText;
-  font-family:"Times New Roman","Source Han Serif SC",SimSun,serif;line-height:1.85;padding:18px 18px 84px;
+  font-family:var(--sn-font-serif);font-synthesis-weight:var(--sn-reading-font-synthesis,none);line-height:1.85;padding:18px 18px 84px;
   white-space:pre-wrap;overflow-wrap:anywhere
 }
 [data-theme=dark] :is(.fusion-pdf-actions,.fusion-pdf-text) {color-scheme:dark}
@@ -90,7 +90,7 @@
   padding-bottom:env(safe-area-inset-bottom);border-radius:16px 16px 0 0
 }
 .fusion-citation {height:45dvh}
-.fusion-citation blockquote {white-space:pre-wrap;overflow-wrap:anywhere;margin:16px 0;font:18px/1.75 "Times New Roman","Source Han Serif SC",SimSun,serif}
+.fusion-citation blockquote {white-space:pre-wrap;overflow-wrap:anywhere;margin:16px 0;font:18px/1.75 var(--sn-font-serif);font-synthesis-weight:var(--sn-reading-font-synthesis,none)}
 .fusion-mini {position:absolute;bottom:calc(var(--sn-chrome-bottom-offset, 0px) + 12px);right:12px;padding:0 16px;min-height:44px;z-index:var(--sn-z-sticky-bar, 20);border:0;border-radius:24px;background:var(--sn-accent-fill);color:white}
 [data-fusion]:not([data-fusion=desktop]) .sn-mobile-quick-actions .sn-icon-btn {display:none}
 .sn-workspace[data-layout=compact]:not([data-fusion=desktop]):not([data-show-pages]) .sn-tabbar:not(:has(.sn-return-thread,.sn-mobile-quick-actions .sn-btn)) {display:none}
@@ -392,7 +392,7 @@ dialog.photo-studio[open]{margin:0;padding:max(12px,env(safe-area-inset-top)) 12
  & :is(.sn-math-block,.sn-v4-mermaid-stage,.sn-markdown-table-scroll,pre){overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;padding-block:.5em;touch-action:pan-x pan-y pinch-zoom}
  & .sn-math-inline:has(.mtable){display:inline-block;overflow-x:auto;overflow-y:hidden;vertical-align:middle;padding-block:.5em}
  & .sn-math-block .katex-display{overflow:visible!important}
- & .sn-math-block .katex{font-size:max(15px,1.05em)}
+ & .sn-math-block .katex{font-size:max(15px,calc(1em * var(--sn-katex-scale, 1.07)))}
  & .sn-v4-mermaid-stage svg{height:auto;max-height:none}
  & .sn-markdown-table-scroll :is(td,th){font-size:max(14px,var(--sn-study-font,1em))}
  & .map-interact{display:block;margin-inline-start:auto;min-height:44px;padding-inline:12px;color:var(--sn-accent)}

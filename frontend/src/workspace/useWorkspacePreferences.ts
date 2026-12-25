@@ -11,7 +11,8 @@ const endpoint = "/api/v1/settings/desktop-preferences"
 
 const keys = [
   "composerModel", "forgeModel", "themeMode", "accentColor", "customAccentHex", "readingWidth", "readingSize",
-  "shortcuts", "readingSpacing", "readingPaper", "instantGrade", "uiScale", "courseArt", "forgeNewTab",
+  "shortcuts", "readingSpacing", "readingPaper", "readingZhFont", "readingLatinFont", "uiZhFont", "uiLatinFont",
+  "instantGrade", "uiScale", "courseArt", "forgeNewTab",
   "leftWidth", "rightWidth", "leftCollapsed", "rightCollapsed",
 ] as const
 type Choices = Pick<WorkspacePreferences, typeof keys[number]>

@@ -22,7 +22,7 @@
 }
 
 .sn-math-inline .katex {
-  font-size: 1.09em;
+  font-size: calc(1em * var(--sn-katex-scale, 1.07));
 }
 
 /* Give paragraphs, list items, and card text extra vertical breathing room whenever

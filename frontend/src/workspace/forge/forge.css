@@ -2811,7 +2811,9 @@
 
 .sn-forge-exam-sheet {
   container-type: inline-size;
-  font-family: "Times New Roman", "Source Han Serif SC", "思源宋体", "Noto Serif SC", "STZhongsong", "Songti SC", "SimSun", serif;
+  font-family: var(--sn-font-serif);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+  font-variant-numeric: var(--sn-reading-font-numeric, normal);
   font-size: var(--sn-study-font, calc(15.5px * var(--sn-scale, 1)));
   line-height: var(--sn-study-leading, 1.92);
   color: #1e293b;
@@ -3018,7 +3020,8 @@
 
 /* Standard Gaokao Exam Style (Pure Black & White) */
 .sn-forge-exam-sheet.is-standard {
-  font-family: "Times New Roman", "SimSun", "Source Han Serif SC", "Noto Serif SC", "Songti SC", serif;
+  font-family: var(--sn-font-serif);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
   font-size: var(--sn-study-font, calc(15.5px * var(--sn-scale, 1)));
   line-height: var(--sn-study-leading, 1.98);
   color: #111111;
@@ -3033,7 +3036,7 @@
 .sn-forge-exam-sheet.is-standard .sn-rich-markdown h1,
 .sn-forge-exam-sheet.is-standard .sn-markdown-body h1,
 .sn-forge-exam-sheet.is-standard h1 {
-  font-family: "Times New Roman", "SimHei", "Source Han Sans SC", "Microsoft YaHei", "Heiti SC", sans-serif;
+  font-family: var(--sn-font-sans);
   text-align: center;
   font-size: var(--sn-study-h1, 1.42em);
   line-height: 1.28;
@@ -6221,7 +6224,7 @@
 /* ---------- V2-6b Interactive Study Book (Direction C · Editorial Paper Book) ---------- */
 
 .sn-book-view {
-  --sn-font-book-serif: "SNBookLatin", "SNBookSerifSC", "Noto Serif SC", "Source Han Serif SC", Georgia, serif;
+  --sn-font-book-serif: var(--sn-font-serif);
   --sn-book-stage-bg: #eef0ee;
   --sn-book-paper-bg: #ffffff;
   --sn-book-paper-subtle: #f6f8f7;
@@ -7173,7 +7176,7 @@
   line-height: 1.28;
   letter-spacing: -0.012em;
   color: var(--sn-book-ink);
-  font-synthesis-weight: none;
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
   overflow-wrap: anywhere;
 }
 
@@ -7268,7 +7271,7 @@
   line-height: 1.32;
   letter-spacing: -0.01em;
   color: var(--sn-book-ink);
-  font-synthesis-weight: none;
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -7403,7 +7406,8 @@
   font-weight: 500;
   line-height: 1.68;
   color: var(--sn-book-ink);
-  font-synthesis-weight: none;
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+  font-variant-numeric: var(--sn-reading-font-numeric, normal);
   min-width: 0;
 }
 
@@ -7414,7 +7418,7 @@
   font-size: var(--sn-study-font, calc(16.5px * var(--sn-scale, 1)));
   font-weight: 500;
   line-height: var(--sn-study-leading, 1.68);
-  font-synthesis-weight: none;
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
 }
 
 .sn-book-paper-prose p:not(foreignObject *) {
@@ -7500,7 +7504,7 @@
   font-weight: 500;
   line-height: 1.62;
   font-variant-numeric: tabular-nums;
-  font-synthesis-weight: none;
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
   border-top: 2px solid color-mix(in srgb, var(--sn-book-ink) 75%, transparent);
   border-bottom: 2px solid color-mix(in srgb, var(--sn-book-ink) 75%, transparent);
   background: transparent;

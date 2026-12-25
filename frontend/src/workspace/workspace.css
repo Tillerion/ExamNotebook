@@ -51,13 +51,19 @@ body:has(#root > .sn-workspace) {
   --sn-danger-soft: #fdf1f0;
   --sn-danger-border: #eab9b4;
 
-  /* UI and study copy have independent font stacks. */
+  /* UI and study copy have independent font stacks (dynamically overridden via fontCatalog). */
   --sn-font-sans:
-    "Google Sans Text", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  --sn-font-serif: "Times New Roman", "Source Han Serif SC", "Noto Serif SC",
-    "Songti SC", SimSun, "Noto Serif CJK SC", serif;
+    "Google Sans Text", "SNWenYuanSansSC", "WenYuan Sans SC", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --sn-font-serif:
+    "SNBookLatin", "SNBookLatinFallback", "SNWenYuanSerifSC", "WenYuan Serif SC",
+    "Songti SC", "SimSun", serif;
+  --sn-font-book-serif: var(--sn-font-serif);
   --sn-font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --sn-reading-font-synthesis: none;
+  --sn-reading-font-scale: 1;
+  --sn-reading-font-numeric: normal;
+  --sn-katex-scale: 1.07;
 
   /* Scale & Motion Tokens */
   --sn-scale: 1;
