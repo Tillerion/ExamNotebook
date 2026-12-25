@@ -133,7 +133,7 @@ try {
     await button(page,"设置").click()
     await page.locator(".sn-settings-nav-btn").filter({hasText:"帮助与版本"}).click()
     await button(page,"检查更新").click()
-    await expect(page.getByText("当前已是最新版本（v1.0.4）")).toBeVisible()
+    await expect(page.getByText("当前已是最新版本（v1.0.5）")).toBeVisible()
     await shot("help")
     await page.getByLabel("关闭设置").click()
     const openChat=async()=>{
