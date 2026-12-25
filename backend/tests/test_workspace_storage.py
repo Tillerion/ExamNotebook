@@ -825,6 +825,7 @@ def test_desktop_preferences_isolated_validated_and_ordered(tmp_path):
         assert initial["preferences"] is None and initial["revision"] == 0
         prefs = dict(themeMode="system", accentColor="custom", customAccentHex="#316abc",
                      readingWidth="wide", shortcuts={"chat": "Alt+P"}, readingSize=17.6, readingSpacing=1.71, readingPaper="warm",
+                     readingZhFont="wenyuan-rounded", readingLatinFont="outfit", uiZhFont="wenyuan-rounded", uiLatinFont="outfit",
                      instantGrade=False, uiScale=1.17, courseArt=False, forgeNewTab=False,
                      leftWidth=270, rightWidth=320, leftCollapsed=False, rightCollapsed=True)
         payload = dict(scope=initial["scope"], revision=2, preferences=prefs)
@@ -834,7 +835,12 @@ def test_desktop_preferences_isolated_validated_and_ordered(tmp_path):
                       {"readingSpacing": 1.09}, {"readingSpacing": 3.01},
                       {"readingSpacing": 1.711}, {"readingSize": 17.61}, {"shortcuts": {"chat": "Alt+1"}},
                       {"shortcuts": {"chat": "Ctrl+W"}},
-                      {"instantGrade": 0}, {"readingPaper": "pink"}, {"themeMode": "auto"}):
+                      {"instantGrade": 0}, {"readingPaper": "pink"}, {"themeMode": "auto"},
+                      {"readingZhFont": "wenyuan-serif; background:url(https://evil.test)"},
+                      {"readingZhFont": 'system-simsun"} body{color:red}'},
+                      {"readingLatinFont": "comic-sans"},
+                      {"uiZhFont": "system-simsun"},
+                      {"uiLatinFont": "serif-classic"}):
             invalid = dict(payload, preferences={**prefs, **patch})
             assert first.put(api, headers=headers, json=invalid).status_code == 422
         for raw_invalid in (
@@ -872,3 +878,71 @@ def test_desktop_preferences_isolated_validated_and_ordered(tmp_path):
     with client("b") as other:
         assert other.put(api, headers=headers, json=payload).status_code == 409
         assert other.get(api).json()["preferences"] is None
+
+
+def test_desktop_preferences_legacy_row_backfills_font_defaults(tmp_path):
+    api = "/api/v1/settings/desktop-preferences"
+    headers = {"Origin": "http://127.0.0.1", "X-ExamNotebook-Action": "workspace"}
+    manager = WorkspaceManager(config_root=tmp_path / "legacy" / "cfg", data_root=tmp_path / "legacy" / "db")
+
+    legacy_prefs = dict(
+        themeMode="light",
+        accentColor="green",
+        customAccentHex="#2643e6",
+        readingWidth="standard",
+        readingPaper="white",
+        shortcuts={},
+        readingSize=17.5,
+        readingSpacing=1.8,
+        instantGrade=True,
+        uiScale=1.0,
+        leftWidth=271,
+        rightWidth=317,
+        leftCollapsed=False,
+        rightCollapsed=False,
+        courseArt=True,
+        forgeNewTab=True,
+    )
+    with manager.lease() as store, store.transaction(write=True) as conn:
+        conn.execute(
+            "INSERT INTO workspace_settings(key, value_json, updated_at) VALUES(?, ?, '2026-01-01T00:00:00Z')",
+            ("desktop_preferences_v1", json.dumps({"revision": 1, "preferences": legacy_prefs})),
+        )
+
+    with TestClient(_build_test_app(manager), base_url=headers["Origin"]) as client:
+        loaded = client.get(api).json()
+        assert loaded["revision"] == 1
+        assert loaded["preferences"]["readingZhFont"] == "wenyuan-serif"
+        assert loaded["preferences"]["readingLatinFont"] == "serif-classic"
+        assert loaded["preferences"]["uiZhFont"] == "wenyuan-sans"
+        assert loaded["preferences"]["uiLatinFont"] == "google-sans"
+
+        # Save custom font choices
+        updated = dict(
+            loaded["preferences"],
+            readingZhFont="harmonyos-sans",
+            readingLatinFont="mono-tabular",
+            uiZhFont="wenyuan-rounded",
+            uiLatinFont="outfit",
+        )
+        res = client.put(
+            api,
+            headers=headers,
+            json={"scope": loaded["scope"], "revision": 2, "preferences": updated},
+        )
+        assert res.status_code == 200
+        assert res.json()["preferences"]["readingZhFont"] == "harmonyos-sans"
+
+        # A legacy client PUT omitting font fields must preserve existing font choices
+        legacy_update = dict(legacy_prefs, themeMode="dark")
+        res2 = client.put(
+            api,
+            headers=headers,
+            json={"scope": loaded["scope"], "revision": 3, "preferences": legacy_update},
+        )
+        assert res2.status_code == 200
+        assert res2.json()["preferences"]["themeMode"] == "dark"
+        assert res2.json()["preferences"]["readingZhFont"] == "harmonyos-sans"
+        assert res2.json()["preferences"]["readingLatinFont"] == "mono-tabular"
+        assert res2.json()["preferences"]["uiZhFont"] == "wenyuan-rounded"
+        assert res2.json()["preferences"]["uiLatinFont"] == "outfit"

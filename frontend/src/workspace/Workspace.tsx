@@ -225,6 +225,7 @@ import { usePresence } from "./usePresence"
 import { WorkspaceScaleProvider } from "./workspaceScaleContext"
 import "../styles/theme-v2.css"
 import { GradingContext, ReadingActions, StudyPreferences, useResolvedTheme } from "./StudyPreferences"
+import { getFontPreferenceCssVars } from "./fonts/fontCatalog"
 import "./study.css"
 import "./workspace.css"
 import "./fusion.css"
@@ -4059,6 +4060,7 @@ export function Workspace({
     const style: Record<string, string> = {
       "--sn-scale": String(prefs.uiScale),
       ...getReadingWidthCssVars(prefs.readingWidth),
+      ...getFontPreferenceCssVars(prefs),
       "--sn-paper": READING_PAPERS[prefs.readingPaper][theme === "dark" ? 2 : 1],
       "--sn-study-size": `${prefs.readingSize}px`,
       "--sn-study-leading": String(prefs.readingSpacing),
@@ -4071,7 +4073,19 @@ export function Workspace({
       style["--sn-accent-ink"] = customAccentTokens.accentInk
     }
     return style as CSSProperties
-  }, [customAccentTokens, prefs.readingWidth, prefs.uiScale, prefs.readingPaper, prefs.readingSize, prefs.readingSpacing, theme])
+  }, [
+    customAccentTokens,
+    prefs.readingWidth,
+    prefs.uiScale,
+    prefs.readingPaper,
+    prefs.readingSize,
+    prefs.readingSpacing,
+    prefs.readingZhFont,
+    prefs.readingLatinFont,
+    prefs.uiZhFont,
+    prefs.uiLatinFont,
+    theme,
+  ])
 
   const bodyStyle = {
     "--sn-left-col": `${clampedWidths.leftWidth}px`,

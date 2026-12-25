@@ -2,7 +2,7 @@
   --sn-quiz-icon: var(--sn-icon-purple);
   --sn-card-icon: var(--sn-icon-amber);
   --sn-study-width: 720px;
-  --sn-study-font: calc(var(--sn-study-size) * var(--sn-scale));
+  --sn-study-font: calc(var(--sn-study-size) * var(--sn-scale) * var(--sn-reading-font-scale, 1));
   --sn-study-h1: calc(var(--sn-study-font) * 1.42);
   --sn-study-h2: calc(var(--sn-study-font) * 1.24);
   --sn-study-h3: calc(var(--sn-study-font) * 1.14);
@@ -17,6 +17,8 @@
 .sn-workspace .sn-study-view .sn-study-hint-content,
 .sn-workspace .sn-study-view .sn-study-fill {
   font: 500 var(--sn-study-font)/var(--sn-study-leading) var(--sn-font-serif);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+  font-variant-numeric: var(--sn-reading-font-numeric, normal);
   letter-spacing: normal;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -26,7 +28,7 @@
   font: inherit;
   max-width: 100%;
 }
-.sn-workspace .sn-study-text .katex { font-size: 1.065em; }
+.sn-workspace .sn-study-text .katex { font-size: calc(1em * var(--sn-katex-scale, 1.07)); }
 .sn-workspace .sn-study-text :is(button, select) { font-family: var(--sn-font-sans); }
 .sn-workspace .sn-study-preview {
   margin: 12px;
@@ -34,6 +36,168 @@
   background: var(--sn-paper);
   border: 1px solid var(--sn-border);
   border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sn-workspace .sn-study-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-family: var(--sn-font-sans);
+  font-size: calc(11.5px * var(--sn-scale));
+  line-height: 1.4;
+  color: var(--sn-ink-muted);
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--sn-border);
+}
+.sn-workspace .sn-study-preview-h1 {
+  font-family: var(--sn-font-serif);
+  font-size: var(--sn-study-h2);
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--sn-ink);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+}
+.sn-workspace .sn-study-preview-h2 {
+  font-family: var(--sn-font-serif);
+  font-size: var(--sn-study-h4);
+  font-weight: 600;
+  line-height: 1.36;
+  color: var(--sn-text-secondary);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+}
+.sn-workspace .sn-study-preview-body {
+  font-family: var(--sn-font-serif);
+  font-size: var(--sn-study-font);
+  font-weight: 400;
+  line-height: var(--sn-study-leading);
+  color: var(--sn-ink);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+  font-variant-numeric: var(--sn-reading-font-numeric, normal);
+}
+.sn-workspace .sn-font-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: calc(8px * var(--sn-scale));
+}
+.sn-workspace .sn-font-preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: calc(9px * var(--sn-scale)) calc(11px * var(--sn-scale));
+  border: 1px solid var(--sn-border);
+  border-radius: 8px;
+  background: var(--sn-surface-rail);
+  color: var(--sn-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
+}
+.sn-workspace .sn-font-preset-card:hover {
+  border-color: var(--sn-border-strong);
+  background: var(--sn-surface-hover);
+}
+.sn-workspace .sn-font-preset-card.is-active {
+  border-color: var(--sn-accent);
+  background: var(--sn-accent-soft);
+}
+.sn-workspace .sn-font-preset-title {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--sn-font-sans);
+  font-size: calc(13px * var(--sn-scale));
+  font-weight: 600;
+  color: var(--sn-ink);
+}
+.sn-workspace .sn-font-preset-card.is-active .sn-font-preset-title {
+  color: var(--sn-accent);
+}
+.sn-workspace .sn-font-preset-check {
+  font-size: calc(12px * var(--sn-scale));
+  font-weight: 700;
+}
+.sn-workspace .sn-font-preset-desc {
+  font-family: var(--sn-font-sans);
+  font-size: calc(11.5px * var(--sn-scale));
+  line-height: 1.35;
+  color: var(--sn-ink-muted);
+}
+.sn-workspace .sn-font-zone-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: calc(10px * var(--sn-scale));
+}
+.sn-workspace .sn-font-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.sn-workspace .sn-font-field-label {
+  font-family: var(--sn-font-sans);
+  font-size: calc(12px * var(--sn-scale));
+  font-weight: 500;
+  color: var(--sn-ink-muted);
+}
+.sn-workspace .sn-font-select {
+  width: 100%;
+  min-width: 0;
+  min-height: calc(34px * var(--sn-scale));
+  padding: calc(5px * var(--sn-scale)) calc(10px * var(--sn-scale));
+  border: 1px solid var(--sn-border);
+  border-radius: 7px;
+  background: var(--sn-surface-canvas);
+  color: var(--sn-ink);
+  font-family: var(--sn-font-sans);
+  font-size: calc(13px * var(--sn-scale));
+  line-height: 1.4;
+  cursor: pointer;
+}
+.sn-workspace .sn-font-select:hover {
+  border-color: var(--sn-border-strong);
+}
+.sn-workspace .sn-font-select:focus-visible {
+  outline: 2px solid var(--sn-accent);
+  outline-offset: 1px;
+}
+.sn-workspace .sn-font-harmony-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: calc(8px * var(--sn-scale)) calc(10px * var(--sn-scale));
+  border: 1px solid var(--sn-border);
+  border-left: 3px solid var(--sn-accent);
+  border-radius: 7px;
+  background: var(--sn-surface-rail);
+  color: var(--sn-ink-muted);
+  font-family: var(--sn-font-sans);
+  font-size: calc(12px * var(--sn-scale));
+  line-height: 1.45;
+}
+.sn-workspace .sn-font-harmony-link {
+  color: var(--sn-accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  white-space: nowrap;
+}
+@media (max-width: 480px) {
+  .sn-workspace .sn-font-preset-grid,
+  .sn-workspace .sn-font-zone-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sn-workspace .sn-study-preview {
+    margin: 10px;
+    padding: 14px 14px;
+  }
 }
 .sn-workspace .sn-study-slider input[type="range"] { accent-color: var(--sn-accent); flex: 1; min-width: 70px; }
 .sn-workspace .sn-study-slider output { min-width: 4em; text-align: right; }

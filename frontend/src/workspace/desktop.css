@@ -175,12 +175,15 @@
 
 /* Shared reading surface */
 .sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
-  .sn-reader-markdown, .sn-book-quiz-stem, .sn-book-quiz-opt-body, .sn-book-quiz-explain, .sn-book-fc-text,
+  .sn-reader-markdown, [data-testid="report-content-sheet"] .sn-rich-markdown,
+  .sn-book-quiz-stem, .sn-book-quiz-opt-body, .sn-book-quiz-explain, .sn-book-fc-text,
   .sn-book-quiz-item .sn-rich-markdown, .sn-book-fc-text .sn-rich-markdown, .sn-note-live-editor .cm-content,
   .sn-journal-messages-wrap .sn-journal-message-markdown, .sn-forge-exam-sheet .sn-rich-markdown) {
   font-family: var(--sn-font-serif);
   font-size: var(--sn-study-font);
   line-height: var(--sn-study-leading);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+  font-variant-numeric: var(--sn-reading-font-numeric, normal);
 }
 /* Monotonic reading-area heading scale anchored strictly to --sn-study-font (never affects UI chrome) */
 .sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
@@ -307,7 +310,6 @@
 
 /* C2.2 — inherited paper, native formula fonts and independent figure viewports */
 .sn-workspace .sn-book-view {
-  --sn-font-book-serif: var(--sn-font-serif);
   --sn-book-paper-bg: var(--sn-paper);
   --sn-book-paper-subtle: color-mix(in srgb, var(--sn-paper) 94%, var(--sn-accent));
   --sn-book-ink: var(--sn-ink);
@@ -319,6 +321,8 @@
   font-family: var(--sn-font-serif);
   font-size: var(--sn-study-font);
   line-height: var(--sn-study-leading);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+  font-variant-numeric: var(--sn-reading-font-numeric, normal);
 }
 .sn-workspace :is(.sn-book-paper-prose, .sn-journal-message-markdown) :is(pre, .katex-display, .sn-markdown-table-scroll) {
   max-width: 100%; overflow-x: auto;

@@ -174,7 +174,7 @@ test("C2.2 松青书页学习路径", async ({ page, request, baseURL }, info) =
   await expect(correct).toHaveCSS("color", "rgb(24, 89, 54)")
   await expect(wrong).toHaveCSS("color", "rgb(145, 46, 63)")
   for (const selector of [".sn-study-stem p", ".sn-study-option p", ".sn-study-why p"]) {
-    await expect(first.locator(selector).first()).toHaveCSS("font-family", /Times New Roman.*SimSun/)
+    await expect(first.locator(selector).first()).toHaveCSS("font-family", /SNWenYuanSerifSC.*SimSun/)
   }
   await expect(first.locator(".katex .mathnormal").first()).toHaveCSS("font-family", /KaTeX/)
   const verdictColors = async () => Promise.all([correct, wrong].map(option => option.evaluate(async node => {
@@ -2517,7 +2517,7 @@ syntheticDesktop("D2 模拟上游生成简答、任务与长回答排版", async
   await page.getByRole("button", { name: "发送", exact: true }).click()
   const reply = page.locator('[aria-label="助手回答"]').last()
   await expect(reply).toContainText("共同决定市场均衡")
-  await expect(reply.locator("p").first()).toHaveCSS("font-family", /Times New Roman.*SimSun/)
+  await expect(reply.locator("p").first()).toHaveCSS("font-family", /SNWenYuanSerifSC.*SimSun/)
   await expect(reply.locator(".katex .mathnormal").first()).toHaveCSS("font-family", /KaTeX/)
   await desktopShot(page, info, "chat")
   await page.setViewportSize({ width: 390, height: 844 })
@@ -2729,7 +2729,7 @@ test("D3 大字号图表分栏重排、暗色交互与导图", async ({ page, re
   const theme = page.getByRole("button", { name: "切换明暗", exact: true })
   const resize = page.getByLabel("调整来源栏宽度", { exact: true })
   await expect(page.locator(".sn-book-paper-prose .katex .mathnormal").first()).toHaveCSS("font-family", /KaTeX/)
-  await expect(page.locator(".sn-book-paper-prose th").first()).toHaveCSS("font-family", /Times New Roman/)
+  await expect(page.locator(".sn-book-paper-prose th").first()).toHaveCSS("font-family", /SNBookLatin.*SNWenYuanSerifSC/)
   await resize.press("ArrowRight")
   const mermaid = page.locator(".sn-v4-mermaid")
   await expect(mermaid.locator("svg").first()).toBeVisible()

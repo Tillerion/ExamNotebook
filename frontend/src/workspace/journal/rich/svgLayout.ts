@@ -171,7 +171,7 @@ export interface StyledSvgRun {
 }
 
 export const SVG_CJK_FONT_FAMILY =
-  '"Source Han Serif SC", "Noto Serif SC", "STSong", "SimSun", "宋体", serif'
+  '"SNWenYuanSerifSC", "WenYuan Serif SC", "Source Han Serif SC", "Noto Serif SC", "STSong", "SimSun", "宋体", serif'
 export const SVG_LATEX_ROMAN_FONT_FAMILY =
   '"KaTeX_Main", "Times New Roman", "Cambria Math", serif'
 export const SVG_LATEX_MATH_FONT_FAMILY =

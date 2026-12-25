@@ -322,7 +322,7 @@ class Gateway:
                 reply = await self.dispatch(request, output)
                 if reply is not None:
                     public = (
-                        request.url.path.startswith("/assets/")
+                        request.url.path.startswith(("/assets/", "/fonts/"))
                         and reply.headers.get("cache-control") == PUBLIC_CACHE
                     )
                     await reply(scope, receive, output)
@@ -411,7 +411,7 @@ class Gateway:
                     req.method in ("GET", "HEAD")
                     and (
                         re.fullmatch(
-                            rb"/(?:sw[.]js|manifest[.]webmanifest|icons/(?:app[.]svg|(?:192|512)[.]png)|assets/[A-Za-z0-9._-]+|fonts/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+[.]woff2)?",
+                            rb"/(?:sw[.]js|manifest[.]webmanifest|icons/(?:app[.]svg|(?:192|512)[.]png)|assets/[A-Za-z0-9._-]+|fonts/(?:google-sans-text|outfit|wenyuan-serif-sc|wenyuan-sans-sc|wenyuan-rounded-sc)/[A-Za-z0-9_-]+[.]woff2)?",
                             req.scope["raw_path"],
                         )
                         or (
@@ -498,9 +498,12 @@ class Gateway:
                 },
             )
         if path.startswith("/fonts/") and (self.dist / "fonts").is_dir():
-            return await StaticFiles(directory=self.dist / "fonts").get_response(
+            font_resp = await StaticFiles(directory=self.dist / "fonts").get_response(
                 path[7:], req.scope
             )
+            if font_resp.status_code in (200, 206, 304):
+                font_resp.headers.setdefault("Cache-Control", PUBLIC_CACHE)
+            return font_resp
         if path.startswith("/assets/") and (self.dist / "assets").is_dir():
             return await public_asset(self.dist / "assets", path[8:], req)
         if path == "/auth/health" and req.method == "GET":

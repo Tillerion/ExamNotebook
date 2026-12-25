@@ -2,6 +2,17 @@ import {actions,validKey,type Keys} from "./Shortcuts"
 import { storage as scopedStorage } from "../cloud/client"
 import { cleanModels } from "./modelPreferences"
 import { normalizeHexColor } from "./accentColor"
+import {
+  FONT_DEFAULTS,
+  isReadingLatinFont,
+  isReadingZhFont,
+  isUiLatinFont,
+  isUiZhFont,
+  type ReadingLatinFontId,
+  type ReadingZhFontId,
+  type UiLatinFontId,
+  type UiZhFontId,
+} from "./fonts/fontCatalog"
 
 export type ThemeMode = "light" | "dark" | "system"
 export type AccentColor = "green" | "blue" | "purple" | keyof typeof EXTRA_ACCENTS | "custom"
@@ -38,6 +49,7 @@ export const STUDY_DEFAULTS = {
   readingSize: 17.5,
   readingSpacing: 1.8,
   instantGrade: true,
+  ...FONT_DEFAULTS,
 }
 
 export function clampReadingSize(value: number): number {
@@ -102,6 +114,10 @@ export interface WorkspacePreferences {
   readingPaper: ReadingPaper
   readingSize: number
   readingSpacing: number
+  readingZhFont: ReadingZhFontId
+  readingLatinFont: ReadingLatinFontId
+  uiZhFont: UiZhFontId
+  uiLatinFont: UiLatinFontId
   instantGrade: boolean
   leftWidth: number
   rightWidth: number
@@ -243,6 +259,10 @@ export function sanitizePreferences(raw: unknown): WorkspacePreferences {
       ? Number(obj.readingSize.toFixed(READING_SIZE_DECIMALS)) : STUDY_DEFAULTS.readingSize,
     readingSpacing: typeof obj.readingSpacing === "number" && Number.isFinite(obj.readingSpacing) && obj.readingSpacing >= MIN_READING_SPACING && obj.readingSpacing <= MAX_READING_SPACING
       ? Number(obj.readingSpacing.toFixed(READING_SPACING_DECIMALS)) : STUDY_DEFAULTS.readingSpacing,
+    readingZhFont: isReadingZhFont(obj.readingZhFont) ? obj.readingZhFont : FONT_DEFAULTS.readingZhFont,
+    readingLatinFont: isReadingLatinFont(obj.readingLatinFont) ? obj.readingLatinFont : FONT_DEFAULTS.readingLatinFont,
+    uiZhFont: isUiZhFont(obj.uiZhFont) ? obj.uiZhFont : FONT_DEFAULTS.uiZhFont,
+    uiLatinFont: isUiLatinFont(obj.uiLatinFont) ? obj.uiLatinFont : FONT_DEFAULTS.uiLatinFont,
     instantGrade: typeof obj.instantGrade === "boolean" ? obj.instantGrade : STUDY_DEFAULTS.instantGrade,
     customAccentHex: normalizedHex ?? DEFAULT_CUSTOM_ACCENT_HEX,
     uiScale: normalizeUiScale(obj.uiScale),

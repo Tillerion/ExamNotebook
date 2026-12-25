@@ -507,9 +507,15 @@ def test_personal_mode_pr2_permissions_and_security_negatives(tmp_path: Path):
 
         # --- Module 2: Desktop preferences write-back ---
         pref_get = ok(a.get(API + "/settings/desktop-preferences"))
+        assert pref_get["preferences"]["readingZhFont"] == "wenyuan-serif"
+        assert pref_get["preferences"]["uiZhFont"] == "wenyuan-sans"
         next_prefs = dict(pref_get["preferences"])
         next_prefs["themeMode"] = "light"
         next_prefs["readingSize"] = 18.0
+        next_prefs["readingZhFont"] = "wenyuan-rounded"
+        next_prefs["readingLatinFont"] = "outfit"
+        next_prefs["uiZhFont"] = "wenyuan-rounded"
+        next_prefs["uiLatinFont"] = "outfit"
         pref_put = ok(
             a.put(
                 API + "/settings/desktop-preferences",
@@ -521,7 +527,21 @@ def test_personal_mode_pr2_permissions_and_security_negatives(tmp_path: Path):
             )
         )
         assert pref_put["revision"] == pref_get["revision"] + 1
-        assert ok(a.get(API + "/settings/desktop-preferences"))["preferences"]["themeMode"] == "light"
+        saved_prefs = ok(a.get(API + "/settings/desktop-preferences"))["preferences"]
+        assert saved_prefs["themeMode"] == "light"
+        assert saved_prefs["readingZhFont"] == "wenyuan-rounded"
+        assert saved_prefs["readingLatinFont"] == "outfit"
+        assert saved_prefs["uiZhFont"] == "wenyuan-rounded"
+        assert saved_prefs["uiLatinFont"] == "outfit"
+        bad_font = a.put(
+            API + "/settings/desktop-preferences",
+            json={
+                "scope": pref_get["scope"],
+                "revision": pref_put["revision"] + 1,
+                "preferences": {**next_prefs, "readingZhFont": "evil; background:url(x)"},
+            },
+        )
+        assert bad_font.status_code == 422
 
         # --- Module 3: Providers read-only + slot switching + refresh (F) ---
         prov_list = ok(a.get(API + "/providers"))

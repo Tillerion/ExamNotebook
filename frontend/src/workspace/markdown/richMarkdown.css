@@ -49,7 +49,7 @@
 .sn-rich-markdown h4,
 .sn-rich-markdown h5,
 .sn-rich-markdown h6 {
-  font-weight: 750;
+  font-weight: 700;
   line-height: 1.34;
   color: var(--sn-text, var(--sn-ink, #111827));
   letter-spacing: -0.01em;

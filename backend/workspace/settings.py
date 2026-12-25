@@ -225,6 +225,41 @@ MAX_READING_SIZE = 36.0
 MIN_READING_SPACING = 1.1
 MAX_READING_SPACING = 3.0
 
+ReadingZhFont = Literal[
+    "wenyuan-serif",
+    "wenyuan-sans",
+    "wenyuan-rounded",
+    "harmonyos-sans",
+    "system-yahei",
+    "system-simsun",
+    "system-kaiti",
+]
+ReadingLatinFont = Literal[
+    "serif-classic",
+    "outfit",
+    "google-sans",
+    "system-sans",
+    "mono-tabular",
+]
+UiZhFont = Literal[
+    "wenyuan-sans",
+    "wenyuan-rounded",
+    "harmonyos-sans",
+    "system-yahei",
+]
+UiLatinFont = Literal[
+    "google-sans",
+    "outfit",
+    "system-sans",
+]
+
+FONT_PREFERENCE_DEFAULTS: dict[str, str] = {
+    "readingZhFont": "wenyuan-serif",
+    "readingLatinFont": "serif-classic",
+    "uiZhFont": "wenyuan-sans",
+    "uiLatinFont": "google-sans",
+}
+
 
 class DesktopPreferences(BaseModel):
     """Only non-sensitive UI choices. Forge ordering has a separate endpoint."""
@@ -237,6 +272,10 @@ class DesktopPreferences(BaseModel):
     customAccentHex: str = Field(pattern=r"^#[a-fA-F0-9]{6}$")
     readingWidth: Literal["standard", "wide", "full"]
     readingPaper: Literal["white", "warm", "parchment", "sage"]
+    readingZhFont: ReadingZhFont = "wenyuan-serif"
+    readingLatinFont: ReadingLatinFont = "serif-classic"
+    uiZhFont: UiZhFont = "wenyuan-sans"
+    uiLatinFont: UiLatinFont = "google-sans"
     shortcuts: dict[str, str] = Field(default_factory=dict, max_length=15)
     @field_validator("shortcuts")
     @classmethod
@@ -272,6 +311,15 @@ class DesktopPreferenceWrite(BaseModel):
     preferences: DesktopPreferences
 
 
+def _dump_desktop_preferences(record: DesktopPreferenceWrite) -> dict:
+    dumped = record.model_dump(exclude_unset=True)
+    prefs = dumped.get("preferences")
+    if isinstance(prefs, dict):
+        for field, default in FONT_PREFERENCE_DEFAULTS.items():
+            prefs.setdefault(field, default)
+    return dumped
+
+
 def _desktop_preferences(root: Path, conn) -> dict:
     # Bind in-flight requests to their original root. Migration copies the row,
     # but the destination gets its own scope without a schema change.
@@ -279,7 +327,7 @@ def _desktop_preferences(root: Path, conn) -> dict:
     row = conn.execute("SELECT value_json FROM workspace_settings WHERE key=?", (_DESKTOP_PREFS_KEY,)).fetchone()
     if not row:
         return {"scope": scope, "revision": 0, "preferences": None}
-    return DesktopPreferenceWrite(**json.loads(row[0]), scope=scope).model_dump(exclude_unset=True)
+    return _dump_desktop_preferences(DesktopPreferenceWrite(**json.loads(row[0]), scope=scope))
 
 
 @router.get("/settings/desktop-preferences")
@@ -288,28 +336,37 @@ def desktop_preferences(request: Request) -> dict:
         return _desktop_preferences(store.root, conn)
 
 
-@router.put("/settings/desktop-preferences", response_model_exclude_unset=True, dependencies=[Depends(verify_workspace_action)])
-def save_desktop_preferences(payload: DesktopPreferenceWrite, request: Request) -> DesktopPreferenceWrite:
+@router.put("/settings/desktop-preferences", dependencies=[Depends(verify_workspace_action)])
+def save_desktop_preferences(payload: DesktopPreferenceWrite, request: Request) -> dict:
     with get_workspace_manager(request).lease() as store, store.transaction(write=True) as conn:
         current = _desktop_preferences(store.root, conn)
-        # Old desktop clients omit both fields. Preserve a newer device's choices.
+        # Old desktop clients omit newer optional fields. Preserve a newer device's choices
+        # and normalize missing font fields to defaults seamlessly.
         previous = current["preferences"] or {}
+        merged = payload.preferences.model_dump(exclude_unset=True)
         for field in ("composerModel", "forgeModel"):
             if field in previous and field not in payload.preferences.model_fields_set:
-                payload.preferences = DesktopPreferences(**{
-                    **payload.preferences.model_dump(exclude_unset=True), field: previous[field],
-                })
-        if payload.scope == current["scope"] and payload.preferences.model_dump(exclude_unset=True) == current["preferences"]:
+                merged[field] = previous[field]
+        for field, default in FONT_PREFERENCE_DEFAULTS.items():
+            if field not in payload.preferences.model_fields_set:
+                merged[field] = previous.get(field, default)
+        payload = DesktopPreferenceWrite(
+            scope=payload.scope,
+            revision=payload.revision,
+            preferences=DesktopPreferences(**merged),
+        )
+        normalized = _dump_desktop_preferences(payload)
+        if payload.scope == current["scope"] and normalized["preferences"] == current["preferences"]:
             # A lost receipt or redundant save must acknowledge the stored revision.
-            return DesktopPreferenceWrite(**current)
+            return current
         if payload.scope != current["scope"] or payload.revision != current["revision"] + 1:
             raise WorkspaceError(409, "stale_preferences", "工作区或偏好已改变，请重新读取。")
         conn.execute(
             """INSERT INTO workspace_settings(key,value_json,updated_at) VALUES(?,?,?)
                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
-            (_DESKTOP_PREFS_KEY, payload.model_dump_json(exclude={"scope"}, exclude_unset=True), utc_now()),
+            (_DESKTOP_PREFS_KEY, json.dumps({k: v for k, v in normalized.items() if k != "scope"}), utc_now()),
         )
-    return payload
+    return normalized
 
 
 @router.get("/settings/storage", response_model=StorageSettings, response_model_exclude_unset=True)

@@ -45,8 +45,8 @@ _MARKDOWN = (
 _MARKDOWN.inline.ruler.before("math_inline", "literal_report_currency", _literal_currency)
 _PREAMBLE = """
 #set page("a4", margin: (x: 22mm, top: 21mm, bottom: 22mm), numbering: "1")
-#set text(font: ("Times New Roman", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "SimSun"), lang: "zh", size: 12pt)
-#show math.equation: set text(font: ("New Computer Modern Math", "Source Han Serif SC", "SimSun"))
+#set text(font: ("Times New Roman", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun"), lang: "zh", size: 12pt)
+#show math.equation: set text(font: ("New Computer Modern Math", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC", "SimSun"))
 #set par(leading: 1.08em, spacing: 1.4em)
 #let report-rule = rgb("#cbd5e1")
 #set list(spacing: 0.68em)
@@ -73,7 +73,7 @@ _PREAMBLE = """
 ]
 #let report-code(body) = block(fill: rgb("#f1f5fa"), width: 100%, above: 10pt, below: 15pt, inset: 8pt, radius: 3pt, breakable: true)[
   #set par(leading: 0.72em)
-  #show raw: set text(font: ("DejaVu Sans Mono", "Source Han Serif SC", "Noto Serif SC", "SimSun"))
+  #show raw: set text(font: ("DejaVu Sans Mono", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC", "SimSun"))
   #text(size: 12.5pt, body)
 ]
 #let report-figure(path) = align(center)[
@@ -234,7 +234,7 @@ class HandoutStyle:
   ],
   footer: context align(center, text(size: 9pt, fill: rgb("{ink}"))[— #counter(page).display() —]),
 )
-#show raw.where(block: false): set text(size: 1.25em, font: ("Times New Roman", "Source Han Serif SC", "SimSun"))
+#show raw.where(block: false): set text(size: 1.25em, font: ("Times New Roman", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC", "SimSun"))
 """
 
 

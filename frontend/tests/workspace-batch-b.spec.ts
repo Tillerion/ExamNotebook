@@ -683,7 +683,7 @@ test.describe("Phase 2 Batch B · 完整富回复、模型与推理选择、上�
     await expect(diagram.locator(".sn-rich-curve-short-label")).toHaveText(["AVC", "SMC"])
     const matchFonts = await diagram.locator("svg").evaluate((svg) => {
       const spans = Array.from(svg.querySelectorAll("tspan"))
-      return ["Source Han Serif SC", "KaTeX_Main", "KaTeX_Math"].every((family) =>
+      return ["SNWenYuanSerifSC", "KaTeX_Main", "KaTeX_Math"].every((family) =>
         spans.some((span) => getComputedStyle(span).fontFamily.includes(family)),
       )
     })

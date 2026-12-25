@@ -1316,18 +1316,18 @@ def _build_training_preamble(
   ],
 )
 #set text(
-  font: ("Times New Roman", "Source Han Serif SC", "Noto Serif SC", "STZhongsong", "Songti SC", "SimSun"),
+  font: ("Times New Roman", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC", "STZhongsong", "Songti SC", "SimSun"),
   size: 11pt,
   fill: rgb("#1e293b"),
   lang: "zh",
 )
 #show math.equation: set text(
-  font: ("New Computer Modern Math", "Source Han Serif SC", "SimSun"),
+  font: ("New Computer Modern Math", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC", "SimSun"),
   size: 11pt,
 )
 #set raw(theme: none)
 #show raw.where(block: false): set text(
-  font: ("Times New Roman", "Source Han Serif SC", "Noto Serif SC", "STZhongsong", "Songti SC", "SimSun"),
+  font: ("Times New Roman", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC", "STZhongsong", "Songti SC", "SimSun"),
   size: 1.25em,
 )
 #show raw.where(block: true): set text(
@@ -1478,7 +1478,7 @@ def _build_standard_preamble(
   footer: context [
     #align(center)[
       #text(
-        font: ("Times New Roman", "SimSun", "Source Han Serif SC", "Noto Serif SC"),
+        font: ("Times New Roman", "SimSun", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC"),
         size: 9.2pt,
         fill: rgb("#111111"),
       )[{footer_subject}第 #counter(page).display() 页（共 #counter(page).final().first() 页）]
@@ -1486,18 +1486,18 @@ def _build_standard_preamble(
   ],
 )
 #set text(
-  font: ("Times New Roman", "SimSun", "Source Han Serif SC", "Noto Serif SC", "Songti SC"),
+  font: ("Times New Roman", "SimSun", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC", "Songti SC"),
   size: 11.5pt,
   fill: rgb("#111111"),
   lang: "zh",
 )
 #show math.equation: set text(
-  font: ("New Computer Modern Math", "SimSun", "Source Han Serif SC"),
+  font: ("New Computer Modern Math", "SimSun", "WenYuan Serif SC", "Source Han Serif SC"),
   size: 11.5pt,
 )
 #set raw(theme: none)
 #show raw.where(block: false): set text(
-  font: ("Times New Roman", "SimSun", "Source Han Serif SC", "Noto Serif SC", "Songti SC"),
+  font: ("Times New Roman", "SimSun", "WenYuan Serif SC", "Noto Serif SC", "Source Han Serif SC", "Songti SC"),
   size: 1.25em,
 )
 #show raw.where(block: true): set text(

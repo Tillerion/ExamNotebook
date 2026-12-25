@@ -1,0 +1,93 @@
+/* Self-hosted & local Latin/numeric webfonts for ExamNotebook Workspace.
+ * - Google Sans Text (opsz=17, wght=400..700): /fonts/google-sans-text/OFL.txt (OFL-1.1)
+ * - Outfit (wght=100..900, declared 400..700, 31.5 KB): /fonts/outfit/OFL.txt (OFL-1.1)
+ * - SNBookLatin: optical 104%-105% size-adjust strictly for Times New Roman / Liberation Serif
+ * - SNBookLatinFallback: unscaled (100%) Georgia fallback for macOS/Linux (never bloated to 106%)
+ * - SNMonoLatin: crisp tabular monospace Latin/digits with compact 88%/12% vertical metrics
+ */
+
+@font-face {
+  font-family: "Google Sans Text";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/google-sans-text/GoogleSansText-Variable.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033, U+20AC, U+2122, U+2190-2193, U+2212;
+}
+
+@font-face {
+  font-family: "Outfit";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  ascent-override: 88%;
+  descent-override: 12%;
+  line-gap-override: 0%;
+  src: url("/fonts/outfit/outfit-latin.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033, U+20AC, U+2122, U+2190-2193, U+2212;
+}
+
+/* Optical size-adjust applies ONLY to Times New Roman / Liberation Serif (smaller x-height). */
+@font-face {
+  font-family: "SNBookLatin";
+  src: local("Times New Roman"), local("Liberation Serif");
+  font-style: normal;
+  font-weight: 400 500;
+  size-adjust: 105%;
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+}
+
+@font-face {
+  font-family: "SNBookLatin";
+  src: local("Times New Roman Bold"), local("Times New Roman"), local("Liberation Serif Bold");
+  font-style: normal;
+  font-weight: 600 700;
+  size-adjust: 104%;
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+}
+
+@font-face {
+  font-family: "SNBookLatin";
+  src: local("Times New Roman Italic"), local("Times New Roman"), local("Liberation Serif Italic");
+  font-style: italic;
+  font-weight: 400 700;
+  size-adjust: 105%;
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+}
+
+/* Georgia already has a generous x-height; keep at natural 100% scale on macOS/Linux. */
+@font-face {
+  font-family: "SNBookLatinFallback";
+  src: local("Georgia");
+  font-style: normal;
+  font-weight: 400 500;
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+}
+
+@font-face {
+  font-family: "SNBookLatinFallback";
+  src: local("Georgia Bold"), local("Georgia");
+  font-style: normal;
+  font-weight: 600 700;
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+}
+
+@font-face {
+  font-family: "SNBookLatinFallback";
+  src: local("Georgia Italic"), local("Georgia");
+  font-style: italic;
+  font-weight: 400 700;
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+}
+
+/* Tabular monospace Latin & digits for technical reading without stealing CJK punctuation. */
+@font-face {
+  font-family: "SNMonoLatin";
+  src: local("Cascadia Mono"), local("Consolas"), local("SF Mono"), local("Liberation Mono");
+  font-style: normal;
+  font-weight: 400 700;
+  ascent-override: 88%;
+  descent-override: 12%;
+  line-gap-override: 0%;
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+}

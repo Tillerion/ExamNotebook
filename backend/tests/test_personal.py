@@ -332,13 +332,30 @@ def test_personal_access(personal):
         ).status_code
         == 403
     )
-    assert (
-        a.get("/fonts/google-sans-text/GoogleSansText-Variable.woff2").headers[
-            "content-type"
-        ]
-        == "font/woff2"
-    )
-    assert a.get("/fonts/google-sans-text/OFL.txt").status_code == 403
+    for font_path in (
+        "/fonts/google-sans-text/GoogleSansText-Variable.woff2",
+        "/fonts/wenyuan-serif-sc/wenyuan-serif-sc-000.woff2",
+        "/fonts/wenyuan-sans-sc/wenyuan-sans-sc-000.woff2",
+        "/fonts/wenyuan-rounded-sc/wenyuan-rounded-sc-000.woff2",
+        "/fonts/outfit/outfit-latin.woff2",
+    ):
+        font_res = a.get(font_path)
+        assert font_res.status_code == 200, font_path
+        assert font_res.headers["content-type"] == "font/woff2", font_path
+        assert font_res.headers.get("cache-control") == "public, max-age=31536000, immutable", font_path
+        assert "no-store" not in font_res.headers.get("cache-control", ""), font_path
+        assert font_res.headers.get_list("cache-control") == ["public, max-age=31536000, immutable"], font_path
+    for blocked_font_path in (
+        "/fonts/google-sans-text/OFL.txt",
+        "/fonts/wenyuan-serif-sc/OFL.txt",
+        "/fonts/outfit/OFL.txt",
+        "/fonts/wenyuan-serif-sc/WenYuanSerifSCVF.ttf",
+        "/fonts/unknown-dir/evil.woff2",
+        "/fonts/wenyuan-serif-sc/%2e%2e/outfit/outfit-latin.woff2",
+        "/fonts/wenyuan-serif-sc/..%2Foutfit/outfit-latin.woff2",
+        "/fonts/%2e%2e/index.html",
+    ):
+        assert a.get(blocked_font_path).status_code == 403, blocked_font_path
     assert a.get(c.urls["alice"] + NB).status_code == 403
     conversation = ok(a.post(nb + "/conversations", json={"title": "permissions"}))
 

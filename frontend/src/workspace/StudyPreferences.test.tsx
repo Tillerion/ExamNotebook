@@ -341,4 +341,72 @@ describe("StudyPreferences typography bounds & keyboard editing", () => {
     expect(input.value).toBe("10")
     expect(spy).toHaveBeenLastCalledWith(10)
   })
+
+  it("switches presets, customizes dual-zone dropdowns, updates preview CSS vars, and shows HarmonyOS fallback notice", () => {
+    function FontHarness({ harmonyOsAvailable = false }: { harmonyOsAvailable?: boolean }) {
+      const [prefs, setPrefs] = useState<WorkspacePreferences>({ ...DEFAULT_PREFERENCES })
+      return (
+        <StudyPreferences
+          prefs={prefs}
+          harmonyOsAvailable={harmonyOsAvailable}
+          update={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
+        />
+      )
+    }
+
+    act(() => {
+      root.render(<FontHarness harmonyOsAvailable={false} />)
+    })
+
+    const preview = container.querySelector<HTMLElement>('[data-testid="font-live-preview"]')!
+    expect(preview.style.getPropertyValue("--sn-font-serif")).toContain("SNWenYuanSerifSC")
+    expect(preview.style.getPropertyValue("--sn-font-sans")).toContain("SNWenYuanSansSC")
+    expect(preview.style.getPropertyValue("--sn-reading-font-synthesis")).toBe("none")
+    expect(preview.style.getPropertyValue("--sn-katex-scale")).toBe("1.07")
+    expect(container.querySelector('[data-testid="font-preset-academic"]')?.getAttribute("aria-pressed")).toBe("true")
+    expect(container.querySelector('[data-testid="harmonyos-missing-notice"]')).toBeNull()
+
+    // Click "modern" preset
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="font-preset-modern"]')?.click()
+    })
+    expect(container.querySelector('[data-testid="font-preset-modern"]')?.getAttribute("aria-pressed")).toBe("true")
+    expect(preview.style.getPropertyValue("--sn-font-serif")).toContain("Outfit")
+    expect(preview.style.getPropertyValue("--sn-font-serif")).toContain("SNWenYuanSansSC")
+    expect(preview.style.getPropertyValue("--sn-font-sans")).toContain("Outfit")
+
+    // Customize reading Chinese font to KaiTi -> custom badge + +6% optical scale + auto synthesis
+    const readingZh = container.querySelector<HTMLSelectElement>('[data-testid="font-reading-zh-select"]')!
+    act(() => {
+      readingZh.value = "system-kaiti"
+      readingZh.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    expect(container.querySelector('[data-testid="font-preset-status"]')?.textContent).toBe("自定义组合")
+    expect(preview.style.getPropertyValue("--sn-reading-font-scale")).toBe("1.06")
+    expect(preview.style.getPropertyValue("--sn-reading-font-synthesis")).toBe("auto")
+    expect(preview.style.getPropertyValue("--sn-katex-scale")).toBe("1.02")
+
+    // Select HarmonyOS Sans (not installed) -> show gentle notice with official Huawei URL
+    act(() => {
+      readingZh.value = "harmonyos-sans"
+      readingZh.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    const notice = container.querySelector('[data-testid="harmonyos-missing-notice"]')
+    expect(notice).not.toBeNull()
+    expect(notice?.textContent).toContain("当前已自动回退为文渊黑体")
+    expect(notice?.querySelector("a")?.getAttribute("href")).toBe(
+      "https://developer.huawei.com/consumer/cn/design/resource/",
+    )
+
+    // When HarmonyOS is locally installed, notice stays hidden
+    act(() => {
+      root.render(<FontHarness harmonyOsAvailable={true} />)
+    })
+    const uiZh = container.querySelector<HTMLSelectElement>('[data-testid="font-ui-zh-select"]')!
+    act(() => {
+      uiZh.value = "harmonyos-sans"
+      uiZh.dispatchEvent(new Event("change", { bubbles: true }))
+    })
+    expect(container.querySelector('[data-testid="harmonyos-missing-notice"]')).toBeNull()
+  })
 })
