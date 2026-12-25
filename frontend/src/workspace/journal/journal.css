@@ -4199,3 +4199,13 @@
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+.sn-journal-inline-error {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--sn-danger-border, #eab9b4);
+  background: var(--sn-danger-soft, #fdf1f0);
+  color: var(--sn-danger, #b42318);
+  font-size: calc(12.5px * var(--sn-scale, 1));
+  line-height: 1.5;
+}

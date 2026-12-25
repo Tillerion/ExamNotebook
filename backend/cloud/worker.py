@@ -32,7 +32,7 @@ ALLOWED = re.compile(
     rf"|chat-attachments(?:/{ID}(?:/content|/save-to-sources)?)?"
     rf"|sources(?:/move|/{ID}(?:/(?:file|assets/{ID}|content|properties|epub-chapters|annotations(?:/[0-9]+)?|index|preview(?:\.pdf)?|sheets|cells))?)?"
     rf"|conversations(?:/{ID}(?:/(?:set-primary|branch|context|compact|pending-attachments|export-markdown"
-    rf"|messages(?:/{ID}/(?:ui-state|question-images/[0-9]+))?|turns(?:/{ID}/cancel)?))?)?)"
+    rf"|messages(?:/{ID}/(?:active-version|regenerate|ui-state|question-images/[0-9]+))?|turns(?:/{ID}/cancel)?))?)?)"
     rf")?)?)"
 )
 

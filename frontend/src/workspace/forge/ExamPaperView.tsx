@@ -237,12 +237,29 @@ export function ExamPaperView({
     setDifficulty(defaultDifficulty)
   }, [defaultDifficulty, notebookId])
 
+  const loadPapersSeqRef = useRef(0)
+  const lastRefreshNonceRef = useRef(refreshNonce)
+  const activeNotebookIdRef = useRef(notebookId)
+  activeNotebookIdRef.current = notebookId
+
   const loadPapers = useCallback(async (opts?: { silent?: boolean; preferId?: string | null; forceCreate?: boolean }) => {
-    if (!opts?.silent && !examPapersMemoryCache.has(notebookId)) setLoading(true)
+    const seq = ++loadPapersSeqRef.current
+    const targetNb = notebookId
+    const cached = examPapersMemoryCache.get(targetNb)
+    if (!opts?.silent) {
+      if (cached) {
+        setPapers(cached)
+        setLoading(false)
+      } else {
+        setPapers([])
+        setLoading(true)
+      }
+    }
     setError(null)
     try {
-      const list = await listExamPapers(notebookId)
-      examPapersMemoryCache.set(notebookId, list)
+      const list = await listExamPapers(targetNb)
+      examPapersMemoryCache.set(targetNb, list)
+      if (seq !== loadPapersSeqRef.current || activeNotebookIdRef.current !== targetNb) return
       setPapers(list)
       if (list.length > 0) {
         const targetId = opts?.preferId
@@ -265,18 +282,25 @@ export function ExamPaperView({
         setCreatingMode(true)
       }
     } catch (err) {
+      if (seq !== loadPapersSeqRef.current || activeNotebookIdRef.current !== targetNb) return
       setError(err instanceof Error ? err.message : "加载试卷失败")
     } finally {
-      if (!opts?.silent) setLoading(false)
+      if (seq === loadPapersSeqRef.current && activeNotebookIdRef.current === targetNb) {
+        setLoading(false)
+      }
     }
-  }, [notebookId])
+  }, [notebookId, focusMode])
 
   useEffect(() => {
     void loadPapers({ preferId: focusAssetId, forceCreate: focusMode === "create" })
+    return () => {
+      loadPapersSeqRef.current += 1
+    }
   }, [loadPapers])
 
   useEffect(() => {
-    if (refreshNonce > 0) {
+    if (refreshNonce > 0 && refreshNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = refreshNonce
       void loadPapers({ silent: true, preferId: focusMode === "view" ? focusAssetId : null })
     }
   }, [refreshNonce, focusAssetId, focusMode, loadPapers])

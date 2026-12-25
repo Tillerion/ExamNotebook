@@ -289,6 +289,7 @@ export function StudyBookView({
 
   // Track explicit focus transitions separately from silent refreshNonce ticks
   const lastFocusKeyRef = useRef<string>("")
+  const lastRefreshNonceRef = useRef(refreshNonce)
   const loadSeqRef = useRef(0)
 
   const [selectedChapterId, setSelectedChapterId] = useState<string | null>(null)
@@ -687,10 +688,11 @@ export function StudyBookView({
 
   // Effect 2: Silent background refresh on refreshNonce — NEVER re-applies forceCreate or boots user out!
   useEffect(() => {
-    if (refreshNonce <= 0) return
+    if (refreshNonce <= 0 || refreshNonce === lastRefreshNonceRef.current) return
+    lastRefreshNonceRef.current = refreshNonce
     void loadBooks({
       silent: true,
-      preferId: activeBookId ?? focusAssetId,
+      preferId: activeBookId ?? focusAssetId ?? recent,
       forceCreate: creatingMode,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps

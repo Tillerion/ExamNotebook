@@ -26,6 +26,7 @@ export const LOCAL_WHEEL_ZOOM_SELECTOR = [
   "[data-document-pinch]",
   "[data-plot-pinch]",
   ".sn-forge-mindmap-host",
+  ".sn-kg-viewport",
   ".sn-v4-mermaid-lightbox-stage",
   ".sn-v4-mermaid-lightbox",
   ".wide-viewer",
@@ -42,6 +43,7 @@ export const LOCAL_PINCH_CANVAS_SELECTOR = [
   "[data-document-pinch]",
   "[data-plot-pinch]",
   ".sn-forge-mindmap-host",
+  ".sn-kg-viewport",
   ".sn-v4-mermaid-lightbox-stage",
   ".sn-v4-mermaid-lightbox",
   ".wide-viewer",
@@ -50,6 +52,7 @@ export const LOCAL_PINCH_CANVAS_SELECTOR = [
   ".sn-photo-studio",
   ".sn-v4-widget.is-fullscreen",
   ".sn-html-reader.is-fullscreen",
+  ".sn-html-view.is-fullscreen",
 ].join(",")
 
 export function resolveEventElement(target: EventTarget | null): Element | null {

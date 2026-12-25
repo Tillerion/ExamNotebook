@@ -148,6 +148,7 @@ export function InteractiveQuizView({
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
   const pendingRemediationRef = useRef(focusMode === "create" || Boolean(initialExtraPrompt.trim()))
   const sessionLoadSequence = useRef(0)
+  const lastRefreshNonceRef = useRef(refreshNonce)
 
   // Builder state
   const [mode, setMode] = useState<QuizMode>("instant")
@@ -292,7 +293,8 @@ export function InteractiveQuizView({
   }, [loadSessions, notebookId])
 
   useEffect(() => {
-    if (refreshNonce > 0) {
+    if (refreshNonce > 0 && refreshNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = refreshNonce
       void loadSessions({ silent: true, preferId: focusMode === "view" ? focusSessionId : null })
     }
   }, [refreshNonce, focusMode, focusSessionId, loadSessions])

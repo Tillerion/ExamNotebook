@@ -27,6 +27,9 @@ export function BookmarksView({
   onForgeDataChanged,
 }: BookmarksViewProps) {
   const viewRef = useRef<HTMLDivElement>(null)
+  const loadSeqRef = useRef(0)
+  const activeNotebookIdRef = useRef(notebookId)
+  activeNotebookIdRef.current = notebookId
   const cachedInit = bookmarksMemoryCache.get(notebookId)
   const { contentZoomStyle } = useForgeContentZoom()
   const [items, setItems] = useState<BookmarkItem[]>(() => cachedInit ?? [])
@@ -34,29 +37,56 @@ export function BookmarksView({
   const [error, setError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
-    if (!bookmarksMemoryCache.has(notebookId)) setLoading(true)
+    const seq = ++loadSeqRef.current
+    const targetNb = notebookId
+    const cached = bookmarksMemoryCache.get(targetNb)
+    if (cached) {
+      setItems(cached)
+      setLoading(false)
+    } else {
+      setItems([])
+      setLoading(true)
+    }
     setError(null)
     try {
-      const list = await listBookmarks(notebookId)
-      bookmarksMemoryCache.set(notebookId, list)
+      const list = await listBookmarks(targetNb)
+      bookmarksMemoryCache.set(targetNb, list)
+      if (seq !== loadSeqRef.current || activeNotebookIdRef.current !== targetNb) return
       setItems(list)
     } catch (err) {
+      if (seq !== loadSeqRef.current || activeNotebookIdRef.current !== targetNb) return
       setError(err instanceof Error ? err.message : "加载收藏夹失败")
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current && activeNotebookIdRef.current === targetNb) {
+        setLoading(false)
+      }
     }
   }, [notebookId])
 
   useEffect(() => {
     void load()
+    return () => {
+      loadSeqRef.current += 1
+    }
   }, [load])
 
   const handleDelete = async (id: string) => {
+    const targetNb = notebookId
     try {
-      await deleteBookmark(notebookId, id)
-      setItems((prev) => prev.filter((b) => b.id !== id))
+      await deleteBookmark(targetNb, id)
+      const cached = bookmarksMemoryCache.get(targetNb)
+      if (cached) {
+        bookmarksMemoryCache.set(targetNb, cached.filter((b) => b.id !== id))
+      }
+      if (activeNotebookIdRef.current !== targetNb) return
+      setItems((prev) => {
+        const next = prev.filter((b) => b.id !== id)
+        bookmarksMemoryCache.set(targetNb, next)
+        return next
+      })
       onForgeDataChanged?.()
     } catch (err) {
+      if (activeNotebookIdRef.current !== targetNb) return
       setError(err instanceof Error ? err.message : "移除收藏失败")
     }
   }

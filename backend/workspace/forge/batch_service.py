@@ -16,7 +16,7 @@ import uuid
 from fastapi import Request
 from pydantic import ValidationError
 
-from ..common import WorkspaceError, utc_now
+from ..common import WorkspaceError, sanitize_error_text, utc_now
 from ..db import WorkspaceManager, WorkspaceStore
 from .content_service import create_report
 from .exam_service import create_exam_paper
@@ -137,31 +137,12 @@ _ITEM_REQUEST_MODELS: dict[ForgeBatchKind, type] = {
     "exam_paper": ExamPaperCreateRequest,
 }
 
-_WIN_PATH_RE = re.compile(r"(?i)[A-Z]:[\\/](?:[^:\\/\r\n\"'<>|]+[\\/])*[^\s\"'<>|]+")
-_UNC_PATH_RE = re.compile(r"\\\\(?:[^\\/\r\n\"'<>|]+[\\/])*[^\s\"'<>|]+")
-_POSIX_PATH_RE = re.compile(
-    r"(?<!\w)/(?:Users|home|var|tmp|etc|opt|root|srv|mnt|private)/[^\s\"'<>|]+"
-)
-_SECRET_TOKEN_RE = re.compile(
-    r"(?i)(?:\bsk-[A-Za-z0-9_-]{8,}\b|Bearer\s+[A-Za-z0-9._~+/=-]+|"
-    r"\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|authorization)\s*[:=]\s*\S+)"
-)
 _BARE_NUMERIC_OUTLINE_RE = re.compile(r"^\d+(?:[.\-]\d+)*$")
 
 
 def sanitize_batch_text(raw: str | None, *, max_len: int = 300) -> str:
     """Strip local absolute paths and credential-like tokens before persistence or response."""
-    if not raw:
-        return ""
-    text = str(raw)
-    text = _SECRET_TOKEN_RE.sub("[已脱敏]", text)
-    text = _WIN_PATH_RE.sub("[路径已隐藏]", text)
-    text = _UNC_PATH_RE.sub("[路径已隐藏]", text)
-    text = _POSIX_PATH_RE.sub("[路径已隐藏]", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_len:
-        text = text[: max_len - 1].rstrip() + "…"
-    return text
+    return sanitize_error_text(raw, max_len=max_len, collapse_whitespace=True)
 
 
 def _safe_json_loads(raw: Any) -> dict[str, Any]:

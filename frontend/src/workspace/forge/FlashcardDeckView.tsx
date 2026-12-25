@@ -275,12 +275,15 @@ export function FlashcardDeckView({
     [notebookId],
   )
 
+  const lastRefreshNonceRef = useRef(refreshNonce)
+
   useEffect(() => {
     void loadDeck(false)
   }, [loadDeck])
 
   useEffect(() => {
-    if (refreshNonce > 0) {
+    if (refreshNonce > 0 && refreshNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = refreshNonce
       void loadDeck(true)
     }
   }, [refreshNonce, loadDeck])

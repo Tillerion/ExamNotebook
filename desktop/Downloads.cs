@@ -59,6 +59,12 @@ internal sealed partial class MainWindow
     {
         var deferral = e.GetDeferral();
         e.Handled = true;
+        if (closing || IsDisposed || !IsHandleCreated)
+        {
+            e.Cancel = true;
+            deferral.Complete();
+            return;
+        }
         // Leave the WebView callback before entering the native dialog message loop.
         BeginInvoke(() =>
         {
@@ -71,7 +77,8 @@ internal sealed partial class MainWindow
                 var mime = op.MimeType is "image/png" or "image/svg+xml" or "application/pdf" or "text/markdown"
                     ? op.MimeType : "other";
                 details = $"{scheme} {mime} {op.TotalBytesToReceive}";
-                bool Allowed() => !closing && !switching && Alive && Links.Workspace(origin, view.CoreWebView2.Source) && Links.Download(origin, op.Uri);
+                bool Allowed() => !closing && !switching && Alive && !view.IsDisposed && view.CoreWebView2 != null &&
+                    Links.Workspace(origin, view.CoreWebView2.Source) && Links.Download(origin, op.Uri);
                 if (!Allowed())
                 {
                     e.Cancel = true;

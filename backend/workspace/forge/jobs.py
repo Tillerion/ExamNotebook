@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -13,7 +14,7 @@ from typing import Any
 from fastapi import Request
 from pydantic import ValidationError
 
-from ..common import WorkspaceError, utc_now
+from ..common import WorkspaceError, sanitize_error_text, utc_now
 from ..db import WorkspaceManager
 from .audio_service import AudioOverviewCreateRequest, create_audio_overview
 from .book_service import (
@@ -472,26 +473,30 @@ class ForgeJobManager:
     """In-process asyncio background job coordinator scoped to a FastAPI app."""
 
     def __init__(self, *, max_history_per_notebook: int = 30) -> None:
+        self._lock = threading.RLock()
         self._jobs: dict[str, _JobRecord] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._max_history = max_history_per_notebook
 
     async def aclose(self) -> None:
-        tasks = list(self._tasks.values())
+        with self._lock:
+            tasks = list(self._tasks.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     def list_jobs(self, notebook_id: str) -> list[ForgeJobResponse]:
-        records = [j for j in self._jobs.values() if j.notebook_id == notebook_id]
-        records.sort(key=lambda r: r.created_at, reverse=True)
-        return [r.to_response() for r in records[: self._max_history]]
+        with self._lock:
+            records = [j for j in self._jobs.values() if j.notebook_id == notebook_id]
+            records.sort(key=lambda r: r.created_at, reverse=True)
+            return [r.to_response() for r in records[: self._max_history]]
 
     def get_job(self, notebook_id: str, job_id: str) -> ForgeJobResponse:
-        rec = self._jobs.get(job_id)
-        if rec is None or rec.notebook_id != notebook_id:
-            raise WorkspaceError(404, "job_not_found", "未找到对应的生成任务。")
-        return rec.to_response()
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None or rec.notebook_id != notebook_id:
+                raise WorkspaceError(404, "job_not_found", "未找到对应的生成任务。")
+            return rec.to_response()
 
     def start_job(
         self,
@@ -559,7 +564,9 @@ class ForgeJobManager:
                         raise WorkspaceError(404, "forge_asset_not_found", "未找到需要微调的成果。")
                     if target["revision"] != parsed_req.base_revision:
                         raise WorkspaceError(409, "forge_revision_conflict", "成果已有更新，请打开最新版再提交。")
-                    for existing in self._jobs.values():
+                    with self._lock:
+                        existing_jobs = list(self._jobs.values())
+                    for existing in existing_jobs:
                         if existing.notebook_id == notebook_id and existing.target_asset_id == target_id and existing.state in _ACTIVE_STATES:
                             if existing.retry_request == req:
                                 return existing.to_response()
@@ -581,7 +588,9 @@ class ForgeJobManager:
                         ).fetchone()
                         if ch_row is None:
                             raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
-                    for existing in self._jobs.values():
+                    with self._lock:
+                        existing_jobs = list(self._jobs.values())
+                    for existing in existing_jobs:
                         if (
                             existing.notebook_id == notebook_id
                             and existing.target_asset_id == target_id
@@ -681,77 +690,96 @@ class ForgeJobManager:
             saved_papers=saved_papers,
             retry_request=req,
         )
-        self._jobs[job_id] = record
-        if is_book_compile and target_id:
-            # Drop superseded finished/failed compile jobs for this book so dismissing
-            # the new job later cannot resurrect an older failure banner/card.
-            superseded_ids = [
-                old_id
-                for old_id, old_rec in self._jobs.items()
-                if old_id != job_id
-                and old_rec.notebook_id == notebook_id
-                and old_rec.target_asset_id == target_id
-                and old_rec.kind in ("study_book_compile_all", "study_book_compile_chapter")
-                and old_rec.state in ("completed", "failed", "cancelled")
-            ]
-            for old_id in superseded_ids:
-                self._jobs.pop(old_id, None)
-                self._tasks.pop(old_id, None)
-        self._prune_old_jobs(notebook_id)
+        with self._lock:
+            self._jobs[job_id] = record
+            if is_book_compile and target_id:
+                # Drop superseded finished/failed compile jobs for this book so dismissing
+                # the new job later cannot resurrect an older failure banner/card.
+                superseded_ids = [
+                    old_id
+                    for old_id, old_rec in self._jobs.items()
+                    if old_id != job_id
+                    and old_rec.notebook_id == notebook_id
+                    and old_rec.target_asset_id == target_id
+                    and old_rec.kind in ("study_book_compile_all", "study_book_compile_chapter")
+                    and old_rec.state in ("completed", "failed", "cancelled")
+                ]
+                for old_id in superseded_ids:
+                    self._jobs.pop(old_id, None)
+                    self._tasks.pop(old_id, None)
+            self._prune_old_jobs(notebook_id)
 
-        task = asyncio.create_task(self._execute_job(manager, record, parsed_req))
-        self._tasks[job_id] = task
-        return record.to_response()
+            task = asyncio.create_task(self._execute_job(manager, record, parsed_req))
+            self._tasks[job_id] = task
+            return record.to_response()
 
     def retry_job(self, manager: WorkspaceManager, notebook_id: str, job_id: str) -> ForgeJobResponse:
-        rec = self._jobs.get(job_id)
-        if rec is None or rec.notebook_id != notebook_id:
-            raise WorkspaceError(404, "job_not_found", "未找到对应的微调任务。")
-        if rec.state not in ("failed", "cancelled") or rec.retry_request is None:
-            raise WorkspaceError(409, "forge_retry_unavailable", "此任务当前无法重试。")
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None or rec.notebook_id != notebook_id:
+                raise WorkspaceError(404, "job_not_found", "未找到对应的微调任务。")
+            if rec.state not in ("failed", "cancelled") or rec.retry_request is None:
+                raise WorkspaceError(409, "forge_retry_unavailable", "此任务当前无法重试。")
+            retry_req = rec.retry_request
+            saved_fronts = rec.saved_fronts
+            saved_papers = rec.saved_papers
         result = self.start_job(
-            manager, notebook_id, rec.retry_request,
-            saved_fronts=rec.saved_fronts, saved_papers=rec.saved_papers,
+            manager, notebook_id, retry_req,
+            saved_fronts=saved_fronts, saved_papers=saved_papers,
         )
         self.dismiss_job(notebook_id, job_id)
         return result
 
     def cancel_job(self, notebook_id: str, job_id: str) -> ForgeJobResponse:
-        rec = self._jobs.get(job_id)
-        if rec is None or rec.notebook_id != notebook_id:
-            raise WorkspaceError(404, "job_not_found", "未找到对应的生成任务。")
-        task = self._tasks.get(job_id)
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None or rec.notebook_id != notebook_id:
+                raise WorkspaceError(404, "job_not_found", "未找到对应的生成任务。")
+            task = self._tasks.get(job_id)
+            if rec.state not in ("completed", "failed", "cancelled"):
+                now = utc_now()
+                rec.state = "cancelled"
+                rec.stage_label = "已取消微调" if rec.kind in _REFINE_KINDS else "已取消生成"
+                if note := rec.progress_note():
+                    rec.stage_label += f"，{note}"
+                rec.updated_at = now
+                rec.finished_at = now
+            response = rec.to_response()
         if task is not None and not task.done():
             task.cancel()
-        if rec.state not in ("completed", "failed", "cancelled"):
-            now = utc_now()
-            rec.state = "cancelled"
-            rec.stage_label = "已取消微调" if rec.kind in _REFINE_KINDS else "已取消生成"
-            if note := rec.progress_note():
-                rec.stage_label += f"，{note}"
-            rec.updated_at = now
-            rec.finished_at = now
-        return rec.to_response()
+        return response
 
     def dismiss_job(self, notebook_id: str, job_id: str) -> bool:
-        rec = self._jobs.get(job_id)
-        if rec is None or rec.notebook_id != notebook_id:
-            return False
-        if rec.state in ("queued", "collecting", "generating", "saving"):
-            self.cancel_job(notebook_id, job_id)
-        self._jobs.pop(job_id, None)
-        self._tasks.pop(job_id, None)
+        task_to_cancel: asyncio.Task[Any] | None = None
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None or rec.notebook_id != notebook_id:
+                return False
+            if rec.state in _ACTIVE_STATES:
+                now = utc_now()
+                rec.state = "cancelled"
+                rec.stage_label = "已取消微调" if rec.kind in _REFINE_KINDS else "已取消生成"
+                if note := rec.progress_note():
+                    rec.stage_label += f"，{note}"
+                rec.updated_at = now
+                rec.finished_at = now
+                task_to_cancel = self._tasks.get(job_id)
+            self._jobs.pop(job_id, None)
+            self._tasks.pop(job_id, None)
+        if task_to_cancel is not None and not task_to_cancel.done():
+            task_to_cancel.cancel()
         return True
 
     def _prune_old_jobs(self, notebook_id: str) -> None:
-        nb_jobs = [j for j in self._jobs.values() if j.notebook_id == notebook_id]
-        if len(nb_jobs) <= self._max_history:
-            return
-        nb_jobs.sort(key=lambda r: r.created_at, reverse=True)
-        for stale in nb_jobs[self._max_history :]:
-            if stale.state in ("completed", "failed", "cancelled"):
-                self._jobs.pop(stale.id, None)
-                self._tasks.pop(stale.id, None)
+        with self._lock:
+            nb_jobs = [j for j in self._jobs.values() if j.notebook_id == notebook_id]
+            if len(nb_jobs) <= self._max_history:
+                return
+            nb_jobs.sort(key=lambda r: r.created_at, reverse=True)
+            for stale in nb_jobs[self._max_history :]:
+                if stale.state in ("completed", "failed", "cancelled"):
+                    self._jobs.pop(stale.id, None)
+                    self._tasks.pop(stale.id, None)
 
     async def _execute_job(
         self,
@@ -760,17 +788,18 @@ class ForgeJobManager:
         parsed_req: Any,
     ) -> None:
         def on_stage(stage: str, label: str, pct: int, model_label: str = "") -> None:
-            if rec.state == "cancelled":
-                return
-            if stage in ("queued", "collecting", "generating", "saving"):
-                rec.state = stage  # type: ignore[assignment]
-            elif stage in ("blueprint", "verifying", "critic", "repairing"):
-                rec.state = "generating"
-            rec.progress_pct = max(0, min(99, int(pct)))
-            rec.stage_label = label
-            if model_label:
-                rec.model_label = model_label
-            rec.updated_at = utc_now()
+            with self._lock:
+                if rec.state == "cancelled":
+                    return
+                if stage in ("queued", "collecting", "generating", "saving"):
+                    rec.state = stage  # type: ignore[assignment]
+                elif stage in ("blueprint", "verifying", "critic", "repairing"):
+                    rec.state = "generating"
+                rec.progress_pct = max(0, min(99, int(pct)))
+                rec.stage_label = label
+                if model_label:
+                    rec.model_label = model_label
+                rec.updated_at = utc_now()
 
         try:
             with manager.lease() as store, bind_forge_stream_progress(on_stage):
@@ -853,14 +882,17 @@ class ForgeJobManager:
                     )
 
                     def on_chapter_done(done_cnt: int, total_cnt: int, _cid: str) -> None:
-                        rec.result_id = bid
-                        rec.result_kind = "study_book"
-                        rec.result_count = done_cnt
-                        rec.progress_pct = max(
-                            rec.progress_pct,
-                            min(96, 10 + int((done_cnt / max(1, total_cnt)) * 84)),
-                        )
-                        rec.updated_at = utc_now()
+                        with self._lock:
+                            if rec.state == "cancelled":
+                                return
+                            rec.result_id = bid
+                            rec.result_kind = "study_book"
+                            rec.result_count = done_cnt
+                            rec.progress_pct = max(
+                                rec.progress_pct,
+                                min(96, 10 + int((done_cnt / max(1, total_cnt)) * 84)),
+                            )
+                            rec.updated_at = utc_now()
 
                     failed_chapter_ids: list[str] = []
                     book = await compile_all_remaining_chapters(
@@ -951,18 +983,21 @@ class ForgeJobManager:
                     rec.result_kind = "mindmap"
                     rec.result_title = asset.title
 
-            now = utc_now()
-            is_refine = rec.kind in _REFINE_KINDS
-            rec.retry_request = None
-            rec.saved_papers = ()
-            rec.state = "completed"
-            rec.progress_pct = 100
-            if rec.kind == "quiz" and getattr(parsed_req, "count_mode", "fixed") == "auto" and rec.result_count:
-                rec.stage_label = f"制作完成 · 实际 {rec.result_count} 题"
-            else:
-                rec.stage_label = "微调完成" if is_refine else "制作完成"
-            rec.updated_at = now
-            rec.finished_at = now
+            with self._lock:
+                if rec.state == "cancelled" or rec.id not in self._jobs:
+                    return
+                now = utc_now()
+                is_refine = rec.kind in _REFINE_KINDS
+                rec.retry_request = None
+                rec.saved_papers = ()
+                rec.state = "completed"
+                rec.progress_pct = 100
+                if rec.kind == "quiz" and getattr(parsed_req, "count_mode", "fixed") == "auto" and rec.result_count:
+                    rec.stage_label = f"制作完成 · 实际 {rec.result_count} 题"
+                else:
+                    rec.stage_label = "微调完成" if is_refine else "制作完成"
+                rec.updated_at = now
+                rec.finished_at = now
             try:
                 from ..obsidian.sync_service import schedule_obsidian_auto_sync_if_enabled
 
@@ -970,38 +1005,48 @@ class ForgeJobManager:
             except Exception:
                 _LOGGER.debug("Obsidian auto-sync hook skipped", exc_info=True)
         except asyncio.CancelledError:
-            now = utc_now()
-            is_refine = rec.kind in _REFINE_KINDS
-            rec.state = "cancelled"
-            rec.stage_label = "已取消微调" if is_refine else "已取消生成"
-            if note := rec.progress_note():
-                rec.stage_label += f"，{note}"
-            rec.updated_at = now
-            rec.finished_at = now
+            with self._lock:
+                if rec.state not in ("completed", "failed"):
+                    now = utc_now()
+                    is_refine = rec.kind in _REFINE_KINDS
+                    rec.state = "cancelled"
+                    rec.stage_label = "已取消微调" if is_refine else "已取消生成"
+                    if note := rec.progress_note():
+                        rec.stage_label += f"，{note}"
+                    rec.updated_at = now
+                    rec.finished_at = now
             raise
         except WorkspaceError as exc:
-            now = utc_now()
-            is_refine = rec.kind in _REFINE_KINDS
-            rec.state = "failed"
-            rec.stage_label = "微调失败" if is_refine else "生成失败"
-            rec.error_message = exc.message
-            if (note := rec.progress_note()) and not exc.message.startswith("本次已保存"):
-                rec.error_message = f"{note}。{rec.error_message}"
-            rec.updated_at = now
-            rec.finished_at = now
+            with self._lock:
+                if rec.state == "cancelled" or rec.id not in self._jobs:
+                    return
+                now = utc_now()
+                is_refine = rec.kind in _REFINE_KINDS
+                rec.state = "failed"
+                rec.stage_label = "微调失败" if is_refine else "生成失败"
+                clean_msg = sanitize_error_text(exc.message, max_len=400, collapse_whitespace=True)
+                rec.error_message = clean_msg or "后台任务执行失败，请稍后重试。"
+                if (note := rec.progress_note()) and not rec.error_message.startswith("本次已保存"):
+                    rec.error_message = f"{note}。{rec.error_message}"
+                rec.updated_at = now
+                rec.finished_at = now
         except Exception:
             _LOGGER.exception("Unexpected Forge job failure for %s", rec.kind)
-            now = utc_now()
-            is_refine = rec.kind in _REFINE_KINDS
-            rec.state = "failed"
-            rec.stage_label = "微调失败" if is_refine else "生成失败"
-            rec.error_message = "后台任务遇到异常，请稍后重试。"
-            if note := rec.progress_note():
-                rec.error_message = f"{note}。{rec.error_message}"
-            rec.updated_at = now
-            rec.finished_at = now
+            with self._lock:
+                if rec.state == "cancelled" or rec.id not in self._jobs:
+                    return
+                now = utc_now()
+                is_refine = rec.kind in _REFINE_KINDS
+                rec.state = "failed"
+                rec.stage_label = "微调失败" if is_refine else "生成失败"
+                rec.error_message = "后台任务遇到异常，请稍后重试。"
+                if note := rec.progress_note():
+                    rec.error_message = f"{note}。{rec.error_message}"
+                rec.updated_at = now
+                rec.finished_at = now
         finally:
-            self._tasks.pop(rec.id, None)
+            with self._lock:
+                self._tasks.pop(rec.id, None)
 
 
 def get_forge_job_manager(request: Request) -> ForgeJobManager:

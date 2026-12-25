@@ -183,8 +183,8 @@ def heal_source_html(html: str) -> str:
         if "</" in inner:
             return m.group(0)
         # Replace raw inequality `<` / `>` inside $$...$$ with KaTeX-safe `\lt` / `\gt`
-        healed = re.sub(r"[ \t]*(?<![\\<])<(?!=|/|!--)[ \t]*", r" \\lt ", inner)
-        healed = re.sub(r"[ \t]*(?<![\\>-])>(?!=)[ \t]*", r" \\gt ", healed)
+        healed = re.sub(r"(?<![ \t])[ \t]*(?<![\\<])<(?!=|/|!--)[ \t]*", r" \\lt ", inner)
+        healed = re.sub(r"(?<![ \t])[ \t]*(?<![\\>-])>(?!=)[ \t]*", r" \\gt ", healed)
         return f"$${healed}$$"
 
     def _fix_mono_font(m: re.Match[str]) -> str:

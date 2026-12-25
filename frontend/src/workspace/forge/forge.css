@@ -11359,3 +11359,24 @@
     width: 100%;
   }
 }
+
+.sn-forge-notice,
+.sn-reader-status {
+  padding: 7px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--sn-border);
+  background: var(--sn-surface-rail);
+  color: var(--sn-ink-muted);
+  font-size: calc(12.5px * var(--sn-scale, 1));
+  line-height: 1.45;
+}
+
+.sn-forge-choice-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(12px * var(--sn-scale, 1));
+  color: var(--sn-ink-muted);
+  cursor: pointer;
+  user-select: none;
+}

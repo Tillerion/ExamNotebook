@@ -73,8 +73,8 @@ class AudioTtsConfig(BaseModel):
 
 class AudioOverviewCreateRequest(ForgeModelSelectionMixin):
     title: str = Field(default="", max_length=120)
-    source_ids: list[str] | None = None
-    conversation_ids: list[str] | None = None
+    source_ids: list[str] | None = Field(default=None, max_length=200)
+    conversation_ids: list[str] | None = Field(default=None, max_length=200)
     format_mode: AudioFormatMode = "duo_podcast"
     style_tone: AudioStyleTone = "conversational"
     target_minutes: int = Field(default=3, ge=1, le=10)
