@@ -502,6 +502,167 @@ export function dismissForgeJob(
   )
 }
 
+// ---------- Forge P2: Persistent Serial Batch Queue ----------
+
+export type ForgeBatchKind = "quiz" | "flashcards" | "report" | "exam_paper"
+export type ForgeBatchSplitMode = "per_source" | "per_scope"
+export type ForgeBatchStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "partial_failed"
+  | "paused_error"
+  | "cancelled"
+export type ForgeBatchItemStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+
+export interface ForgeBatchItem {
+  id: string
+  batch_id: string
+  item_index: number
+  label: string
+  title: string
+  status: ForgeBatchItemStatus
+  source_ids: string[]
+  result_id: string | null
+  result_kind: string | null
+  result_title: string | null
+  result_count: number | null
+  error_message: string
+  attempts: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ForgeBatchJob {
+  id: string
+  notebook_id: string
+  kind: ForgeBatchKind
+  title: string
+  split_mode: ForgeBatchSplitMode
+  status: ForgeBatchStatus
+  total_items: number
+  completed_items: number
+  failed_items: number
+  concurrency: number
+  model_label: string
+  error_message: string
+  created_at: string
+  updated_at: string
+  finished_at: string | null
+  items: ForgeBatchItem[]
+}
+
+export interface ForgeBatchCreatePayload {
+  kind: ForgeBatchKind
+  split_mode: ForgeBatchSplitMode
+  title?: string
+  title_template?: string
+  source_ids?: string[]
+  scopes?: string[]
+  prompt_template?: string
+  shared_config: Record<string, unknown>
+}
+
+export interface ForgeBatchScopeGroup {
+  id: string
+  label: string
+  scopes: string[]
+}
+
+export interface ForgeBatchScopeSuggestions {
+  book_chapters: ForgeBatchScopeGroup[]
+  source_outlines: ForgeBatchScopeGroup[]
+}
+
+export const FORGE_BATCHES_CHANGED_EVENT = "exam:forge-batches-changed"
+
+export function notifyForgeBatchesChanged(notebookId: string): void {
+  if (typeof window === "undefined") return
+  window.dispatchEvent(
+    new CustomEvent(FORGE_BATCHES_CHANGED_EVENT, { detail: { notebookId } }),
+  )
+}
+
+export function isActiveForgeBatch(batch: ForgeBatchJob): boolean {
+  return batch.status === "queued" || batch.status === "running"
+}
+
+export function listForgeBatches(
+  notebookId: string,
+  signal?: AbortSignal,
+): Promise<ForgeBatchJob[]> {
+  return requestJson<ForgeBatchJob[]>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/batches`,
+    { signal },
+  )
+}
+
+export function getForgeBatch(
+  notebookId: string,
+  batchId: string,
+  signal?: AbortSignal,
+): Promise<ForgeBatchJob> {
+  return requestJson<ForgeBatchJob>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/batches/${encodeURIComponent(batchId)}`,
+    { signal },
+  )
+}
+
+export function createForgeBatch(
+  notebookId: string,
+  payload: ForgeBatchCreatePayload,
+): Promise<ForgeBatchJob> {
+  return requestJson<ForgeBatchJob>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/batches`,
+    { method: "POST", body: JSON.stringify(payload) },
+  )
+}
+
+export function cancelForgeBatch(
+  notebookId: string,
+  batchId: string,
+): Promise<ForgeBatchJob> {
+  return requestJson<ForgeBatchJob>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/batches/${encodeURIComponent(batchId)}/cancel`,
+    { method: "POST", body: JSON.stringify({}) },
+  )
+}
+
+export function retryForgeBatch(
+  notebookId: string,
+  batchId: string,
+  itemId?: string,
+): Promise<ForgeBatchJob> {
+  return requestJson<ForgeBatchJob>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/batches/${encodeURIComponent(batchId)}/retry`,
+    {
+      method: "POST",
+      body: JSON.stringify(itemId ? { item_id: itemId } : {}),
+    },
+  )
+}
+
+export function fetchForgeBatchScopeSuggestions(
+  notebookId: string,
+  sourceIds?: readonly string[],
+  signal?: AbortSignal,
+): Promise<ForgeBatchScopeSuggestions> {
+  const params = new URLSearchParams()
+  if (sourceIds && sourceIds.length > 0) {
+    params.set("source_ids", sourceIds.join(","))
+  }
+  const qs = params.toString()
+  return requestJson<ForgeBatchScopeSuggestions>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/batch-scope-suggestions${qs ? `?${qs}` : ""}`,
+    { signal },
+  )
+}
+
 export function fetchForgeSummary(
   notebookId: string,
   signal?: AbortSignal,

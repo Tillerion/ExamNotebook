@@ -4335,6 +4335,9 @@ export function Workspace({
         onDismissForgeJob={(jobId) => void handleDismissForgeJob(jobId)}
         onRetryForgeJob={(jobId) => void handleRetryForgeJob(jobId)}
         onOpenForgeJob={(job) => openForgeResultTarget(job.result_kind ?? job.kind, job.result_id, job.notebook_id)}
+        onOpenBatchResult={(resultKind, resultId, title) =>
+          openForgeResultTarget(resultKind, resultId, nbId ?? undefined, !prefs.forgeNewTab, title)
+        }
         onOpenObsidianSync={fusion==="desktop" && !remote && nbId && !selectedNotebook?.archived ? () => setObsidianSyncOpen(true) : undefined}
       />
     )
@@ -5439,6 +5442,7 @@ export function Workspace({
         className="sn-workspace"
         onClickCapture={event=>{
           if(fusion==="desktop" || !(event.target instanceof Element))return
+          if (event.target.closest("[data-allow-without-source]")) return
           const footer=event.target.closest(".sn-plan-submit button")?.closest(".sn-plan-submit")
           if (!footer?.querySelector("[data-needs-source]"))return
           const form=footer.closest(".sn-plan-form")

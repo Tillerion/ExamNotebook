@@ -139,6 +139,12 @@ from .html_service import (
     reverify_interactive_html_artifact,
 )
 from .jobs import ForgeJobManager, get_forge_job_manager, list_forge_feed
+from .batch_service import (
+    ForgeBatchManager,
+    MAX_SCOPE_SUGGESTION_SOURCE_IDS,
+    get_batch_scope_suggestions,
+    get_forge_batch_manager,
+)
 from .library import ForgeLibraryPage, browse_library
 from .llm_bridge import list_selectable_forge_models_from_store, resolve_forge_provider_runtime
 from .mistake_browse import MistakeBrowseRequest, MistakePage, browse_mistakes
@@ -156,6 +162,10 @@ from .models import (
     FlashcardUpdateRequest,
     ForgeAssetResponse,
     ForgeArtifactKind,
+    ForgeBatchCreateRequest,
+    ForgeBatchJobResponse,
+    ForgeBatchRetryRequest,
+    ForgeBatchScopeSuggestionsResponse,
     ForgeCourseSummaryResponse,
     ForgeEvidenceCoverageRequest,
     ForgeEvidenceCoverageResponse,
@@ -489,6 +499,114 @@ async def api_dismiss_forge_job(
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
     return {"dismissed": jobs.dismiss_job(notebook_id, job_id)}
+
+
+@router.get(
+    "/notebooks/{notebook_id}/forge/batch-scope-suggestions",
+    response_model=ForgeBatchScopeSuggestionsResponse,
+)
+def api_get_forge_batch_scope_suggestions(
+    notebook_id: str,
+    source_ids: list[str] | None = Query(default=None),
+    store: WorkspaceStore = Depends(get_workspace),
+) -> ForgeBatchScopeSuggestionsResponse:
+    parsed_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw in source_ids or []:
+        for part in str(raw).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in seen_ids:
+                seen_ids.add(cleaned)
+                parsed_ids.append(cleaned)
+                if len(parsed_ids) > MAX_SCOPE_SUGGESTION_SOURCE_IDS:
+                    raise WorkspaceError(
+                        422,
+                        "invalid_input",
+                        f"source_ids 最多支持 {MAX_SCOPE_SUGGESTION_SOURCE_IDS} 项。",
+                    )
+    with store.transaction(write=False) as conn:
+        _ensure_notebook_exists(conn, notebook_id)
+        return get_batch_scope_suggestions(
+            conn,
+            notebook_id,
+            source_ids=parsed_ids or None,
+        )
+
+
+@router.get(
+    "/notebooks/{notebook_id}/forge/batches",
+    response_model=list[ForgeBatchJobResponse],
+)
+def api_list_forge_batches(
+    notebook_id: str,
+    store: WorkspaceStore = Depends(get_workspace),
+    batches: ForgeBatchManager = Depends(get_forge_batch_manager),
+) -> list[ForgeBatchJobResponse]:
+    with store.transaction(write=False) as conn:
+        _ensure_notebook_exists(conn, notebook_id)
+    return batches.list_batches(store, notebook_id)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/forge/batches",
+    status_code=201,
+    response_model=ForgeBatchJobResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+async def api_create_forge_batch(
+    notebook_id: str,
+    payload: ForgeBatchCreateRequest,
+    manager: WorkspaceManager = Depends(get_workspace_manager),
+    batches: ForgeBatchManager = Depends(get_forge_batch_manager),
+) -> ForgeBatchJobResponse:
+    return batches.create_batch(manager, notebook_id, payload)
+
+
+@router.get(
+    "/notebooks/{notebook_id}/forge/batches/{batch_id}",
+    response_model=ForgeBatchJobResponse,
+)
+def api_get_forge_batch(
+    notebook_id: str,
+    batch_id: str,
+    store: WorkspaceStore = Depends(get_workspace),
+    batches: ForgeBatchManager = Depends(get_forge_batch_manager),
+) -> ForgeBatchJobResponse:
+    with store.transaction(write=False) as conn:
+        _ensure_notebook_exists(conn, notebook_id)
+    return batches.get_batch(store, notebook_id, batch_id)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/forge/batches/{batch_id}/cancel",
+    response_model=ForgeBatchJobResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+async def api_cancel_forge_batch(
+    notebook_id: str,
+    batch_id: str,
+    store: WorkspaceStore = Depends(get_workspace),
+    batches: ForgeBatchManager = Depends(get_forge_batch_manager),
+) -> ForgeBatchJobResponse:
+    with store.transaction(write=False) as conn:
+        _ensure_notebook_exists(conn, notebook_id)
+    return batches.cancel_batch(store, notebook_id, batch_id)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/forge/batches/{batch_id}/retry",
+    response_model=ForgeBatchJobResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+async def api_retry_forge_batch(
+    notebook_id: str,
+    batch_id: str,
+    payload: ForgeBatchRetryRequest | None = None,
+    manager: WorkspaceManager = Depends(get_workspace_manager),
+    batches: ForgeBatchManager = Depends(get_forge_batch_manager),
+) -> ForgeBatchJobResponse:
+    item_id = payload.item_id if payload is not None else None
+    return batches.retry_batch(manager, notebook_id, batch_id, item_id=item_id)
 
 
 @router.get(

@@ -695,3 +695,81 @@ class ForgeJobResponse(BaseModel):
     created_at: str
     updated_at: str
     finished_at: str | None = None
+
+
+# ---------- Forge P2: Persistent Serial Batch Queue ----------
+
+ForgeBatchKind = Literal["quiz", "flashcards", "report", "exam_paper"]
+ForgeBatchSplitMode = Literal["per_source", "per_scope"]
+ForgeBatchStatus = Literal[
+    "queued",
+    "running",
+    "completed",
+    "partial_failed",
+    "paused_error",
+    "cancelled",
+]
+ForgeBatchItemStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
+
+
+class ForgeBatchCreateRequest(BaseModel):
+    kind: ForgeBatchKind
+    split_mode: ForgeBatchSplitMode
+    title: str = Field(default="", max_length=120)
+    title_template: str = Field(default="", max_length=120)
+    source_ids: list[str] = Field(default_factory=list, max_length=200)
+    scopes: list[str] = Field(default_factory=list, max_length=20)
+    prompt_template: str = Field(default="", max_length=4000)
+    shared_config: dict[str, Any] = Field(default_factory=dict)
+
+
+class ForgeBatchRetryRequest(BaseModel):
+    item_id: str | None = Field(default=None, max_length=100)
+
+
+class ForgeBatchItemResponse(BaseModel):
+    id: str
+    batch_id: str
+    item_index: int
+    label: str
+    title: str = ""
+    status: ForgeBatchItemStatus
+    source_ids: list[str] = Field(default_factory=list)
+    result_id: str | None = None
+    result_kind: str | None = None
+    result_title: str | None = None
+    result_count: int | None = None
+    error_message: str = ""
+    attempts: int = 0
+    created_at: str
+    updated_at: str
+
+
+class ForgeBatchJobResponse(BaseModel):
+    id: str
+    notebook_id: str
+    kind: ForgeBatchKind
+    title: str
+    split_mode: ForgeBatchSplitMode
+    status: ForgeBatchStatus
+    total_items: int
+    completed_items: int
+    failed_items: int
+    concurrency: int = 1
+    model_label: str = ""
+    error_message: str = ""
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None
+    items: list[ForgeBatchItemResponse] = Field(default_factory=list)
+
+
+class ForgeBatchScopeGroup(BaseModel):
+    id: str
+    label: str
+    scopes: list[str] = Field(default_factory=list)
+
+
+class ForgeBatchScopeSuggestionsResponse(BaseModel):
+    book_chapters: list[ForgeBatchScopeGroup] = Field(default_factory=list)
+    source_outlines: list[ForgeBatchScopeGroup] = Field(default_factory=list)

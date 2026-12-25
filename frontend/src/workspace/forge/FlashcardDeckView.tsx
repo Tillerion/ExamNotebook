@@ -30,6 +30,7 @@ import { ForgeHandoffBanner, type ForgeLaunchIntent } from "./forgeLaunchIntent"
 import { ForgeModelPicker } from "./ForgeModelPicker"
 import { NotchSlider, TagPicker } from "../motion"
 import { ForgeActionDialog } from "./ForgeActionDialog"
+import { ForgeBatchModal } from "./ForgeBatchModal"
 import { PublishForgeSourceButton } from "./PublishForgeSourceButton"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
 import { NumberStepper } from "./NumberStepper"
@@ -196,10 +197,13 @@ export function FlashcardDeckView({
   const viewRef = useRef<HTMLDivElement>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
   const [modelAvailable, setModelAvailable] = useState(false)
+  const [modelLabel, setModelLabel] = useState("")
+  const [batchModalOpen, setBatchModalOpen] = useState(false)
   const handleModelChange = useCallback(
     (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
       setModelSelection(sel)
       setModelAvailable(meta.available)
+      setModelLabel(meta.label)
     },
     [],
   )
@@ -866,18 +870,62 @@ export function FlashcardDeckView({
             </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={genAllowFree} available={modelAvailable}>{genCountMode === "fixed" ? genCount + " 张" : "自动规划卡量"}</PlanSummary>
-              <Button
-                type="button"
-                variant="default"
-                disabled={busy || !modelAvailable}
-                onClick={() => void handleGenerate()}
-                data-testid="flashcard-generate-btn"
-              >
-                <Sparkles size={14} />
-                <span>{busy ? "正在提交任务…" : "批量生成闪卡"}</span>
-              </Button>
+              <div className="sn-forge-form-footer-actions">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy || !modelAvailable}
+                  onClick={() => setBatchModalOpen(true)}
+                  data-allow-without-source="true"
+                  data-testid="flashcards-batch-open-btn"
+                >
+                  <Layers size={14} />
+                  <span>批量生成</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="default"
+                  disabled={busy || !modelAvailable}
+                  onClick={() => void handleGenerate()}
+                  data-testid="flashcard-generate-btn"
+                >
+                  <Sparkles size={14} />
+                  <span>{busy ? "正在提交任务…" : "批量生成闪卡"}</span>
+                </Button>
+              </div>
             </div>
           </div>
+          <ForgeBatchModal
+            open={batchModalOpen}
+            onClose={() => setBatchModalOpen(false)}
+            notebookId={notebookId}
+            notebookTitle={notebookTitle}
+            kind="flashcards"
+            sources={sources}
+            initialSourceIds={selectedSourceIds}
+            sharedConfig={{
+              count: genCount,
+              count_mode: genCountMode,
+              focus_tags: genFocusTags,
+              card_types: ["qa", "cloze"],
+              difficulty: genDifficulty,
+              allow_free_generation: genAllowFree,
+              focus_weak_points: genFocusWeakPoints,
+              ...modelSelection,
+            }}
+            initialPrompt={genExtraPrompt}
+            modelLabel={modelLabel}
+            modelAvailable={modelAvailable}
+            summaryTags={[
+              genCountMode === "auto" ? "AI 自动卡量" : `每项 ${genCount} 张`,
+              FORGE_DIFFICULTY_OPTIONS.find((d) => d.value === genDifficulty)?.shortLabel ?? genDifficulty,
+              "自动按章/资料打标签",
+            ]}
+            onCreated={(batch) => {
+              setNotice(`已创建批量制卡队列「${batch.title}」（共 ${batch.total_items} 项），可在右侧 Forge 批量队列查看进度。`)
+              onForgeDataChanged?.()
+            }}
+          />
         </div>
       ) : (
         <div className="sn-forge-body">

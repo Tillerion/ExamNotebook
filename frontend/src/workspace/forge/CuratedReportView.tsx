@@ -9,11 +9,12 @@ import { download } from "../../cloud/Media"
 import { remote } from "../../cloud/client"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Download, FileBarChart2, Plus, RefreshCw, Send, Sparkles, Trash2 } from "lucide-react"
+import { Download, FileBarChart2, Layers, Plus, RefreshCw, Send, Sparkles, Trash2 } from "lucide-react"
 import { Badge } from "../../components/ui/badge"
 import { Button } from "../../components/ui/button"
 import { RichMarkdownDocument } from "../journal/v4/RichMarkdownDocument"
 import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
+import { ForgeBatchModal } from "./ForgeBatchModal"
 import { ForgeHandoffBanner, type ForgeLaunchIntent } from "./forgeLaunchIntent"
 import { ForgeModelPicker } from "./ForgeModelPicker"
 import { DraftCardSkeleton, NotchSlider, SplitActionButton } from "../motion"
@@ -109,10 +110,13 @@ export function CuratedReportView({
   const [notice, setNotice] = useState<string | null>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
   const [modelAvailable, setModelAvailable] = useState(false)
+  const [modelLabel, setModelLabel] = useState("")
+  const [batchModalOpen, setBatchModalOpen] = useState(false)
   const handleModelChange = useCallback(
     (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
       setModelSelection(sel)
       setModelAvailable(meta.available)
+      setModelLabel(meta.label)
     },
     [],
   )
@@ -442,18 +446,57 @@ export function CuratedReportView({
             </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{REPORT_PRESETS.find(p => p.value === preset)?.label ?? "报告大纲"}</PlanSummary>
-              <Button
-                type="button"
-                variant="default"
-                disabled={busy || !modelAvailable}
-                onClick={() => void handleGenerate()}
-                data-testid="report-generate-btn"
-              >
-                <Sparkles size={14} />
-                <span>{busy ? "正在提交任务…" : "生成精选报告"}</span>
-              </Button>
+              <div className="sn-forge-form-footer-actions">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy || !modelAvailable}
+                  onClick={() => setBatchModalOpen(true)}
+                  data-allow-without-source="true"
+                  data-testid="report-batch-open-btn"
+                >
+                  <Layers size={14} />
+                  <span>批量生成</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="default"
+                  disabled={busy || !modelAvailable}
+                  onClick={() => void handleGenerate()}
+                  data-testid="report-generate-btn"
+                >
+                  <Sparkles size={14} />
+                  <span>{busy ? "正在提交任务…" : "生成精选报告"}</span>
+                </Button>
+              </div>
             </div>
           </div>
+          <ForgeBatchModal
+            open={batchModalOpen}
+            onClose={() => setBatchModalOpen(false)}
+            notebookId={notebookId}
+            notebookTitle={notebookTitle}
+            kind="report"
+            sources={sources}
+            initialSourceIds={selectedSourceIds}
+            sharedConfig={{
+              preset,
+              difficulty,
+              allow_free_generation: allowFreeGen,
+              ...modelSelection,
+            }}
+            initialPrompt={extraPrompt}
+            modelLabel={modelLabel}
+            modelAvailable={modelAvailable}
+            summaryTags={[
+              REPORT_PRESETS.find((p) => p.value === preset)?.label ?? "精讲报告",
+              FORGE_DIFFICULTY_OPTIONS.find((d) => d.value === difficulty)?.shortLabel ?? difficulty,
+            ]}
+            onCreated={(batch) => {
+              setNotice(`已创建批量报告队列「${batch.title}」（共 ${batch.total_items} 项），可在右侧 Forge 批量队列查看进度。`)
+              onForgeDataChanged?.()
+            }}
+          />
         </div>
       ) : (
         <div className="sn-forge-body">
