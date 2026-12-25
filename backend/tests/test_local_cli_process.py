@@ -10,10 +10,13 @@ from backend.workspace.providers import local_cli
 
 
 def test_detected_cli_cannot_execute_without_an_approved_profile(monkeypatch):
-    monkeypatch.setattr(local_cli, "DEFAULT_CLI_WHICH", lambda _: sys.executable)
+    monkeypatch.setattr(local_cli, "DEFAULT_CLI_WHICH", lambda _name: None)
+    monkeypatch.delenv("EXAMNOTEBOOK_AGY_CLI_PATH", raising=False)
     monkeypatch.delenv("EXAMNOTEBOOK_CLAUDE_CLI_PATH", raising=False)
+    monkeypatch.delenv("EXAMNOTEBOOK_CLAUDE_CLI_OAUTH_TOKEN", raising=False)
     status = {item.preset_id: item for item in local_cli.detect_local_clis()}
-    assert status["claude_cli"].detected and not status["claude_cli"].launchable
+    assert set(status.keys()) == {"agy_cli"}
+    assert not status["agy_cli"].launchable
     with pytest.raises(WorkspaceError, match="待验证"):
         asyncio.run(local_cli.fetch_local_cli_models("gemini_cli"))
 

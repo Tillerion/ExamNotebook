@@ -284,6 +284,27 @@ def infer_reasoning_efforts(
         default_eff = entry.default_reasoning_effort if entry.default_reasoning_effort in ("off", "on") else "on"
         return ["off", "on"], default_eff
 
+    # Antigravity CLI folded base models carry exact per-model discovered effort tiers;
+    # legacy suffixed slugs and standalone models (e.g. Orchestrators) expose no slider.
+    if pid == "agy_cli":
+        if re.search(r"-(?:none|low|medium|high|xhigh|max)$", entry.id, re.IGNORECASE):
+            return [], None
+        valid_order = ("none", "low", "medium", "high", "xhigh", "max")
+        present = {str(e).strip().lower() for e in (entry.reasoning_efforts or []) if str(e).strip()}
+        ordered = [e for e in valid_order if e in present]
+        if not ordered:
+            return [], None
+        default_eff = (
+            entry.default_reasoning_effort
+            if entry.default_reasoning_effort in ordered
+            else (
+                "medium"
+                if "medium" in ordered
+                else ("high" if "high" in ordered else ("low" if "low" in ordered else ordered[0]))
+            )
+        )
+        return ordered, default_eff
+
     # Direct Gemini: match Google's exact per-model thinkingLevel / thinkingBudget rules
     if pid == "gemini":
         is_g3 = "gemini-3" in lower
@@ -686,19 +707,97 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
     # --- Auto-detected Official Local Coding CLIs ---
     ProviderPreset(
         id="agy_cli",
-        name="Google Antigravity (本机额度)",
+        name="Antigravity CLI (agy)",
         protocol="local_cli",
         default_base_url="",
         requires_api_key=False,
         supported_slots=["chat", "reasoning"],
         category="local_cli",
-        description="复用本机官方 agy 登录态与反重力订阅额度（与 Gemini API 完全独立）",
+        description=(
+            "仅限电脑单机纯文本对话与 Forge 编排，已强制隔离目录并拦截本地工具调用；"
+            "看图或手机个人联网请使用 Google Gemini API 等 API 服务商。"
+        ),
         default_models=[
-            _m("gemini-4-neon-high", "Gemini 4 Neon (High)", vision=True, reasoning=True, ctx=1_000_000),
-            _m("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", vision=True, reasoning=True, ctx=1_000_000),
-            _m("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)", vision=True, reasoning=True, ctx=1_000_000),
-            _m("claude-opus-5-5-high", "Claude Opus 5.5 (High)", vision=True, reasoning=True, ctx=200_000),
-            _m("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", vision=True, reasoning=True, ctx=200_000),
+            _m(
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high", "xhigh"],
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _m(
+                "gemini-helium",
+                "Gemini Helium",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high", "xhigh"],
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _m(
+                "gemini-4-hydrogen",
+                "Gemini 4 Hydrogen",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high", "xhigh"],
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _m(
+                "gemini-4-carbon",
+                "Gemini 4 Carbon",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high"],
+                default_effort="medium",
+                ctx=1_000_000,
+            ),
+            _m(
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high"],
+                default_effort="medium",
+                ctx=200_000,
+            ),
+            _m(
+                "claude-sonnet-5-5",
+                "Claude Sonnet 5.5",
+                vision=False,
+                reasoning=True,
+                tools=False,
+                efforts=["low", "medium", "high"],
+                default_effort="medium",
+                ctx=200_000,
+            ),
+            _m(
+                "gemini-pro-orchestrator-neon",
+                "Orchestrator (Neon)",
+                vision=False,
+                reasoning=False,
+                tools=False,
+                efforts=[],
+                default_effort=None,
+                ctx=1_000_000,
+            ),
+            _m(
+                "gemini-pro-orchestrator",
+                "Orchestrator (Carbon)",
+                vision=False,
+                reasoning=False,
+                tools=False,
+                efforts=[],
+                default_effort=None,
+                ctx=1_000_000,
+            ),
         ],
     ),
     ProviderPreset(
@@ -711,71 +810,10 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         category="local_cli",
         description="复用本机官方 claude CLI 登录态（--tools \"\" 无工具沙箱安全模式）",
         default_models=[
-            _m("sonnet", "Claude Sonnet (默认最新)", vision=True, reasoning=True, ctx=200_000),
-            _m("opus", "Claude Opus (旗舰推理)", vision=True, reasoning=True, ctx=200_000),
-            _m("haiku", "Claude Haiku (快速轻量)", vision=True, ctx=200_000),
+            _m("sonnet", "Claude Sonnet (默认最新)", vision=False, reasoning=True, tools=False, ctx=200_000),
+            _m("opus", "Claude Opus (旗舰推理)", vision=False, reasoning=True, tools=False, ctx=200_000),
+            _m("haiku", "Claude Haiku (快速轻量)", vision=False, tools=False, ctx=200_000),
         ],
-    ),
-    ProviderPreset(
-        id="gemini_cli",
-        name="Google Gemini CLI (Code Assist)",
-        protocol="local_cli",
-        default_base_url="",
-        requires_api_key=False,
-        supported_slots=["chat", "reasoning"],
-        category="local_cli",
-        description="复用本机官方 gemini CLI 的 Google Code Assist 额度",
-        default_models=[
-            _m("gemini-2.5-pro", "Gemini 2.5 Pro", vision=True, reasoning=True, ctx=1_000_000),
-            _m("gemini-2.5-flash", "Gemini 2.5 Flash", vision=True, reasoning=True, ctx=1_000_000),
-        ],
-    ),
-    ProviderPreset(
-        id="codex_cli",
-        name="OpenAI Codex CLI (本机命令行)",
-        protocol="local_cli",
-        default_base_url="",
-        requires_api_key=False,
-        supported_slots=["chat", "reasoning"],
-        category="local_cli",
-        description="复用本机官方 codex CLI（只读沙箱模式）",
-        default_models=[
-            _m("gpt-5-codex", "GPT-5 Codex", reasoning=True, ctx=200_000),
-            _m("o4-mini", "o4-mini", reasoning=True, ctx=200_000),
-        ],
-    ),
-    ProviderPreset(
-        id="qwen_cli",
-        name="Qwen Code CLI (本机)",
-        protocol="local_cli",
-        default_base_url="",
-        requires_api_key=False,
-        supported_slots=["chat", "reasoning"],
-        category="local_cli",
-        description="复用本机官方 Qwen Code CLI",
-        default_models=[_m("qwen3-coder-plus", "Qwen3 Coder Plus", reasoning=True, ctx=262_144)],
-    ),
-    ProviderPreset(
-        id="kimi_cli",
-        name="Kimi CLI (本机)",
-        protocol="local_cli",
-        default_base_url="",
-        requires_api_key=False,
-        supported_slots=["chat", "reasoning"],
-        category="local_cli",
-        description="复用本机官方 Kimi CLI",
-        default_models=[_m("kimi-k2", "Kimi K2", reasoning=True, ctx=128_000)],
-    ),
-    ProviderPreset(
-        id="opencode_cli",
-        name="OpenCode CLI (本机)",
-        protocol="local_cli",
-        default_base_url="",
-        requires_api_key=False,
-        supported_slots=["chat", "reasoning"],
-        category="local_cli",
-        description="复用本机官方 OpenCode CLI",
-        default_models=[_m("default", "OpenCode 默认模型", reasoning=True, ctx=128_000)],
     ),
     # --- Official Coding Plans & Subscription Gateways ---
     ProviderPreset(
@@ -807,36 +845,6 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
                 ctx=200_000,
             ),
             _m("claude-3-7-sonnet-20250219", "Claude 3.7 Sonnet", vision=True, reasoning=True, ctx=200_000),
-        ],
-    ),
-    ProviderPreset(
-        id="antigravity_coding",
-        name="Google Antigravity",
-        protocol="gemini",
-        default_base_url="https://generativelanguage.googleapis.com/v1beta",
-        requires_api_key=False,
-        supported_slots=["chat", "reasoning", "vision", "embedding", "tts"],
-        category="coding_plan",
-        description="支持 Google AI Studio / Code Assist Key 或本机 Antigravity 订阅网关",
-        default_models=[
-            _m(
-                "gemini-2.5-pro",
-                "Gemini 2.5 Pro",
-                vision=True,
-                reasoning=True,
-                efforts=["low", "medium", "high"],
-                default_effort="medium",
-                ctx=1_000_000,
-            ),
-            _m(
-                "gemini-2.5-flash",
-                "Gemini 2.5 Flash",
-                vision=True,
-                reasoning=True,
-                efforts=["none", "low", "medium", "high"],
-                default_effort="low",
-                ctx=1_000_000,
-            ),
         ],
     ),
     ProviderPreset(
@@ -962,7 +970,10 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         requires_api_key=True,
         supported_slots=["chat", "reasoning", "vision", "embedding", "web_search"],
         category="global",
-        description="Google AI Studio / Gemini 原生多模态与长上下文",
+        description=(
+            "支持 Google AI Studio 免费层及 Google AI Pro 每月赠送的 $10 API Credits；"
+            "支持流式对话、视觉看图、联网搜索、Forge 全工具及个人联网跨端同步。"
+        ),
         default_models=[
             _m(
                 "gemini-2.5-pro",
@@ -1446,9 +1457,14 @@ def _parse_models_json(raw: str | None, preset_id: str) -> list[ProviderModelEnt
         try:
             data = json.loads(raw)
             if isinstance(data, list):
+                parsed = [ProviderModelEntry.model_validate(item) for item in data]
+                if preset_id == "agy_cli":
+                    from .local_cli import fold_agy_cli_models
+
+                    parsed = fold_agy_cli_models(parsed)
                 return [
-                    enrich_model_entry(ProviderModelEntry.model_validate(item), provider_preset_id=preset_id)
-                    for item in data
+                    enrich_model_entry(entry, provider_preset_id=preset_id)
+                    for entry in parsed
                 ]
         except Exception:
             pass
@@ -1582,13 +1598,17 @@ def has_enabled_chat_provider(conn: sqlite3.Connection) -> bool:
     from .local_cli import local_cli_launch_path
 
     try:
-        return conn.execute(
-            "SELECT 1 FROM provider_configs WHERE enabled = 1 "
-            "AND (protocol != 'local_cli' OR (preset_id = 'claude_cli' AND ?)) LIMIT 1",
-            (local_cli_launch_path("claude_cli") is not None,),
-        ).fetchone() is not None
+        rows = conn.execute(
+            "SELECT protocol, preset_id FROM provider_configs WHERE enabled = 1"
+        ).fetchall()
     except sqlite3.OperationalError:
         return False
+    for row in rows:
+        if row["protocol"] != "local_cli":
+            return True
+        if local_cli_launch_path(str(row["preset_id"])) is not None:
+            return True
+    return False
 
 
 def get_provider_runtime(
@@ -1634,6 +1654,10 @@ def create_provider(
         else (list(preset.default_models) if preset is not None else [])
     )
     policy.provider(protocol, base_url)
+    if payload.preset_id == "agy_cli":
+        from .local_cli import fold_agy_cli_models
+
+        models = fold_agy_cli_models(models)
     if payload.preset_id in DIRECT_SEARCH_MODELS:
         models = [enrich_model_entry(m, provider_preset_id=payload.preset_id) for m in models]
     encrypted_key = encrypt_secret(payload.api_key) if payload.api_key.strip() else ""
@@ -1731,6 +1755,10 @@ def update_provider(
     next_models_json = str(existing["models_json"])
     if payload.models is not None:
         models = payload.models
+        if existing["preset_id"] == "agy_cli":
+            from .local_cli import fold_agy_cli_models
+
+            models = fold_agy_cli_models(models)
         if existing["preset_id"] in DIRECT_SEARCH_MODELS:
             models = [enrich_model_entry(m, provider_preset_id=existing["preset_id"]) for m in models]
         next_models_json = json.dumps([m.model_dump(mode="json") for m in models], ensure_ascii=False)

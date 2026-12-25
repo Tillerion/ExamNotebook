@@ -1554,7 +1554,7 @@
 .sn-composer-model-btn {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: calc(210px * var(--sn-scale, 1));
+  max-width: calc(245px * var(--sn-scale, 1));
   color: var(--journal-text);
 }
 
@@ -1567,6 +1567,37 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+
+.sn-composer-model-badge {
+  flex: none;
+  white-space: nowrap;
+  font-size: calc(10px * var(--sn-scale, 1));
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--journal-border);
+  background: var(--journal-surface-elevated);
+  color: var(--journal-text-muted);
+}
+
+.sn-composer-model-badge.is-cli {
+  color: #6d28d9;
+  border-color: color-mix(in srgb, #7c3aed 35%, var(--journal-border));
+  background: color-mix(in srgb, #7c3aed 10%, var(--journal-surface-elevated));
+}
+
+.sn-composer-model-badge.is-plan {
+  color: #0369a1;
+  border-color: color-mix(in srgb, #0284c7 35%, var(--journal-border));
+  background: color-mix(in srgb, #0284c7 10%, var(--journal-surface-elevated));
+}
+
+.sn-composer-model-badge.is-sub {
+  color: #047857;
+  border-color: color-mix(in srgb, #10b981 35%, var(--journal-border));
+  background: color-mix(in srgb, #10b981 10%, var(--journal-surface-elevated));
 }
 
 .sn-composer-send-btn {
@@ -1747,6 +1778,8 @@
 
 .sn-composer-seg-full .sn-journal-mode-btn {
   flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
   text-align: center;
 }
 
@@ -2335,6 +2368,30 @@
   background: color-mix(in srgb, #0284c7 10%, var(--journal-surface-elevated));
 }
 
+.sn-hub-provider-opt-tag.is-sub {
+  color: #047857;
+  border-color: color-mix(in srgb, #10b981 35%, var(--journal-border));
+  background: color-mix(in srgb, #10b981 10%, var(--journal-surface-elevated));
+}
+
+.sn-hub-empty-camp {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--journal-border-strong);
+  background: var(--journal-surface);
+  font-size: var(--sn-type-hint, 12.5px);
+  line-height: 1.5;
+  color: var(--journal-text-muted);
+}
+
+.sn-hub-empty-camp p {
+  margin: 0;
+}
+
 .sn-hub-model-search {
   display: flex;
   align-items: center;
@@ -2446,7 +2503,12 @@
   }
 
   .sn-composer-model-btn {
-    max-width: 104px;
+    max-width: 136px;
+  }
+
+  .sn-composer-model-badge {
+    font-size: 9.5px;
+    padding: 0 4px;
   }
 }
 .sn-journal .sn-citation-marker,

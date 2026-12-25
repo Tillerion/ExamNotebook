@@ -1658,9 +1658,11 @@ async def run_hub_completion(
             user_prompt=user_prompt,
             history_messages=history_messages,
             json_schema=json_schema,
+            reasoning_effort=reasoning_effort,
             visual_attachments=visual_attachments,
             timeout_seconds=timeout_seconds,
             on_text_delta=effective_delta_cb,
+            on_thinking_delta=effective_thinking_cb,
         )
         return HubCompletionResult(
             provider_id=cfg.id,

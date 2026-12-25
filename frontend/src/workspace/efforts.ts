@@ -1,4 +1,4 @@
-const labels:Record<string,string>={auto:"默认",default:"默认",off:"关闭",none:"关闭",on:"开启",minimal:"极低",low:"低",medium:"中",high:"高",xhigh:"极高",ultra:"极限"}
+const labels:Record<string,string>={auto:"默认",default:"默认",off:"关闭",none:"关闭",on:"开启",minimal:"极低",low:"低",medium:"中",high:"高",xhigh:"极高",max:"最高",ultra:"极限"}
 export function formatReasoningEffortLabel(value?:string|null){
  const key=value?.trim().toLowerCase()||"default"
  return labels[key]??key

@@ -410,9 +410,9 @@ def test_crypto_and_provider_hub_crud_masking_and_slots(isolated_client):
     presets = presets_resp.json()["presets"]
     assert len(presets) >= 28
     preset_ids = {p["id"] for p in presets}
+    assert "antigravity_coding" not in preset_ids
     assert {
         "claude_coding",
-        "antigravity_coding",
         "grok_coding",
         "zhipu_coding",
         "qwen_coding",
@@ -1130,25 +1130,30 @@ def test_local_cli_detection_enable_and_sandboxed_turn(
 
     client, _mgr = isolated_client
 
-    # Mock installed official CLIs: agy, claude, codex present; others absent
-    monkeypatch.setattr(
-        local_cli_mod,
-        "DEFAULT_CLI_WHICH",
-        lambda name: f"/usr/local/bin/{name}" if name in {"agy", "claude", "codex"} else None,
-    )
+    # Without explicit valid binary, only agy_cli is shown (not launchable);
+    # unimplemented CLIs and unconfigured claude_cli remain hidden.
+    monkeypatch.delenv("EXAMNOTEBOOK_AGY_CLI_PATH", raising=False)
+    monkeypatch.delenv("EXAMNOTEBOOK_CLAUDE_CLI_PATH", raising=False)
+    monkeypatch.delenv("EXAMNOTEBOOK_CLAUDE_CLI_OAUTH_TOKEN", raising=False)
+    monkeypatch.setattr(local_cli_mod, "DEFAULT_CLI_WHICH", lambda _name: None)
 
     overview = client.get("/api/v1/providers").json()
     clis = {c["preset_id"]: c for c in overview["local_clis"]}
-    assert clis["agy_cli"]["detected"] is True
-    assert clis["claude_cli"]["detected"] is True
-    assert clis["codex_cli"]["detected"] is True
-    assert clis["gemini_cli"]["detected"] is False
+    assert set(clis.keys()) == {"agy_cli"}
+    assert clis["agy_cli"]["detected"] is False
+    assert clis["agy_cli"]["launchable"] is False
 
-    # PATH-only detection is informational. Opting into the Claude profile unlocks its catalog.
+    # Enabling agy_cli without an installed binary returns 503.
     restricted = client.post("/api/v1/providers/local-cli/agy_cli/enable", headers=WRITE)
     assert restricted.status_code == 503
+
+    # Opting into the Claude profile unlocks its visibility and catalog.
     monkeypatch.setenv("EXAMNOTEBOOK_CLAUDE_CLI_PATH", sys.executable)
     monkeypatch.setenv("EXAMNOTEBOOK_CLAUDE_CLI_OAUTH_TOKEN", "isolated-test")
+    overview_claude = client.get("/api/v1/providers").json()
+    clis_claude = {c["preset_id"]: c for c in overview_claude["local_clis"]}
+    assert clis_claude["claude_cli"]["detected"] is True
+    assert clis_claude["claude_cli"]["launchable"] is True
     claude_resp = client.post("/api/v1/providers/local-cli/claude_cli/enable", headers=WRITE)
     assert claude_resp.status_code == 200, claude_resp.text
     claude_prov = claude_resp.json()

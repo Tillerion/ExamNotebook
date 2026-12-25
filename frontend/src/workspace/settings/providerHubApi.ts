@@ -118,9 +118,23 @@ export interface ProviderPreset {
   description: string
 }
 
+export interface LocalCliUsageBucket {
+  group: string
+  window: string
+  remaining_percent: number
+  reset_time?: string | null
+}
+
+export interface LocalCliUsageSummary {
+  summary_text: string
+  buckets: LocalCliUsageBucket[]
+}
+
 export interface LocalCliStatus {
   launchable?: boolean
   status_message?: string
+  model_source?: string
+  usage_summary?: LocalCliUsageSummary | null
   preset_id: string
   name: string
   binary: string
@@ -148,9 +162,20 @@ export interface ProviderConfig {
   updated_at: string
 }
 
+export function isSubscriptionOrCliProvider(
+  provider: Pick<ProviderConfig, "protocol" | "preset_id">,
+  presetById?: ReadonlyMap<string, ProviderPreset>,
+): boolean {
+  if (provider.protocol === "local_cli" || provider.protocol === "codex_siwc") return true
+  const preset = presetById?.get(provider.preset_id)
+  if (preset?.category === "coding_plan" || preset?.category === "local_cli") return true
+  const pid = (provider.preset_id || "").toLowerCase()
+  return pid.endsWith("_coding") || pid.endsWith("_cli")
+}
+
 export function isProviderChatModel(provider: ProviderConfig, model: ProviderModelEntry): boolean {
   if (provider.protocol === "codex_siwc") return false
-  if (provider.protocol === "local_cli" || provider.preset_id.endsWith("_coding")) {
+  if (isSubscriptionOrCliProvider(provider)) {
     return hasTextChatCapability(model)
   }
   return isTextChatModel(model)
