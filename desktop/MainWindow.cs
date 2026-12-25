@@ -191,7 +191,8 @@ internal sealed partial class MainWindow : Form
         core.Settings.AreDevToolsEnabled = false;
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.IsBuiltInErrorPageEnabled = false;
-        core.Settings.AreDefaultContextMenusEnabled = false;
+        core.Settings.AreDefaultContextMenusEnabled = true;
+        core.ContextMenuRequested += (_, e) => ContextMenuPolicy.Apply(e);
         core.NavigationStarting += (_, e) =>
         {
             if (!failed && Alive && !e.IsRedirected && Links.Workspace(origin, e.Uri))

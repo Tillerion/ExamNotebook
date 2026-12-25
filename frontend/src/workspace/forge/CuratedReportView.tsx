@@ -536,7 +536,7 @@ export function CuratedReportView({
           >
             <RichMarkdownDocument content={active.content_markdown} onOpenSourceLink={onOpenSource} />
           </article>
-          {onAskTutor && <ReaderSelectionToolbar containerRef={reportRef} notebookId={notebookId} sourceTitle={active.title} onAskTutor={onAskTutor}/>}
+          {onAskTutor && <ReaderSelectionToolbar containerRef={reportRef} notebookId={notebookId} sourceTitle={active.title} onAskTutor={onAskTutor} onForgeDataChanged={onForgeDataChanged}/>}
           <ReaderSlot group="edit"><div className="sn-forge-refine-bar">
             <ForgeModelPicker compact disabled={refining} onChange={handleModelChange} />
             <div className="sn-forge-refine-input-row">

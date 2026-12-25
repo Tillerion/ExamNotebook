@@ -999,7 +999,7 @@ export function ExamPaperView({
         /* Rendered Exam Paper + Multi-turn Refinement */
         <div ref={paperRef} className="sn-forge-body sn-forge-exam-reading">
           {onAskTutor && <ReaderSelectionToolbar key={activePaper.id+viewMode} containerRef={paperRef}
-            notebookId={notebookId} sourceTitle={activePaper.title} onAskTutor={onAskTutor}/>}
+            notebookId={notebookId} sourceTitle={activePaper.title} onAskTutor={onAskTutor} onForgeDataChanged={onForgeDataChanged}/>}
           <ExamQuestionSelector key={`${notebookId}:${activePaper.id}:${activePaper.revision}`}
             notebookId={notebookId} assetId={activePaper.id} revision={activePaper.revision}
             view={viewMode} mode={pdfExportMode} smartWhitespace={activeWhitespace}

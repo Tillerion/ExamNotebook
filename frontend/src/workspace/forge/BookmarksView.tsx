@@ -1,7 +1,8 @@
 import { HotPreview } from "../HotPreview"
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Bookmark, Trash2 } from "lucide-react"
 import { SafeMarkdownContent } from "../markdown"
+import { PassageSelectionBar } from "../selection"
 import { SourceChip } from "./SourceChip"
 import { useForgeContentZoom } from "./useForgeContentZoom"
 import { deleteBookmark, listBookmarks, type BookmarkItem } from "./forgeApi"
@@ -14,6 +15,7 @@ export interface BookmarksViewProps {
   notebookId: string
   notebookTitle: string
   onOpenSource?: (sourceId: string) => void
+  onAskTutor?: (prompt: string) => void
   onForgeDataChanged?: () => void
 }
 
@@ -21,8 +23,10 @@ export function BookmarksView({
   notebookId,
   notebookTitle,
   onOpenSource,
+  onAskTutor,
   onForgeDataChanged,
 }: BookmarksViewProps) {
+  const viewRef = useRef<HTMLDivElement>(null)
   const cachedInit = bookmarksMemoryCache.get(notebookId)
   const { contentZoomStyle } = useForgeContentZoom()
   const [items, setItems] = useState<BookmarkItem[]>(() => cachedInit ?? [])
@@ -58,7 +62,7 @@ export function BookmarksView({
   }
 
   return (
-    <div className="sn-forge-view" data-testid="forge-bookmarks-view">
+    <div ref={viewRef} className="sn-forge-view" data-testid="forge-bookmarks-view">
       <header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-bookmarks">
@@ -130,6 +134,16 @@ export function BookmarksView({
           </div>
         </div>
       )}
+      <PassageSelectionBar
+        containerRef={viewRef}
+        notebookId={notebookId}
+        contextTitle={`${notebookTitle} · 收藏夹`}
+        onAskTutor={onAskTutor}
+        onForgeDataChanged={onForgeDataChanged}
+        allowBookmark={false}
+        enabled={!loading && items.length > 0}
+        testId="bookmarks-selection-toolbar"
+      />
     </div>
   )
 }

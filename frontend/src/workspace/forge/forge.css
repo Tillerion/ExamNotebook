@@ -1281,36 +1281,7 @@
   color: var(--sn-text-muted);
 }
 
-/* Reader Selection Floating Toolbar */
-.sn-selection-toolbar {
-  position: fixed;
-  z-index: 60;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 9px;
-  border: 1px solid var(--sn-border-strong);
-  background: var(--sn-surface-elevated);
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
-}
-
-.sn-selection-toolbar button {
-  border: 0;
-  background: transparent;
-  color: var(--sn-text);
-  border-radius: 6px;
-  padding: 5px 9px;
-  font-size: var(--sn-type-meta, 12px);
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.sn-selection-toolbar button:hover {
-  background: var(--sn-accent-soft);
-  color: var(--sn-accent);
-}
+/* Reader Selection Floating Toolbar — layout & tokens governed by selection/selection.css */
 
 
 /* ---------- Model Picker ---------- */
@@ -8290,59 +8261,8 @@
   color: var(--sn-ink-muted);
 }
 
-/* ==================== Floating Selection Toolbar ==================== */
-
-.sn-book-sel-bar {
-  position: fixed;
-  z-index: 60;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 4px 6px;
-  border-radius: 999px;
-  background: #16211e;
-  color: #f4f7f6;
-  box-shadow: 0 10px 28px rgba(10, 22, 18, 0.28);
-  font-family: var(--sn-font-sans);
-}
-
-[data-theme="dark"] .sn-book-sel-bar {
-  background: #273139;
-  border: 1px solid #3c4954;
-}
-
-.sn-book-sel-bar button {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: none;
-  background: transparent;
-  color: #edf2f0;
-  font-family: var(--sn-font-sans);
-  font-size: 12px;
-  font-weight: 550;
-  padding: 5px 10px;
-  border-radius: 999px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.sn-book-sel-bar button:hover {
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.sn-book-sel-bar button.is-primary {
-  background: var(--sn-accent-fill);
-  color: #ffffff;
-  font-weight: 620;
-}
-
-.sn-book-sel-feedback {
-  padding: 4px 12px;
-  font-size: 12px;
-  font-weight: 600;
-  color: #6ee7b7;
-}
+/* ==================== Floating Selection Toolbar ====================
+ * Layout, theme tokens and mobile bottom dock are unified in selection/selection.css. */
 
 /* ==================== Floating Right-Edge Single-Round Side Companion ==================== */
 

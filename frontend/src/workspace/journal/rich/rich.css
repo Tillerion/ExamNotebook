@@ -281,19 +281,44 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 6px 10px;
   border: 1px solid var(--journal-accent, #145c52);
-  border-radius: 6px;
+  border-radius: 10px;
   background: var(--journal-surface-active, #e2efec);
   font-size: calc(12px * var(--sn-scale, 1));
 }
 
 .sn-selection-followup-text {
+  flex: 1 1 160px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--journal-text, #16211e);
+}
+
+.sn-selection-followup-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.sn-selection-followup-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sn-selection-followup-copy.is-copied {
+  border-color: var(--sn-accent, #106357);
+  color: var(--sn-accent, #106357);
+}
+
+.sn-workspace:not([data-fusion=desktop]) .sn-selection-followup-bar button {
+  min-height: 36px;
 }
 
 /* Model & Reasoning Selector Bar / Popover */

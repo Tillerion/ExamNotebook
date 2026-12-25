@@ -1,6 +1,13 @@
 import { storage as scopedStorage } from "../../cloud/client"
 import { SaveToNoteDialog } from "../journal/rich/SaveToNoteDialog"
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
+import { Bookmark, BookMarked, Highlighter, Layers, Sigma, Sparkles } from "lucide-react"
+import {
+  SelectionActionBar,
+  useTextSelection,
+  type SelectionAcceptContext,
+  type SelectionActionItem,
+} from "../selection"
 import { createBookmark, createFlashcard, type ForgeTutorAttachment } from "./forgeApi"
 import "./forge.css"
 
@@ -106,159 +113,201 @@ export function ReaderSelectionToolbar({
   onAskTutor,
   onForgeDataChanged,
 }: ReaderSelectionToolbarProps) {
-  const [selection, setSelection] = useState<{
-    text: string
-    range: Range
-    page: Element | null
-    x: number
-    y: number
-  } | null>(null)
+  const shouldAccept = useCallback(({ anchorElement, container }: SelectionAcceptContext) => {
+    if (
+      anchorElement?.closest(".sn-reader-canvas-stage") &&
+      !anchorElement.closest(".pdf-selectable span")
+    ) {
+      return false
+    }
+    if (container.querySelector("[data-testid=pdf-annotation-toolbar]")) {
+      return false
+    }
+    return true
+  }, [])
+
+  const { selection, dismiss, clearSelection } = useTextSelection({
+    containerRef,
+    shouldAccept,
+  })
   const [feedback, setFeedback] = useState<string | null>(null)
+  const [note, setNote] = useState("")
+  const feedbackTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
-    const handleMouseUp = () => {
-      const container = containerRef.current
-      if (!container) return
-      const sel = window.getSelection()
-      if (!sel || sel.isCollapsed) {
-        setSelection(null)
-        return
+    setFeedback(null)
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current)
+      feedbackTimerRef.current = null
+    }
+  }, [selection?.text])
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current)
       }
-      const text = sel.toString().trim()
-      if (text.length < 2 || text.length > 2000) {
-        setSelection(null)
-        return
-      }
-      const anchor = sel.anchorNode
-      if(anchor?.parentElement?.closest(".sn-reader-canvas-stage") && !anchor.parentElement.closest(".pdf-selectable span")){
-        setSelection(null)
-        return
-      }
-      if (!anchor || !container.contains(anchor) || !container.contains(sel.focusNode) || !container.getClientRects().length || container.querySelector("[data-testid=pdf-annotation-toolbar]")) {
-        setSelection(null)
-        return
-      }
-      const range = sel.getRangeAt(0)
-      const rect = range.getBoundingClientRect()
-      if (!rect || (rect.width === 0 && rect.height === 0)) {
-        setSelection(null)
-        return
-      }
-      setFeedback(null)
-      const page=anchor.parentElement?.closest("[data-pdf-page]")
-      setSelection({
-        range:range.cloneRange(),
-        page:page?.contains(range.endContainer) && page.querySelector("[data-testid^=pdf-annotation-layer]")?page:null,
-        text,
-        x: Math.max(16, Math.min(window.innerWidth - 310, rect.left + rect.width / 2 - 140)),
-        y: window.innerWidth<640 ? Math.max(8,Math.min(window.innerHeight-164,rect.top>212?rect.top-164:rect.bottom+8)) : Math.max(12,rect.top-52),
+    }
+  }, [])
+
+  const highlightPage = useMemo(() => {
+    if (!selection) return null
+    const page = selection.anchorElement?.closest("[data-pdf-page]")
+    if (
+      page &&
+      page.contains(selection.range.endContainer) &&
+      page.querySelector("[data-testid^=pdf-annotation-layer]")
+    ) {
+      return page
+    }
+    return null
+  }, [selection])
+
+  const actions = useMemo<SelectionActionItem[]>(() => {
+    const list: SelectionActionItem[] = [
+      {
+        id: "ask-tutor",
+        label: "问导师",
+        icon: <Sparkles size={13} />,
+        primary: true,
+        testId: "reader-sel-ask-btn",
+        onSelect: (sel) => {
+          const snippet = sel.text
+          dismiss()
+          onAskTutor(`结合《${sourceTitle}》，请详细讲解这段内容：\n\n> ${snippet}`)
+        },
+      },
+      {
+        id: "save-note",
+        label: "存为笔记",
+        icon: <BookMarked size={13} />,
+        testId: "reader-sel-note-btn",
+        onSelect: (sel) => {
+          setNote(sel.text)
+          dismiss()
+        },
+      },
+      {
+        id: "bookmark",
+        label: "加入收藏",
+        icon: <Bookmark size={13} />,
+        testId: "reader-sel-bookmark-btn",
+        onSelect: (sel) => {
+          void createBookmark(notebookId, {
+            title: sel.text.slice(0, 36),
+            excerpt: sel.text,
+            ...(sourceId ? { source_id: sourceId } : {}),
+            source_title: sourceTitle,
+          })
+            .then(() => {
+              setFeedback("已加入收藏")
+              onForgeDataChanged?.()
+              if (feedbackTimerRef.current !== null) {
+                window.clearTimeout(feedbackTimerRef.current)
+              }
+              feedbackTimerRef.current = window.setTimeout(() => {
+                feedbackTimerRef.current = null
+                dismiss()
+              }, 900)
+            })
+            .catch(() => dismiss())
+        },
+      },
+    ]
+
+    if (highlightPage) {
+      list.push({
+        id: "highlight",
+        label: "高亮",
+        icon: <Highlighter size={13} />,
+        testId: "reader-sel-highlight-btn",
+        onSelect: (sel) => {
+          highlightPage.dispatchEvent(
+            new CustomEvent("reader-highlight", {
+              detail: Array.from(sel.range.getClientRects()),
+            }),
+          )
+          clearSelection()
+        },
       })
     }
 
-    const handleScrollOrKey = () => setSelection(null)
-    const outside=(e:PointerEvent)=>{
-      if(!(e.target as Element)?.closest(".sn-selection-toolbar"))setSelection(null)
-    }
-    document.addEventListener("pointerdown",outside,true)
-    document.addEventListener("selectionchange", handleMouseUp)
-    document.addEventListener("mouseup", handleMouseUp)
-    document.addEventListener("keydown", handleScrollOrKey)
-    return () => {
-      document.removeEventListener("pointerdown",outside,true)
-      document.removeEventListener("selectionchange", handleMouseUp)
-      document.removeEventListener("mouseup", handleMouseUp)
-      document.removeEventListener("keydown", handleScrollOrKey)
-    }
-  }, [containerRef])
+    list.push(
+      {
+        id: "explain-formula",
+        label: "解释公式",
+        icon: <Sigma size={13} />,
+        testId: "reader-sel-formula-btn",
+        onSelect: (sel) => {
+          const snippet = sel.text
+          dismiss()
+          onAskTutor(
+            `请逐步推导并解释《${sourceTitle}》中的公式/核心表达，说明每个符号含义与适用条件：\n\n> ${snippet}`,
+          )
+        },
+      },
+      {
+        id: "flashcard",
+        label: "制闪卡",
+        icon: <Layers size={13} />,
+        testId: "reader-sel-flashcard-btn",
+        onSelect: (sel) => {
+          void createFlashcard(notebookId, {
+            card_type: "qa",
+            front: `关于「${sourceTitle}」中的关键片段：${sel.text.slice(0, 60)}`,
+            back: sel.text,
+            ...(sourceId ? { source_id: sourceId } : {}),
+            source_citation: sourceTitle,
+          })
+            .then(() => {
+              setFeedback("已加入闪卡盒")
+              onForgeDataChanged?.()
+              if (feedbackTimerRef.current !== null) {
+                window.clearTimeout(feedbackTimerRef.current)
+              }
+              feedbackTimerRef.current = window.setTimeout(() => {
+                feedbackTimerRef.current = null
+                dismiss()
+              }, 900)
+            })
+            .catch(() => dismiss())
+        },
+      },
+    )
 
-  const [note,setNote]=useState("")
-  if(note)return <SaveToNoteDialog notebookId={notebookId} initialTitle={sourceTitle} markdown={note} onClose={()=>setNote("")}/>
-  if (!selection) return null
+    return list
+  }, [
+    clearSelection,
+    dismiss,
+    highlightPage,
+    notebookId,
+    onAskTutor,
+    onForgeDataChanged,
+    sourceId,
+    sourceTitle,
+  ])
+
+  if (note) {
+    return (
+      <SaveToNoteDialog
+        notebookId={notebookId}
+        initialTitle={sourceTitle}
+        markdown={note}
+        onClose={() => setNote("")}
+      />
+    )
+  }
 
   return (
-    <div
+    <SelectionActionBar
+      selection={selection}
+      actions={actions}
+      onDismiss={dismiss}
+      ariaLabel="划词学习工具条"
+      testId="reader-selection-toolbar"
       className="sn-selection-toolbar"
-      style={{ left: `${selection.x}px`, top: `${selection.y}px` }}
-      role="toolbar"
-      aria-label="划词学习工具条"
-      data-testid="reader-selection-toolbar"
-      onPointerDown={e=>e.preventDefault()}
-      onMouseDown={(e) => e.preventDefault()}
-    >
-      {feedback ? (
-        <span style={{ padding: "4px 10px", fontSize: "var(--sn-type-meta, 12px)", color: "var(--sn-accent)", fontWeight: 600 }}>
-          {feedback}
-        </span>
-      ) : (
-        <>
-          <button type="button" onClick={()=>void navigator.clipboard.writeText(selection.text)
-            .then(()=>setFeedback("已复制")).catch(()=>setFeedback("请使用系统复制"))}>复制</button>
-          <button type="button" onClick={()=>{setNote(selection.text);setSelection(null)}}>笔记</button>
-          {selection.page && <button type="button" onClick={()=>{
-            selection.page?.dispatchEvent(new CustomEvent("reader-highlight",{detail:Array.from(selection.range.getClientRects())}))
-            window.getSelection()?.removeAllRanges()
-          }}>高亮</button>}
-          <button
-            type="button"
-            onClick={() => {
-              const snippet = selection.text
-              setSelection(null)
-              onAskTutor(`结合《${sourceTitle}》，请详细讲解这段内容：\n\n> ${snippet}`)
-            }}
-          >
-            问导师
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const snippet = selection.text
-              setSelection(null)
-              onAskTutor(`请逐步推导并解释《${sourceTitle}》中的公式/核心表达，说明每个符号含义与适用条件：\n\n> ${snippet}`)
-            }}
-          >
-            解释公式
-          </button>
-          {sourceId && <button
-            type="button"
-            onClick={() => {
-              void createFlashcard(notebookId, {
-                card_type: "qa",
-                front: `关于「${sourceTitle}」中的关键片段：${selection.text.slice(0, 60)}`,
-                back: selection.text,
-                source_id: sourceId,
-                source_citation: sourceTitle,
-              })
-                .then(() => {
-                  setFeedback("已加入闪卡盒")
-                  onForgeDataChanged?.()
-                  window.setTimeout(() => setSelection(null), 900)
-                })
-                .catch(() => setSelection(null))
-            }}
-          >
-            制闪卡
-          </button>}
-          {sourceId && <button
-            type="button"
-            onClick={() => {
-              void createBookmark(notebookId, {
-                title: selection.text.slice(0, 36),
-                excerpt: selection.text,
-                source_id: sourceId,
-                source_title: sourceTitle,
-              })
-                .then(() => {
-                  setFeedback("已加入收藏")
-                  onForgeDataChanged?.()
-                  window.setTimeout(() => setSelection(null), 900)
-                })
-                .catch(() => setSelection(null))
-            }}
-          >
-            加入收藏
-          </button>}
-        </>
-      )}
-    </div>
+      copyTestId="reader-sel-copy-btn"
+      feedback={feedback}
+    />
   )
 }

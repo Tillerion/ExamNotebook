@@ -13,6 +13,7 @@ body:has(#root > .sn-workspace) {
   --sn-z-topbar: 35;
   --sn-z-immersive-reveal: 40;
   --sn-z-popover: 50;
+  --sn-z-selection-bar: 65;
   --sn-z-toast: 80;
   --sn-z-fullscreen: 200;
   --sn-z-critical-notice: 320;

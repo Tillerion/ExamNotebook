@@ -54,6 +54,7 @@ import {
   type ForgeModelSelection,
 } from "./forgeApi"
 import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
+import { PassageSelectionBar } from "../selection"
 import "./forge.css"
 
 const flashcardDeckMemoryCache = new Map<string, FlashcardDeck>()
@@ -192,6 +193,7 @@ export function FlashcardDeckView({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [showSources] = useForgeShowSources()
+  const viewRef = useRef<HTMLDivElement>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
   const [modelAvailable, setModelAvailable] = useState(false)
   const handleModelChange = useCallback(
@@ -512,7 +514,7 @@ export function FlashcardDeckView({
   }
 
   return (
-    <div className={`sn-forge-view${tab === "review" ? " sn-study-view sn-deck-view" : ""}`} data-testid="forge-flashcards-view">
+    <div ref={viewRef} className={`sn-forge-view${tab === "review" ? " sn-study-view sn-deck-view" : ""}`} data-testid="forge-flashcards-view">
       <ReaderSlot group="manage"><header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-flashcards">
@@ -1034,6 +1036,15 @@ export function FlashcardDeckView({
           }}>保存</Button>
         </div>
       </ForgeActionDialog>}
+      <PassageSelectionBar
+        containerRef={viewRef}
+        notebookId={notebookId}
+        contextTitle={`${notebookTitle} · 闪卡`}
+        onAskTutor={onAskTutor}
+        onForgeDataChanged={onForgeDataChanged}
+        enabled={!loading && tab !== "generate"}
+        testId="flashcards-selection-toolbar"
+      />
     </div>
   )
 }
