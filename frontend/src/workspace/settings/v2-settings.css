@@ -1161,6 +1161,92 @@
   margin-top: auto;
   padding-top: 4px;
 }
+
+.sn-mhub-cli-sharing {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--sn-border);
+  background: var(--sn-surface-rail);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sn-mhub-cli-sharing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sn-mhub-cli-sharing-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--sn-ink);
+}
+
+.sn-mhub-cli-sharing-desc {
+  margin: 0;
+  font-size: var(--sn-type-fine, 11.5px);
+  line-height: 1.45;
+  color: var(--sn-ink-muted);
+}
+
+.sn-mhub-personal-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--sn-accent) 22%, var(--sn-border));
+  background: color-mix(in srgb, var(--sn-accent) 6%, var(--sn-surface-rail));
+}
+
+.sn-mhub-personal-usage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sn-mhub-personal-usage-label {
+  display: block;
+  font-size: var(--sn-type-fine, 11.5px);
+  color: var(--sn-ink-muted);
+}
+
+.sn-mhub-personal-usage-text {
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sn-ink);
+  word-break: break-word;
+}
+
+.sn-mhub-personal-usage-buckets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sn-mhub-personal-usage-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--sn-type-fine, 11.5px);
+  background: var(--sn-surface-elevated);
+  border: 1px solid var(--sn-border);
+  color: var(--sn-ink-soft, var(--sn-ink-muted));
+}
+
+.sn-mhub-personal-usage-chip strong {
+  color: var(--sn-ink);
+  font-weight: 600;
+}
 /* Capability badge styles moved to model-capability-badges.css so Forge/Chat/Settings always load them */
 
 /* V2-4.8 Default Slots Redesign & Collapsible Generation Params */

@@ -12,9 +12,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,37 @@ from .registry import ProviderModelEntry, ProviderRuntimeConfig, infer_model_ven
 DEFAULT_CLI_TIMEOUT_SECONDS = 120.0
 MAX_CLI_OUTPUT_BYTES = 2 * 1024 * 1024
 _USAGE_CACHE_TTL_SECONDS = 60.0
+_USAGE_REFRESH_COOLDOWN_SECONDS = 4.0
+AGY_MAX_CONCURRENT_PROCESSES = 2
+AGY_CONCURRENCY_WAIT_TIMEOUT_SECONDS = 15.0
+
+
+class _SlotWaiter:
+    __slots__ = ("loop", "fut", "granted", "abandoned")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, fut: asyncio.Future[None]) -> None:
+        self.loop = loop
+        self.fut = fut
+        self.granted = False
+        self.abandoned = False
+
+
+class _UsageInFlight:
+    __slots__ = ("cache_key", "event", "summary", "error")
+
+    def __init__(self, cache_key: str) -> None:
+        self.cache_key = cache_key
+        self.event = threading.Event()
+        self.summary: LocalCliUsageSummary | None = None
+        self.error: BaseException | None = None
+
+
+_agy_slot_lock = threading.Lock()
+_agy_in_flight = 0
+_agy_waiters: deque[_SlotWaiter] = deque()
+
+_usage_lock = threading.Lock()
+_usage_in_flight: _UsageInFlight | None = None
 
 # Optional test hook replacing real subprocess execution with an async mock callable.
 DEFAULT_LOCAL_CLI_RUNNER: Callable[..., Awaitable[dict[str, Any]]] | None = None
@@ -297,10 +330,99 @@ def _is_unc_path(raw: str) -> bool:
     return raw.strip().replace("/", "\\").startswith("\\\\")
 
 
+def is_agy_personal_sharing_allowed() -> bool:
+    """True ONLY when running in personal cloud mode AND host owner explicitly enabled agy_cli sharing."""
+    from ...cloud import policy
+
+    return policy.is_personal_agy_cli_allowed()
+
+
+def _preset_cloud_blocked(preset_id: str) -> bool:
+    from ...cloud import policy
+
+    if policy.CLOUD:
+        return not (preset_id == "agy_cli" and is_agy_personal_sharing_allowed())
+    return bool(public_egress_enabled())
+
+
 def _cloud_blocked() -> bool:
     from ...cloud import policy
 
     return bool(policy.CLOUD or public_egress_enabled())
+
+
+def _wake_slot_waiter(waiter: _SlotWaiter) -> None:
+    if not waiter.fut.done():
+        waiter.fut.set_result(None)
+
+
+def _release_agy_slot() -> None:
+    """Release one process-wide agy slot, handing off directly to the next live waiter across any thread/loop."""
+    global _agy_in_flight
+    with _agy_slot_lock:
+        cap = max(1, int(AGY_MAX_CONCURRENT_PROCESSES))
+        if _agy_in_flight > cap:
+            _agy_in_flight -= 1
+            return
+        while _agy_waiters:
+            waiter = _agy_waiters.popleft()
+            if waiter.abandoned or waiter.fut.done() or waiter.loop.is_closed():
+                continue
+            try:
+                waiter.loop.call_soon_threadsafe(_wake_slot_waiter, waiter)
+            except RuntimeError:
+                continue
+            waiter.granted = True
+            return
+        _agy_in_flight = max(0, _agy_in_flight - 1)
+
+
+@asynccontextmanager
+async def _acquire_agy_slot(wait_timeout: float | None = None):
+    """Bound concurrent agy subprocesses process-wide across all threads and event loops."""
+    global _agy_in_flight
+    loop = asyncio.get_running_loop()
+    cap = max(1, int(AGY_MAX_CONCURRENT_PROCESSES))
+    timeout = (
+        AGY_CONCURRENCY_WAIT_TIMEOUT_SECONDS
+        if wait_timeout is None
+        else max(0.0, float(wait_timeout))
+    )
+    waiter: _SlotWaiter | None = None
+    with _agy_slot_lock:
+        if _agy_in_flight < cap:
+            _agy_in_flight += 1
+        else:
+            waiter = _SlotWaiter(loop, loop.create_future())
+            _agy_waiters.append(waiter)
+
+    if waiter is not None:
+        try:
+            await asyncio.wait_for(waiter.fut, timeout=timeout)
+        except BaseException as exc:
+            need_release = False
+            with _agy_slot_lock:
+                if waiter.granted:
+                    need_release = True
+                    waiter.granted = False
+                else:
+                    waiter.abandoned = True
+                    with suppress(ValueError):
+                        _agy_waiters.remove(waiter)
+            if need_release:
+                _release_agy_slot()
+            if isinstance(exc, TimeoutError):
+                raise WorkspaceError(
+                    429,
+                    "local_cli_busy",
+                    "本机 Antigravity CLI 当前繁忙，请稍候再试。",
+                ) from None
+            raise
+
+    try:
+        yield
+    finally:
+        _release_agy_slot()
 
 
 def _validate_local_executable(raw: str) -> Path | None:
@@ -327,8 +449,8 @@ def _validate_local_executable(raw: str) -> Path | None:
 
 
 def local_cli_launch_path(preset_id: str) -> Path | None:
-    """Resolve an approved local native CLI binary. Disabled in cloud/public-egress modes."""
-    if _cloud_blocked():
+    """Resolve an approved local native CLI binary. Disabled in cloud/public-egress modes unless personal agy_cli opt-in."""
+    if _preset_cloud_blocked(preset_id):
         return None
 
     if preset_id == "agy_cli":
@@ -362,10 +484,13 @@ def _require_launch_path(preset_id: str) -> Path:
     from ...cloud import policy
 
     if policy.CLOUD:
-        policy.forbidden()
+        if preset_id == "agy_cli" and is_agy_personal_sharing_allowed():
+            policy.enabled()
+        else:
+            policy.forbidden()
     path = local_cli_launch_path(preset_id)
     if path is None:
-        if preset_id == "agy_cli" and not public_egress_enabled():
+        if preset_id == "agy_cli" and (not public_egress_enabled() or is_agy_personal_sharing_allowed()):
             raise WorkspaceError(
                 503,
                 "provider_unavailable",
@@ -485,8 +610,14 @@ def fetch_agy_usage(
     *,
     timeout_seconds: float = 4.0,
 ) -> LocalCliUsageSummary | None:
-    """Best-effort read-only `agy usage --json` query; silently returns None on failure."""
-    if _cloud_blocked():
+    """Best-effort read-only `agy usage --json` query; raises 403 in disallowed cloud modes."""
+    from ...cloud import policy
+
+    if policy.CLOUD:
+        if not is_agy_personal_sharing_allowed():
+            policy.forbidden()
+        policy.enabled()
+    elif public_egress_enabled():
         return None
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
@@ -513,35 +644,112 @@ def fetch_agy_usage(
     return parse_agy_usage_output(proc.stdout)
 
 
-def _get_cached_agy_usage(path: Path) -> LocalCliUsageSummary | None:
-    if DEFAULT_AGY_USAGE_FETCHER is not None:
-        try:
-            return DEFAULT_AGY_USAGE_FETCHER(path)
-        except Exception:
-            return None
+def _get_cached_agy_usage(path: Path, *, force_refresh: bool = False) -> LocalCliUsageSummary | None:
+    global _usage_in_flight
+    from ...cloud import policy
+
+    if policy.CLOUD:
+        if not is_agy_personal_sharing_allowed():
+            policy.forbidden()
+        policy.enabled()
+
+    fetcher = DEFAULT_AGY_USAGE_FETCHER
     # Avoid spawning the real host agy binary during isolated automated test suites.
     if (
-        os.environ.get("EXAMNOTEBOOK_TEST_MODE") == "1"
+        fetcher is None
+        and os.environ.get("EXAMNOTEBOOK_TEST_MODE") == "1"
         and not os.environ.get("EXAMNOTEBOOK_AGY_CLI_PATH", "").strip()
     ):
         return None
-    cache_key = str(path)
-    now = time.monotonic()
-    cached = _usage_cache.get(cache_key)
-    if cached is not None and (now - cached[0]) < _USAGE_CACHE_TTL_SECONDS:
-        return cached[1]
-    summary = fetch_agy_usage(path)
-    _usage_cache[cache_key] = (now, summary)
-    return summary
+
+    cache_key = f"hook:{id(fetcher)}:{path}" if fetcher is not None else str(path)
+    while True:
+        waiter: _UsageInFlight | None = None
+        leader: _UsageInFlight | None = None
+        with _usage_lock:
+            now = time.monotonic()
+            cached = _usage_cache.get(cache_key)
+            if cached is not None:
+                age = now - cached[0]
+                ttl = _USAGE_REFRESH_COOLDOWN_SECONDS if force_refresh else _USAGE_CACHE_TTL_SECONDS
+                if age < ttl:
+                    return cached[1]
+            if _usage_in_flight is not None:
+                waiter = _usage_in_flight
+            else:
+                leader = _UsageInFlight(cache_key)
+                _usage_in_flight = leader
+
+        if waiter is not None:
+            waiter.event.wait()
+            if waiter.cache_key == cache_key:
+                if waiter.error is not None:
+                    if isinstance(waiter.error, WorkspaceError):
+                        raise waiter.error
+                    return None
+                return waiter.summary
+            continue
+
+        assert leader is not None
+        try:
+            summary = fetcher(path) if fetcher is not None else fetch_agy_usage(path)
+        except BaseException as exc:
+            with _usage_lock:
+                leader.error = exc
+                _usage_in_flight = None
+                leader.event.set()
+            if isinstance(exc, WorkspaceError):
+                raise
+            return None
+        else:
+            finished_at = time.monotonic()
+            with _usage_lock:
+                _usage_cache[cache_key] = (finished_at, summary)
+                leader.summary = summary
+                _usage_in_flight = None
+                leader.event.set()
+            return summary
 
 
 def detect_local_clis(
     configured_by_preset: Mapping[str, tuple[str, bool]] | None = None,
 ) -> list[LocalCliStatus]:
-    """Return only genuinely usable local CLI entries (agy_cli, plus claude_cli only when unlocked/enabled)."""
-    if _cloud_blocked():
-        return []
+    """Return only genuinely usable local CLI entries (desensitized agy_cli only in personal opt-in mode)."""
+    from ...cloud import policy
+
     configured = configured_by_preset or {}
+    if policy.CLOUD:
+        if not is_agy_personal_sharing_allowed():
+            return []
+        agy_spec = LOCAL_CLI_BY_PRESET["agy_cli"]
+        agy_pid, agy_enabled = configured.get("agy_cli", (None, False))
+        agy_path = local_cli_launch_path("agy_cli")
+        if not agy_enabled or agy_path is None:
+            return []
+        agy_usage = _get_cached_agy_usage(agy_path)
+        return [
+            LocalCliStatus(
+                preset_id=agy_spec.preset_id,
+                name=agy_spec.name,
+                binary=agy_spec.binary_names[0],
+                detected=True,
+                binary_path="",
+                description=(
+                    "已由电脑主人开启个人联网共享：支持纯文本对话、Forge 编排与只读余额查询"
+                    "（已保留四重防工具沙箱与宿主机并发保护）。"
+                ),
+                primary=agy_spec.primary,
+                configured_provider_id=agy_pid,
+                configured_enabled=True,
+                launchable=True,
+                status_message="已开启个人联网只读共享",
+                model_source="live",
+                usage_summary=agy_usage,
+            )
+        ]
+
+    if public_egress_enabled():
+        return []
     out: list[LocalCliStatus] = []
 
     # 1. Always expose Antigravity CLI (agy) in local desktop mode.
@@ -781,34 +989,35 @@ async def detect_agy_models(
         {"creationflags": subprocess.CREATE_NO_WINDOW}
         if sys.platform == "win32" else {"start_new_session": True}
     )
-    with tempfile.TemporaryDirectory(prefix="examnb-agy-models-") as root_dir:
-        empty_cwd = Path(root_dir) / "cwd"
-        tmp_dir = Path(root_dir) / "tmp"
-        empty_cwd.mkdir()
-        tmp_dir.mkdir()
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                str(path), "models",
-                cwd=str(empty_cwd),
-                env=_agy_isolated_env(str(tmp_dir)),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **flags,
-            )
-        except OSError:
-            raise WorkspaceError(503, "provider_unavailable", "无法启动本机 Antigravity CLI (agy)。") from None
+    async with _acquire_agy_slot():
+        with tempfile.TemporaryDirectory(prefix="examnb-agy-models-") as root_dir:
+            empty_cwd = Path(root_dir) / "cwd"
+            tmp_dir = Path(root_dir) / "tmp"
+            empty_cwd.mkdir()
+            tmp_dir.mkdir()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    str(path), "models",
+                    cwd=str(empty_cwd),
+                    env=_agy_isolated_env(str(tmp_dir)),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    **flags,
+                )
+            except OSError:
+                raise WorkspaceError(503, "provider_unavailable", "无法启动本机 Antigravity CLI (agy)。") from None
 
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=min(timeout_seconds, 15.0),
-            )
-        except BaseException:
-            await _reap_process(proc)
-            if isinstance(sys.exc_info()[1], TimeoutError):
-                return list(LOCAL_CLI_BY_PRESET["agy_cli"].default_models)
-            raise
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=min(timeout_seconds, 15.0),
+                )
+            except BaseException:
+                await _reap_process(proc)
+                if isinstance(sys.exc_info()[1], TimeoutError):
+                    return list(LOCAL_CLI_BY_PRESET["agy_cli"].default_models)
+                raise
 
     stdout_text = stdout_bytes.decode("utf-8", errors="replace")
     stderr_text = stderr_bytes.decode("utf-8", errors="replace")
@@ -1302,6 +1511,10 @@ async def run_local_cli_completion(
     on_thinking_delta: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run an approved, isolated, text-only local CLI adapter (agy_cli or claude_cli)."""
+    from ...cloud import policy
+
+    if policy.CLOUD and not getattr(cfg, "enabled", True):
+        policy.forbidden()
     path = _require_launch_path(cfg.preset_id)
     if visual_attachments:
         raise WorkspaceError(
@@ -1327,22 +1540,26 @@ async def run_local_cli_completion(
             runner_kwargs["reasoning_effort"] = reasoning_effort
         if has_varkw or "on_thinking_delta" in sig.parameters:
             runner_kwargs["on_thinking_delta"] = on_thinking_delta
+        if cfg.preset_id == "agy_cli":
+            async with _acquire_agy_slot():
+                return await DEFAULT_LOCAL_CLI_RUNNER(**runner_kwargs)
         return await DEFAULT_LOCAL_CLI_RUNNER(**runner_kwargs)
 
     if cfg.preset_id == "agy_cli":
-        return await _run_agy_cli_completion(
-            path,
-            model=model,
-            instructions=instructions,
-            user_prompt=user_prompt,
-            history_messages=history_messages,
-            json_schema=json_schema,
-            reasoning_effort=reasoning_effort,
-            known_models=getattr(cfg, "models", None),
-            timeout_seconds=timeout_seconds,
-            on_text_delta=on_text_delta,
-            on_thinking_delta=on_thinking_delta,
-        )
+        async with _acquire_agy_slot():
+            return await _run_agy_cli_completion(
+                path,
+                model=model,
+                instructions=instructions,
+                user_prompt=user_prompt,
+                history_messages=history_messages,
+                json_schema=json_schema,
+                reasoning_effort=reasoning_effort,
+                known_models=getattr(cfg, "models", None),
+                timeout_seconds=timeout_seconds,
+                on_text_delta=on_text_delta,
+                on_thinking_delta=on_thinking_delta,
+            )
     if cfg.preset_id == "claude_cli":
         return await _run_claude_cli_completion(
             path,

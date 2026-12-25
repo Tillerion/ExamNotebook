@@ -1,4 +1,4 @@
-import { remote, apiFetch as fetch, storageKey, storage as scopedStorage } from "../../cloud/client"
+import { isPersonalCloud, remote, apiFetch as fetch, storageKey, storage as scopedStorage } from "../../cloud/client"
 export type ProviderProtocol = "openai_compat" | "anthropic" | "gemini" | "codex_siwc" | "local_cli"
 
 export type CapabilitySlot =
@@ -230,8 +230,15 @@ export interface ProviderListResponse {
   providers: ProviderConfig[]
   codex_siwc: CodexStatusSummary
   local_clis?: LocalCliStatus[]
+  allow_personal_agy_cli?: boolean
   slots: SlotBinding[]
   slot_metadata: Record<string, { label: string; emoji: string; description: string }>
+}
+
+export interface LocalCliUsageResponse {
+  preset_id: string
+  available: boolean
+  usage_summary: LocalCliUsageSummary | null
 }
 
 export interface ProviderTestResponse {
@@ -371,6 +378,33 @@ export async function enableLocalCliProvider(presetId: string): Promise<Provider
   return cfg
 }
 
+export async function setPersonalAgyCliSharing(
+  enabled: boolean,
+): Promise<{ allow_personal_agy_cli: boolean }> {
+  const resp = await fetch(`${API_BASE}/providers/local-cli/agy_cli/personal-sharing`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      "X-ExamNotebook-Action": WORKSPACE_ACTION_HEADER,
+    },
+    body: JSON.stringify({ enabled }),
+    credentials: "same-origin",
+  })
+  if (!resp.ok) throw new Error(await readErrorMessage(resp, "更新 Antigravity CLI 个人联网共享设置失败。"))
+  const data = (await resp.json()) as { allow_personal_agy_cli: boolean }
+  notifyProviderHubChanged()
+  return data
+}
+
+export async function fetchAgyCliUsage(refresh = false): Promise<LocalCliUsageResponse> {
+  const resp = await fetch(
+    `${API_BASE}/providers/local-cli/agy_cli/usage${refresh ? "?refresh=1" : ""}`,
+    { cache: "no-store", credentials: "same-origin" },
+  )
+  if (!resp.ok) throw new Error(await readErrorMessage(resp, "读取 Antigravity CLI 余额失败。"))
+  return (await resp.json()) as LocalCliUsageResponse
+}
+
 export async function createProviderConfig(payload: {
   preset_id: string
   name: string
@@ -448,7 +482,7 @@ export async function refreshProviderModels(
   providerId: string,
 ): Promise<ProviderModelEntry[]> {
   const resp = await fetch(
-    `${API_BASE}/providers/${encodeURIComponent(providerId)}/models${remote ? "" : "?refresh=1"}`,
+    `${API_BASE}/providers/${encodeURIComponent(providerId)}/models${remote && !isPersonalCloud() ? "" : "?refresh=1"}`,
     { cache: "no-store", credentials: "same-origin" },
   )
   if (!resp.ok) throw new Error(await readErrorMessage(resp, "拉取模型列表失败。"))

@@ -6103,7 +6103,9 @@ export function ConversationThreadView({
                           <p>
                             {visibleCamp === "subscription_cli"
                               ? remote
-                                ? "当前尚未配置订阅套餐（Coding Plan）。可前往「设置 → 模型与厂商」添加编程套餐，或切换至「API 服务」。"
+                                ? isPersonalCloud()
+                                  ? "当前尚未启用订阅套餐或本机 Antigravity CLI 共享。可在电脑单机模式设置中开启共享，或切换至「API 服务」。"
+                                  : "当前尚未配置订阅套餐（Coding Plan）。可前往「设置 → 模型与厂商」添加编程套餐，或切换至「API 服务」。"
                                 : "尚未接入本机 CLI、Codex 官方订阅或编程套餐。可前往「设置 → 模型与厂商」一键接入 Antigravity CLI (agy) 或完成 Codex 订阅授权。"
                               : "尚未启用任何 API 服务商。可前往「设置 → 模型与厂商」添加 Google Gemini、OpenRouter、DeepSeek 等 API 服务。"}
                           </p>

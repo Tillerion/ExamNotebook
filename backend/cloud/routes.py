@@ -209,6 +209,7 @@ GET,PUT /settings/desktop-preferences
 GET,PUT /settings/forge-tools
 GET,PUT /settings/welcome
 GET /knowledge/parsers
+GET /providers/local-cli/agy_cli/usage
 GET,POST /skills
 PATCH,DELETE /skills/:skill_id
 POST /skills/import-upload
@@ -229,6 +230,7 @@ def permitted(method, path, personal):
                     "/api/v1/providers",
                     "/api/v1/providers/slots",
                     "/api/v1/providers/presets",
+                    "/api/v1/providers/local-cli/agy_cli/usage",
                 }
                 or bool(_PERSONAL_PROVIDER_MODELS.fullmatch(path))
             ))

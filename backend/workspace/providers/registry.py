@@ -1520,7 +1520,7 @@ def _row_to_response(row: sqlite3.Row) -> ProviderConfigResponse:
         preset_id=preset_id,
         name=str(row["name"]),
         protocol=row["protocol"],
-        base_url=str(row["base_url"] or ""),
+        base_url="" if (CLOUD and row["protocol"] == "local_cli") else str(row["base_url"] or ""),
         has_api_key=has_key,
         api_key_masked=masked,
         enabled=enabled,
@@ -1548,6 +1548,8 @@ def _row_to_runtime(row: sqlite3.Row) -> ProviderRuntimeConfig:
         from .local_cli import LOCAL_CLI_BY_PRESET, local_cli_launch_path
 
         enabled = enabled and local_cli_launch_path(preset_id) is not None
+        if policy.CLOUD and not enabled:
+            policy.forbidden()
         spec = LOCAL_CLI_BY_PRESET.get(preset_id)
         if enabled and spec:
             if not models:
@@ -1580,9 +1582,19 @@ def list_providers(conn: sqlite3.Connection) -> list[ProviderConfigResponse]:
         ).fetchall()
     except sqlite3.OperationalError:
         return []
-    from ...cloud.policy import CLOUD
-    return [_row_to_response(row) for row in rows
-            if not CLOUD or row["protocol"] in ("openai_compat", "anthropic", "gemini")]
+    from ...cloud import policy
+    out: list[ProviderConfigResponse] = []
+    for row in rows:
+        if policy.CLOUD:
+            if row["protocol"] in ("openai_compat", "anthropic", "gemini"):
+                out.append(_row_to_response(row))
+            elif policy.is_personal_agy_cli(row["preset_id"], row["protocol"], persisted=True):
+                resp = _row_to_response(row)
+                if resp.enabled:
+                    out.append(resp)
+        else:
+            out.append(_row_to_response(row))
+    return out
 
 
 def has_enabled_chat_provider(conn: sqlite3.Connection) -> bool:
@@ -1592,6 +1604,7 @@ def has_enabled_chat_provider(conn: sqlite3.Connection) -> bool:
             p.enabled and (
                 p.has_api_key
                 or policy.is_personal_ollama(p.preset_id, p.protocol, p.base_url, persisted=True)
+                or policy.is_personal_agy_cli(p.preset_id, p.protocol, persisted=True)
             )
             for p in list_providers(conn)
         )
@@ -1808,11 +1821,12 @@ def delete_provider(conn: sqlite3.Connection, provider_id: str) -> None:
 
 def list_capability_slots(conn: sqlite3.Connection) -> list[SlotBinding]:
     from ...cloud.policy import CLOUD
+    from .local_cli import local_cli_launch_path
     rows_by_slot: dict[str, sqlite3.Row] = {}
     try:
         rows = conn.execute(
-            "SELECT s.slot, s.provider_id, p.protocol, p.name AS provider_name, s.model_id, "
-            "       s.config_json, s.updated_at "
+            "SELECT s.slot, s.provider_id, p.preset_id, p.protocol, p.enabled AS provider_enabled, "
+            "       p.name AS provider_name, s.model_id, s.config_json, s.updated_at "
             "FROM capability_slots AS s "
             "LEFT JOIN provider_configs AS p ON p.id = s.provider_id"
         ).fetchall()
@@ -1837,7 +1851,17 @@ def list_capability_slots(conn: sqlite3.Connection) -> list[SlotBinding]:
                     config = {"invalid": True}
             codex = not row["provider_id"] and config.get("provider_kind") == "codex_siwc"
             from ...cloud import policy as cloud_policy
-            if CLOUD and ((codex and not cloud_policy.local_codex()) or row["protocol"] in ("codex_siwc", "local_cli")):
+            agy_slot_ok = bool(
+                row["provider_id"]
+                and cloud_policy.is_personal_agy_cli(row["preset_id"], row["protocol"], persisted=True)
+                and bool(row["provider_enabled"])
+                and local_cli_launch_path("agy_cli") is not None
+            )
+            if CLOUD and (
+                (codex and not cloud_policy.local_codex())
+                or row["protocol"] == "codex_siwc"
+                or (row["protocol"] == "local_cli" and not agy_slot_ok)
+            ):
                 out.append(SlotBinding(slot=slot))
                 continue
             if CLOUD and slot != "web_search":
@@ -1881,14 +1905,26 @@ def save_capability_slots(
             config["provider_kind"] = "codex_siwc"
         if pid is not None:
             exists = conn.execute(
-                "SELECT protocol, enabled FROM provider_configs WHERE id = ?", (pid,)
+                "SELECT preset_id, protocol, enabled FROM provider_configs WHERE id = ?", (pid,)
             ).fetchone()
             if exists is None:
                 raise WorkspaceError(
                     404, "provider_not_found", f"槽位 {item.slot} 绑定的模型厂商不存在。"
                 )
-            if policy.CLOUD and exists["protocol"] in ("codex_siwc", "local_cli"):
-                policy.forbidden()
+            if policy.CLOUD:
+                if exists["protocol"] == "codex_siwc":
+                    policy.forbidden()
+                if exists["protocol"] == "local_cli":
+                    from .local_cli import local_cli_launch_path
+
+                    if not (
+                        policy.is_personal_agy_cli(
+                            exists["preset_id"], exists["protocol"], persisted=True
+                        )
+                        and int(exists["enabled"])
+                        and local_cli_launch_path("agy_cli") is not None
+                    ):
+                        policy.forbidden()
             if policy.CLOUD and policy.PERSONAL and not int(exists["enabled"]):
                 policy.forbidden()
             if exists["protocol"] == "local_cli" and item.slot not in ("chat", "chat_backup", "memory", "reasoning", "critic"):

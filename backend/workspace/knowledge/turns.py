@@ -1403,7 +1403,14 @@ class TurnService:
                                 provider_id = hub_runtime.id
                     # Never send a personal workspace question to a second recipient implicitly.
                     backup_resolved = resolve_slot_runtime(conn, "chat_backup")
-                    if backup_resolved is not None and policy.CLOUD and backup_resolved[0].protocol in ("local_cli", "codex_siwc"):
+                    if (
+                        backup_resolved is not None
+                        and policy.CLOUD
+                        and backup_resolved[0].protocol in ("local_cli", "codex_siwc")
+                        and not policy.is_personal_agy_cli(
+                            backup_resolved[0].preset_id, backup_resolved[0].protocol, persisted=True
+                        )
+                    ):
                         backup_resolved = None
                     if backup_resolved is not None:
                         backup_runtime, backup_model, _ = backup_resolved
@@ -2039,7 +2046,14 @@ class TurnService:
                                 )
                                 provider_id = hub_runtime.id
                     backup_resolved = resolve_slot_runtime(conn, "chat_backup")
-                    if backup_resolved is not None and policy.CLOUD and backup_resolved[0].protocol in ("local_cli", "codex_siwc"):
+                    if (
+                        backup_resolved is not None
+                        and policy.CLOUD
+                        and backup_resolved[0].protocol in ("local_cli", "codex_siwc")
+                        and not policy.is_personal_agy_cli(
+                            backup_resolved[0].preset_id, backup_resolved[0].protocol, persisted=True
+                        )
+                    ):
                         backup_resolved = None
                     if backup_resolved is not None:
                         backup_runtime, backup_model, _ = backup_resolved

@@ -1922,8 +1922,11 @@ async def fetch_provider_models(
     """Fetch available models from a provider's list-models endpoint with full modality & vendor metadata."""
     from ...cloud import policy
     ollama_ok = _is_personal_local_ollama(cfg)
+    agy_ok = policy.is_personal_agy_cli(cfg.preset_id, cfg.protocol, persisted=True)
     policy.provider(cfg.protocol, cfg.base_url, preset_id=cfg.preset_id, persisted=True)
-    if policy.CLOUD and not cfg.api_key and not ollama_ok:
+    if policy.CLOUD and (policy.PERSONAL or cfg.protocol == "local_cli") and not cfg.enabled:
+        policy.forbidden()
+    if policy.CLOUD and not cfg.api_key and not ollama_ok and not agy_ok:
         policy.forbidden()
     if cfg.protocol == "local_cli":
         from .local_cli import fetch_local_cli_models
