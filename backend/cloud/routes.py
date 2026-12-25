@@ -129,6 +129,7 @@ POST /notebooks/:id/forge/books/:id/outline/suggest-chapters
 PATCH /notebooks/:id/forge/books/:id/reader-state
 POST /notebooks/:id/forge/books/outline
 GET /notebooks/:id/forge/exam-references
+POST /notebooks/:id/forge/evidence-coverage
 GET,POST /notebooks/:id/forge/exams
 DELETE,GET /notebooks/:id/forge/exams/:id
 GET /notebooks/:id/forge/exams/:id/pdf

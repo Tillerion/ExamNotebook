@@ -1,29 +1,32 @@
-import { useId, useState } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { ChevronDown, Lightbulb } from "lucide-react"
 import { SafeMarkdownContent } from "../markdown"
 import { Button } from "../../components/ui/button"
 
-export function StudyHint({ hint }: { hint: string }) {
+export function StudyHint({ hint, extraAction }: { hint: string; extraAction?: ReactNode }) {
   const [open, setOpen] = useState(false)
   const contentId = useId()
   return (
     <div className="sn-study-hint">
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        aria-expanded={open}
-        aria-controls={contentId}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <Lightbulb size={14} /> 提示{" "}
-        <ChevronDown
-          size={13}
-          aria-hidden="true"
-          className="sn-chevron-rot"
-          data-open={open ? "true" : "false"}
-        />
-      </Button>
+      <div className="sn-study-hint-bar">
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          aria-expanded={open}
+          aria-controls={contentId}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <Lightbulb size={14} /> 提示{" "}
+          <ChevronDown
+            size={13}
+            aria-hidden="true"
+            className="sn-chevron-rot"
+            data-open={open ? "true" : "false"}
+          />
+        </Button>
+        {extraAction}
+      </div>
       <div
         id={contentId}
         className="sn-disclosure-grid"

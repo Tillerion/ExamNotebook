@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import re
 import sqlite3
 from collections import Counter
@@ -20,12 +21,15 @@ from .blueprint_service import (
     generate_quiz_blueprint,
     render_blueprint_prompt_block,
 )
+from .execution_plan import resolve_model_capability
 from .grounding import (
     CONDENSED_TYPESETTING_RULES,
     CREATIVITY_LEVEL_DESCRIPTIONS,
     DIFFICULTY_DESCRIPTIONS,
     EXAM_CRAFT_RUBRIC,
     collect_course_evidence,
+    reconcile_generated_title_count,
+    resolve_target_grounding_budget,
 )
 from . import llm_bridge
 from .llm_bridge import (
@@ -93,6 +97,17 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
         },
     },
     "required": ["title", "questions"],
+}
+
+QUIZ_AUTO_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "title": {"type": "string"},
+        "has_more": {"type": "boolean"},
+        "questions": QUIZ_JSON_SCHEMA["properties"]["questions"],
+    },
+    "required": ["title", "has_more", "questions"],
 }
 
 _QUIZ_BATCH_SIZE = 20
@@ -471,18 +486,33 @@ async def preview_quiz_blueprint(
     req: QuizCreateRequest,
 ) -> PropositionBlueprint:
     """Generate an editable Stage-1 proposition blueprint draft for an interactive quiz."""
-    if req.mode != "mistake_retry" and "counts" not in req.model_fields_set:
+    is_auto_count = req.count_mode == "auto"
+    if req.mode != "mistake_retry" and not is_auto_count and "counts" not in req.model_fields_set:
         with store.transaction(write=False) as conn:
             defaults = load_global_learning_settings(conn).forge_quiz_defaults
         counts = defaults.instant if req.mode == "instant" else defaults.mock
         req = req.model_copy(update={"counts": counts.model_dump()})
     total_requested = sum(max(0, int(v)) for v in req.counts.values())
-    if total_requested <= 0:
+    if not is_auto_count and total_requested <= 0:
         raise WorkspaceError(400, "invalid_quiz_counts", "请至少选择一种题型并设置不少于 1 道题。")
     with store.transaction(write=False) as conn:
         effective_source_ids = (
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        follow_src = is_auto_count and req.auto_strategy == "follow_source"
+        bp_budget = resolve_target_grounding_budget(runtime_target, 16, 5500, follow_source=follow_src)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -490,16 +520,13 @@ async def preview_quiz_blueprint(
             conversation_ids=req.conversation_ids,
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=16,
+            budget=bp_budget,
+            follow_source=follow_src,
             query_hint=req.extra_prompt.strip() or None,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
     mode_label = "即时刷题" if req.mode == "instant" else "模拟小测"
     title = req.title.strip() or f"{bundle.notebook_title} · {mode_label}"
     return await generate_quiz_blueprint(bundle, req, title, runtime_target)
@@ -512,7 +539,7 @@ async def create_quiz_session(
     *,
     on_stage: Any = None,
 ) -> QuizSessionResponse:
-    if req.mode != "mistake_retry" and "counts" not in req.model_fields_set:
+    if req.mode != "mistake_retry" and req.count_mode == "fixed" and "counts" not in req.model_fields_set:
         with store.transaction(write=False) as conn:
             defaults = load_global_learning_settings(conn).forge_quiz_defaults
         counts = defaults.instant if req.mode == "instant" else defaults.mock
@@ -595,15 +622,35 @@ def _valid_generated_question(q: QuizQuestion) -> bool:
     )
 
 
-def _validate_quiz_questions(questions: list[QuizQuestion], requested: Counter[str]) -> None:
-    actual = Counter(q.type for q in questions)
-    if actual != requested:
-        raise WorkspaceError(
-            502,
-            "forge_invalid_model_output",
-            f"测验的题数或题型不符合设置（需要 {requested.total()} 题，收到 {actual.total()} 题）。"
-            "未保存这次小测，可以按原设置重试。",
-        )
+def _validate_quiz_questions(
+    questions: list[QuizQuestion],
+    requested: Counter[str],
+    *,
+    count_mode: str = "fixed",
+    mode: str = "instant",
+) -> None:
+    if count_mode == "auto":
+        if not questions:
+            raise WorkspaceError(
+                502,
+                "forge_invalid_model_output",
+                "测验未生成任何有效题目。未保存这次小测，可以按原设置重试。",
+            )
+        if mode == "mock" and any(q.type == "short_answer" for q in questions):
+            raise WorkspaceError(
+                502,
+                "forge_invalid_model_output",
+                "模拟小测不支持简答自评题。未保存这次小测，可以重试。",
+            )
+    else:
+        actual = Counter(q.type for q in questions)
+        if actual != requested:
+            raise WorkspaceError(
+                502,
+                "forge_invalid_model_output",
+                f"测验的题数或题型不符合设置（需要 {requested.total()} 题，收到 {actual.total()} 题）。"
+                "未保存这次小测，可以按原设置重试。",
+            )
     unique_stems = {_question_fingerprint("", q.stem) for q in questions}
     if len(unique_stems) != len(questions) or not all(_valid_generated_question(q) for q in questions):
         raise WorkspaceError(
@@ -702,8 +749,10 @@ async def _create_quiz_session(
         assert row is not None
         return _row_to_session(row)
 
+    is_auto_count = req.count_mode == "auto"
+    follow_source = is_auto_count and req.auto_strategy == "follow_source"
     total_requested = sum(max(0, int(v)) for v in req.counts.values())
-    if total_requested <= 0:
+    if not is_auto_count and total_requested <= 0:
         raise WorkspaceError(400, "invalid_quiz_counts", "请至少选择一种题型并设置不少于 1 道题。")
 
     if on_stage:
@@ -713,6 +762,24 @@ async def _create_quiz_session(
         effective_source_ids = (
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        quiz_budget = resolve_target_grounding_budget(
+            runtime_target,
+            16,
+            7500,
+            follow_source=follow_source,
+        )
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -720,16 +787,13 @@ async def _create_quiz_session(
             conversation_ids=req.conversation_ids,
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=16,
+            budget=quiz_budget,
+            follow_source=follow_source,
             query_hint=req.extra_prompt.strip() or None,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
         critic_target = (
             resolve_critic_provider_runtime(
                 conn,
@@ -751,6 +815,12 @@ async def _create_quiz_session(
 
             weakness_prompt = build_forge_weakness_focus_prompt(conn, notebook_id)
 
+    runtime_cap = resolve_model_capability(
+        provider_kind=runtime_target.kind,
+        cfg=runtime_target.cfg,
+        model_id=runtime_target.model_id,
+        reasoning_effort=runtime_target.reasoning_effort,
+    )
     diff_desc = DIFFICULTY_DESCRIPTIONS.get(
         bundle.effective_difficulty, DIFFICULTY_DESCRIPTIONS["default"]
     )
@@ -766,6 +836,24 @@ async def _create_quiz_session(
             else "命题锚点：以下方课程资料为主干，按思维发散档位要求适度拓展迁移，保证学科严谨性。"
         )
     )
+    auto_mode_rules = ""
+    if is_auto_count:
+        if follow_source:
+            auto_mode_rules = (
+                "\n【自动题量 · 原卷/参考完整提取规则】\n"
+                "- 请严格按所选原卷/参考资料的题号顺序与原始题型完整提取全部题目，绝不凭空编造原卷中未出现的题目，也不要遗漏原卷题目。\n"
+                "- 若参考资料同时附带答案/解析文档，请严格按原卷题号逐题对齐正确答案与解析。\n"
+                "- 在 JSON 字段 `has_more` 中如实标记：若原卷中仍有尚未提取的后续题目则设为 `true`，全部提取完毕后设为 `false`。\n"
+            )
+        else:
+            auto_mode_rules = (
+                "\n【自动题量 · 按资料知识密度覆盖规则】\n"
+                "- 请依据课程资料的知识密度自主决定恰当的题型与题量，宁精勿水、绝不凑数。\n"
+                "- 在 JSON 字段 `has_more` 中如实标记：若资料中仍有核心考点尚未覆盖值得继续出题则设为 `true`，已覆盖完毕设为 `false`。\n"
+            )
+        if req.mode == "mock":
+            auto_mode_rules += "- 本次为模拟小测模式，严禁生成 `short_answer` 简答题。\n"
+
     sys_prompt = (
         "你是 ExamNotebook Forge 的交互测验出题专家。\n"
         f"{grounding_line}\n\n"
@@ -773,6 +861,7 @@ async def _create_quiz_session(
         f"{EXAM_CRAFT_RUBRIC}\n\n"
         f"【难度要求】{diff_desc}\n"
         f"【思维发散度】{creativity_desc}\n"
+        "【标题规范】JSON 中的 `title` 只写简洁主题名，严禁在标题中包含具体题数（如「（20题）」「(共30题)」）。\n"
         "请严格按照 JSON Schema 输出题目数组：\n"
         "- single_choice: options 为 4 项（如 `A. ...`），选项精炼等长，answer 为单个字母如 `A`。\n"
         "- multiple_choice: options 为 4 项，answer 为字母数组如 `[\"A\", \"C\"]`。\n"
@@ -780,6 +869,7 @@ async def _create_quiz_session(
         "- short_answer: options 为空数组，answer 为简答参考答案，explanation 写明自评要点，hint 留空。\n"
         "- fill_blank: options 为空数组 `[]`，answer 为简短准确答案字符串。\n"
         "每题填写简明解析 explanation（不要在解析正文中重复“出自某资料”）、knowledge_point（不超过 15 字的考点名）以及极简 source_citation（仅写简短文件名或留空）。\n"
+        + auto_mode_rules
         + (STUDY_HINT_INSTRUCTION if req.mode == "instant" or req.allow_mock_hints else "本次模拟小测的 hint 留空。")
     )
     if quiz_skills.prompt_block:
@@ -800,41 +890,67 @@ async def _create_quiz_session(
                 bundle, req, draft_title, runtime_target, on_stage=on_stage
             )
 
+    past_exam_block = ""
+    if bundle.has_past_exam_hint:
+        if bundle.past_exam_fully_in_chunks:
+            past_exam_block = "【提示】下方资料摘录已完整收录本课原卷/考纲全文，请直接参照其原题与风格，无需重复摘抄。\n"
+        else:
+            past_exam_block = f"参考本课真题出题口吻：\n{bundle.past_exam_excerpt[:2500]}\n"
+
+    blueprint_block = render_blueprint_prompt_block(blueprint) if blueprint is not None else ""
     user_prompt = (
         f"课程名称：{bundle.notebook_title}\n"
         f"测验模式：{'即时刷题' if req.mode == 'instant' else '模拟小测'}\n"
-        + (
-            f"参考本课真题出题口吻：\n{bundle.past_exam_excerpt[:2500]}\n"
-            if bundle.has_past_exam_hint
-            else ""
-        )
+        + past_exam_block
         + (f"用户补充说明：{req.extra_prompt.strip()}\n" if req.extra_prompt.strip() else "")
-        + (f"\n{render_blueprint_prompt_block(blueprint)}\n" if blueprint is not None else "")
+        + (f"\n{blueprint_block}\n" if blueprint_block else "")
         + "\n"
-        + bundle.render_prompt_context(max_chars=7500)
+        + bundle.render_prompt_context(max_chars=quiz_budget.max_chars)
     )
 
-    async def generate(counts: dict[str, int], existing: list[QuizQuestion], timeout: float):
-        counts_text = "、".join(f"{kind}: {count} 题" for kind, count in counts.items() if count > 0)
+    async def generate(
+        counts: dict[str, int],
+        existing: list[QuizQuestion],
+        timeout: float,
+        *,
+        auto_batch_limit: int | None = None,
+    ):
+        if is_auto_count:
+            batch_limit = max(1, int(auto_batch_limit or _QUIZ_BATCH_SIZE))
+            strategy_note = "按原卷/参考完整提取" if follow_source else "按资料知识密度智能覆盖"
+            header_line = (
+                f"出题模式：自动题量（{strategy_note}，总上限 {req.max_total_count} 题；"
+                f"本批最多输出 {batch_limit} 题，若还有未提取题目请将 has_more 设为 true，提取完毕后设为 false）"
+            )
+            batch_q_count = batch_limit
+            active_schema = QUIZ_AUTO_JSON_SCHEMA
+        else:
+            counts_text = "、".join(f"{kind}: {count} 题" for kind, count in counts.items() if count > 0)
+            if req.mode == "instant" and total_requested > sum(counts.values()):
+                header_line = f"本套总题数：{total_requested} 题｜本批题型与数量：{counts_text}"
+            else:
+                header_line = f"题型与数量：{counts_text}"
+            batch_q_count = max(1, sum(counts.values()))
+            active_schema = QUIZ_JSON_SCHEMA
+
         avoid = ""
-        if req.mode == "instant":
+        if req.mode == "instant" or is_auto_count:
             recent = "\n".join(f"- {q.stem[:120]}" for q in existing[-24:])
             avoid = f"本套已收录 {len(existing)} 题。题干与考查场景须有所区别，不要复述这些题目：\n{recent}\n"
-        full_user_prompt = f"题型与数量：{counts_text}\n{avoid}{user_prompt}"
-        batch_q_count = max(1, sum(counts.values()))
+        full_user_prompt = f"{header_line}\n{avoid}{user_prompt}"
         quiz_plan = llm_bridge.plan_forge_execution(
             runtime_target,
             task_profile="batched_list",
             system_instructions=sys_prompt,
             user_prompt=full_user_prompt,
-            estimated_content_tokens=max(1800, min(9000, batch_q_count * 260)),
+            estimated_content_tokens=max(1800, min(12000, batch_q_count * 320)),
             timeout_seconds=timeout,
         )
         with llm_bridge.bind_forge_execution_plan(quiz_plan):
             return await call_forge_llm_with_runtime(
                 runtime_target, system_instructions=sys_prompt,
                 user_prompt=full_user_prompt,
-                json_schema=QUIZ_JSON_SCHEMA, schema_name="forge_interactive_quiz",
+                json_schema=active_schema, schema_name="forge_interactive_quiz",
                 timeout_seconds=quiz_plan.timeout_seconds,
                 generation_params=quiz_plan.to_generation_params(),
             )
@@ -842,7 +958,9 @@ async def _create_quiz_session(
     checkpoint_key = None
     parsed_title = ""
     provider, model = runtime_target.display_label, runtime_target.model_id
-    if req.mode == "instant":
+    if is_auto_count:
+        auto_batch_size = 12 if runtime_cap.recommended_batch_scale <= 0.6 else _QUIZ_BATCH_SIZE
+        max_total = int(req.max_total_count)
         checkpoint_key = hashlib.sha256(json.dumps(
             [
                 req.model_dump(mode="json"), sys_prompt, user_prompt, bundle.source_ids,
@@ -857,7 +975,90 @@ async def _create_quiz_session(
                 (notebook_id, checkpoint_key),
             ).fetchone()
         questions = [QuizQuestion(**q) for q in json.loads(checkpoint["questions_json"])] if checkpoint else []
-        parsed_title = str(checkpoint["title"]) if checkpoint else ""
+        parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题") if checkpoint else ""
+        seen = {_question_fingerprint("", q.stem) for q in questions}
+        stalled = 0
+        batch_num = 0
+        max_batches = max(6, math.ceil(max_total / max(1, auto_batch_size)) + 4)
+        while len(questions) < max_total and batch_num < max_batches:
+            batch_num += 1
+            batch_limit = min(auto_batch_size, max_total - len(questions))
+            if on_stage:
+                pct = min(84, 22 + int(60 * len(questions) / max(1, max_total)))
+                stage_text = (
+                    f"已自动提取 {len(questions)} 题，正在继续提取第 {batch_num} 批…"
+                    if questions
+                    else f"正在按参考资料自动识别并提取题目（第 {batch_num} 批）…"
+                )
+                on_stage("generating", stage_text, pct, runtime_target.display_label)
+            before = len(questions)
+            try:
+                res = await generate({}, questions, 480.0, auto_batch_limit=batch_limit)
+            except WorkspaceError as exc:
+                if questions:
+                    raise WorkspaceError(
+                        exc.status, exc.code,
+                        f"已保存 {len(questions)} 题。用相同设置重新生成可继续。{exc.message}",
+                    ) from exc
+                raise
+            model, provider = res.model, res.provider_name
+            parsed = try_parse_json_object(res.text)
+            if not parsed_title and parsed:
+                parsed_title = reconcile_generated_title_count(str(parsed.get("title") or ""), unit="题")
+            raw_has_more = parsed.get("has_more") if isinstance(parsed, dict) else False
+            has_more = bool(raw_has_more) if isinstance(raw_has_more, bool) else False
+            for q in _parse_quiz_questions(parsed):
+                if len(questions) >= max_total:
+                    break
+                if req.mode == "mock" and q.type == "short_answer":
+                    continue
+                fingerprint = _question_fingerprint("", q.stem)
+                if fingerprint in seen or not _valid_generated_question(q):
+                    continue
+                questions.append(q.model_copy(update={"index": len(questions)}))
+                seen.add(fingerprint)
+            added_now = len(questions) - before
+            if added_now > 0:
+                stalled = 0
+                with store.transaction(write=True) as conn:
+                    conn.execute(
+                        """INSERT INTO forge_quiz_checkpoints (notebook_id, request_key, questions_json, title)
+                           VALUES (?, ?, ?, ?) ON CONFLICT (notebook_id, request_key)
+                           DO UPDATE SET questions_json = excluded.questions_json, title = excluded.title""",
+                        (notebook_id, checkpoint_key, json.dumps([q.model_dump() for q in questions], ensure_ascii=False), parsed_title),
+                    )
+            else:
+                stalled += 1
+                if questions:
+                    # Stop gracefully if we already have valid questions and a follow-up batch yielded nothing new
+                    if not has_more or stalled >= 2:
+                        break
+                    continue
+                if stalled > _QUIZ_MAX_RETRIES:
+                    raise WorkspaceError(
+                        502,
+                        "forge_invalid_model_output",
+                        f"模型「{model}」连续未返回符合题库结构的有效题目，请重试或切换更强模型。",
+                    )
+                continue
+            if not has_more or len(questions) >= max_total:
+                break
+    elif req.mode == "instant":
+        checkpoint_key = hashlib.sha256(json.dumps(
+            [
+                req.model_dump(mode="json"), sys_prompt, user_prompt, bundle.source_ids,
+                bundle.conversation_ids, runtime_target.kind, getattr(runtime_target.cfg, "id", None),
+                runtime_target.model_id, runtime_target.reasoning_effort,
+            ],
+            sort_keys=True, ensure_ascii=False,
+        ).encode()).hexdigest()
+        with store.transaction(write=False) as conn:
+            checkpoint = conn.execute(
+                "SELECT questions_json, title FROM forge_quiz_checkpoints WHERE notebook_id = ? AND request_key = ?",
+                (notebook_id, checkpoint_key),
+            ).fetchone()
+        questions = [QuizQuestion(**q) for q in json.loads(checkpoint["questions_json"])] if checkpoint else []
+        parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题") if checkpoint else ""
         remaining = Counter(req.counts)
         remaining.subtract(q.type for q in questions)
         seen = {_question_fingerprint("", q.stem) for q in questions}
@@ -883,7 +1084,7 @@ async def _create_quiz_session(
             model, provider = res.model, res.provider_name
             parsed = try_parse_json_object(res.text)
             if not parsed_title and parsed:
-                parsed_title = str(parsed.get("title") or "").strip()[:120]
+                parsed_title = reconcile_generated_title_count(str(parsed.get("title") or ""), unit="题")
             for q in _parse_quiz_questions(parsed):
                 fingerprint = _question_fingerprint("", q.stem)
                 if batch.get(q.type, 0) <= 0 or fingerprint in seen or not _valid_generated_question(q):
@@ -912,9 +1113,9 @@ async def _create_quiz_session(
         res = await generate(req.counts, [], 900.0)
         model, provider = res.model, res.provider_name
         parsed = try_parse_json_object(res.text)
-        parsed_title = str(parsed.get("title") or "").strip() if parsed else ""
+        parsed_title = reconcile_generated_title_count(str(parsed.get("title") or ""), unit="题") if parsed else ""
         questions = _parse_quiz_questions(parsed)
-        _validate_quiz_questions(questions, +Counter(req.counts))
+        _validate_quiz_questions(questions, +Counter(req.counts), count_mode=req.count_mode, mode=req.mode)
 
     if not questions:
         raise WorkspaceError(
@@ -934,7 +1135,7 @@ async def _create_quiz_session(
             on_stage=on_stage,
         )
     # Recheck repaired items and resumed instant batches before publication.
-    _validate_quiz_questions(questions, +Counter(req.counts))
+    _validate_quiz_questions(questions, +Counter(req.counts), count_mode=req.count_mode, mode=req.mode)
     if verification_outcome is not None:
         verification_outcome.require_no_conflicts()
 
@@ -942,16 +1143,23 @@ async def _create_quiz_session(
         on_stage("saving", f"正在保存 {len(questions)} 道题…", 92, f"{provider} · {model}")
 
     mode_label = "即时刷题" if req.mode == "instant" else "模拟小测"
-    title = req.title.strip() or parsed_title or f"{bundle.notebook_title} · {mode_label}"
+    clean_parsed_title = reconcile_generated_title_count(parsed_title, unit="题")
+    title = req.title.strip() or clean_parsed_title or f"{bundle.notebook_title} · {mode_label}"
     session_id = str(uuid.uuid4())
     now = utc_now()
+    actual_counts = dict(Counter(q.type for q in questions))
     quiz_config_payload: dict[str, Any] = {
-        "counts": req.counts,
+        "counts": actual_counts if is_auto_count else req.counts,
+        "actual_counts": actual_counts,
+        "count_mode": req.count_mode,
+        "auto_strategy": req.auto_strategy,
+        "max_total_count": req.max_total_count,
         "extra_prompt": req.extra_prompt,
         "quality_mode": req.quality_mode,
         "provider": provider,
         "model": model,
         "allow_mock_hints": req.mode == "mock" and req.allow_mock_hints,
+        "evidence_coverage": bundle.coverage_summary(),
     }
     if verification_outcome is not None:
         quiz_config_payload["verification_summary"] = verification_outcome.to_summary_dict()
@@ -1175,45 +1383,75 @@ def answer_quiz_question(
 
     # Idempotency guard: if this question was already graded in this session, return existing result without double-counting!
     existing_ans = session.answers.get(key)
-    if question.type == "short_answer":
-        if req.self_correct is None or not isinstance(req.user_answer, str) or not req.user_answer.strip():
-            raise WorkspaceError(400, "self_rating_required", "请填写简答并对照参考答案自评。")
-        submitted = existing_ans["user_answer"] if existing_ans else session.pending_short.get(key)
-        if (submitted != req.user_answer.strip()
-                or (existing_ans and existing_ans["is_correct"] != req.self_correct)):
-            raise WorkspaceError(409, "short_answer_conflict", "请先提交简答并以已保存的作答自评，不可重复修改。")
-    elif req.self_correct is not None:
-        raise WorkspaceError(400, "unexpected_self_rating", "该题型不能自评。")
-    if isinstance(existing_ans, dict) and "is_correct" in existing_ans:
-        m_row = _find_quiz_mistake(conn, notebook_id, question)
-        return QuizGradeResultResponse(
-            session=_row_to_session(row, active_mistakes=_active_mistakes(conn, notebook_id)),
-            question_index=req.question_index,
-            is_correct=bool(existing_ans["is_correct"]),
-            expected_answer=question.answer,
-            explanation=question.explanation,
-            mistake_recorded=False,
-            retry_correct_count=int(m_row["retry_correct_count"]) if m_row and not m_row["is_removed"] else None,
-        )
-
-    if question.type == "short_answer":
-        is_correct = req.self_correct
-        req = req.model_copy(update={"user_answer": session.pending_short.pop(key)})
-        config = dict(session.config)
-        if session.pending_short:
-            config["pending_short"] = session.pending_short
-        conn.execute("UPDATE forge_quiz_sessions SET config_json=? WHERE notebook_id=? AND id=?",
-                     (json.dumps(config, ensure_ascii=False), notebook_id, session_id))
+    if req.give_up:
+        if isinstance(existing_ans, dict) and "is_correct" in existing_ans:
+            m_row = _find_quiz_mistake(conn, notebook_id, question)
+            return QuizGradeResultResponse(
+                session=_row_to_session(row, active_mistakes=_active_mistakes(conn, notebook_id)),
+                question_index=req.question_index,
+                is_correct=bool(existing_ans["is_correct"]),
+                expected_answer=question.answer,
+                explanation=question.explanation,
+                mistake_recorded=False,
+                retry_correct_count=int(m_row["retry_correct_count"]) if m_row and not m_row["is_removed"] else None,
+            )
+        if question.type == "short_answer" and key in session.pending_short:
+            session.pending_short.pop(key, None)
+            config = dict(session.config)
+            if session.pending_short:
+                config["pending_short"] = session.pending_short
+            else:
+                config.pop("pending_short", None)
+            conn.execute(
+                "UPDATE forge_quiz_sessions SET config_json=? WHERE notebook_id=? AND id=?",
+                (json.dumps(config, ensure_ascii=False), notebook_id, session_id),
+            )
+        is_correct = False
+        stored_user_answer: Any = None
     else:
-        is_correct = grade_answer(question, req.user_answer)
+        if question.type == "short_answer":
+            if req.self_correct is None or not isinstance(req.user_answer, str) or not req.user_answer.strip():
+                raise WorkspaceError(400, "self_rating_required", "请填写简答并对照参考答案自评。")
+            submitted = existing_ans["user_answer"] if existing_ans else session.pending_short.get(key)
+            if (submitted != req.user_answer.strip()
+                    or (existing_ans and existing_ans["is_correct"] != req.self_correct)):
+                raise WorkspaceError(409, "short_answer_conflict", "请先提交简答并以已保存的作答自评，不可重复修改。")
+        elif req.self_correct is not None:
+            raise WorkspaceError(400, "unexpected_self_rating", "该题型不能自评。")
+        if isinstance(existing_ans, dict) and "is_correct" in existing_ans:
+            m_row = _find_quiz_mistake(conn, notebook_id, question)
+            return QuizGradeResultResponse(
+                session=_row_to_session(row, active_mistakes=_active_mistakes(conn, notebook_id)),
+                question_index=req.question_index,
+                is_correct=bool(existing_ans["is_correct"]),
+                expected_answer=question.answer,
+                explanation=question.explanation,
+                mistake_recorded=False,
+                retry_correct_count=int(m_row["retry_correct_count"]) if m_row and not m_row["is_removed"] else None,
+            )
+
+        if question.type == "short_answer":
+            is_correct = req.self_correct
+            stored_user_answer = session.pending_short.pop(key)
+            config = dict(session.config)
+            if session.pending_short:
+                config["pending_short"] = session.pending_short
+            conn.execute("UPDATE forge_quiz_sessions SET config_json=? WHERE notebook_id=? AND id=?",
+                         (json.dumps(config, ensure_ascii=False), notebook_id, session_id))
+        else:
+            is_correct = grade_answer(question, req.user_answer)
+            stored_user_answer = req.user_answer
     now = utc_now()
 
     answers = dict(session.answers)
-    answers[key] = {
-        "user_answer": req.user_answer,
+    answer_entry: dict[str, Any] = {
+        "user_answer": stored_user_answer,
         "is_correct": is_correct,
         "answered_at": now,
     }
+    if req.give_up:
+        answer_entry["give_up"] = True
+    answers[key] = answer_entry
 
     conn.execute(
         """
@@ -1230,7 +1468,7 @@ def answer_quiz_question(
             question.type,
             question.knowledge_point,
             1 if is_correct else 0,
-            json.dumps(req.user_answer, ensure_ascii=False),
+            json.dumps(stored_user_answer, ensure_ascii=False),
             req.elapsed_ms,
             now,
         ),
@@ -1242,7 +1480,7 @@ def answer_quiz_question(
         session_id=session_id,
         difficulty=session.difficulty,
         question=question,
-        user_answer=req.user_answer,
+        user_answer=stored_user_answer,
         is_correct=is_correct,
         now=now,
     )

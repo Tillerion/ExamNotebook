@@ -25,7 +25,7 @@ from ..providers.tts_adapter import (
     strip_id3_frames,
 )
 from . import llm_bridge
-from .grounding import collect_course_evidence
+from .grounding import collect_course_evidence, resolve_target_grounding_budget
 from .llm_bridge import resolve_forge_provider_runtime, try_parse_json_object
 from .models import ForgeModelSelectionMixin
 
@@ -255,6 +255,20 @@ async def _generate_podcast_script(
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
         query_hint = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
+        target_err: WorkspaceError | None = None
+        try:
+            target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+                prefer_fast=True,
+            )
+        except WorkspaceError as exc:
+            target = None
+            target_err = exc
+        audio_budget = resolve_target_grounding_budget(target, 16, 7500)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -262,17 +276,12 @@ async def _generate_podcast_script(
             conversation_ids=req.conversation_ids,
             requested_difficulty="default",
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=16,
+            budget=audio_budget,
             query_hint=query_hint or None,
         )
-        target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-            prefer_fast=True,
-        )
+        if target_err is not None:
+            raise target_err
+        assert target is not None
         weakness_prompt = ""
         if req.focus_weak_points:
             from ..learning_profile import build_forge_weakness_focus_prompt
@@ -323,7 +332,7 @@ async def _generate_podcast_script(
         f"形式：{'双人对话播客' if req.format_mode == 'duo_podcast' else '单人语音串讲'}｜目标时长：约 {req.target_minutes} 分钟\n"
         + (f"用户补充要求：{req.extra_prompt.strip()}\n" if req.extra_prompt.strip() else "")
         + "\n"
-        + bundle.render_prompt_context(max_chars=7500)
+        + bundle.render_prompt_context(max_chars=audio_budget.max_chars)
     )
     if on_stage:
         on_stage("generating", f"正在由 {target.display_label} 撰写口语播客稿…", 34, target.display_label)

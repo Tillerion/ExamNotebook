@@ -407,6 +407,7 @@ class _JobRecord:
     updated_at: str
     finished_at: str | None = None
     target_asset_id: str | None = None
+    evidence_coverage: dict[str, Any] | None = None
     retry_request: ForgeJobCreateRequest | None = None
     saved_fronts: frozenset[str] = frozenset()
     saved_papers: tuple[str, ...] = ()
@@ -434,6 +435,7 @@ class _JobRecord:
             result_title=self.result_title,
             result_count=self.result_count,
             error_message=self.error_message,
+            evidence_coverage=self.evidence_coverage,
             created_at=self.created_at,
             updated_at=self.updated_at,
             finished_at=self.finished_at,
@@ -621,9 +623,15 @@ class ForgeJobManager:
         now = utc_now()
         job_id = f"fjob_{uuid.uuid4().hex[:12]}"
         custom_title = req.title.strip() or str(getattr(parsed_req, "title", "") or "").strip()
-        display_title = f"{_JOB_KIND_LABELS[req.kind]} · {target_title}" if target_kind else (
-            custom_title or f"{course_title} · {_JOB_KIND_LABELS[req.kind]}"
-        )
+        if target_kind:
+            display_title = f"{_JOB_KIND_LABELS[req.kind]} · {target_title}"
+        elif custom_title:
+            display_title = custom_title
+        elif req.kind == "quiz" and getattr(parsed_req, "count_mode", "fixed") == "auto":
+            quiz_mode_label = _QUIZ_MODE_LABELS.get(str(getattr(parsed_req, "mode", "instant")), "交互测验")
+            display_title = f"{course_title} · {quiz_mode_label}（跟随参考资料）"
+        else:
+            display_title = f"{course_title} · {_JOB_KIND_LABELS[req.kind]}"
         if runtime is not None:
             model_label = runtime.display_label or runtime.model_id or "默认 AI 模型"
             if runtime.reasoning_effort:
@@ -912,6 +920,9 @@ class ForgeJobManager:
                     rec.result_kind = "quiz"
                     rec.result_title = session.title
                     rec.result_count = session.total_count
+                    cov = session.config.get("evidence_coverage")
+                    if isinstance(cov, dict):
+                        rec.evidence_coverage = cov
                 elif rec.kind == "flashcards":
                     def remember_batch(keys: frozenset[str]) -> None:
                         rec.saved_fronts = keys
@@ -946,7 +957,10 @@ class ForgeJobManager:
             rec.saved_papers = ()
             rec.state = "completed"
             rec.progress_pct = 100
-            rec.stage_label = "微调完成" if is_refine else "制作完成"
+            if rec.kind == "quiz" and getattr(parsed_req, "count_mode", "fixed") == "auto" and rec.result_count:
+                rec.stage_label = f"制作完成 · 实际 {rec.result_count} 题"
+            else:
+                rec.stage_label = "微调完成" if is_refine else "制作完成"
             rec.updated_at = now
             rec.finished_at = now
             try:

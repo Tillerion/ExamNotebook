@@ -242,9 +242,57 @@ export interface ForgeJob {
   result_title: string | null
   result_count: number | null
   error_message: string | null
+  evidence_coverage?: ForgeEvidenceCoverageResponse | null
   created_at: string
   updated_at: string
   finished_at: string | null
+}
+
+export interface SourceCoverageItem {
+  source_id: string
+  title: string
+  total_chars: number
+  included_chars: number
+  total_chunks: number
+  included_chunks: number
+  coverage_ratio: number
+  truncated: boolean
+}
+
+export interface ForgeEvidenceCoverageRequest extends ForgeModelSelection {
+  tool_kind?: ForgeFeedKind
+  source_ids?: string[]
+  conversation_ids?: string[]
+  allow_free_generation?: boolean
+  follow_source?: boolean
+  query_hint?: string
+}
+
+export interface ForgeEvidenceCoverageResponse {
+  source_count: number
+  total_available_chars: number
+  included_chars: number
+  total_available_chunks: number
+  included_chunks: number
+  budget_chars: number
+  budget_chunks: number
+  model_context_window: number | null
+  model_label: string
+  coverage_ratio: number
+  truncated: boolean
+  pairing_active: boolean
+  per_source_coverage: SourceCoverageItem[]
+}
+
+export function estimateForgeEvidenceCoverage(
+  notebookId: string,
+  payload: ForgeEvidenceCoverageRequest,
+  signal?: AbortSignal,
+): Promise<ForgeEvidenceCoverageResponse> {
+  return requestJson<ForgeEvidenceCoverageResponse>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/evidence-coverage`,
+    { method: "POST", body: JSON.stringify(payload), signal },
+  )
 }
 
 export type ForgeCreativityLevel = 1 | 2 | 3 | 4 | 5
@@ -678,7 +726,7 @@ export interface QuizSession {
   config: Record<string, unknown>
   pending_short?: Record<string, string>
   questions: QuizQuestion[]
-  answers: Record<string, { user_answer: unknown; is_correct: boolean; answered_at: string }>
+  answers: Record<string, { user_answer: unknown; is_correct: boolean; answered_at: string; give_up?: boolean }>
   collected_indices?: number[]
   in_mistake_book_indices?: number[]
   score: number | null
@@ -810,10 +858,16 @@ export function collectQuizQuestion(notebookId: string, quizId: string, index: n
   )
 }
 
+export type QuizCountMode = "fixed" | "auto"
+export type QuizAutoStrategy = "follow_source" | "coverage"
+
 export type QuizCreatePayload = ForgeModelSelection &
   ForgeVerificationSelection & {
     title?: string
     mode: QuizMode
+    count_mode?: QuizCountMode
+    auto_strategy?: QuizAutoStrategy
+    max_total_count?: number
     allow_mock_hints?: boolean
     difficulty?: ForgeDifficulty
     creativity_level?: ForgeCreativityLevel
@@ -857,7 +911,7 @@ export function revealQuizReference(
 export function answerQuizQuestion(
   notebookId: string,
   sessionId: string,
-  payload: { question_index: number; user_answer: unknown; self_correct?: boolean; elapsed_ms?: number },
+  payload: { question_index: number; user_answer?: unknown; self_correct?: boolean; give_up?: boolean; elapsed_ms?: number },
 ): Promise<QuizGradeResult> {
   return requestJson<QuizGradeResult>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/quizzes/${encodeURIComponent(sessionId)}/answer`,

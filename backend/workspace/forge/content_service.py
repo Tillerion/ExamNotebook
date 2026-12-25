@@ -15,6 +15,7 @@ from .grounding import (
     CONDENSED_TYPESETTING_RULES,
     DIFFICULTY_DESCRIPTIONS,
     collect_course_evidence,
+    resolve_target_grounding_budget,
 )
 from . import llm_bridge
 from .llm_bridge import call_forge_llm_with_runtime, resolve_forge_provider_runtime
@@ -67,6 +68,19 @@ async def create_report(
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
         report_query = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        report_budget = resolve_target_grounding_budget(runtime_target, 18, 8500)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -74,16 +88,12 @@ async def create_report(
             conversation_ids=req.conversation_ids,
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=18,
+            budget=report_budget,
             query_hint=report_query or None,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
         from ..skills import resolve_skills_prompt
 
         report_skills = resolve_skills_prompt(conn, notebook_id, scope="report")
@@ -118,7 +128,7 @@ async def create_report(
         f"报告标题：{title}\n"
         + (f"用户补充说明：{req.extra_prompt.strip()}\n" if req.extra_prompt.strip() else "")
         + "\n"
-        + bundle.render_prompt_context(max_chars=8500)
+        + bundle.render_prompt_context(max_chars=report_budget.max_chars)
     )
 
     if on_stage:
@@ -209,6 +219,19 @@ async def refine_report(
         current = _row_to_asset(row)
         if req.base_revision is not None and current.revision != req.base_revision:
             raise WorkspaceError(409, "forge_revision_conflict", "报告已有更新，请打开最新版再提交。")
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind or current.config.get("provider_kind"),
+                provider_id=req.provider_id or current.config.get("provider_id"),
+                model=req.model or current.config.get("model"),
+                reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        ref_budget = resolve_target_grounding_budget(runtime_target, 36, 7000)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -216,14 +239,11 @@ async def refine_report(
             conversation_ids=current.conversation_ids,
             requested_difficulty=req.difficulty or current.difficulty,
             allow_empty_evidence=bool(current.config.get("allow_free_generation")) or not current.source_ids,
+            budget=ref_budget,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind or current.config.get("provider_kind"),
-            provider_id=req.provider_id or current.config.get("provider_id"),
-            model=req.model or current.config.get("model"),
-            reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
 
     sys_prompt = (
         "请根据用户的微调要求修订下方研习报告，保留未要求修改的部分，返回完整报告，严禁编造课程资料之外的内容。\n"
@@ -232,7 +252,7 @@ async def refine_report(
     user_prompt = (
         f"【用户微调指令】\n{req.instruction.strip()}\n\n"
         f"【原报告】\n{current.content_markdown}\n\n"
-        f"{bundle.render_prompt_context(max_chars=7000)}"
+        f"{bundle.render_prompt_context(max_chars=ref_budget.max_chars)}"
     )
     refine_plan = llm_bridge.plan_forge_execution(
         runtime_target,
@@ -340,6 +360,19 @@ async def create_mindmap(
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
         mm_query = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        mm_budget = resolve_target_grounding_budget(runtime_target, 16, 7500)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -347,16 +380,12 @@ async def create_mindmap(
             conversation_ids=req.conversation_ids,
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=16,
+            budget=mm_budget,
             query_hint=mm_query or None,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
         from ..skills import resolve_skills_prompt
 
         report_skills = resolve_skills_prompt(conn, notebook_id, scope="report")
@@ -389,7 +418,7 @@ async def create_mindmap(
         f"深度档位：{DIFFICULTY_DESCRIPTIONS[bundle.effective_difficulty]}\n"
         + (f"用户补充说明：{req.extra_prompt.strip()}\n" if req.extra_prompt.strip() else "")
         + "\n"
-        + bundle.render_prompt_context(max_chars=7500)
+        + bundle.render_prompt_context(max_chars=mm_budget.max_chars)
     )
 
     if on_stage:
@@ -491,6 +520,19 @@ async def refine_mindmap(
         current = _row_to_asset(row)
         if req.base_revision is not None and current.revision != req.base_revision:
             raise WorkspaceError(409, "forge_revision_conflict", "导图已有更新，请打开最新版再提交。")
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind or current.config.get("provider_kind"),
+                provider_id=req.provider_id or current.config.get("provider_id"),
+                model=req.model or current.config.get("model"),
+                reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        mm_ref_budget = resolve_target_grounding_budget(runtime_target, 36, 6000)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -498,14 +540,11 @@ async def refine_mindmap(
             conversation_ids=current.conversation_ids,
             requested_difficulty=current.difficulty,
             allow_empty_evidence=bool(current.config.get("allow_free_generation")) or not current.source_ids,
+            budget=mm_ref_budget,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind or current.config.get("provider_kind"),
-            provider_id=req.provider_id or current.config.get("provider_id"),
-            model=req.model or current.config.get("model"),
-            reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
 
     if on_stage:
         on_stage("generating", "正在等待模型修订导图…", 48, runtime_target.display_label)
@@ -514,7 +553,7 @@ async def refine_mindmap(
     )
     mm_refine_user = (
         f"微调指令：{req.instruction.strip()}\n\n原导图：\n{current.content_markdown}\n\n"
-        f"{bundle.render_prompt_context(max_chars=6000)}"
+        f"{bundle.render_prompt_context(max_chars=mm_ref_budget.max_chars)}"
     )
     mm_refine_plan = llm_bridge.plan_forge_execution(
         runtime_target,

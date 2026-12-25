@@ -21,6 +21,8 @@ from .grounding import (
     CONDENSED_TYPESETTING_RULES,
     DIFFICULTY_DESCRIPTIONS,
     collect_course_evidence,
+    reconcile_generated_title_count,
+    resolve_target_grounding_budget,
 )
 from . import llm_bridge
 from .llm_bridge import (
@@ -1176,7 +1178,7 @@ async def convert_outline_to_deck(
                 "每页仅按对应 `layout` 输出所需字段；若需 `svg` 图示请保持 `visual_code` 为空并填写 `visual_id` 与 `visual_brief`。"
                 + ("" if use_strict_conv else f"\n{_PPT_COMPACT_JSON_CONTRACT}")
             ),
-            done_criteria="页数与用户定稿大纲逐页一致，每页标题与结构完整。",
+            done_criteria="页数与用户定稿大纲逐页一致，每页标题与结构完整；JSON 顶层 `title` 只写简洁主题名，严禁写入页数或张数后缀。",
             extras=(skill_block,),
         )
         user_prompt = (
@@ -1207,7 +1209,7 @@ async def convert_outline_to_deck(
         count = len(headings) if custom_md else len(current.slides)
         lo, hi = (count, count) if count else (min(4, len(current.slides)) or 1, 40)
         slides = _normalize_slides(_checked_pages(llm_res, parsed.get("slides"), lo, min(hi, 40)), current.title)
-        next_title = str(parsed.get("title") or "").strip()[:120] or current.title
+        next_title = reconcile_generated_title_count(str(parsed.get("title") or ""), unit="页") or current.title
         meta["model"] = llm_res.model
         meta.pop("custom_markdown", None)
 
@@ -1252,6 +1254,20 @@ async def preview_presentation_outline(
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
         query_hint = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
+        target_err: WorkspaceError | None = None
+        try:
+            target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+                prefer_fast=True,
+            )
+        except WorkspaceError as exc:
+            target = None
+            target_err = exc
+        budget = resolve_target_grounding_budget(target, 18, 6500)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -1259,17 +1275,12 @@ async def preview_presentation_outline(
             conversation_ids=req.conversation_ids,
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=18,
+            budget=budget,
             query_hint=query_hint or None,
         )
-        target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-            prefer_fast=True,
-        )
+        if target_err is not None:
+            raise target_err
+        assert target is not None
 
     purpose_meta = PPT_PURPOSE_META.get(req.purpose, PPT_PURPOSE_META["lecture"])
     density_meta = PPT_DENSITY_META.get(req.density, PPT_DENSITY_META["balanced"])
@@ -1286,7 +1297,8 @@ async def preview_presentation_outline(
         f"{skill_block}\n\n"
         f"【演示场景】{purpose_meta['label']}：{purpose_meta['prompt']}\n"
         f"【信息密度】{density_meta['label']}：{density_meta['prompt']}\n"
-        f"{page_rule}，严格输出 JSON（第 1 页必为 cover，末页必为 summary，合理轮换版式并安排合适的数据图或分支架构图）。"
+        f"{page_rule}，严格输出 JSON（第 1 页必为 cover，末页必为 summary，合理轮换版式并安排合适的数据图或分支架构图）。\n"
+        "标题规则：JSON 中的 `title` 只写简洁主题名，严禁包含页数或张数后缀（如「（15页）」「(共20张)」）。"
     )
     user_prompt = (
         f"课程名称：{bundle.notebook_title}\n"
@@ -1294,7 +1306,7 @@ async def preview_presentation_outline(
         f"篇幅控制：{range_label}｜演示场景：{purpose_meta['label']}（{audience}）｜信息密度：{density_meta['label']}\n"
         + (f"用户补充要求：{req.extra_prompt.strip()}\n" if req.extra_prompt.strip() else "")
         + "\n"
-        + bundle.render_prompt_context(max_chars=6500)
+        + bundle.render_prompt_context(max_chars=budget.max_chars)
     )
     ol_plan = llm_bridge.plan_forge_execution(
         target,
@@ -1317,8 +1329,14 @@ async def preview_presentation_outline(
         )
     parsed = try_parse_json_object(res.text) or {}
     items = _parse_outline_items(_checked_pages(res, parsed.get("slides"), min_n, max_n))
+    raw_outline_title = str(parsed.get("title") or "").strip()
+    clean_outline_title = (
+        req.title.strip()
+        or reconcile_generated_title_count(raw_outline_title, unit="页")
+        or title
+    )
     return PresentationOutlineResponse(
-        title=str(parsed.get("title") or title).strip()[:120],
+        title=clean_outline_title[:120],
         subtitle=str(parsed.get("subtitle") or f"{bundle.notebook_title} · {audience}").strip()[:200],
         theme=req.theme,
         slides=items,
@@ -1383,6 +1401,21 @@ async def create_presentation(
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
         query_hint = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
+        target_err: WorkspaceError | None = None
+        try:
+            target: ForgeRuntimeTarget | None = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+        except WorkspaceError as exc:
+            target = None
+            target_err = exc
+        base_chunks = 32 if (is_outline_only or is_long_deck_eligible) else 20
+        base_chars = 15000 if (is_outline_only or is_long_deck_eligible) else 9500
+        budget = resolve_target_grounding_budget(target, base_chunks, base_chars)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -1390,17 +1423,13 @@ async def create_presentation(
             conversation_ids=req.conversation_ids,
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=32 if (is_outline_only or is_long_deck_eligible) else 20,
+            budget=budget,
             query_hint=query_hint or None,
         )
+        if target_err is not None:
+            raise target_err
+        assert target is not None
         conv_titles = _resolve_conversation_titles(conn, notebook_id, bundle.conversation_ids)
-        target: ForgeRuntimeTarget = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-        )
         weakness_prompt = ""
         if req.focus_weak_points:
             from ..learning_profile import build_forge_weakness_focus_prompt
@@ -1446,15 +1475,15 @@ async def create_presentation(
             f"{svg_decouple_rule}\n"
             + ("严格按紧凑 JSON Schema 输出每页对应版式字段。" if use_strict_deck else _PPT_COMPACT_JSON_CONTRACT)
         ),
-        done_criteria="页码从 1 连续递增、第 1 页为 cover、每页包含非空标题与对应版式主体内容。",
+        done_criteria="页码从 1 连续递增、第 1 页为 cover、每页包含非空标题与对应版式主体内容；JSON 顶层 `title` 只写简洁主题名，严禁写入页数或张数后缀（如「（15页）」）。",
         extras=(skill_block, CONDENSED_TYPESETTING_RULES),
     )
     if weakness_prompt:
         sys_prompt = f"{sys_prompt}\n\n{weakness_prompt}"
 
-    context_budget = 15000 if (is_outline_only or is_long_deck_eligible) else 9500
+    context_budget = budget.max_chars
     evidence_text = bundle.render_prompt_context(max_chars=context_budget)
-    evidence_char_count = sum(len(getattr(c, "content", "") or "") for c in getattr(bundle, "chunks", []) or [])
+    evidence_char_count = sum(len(getattr(c, "text", "") or "") for c in getattr(bundle, "chunks", []) or [])
     evidence_chunk_count = len(getattr(bundle, "chunks", []) or [])
 
     # Decide whether to run master-outline planning + multi-batch expansion (>20 slides)
@@ -1484,7 +1513,8 @@ async def create_presentation(
             f"{skill_block}\n\n{grounding_rule}\n\n"
             f"【演示场景】{purpose_meta['label']}：{purpose_meta['prompt']}\n"
             f"【信息密度】{density_meta['label']}：{density_meta['prompt']}\n"
-            f"{plan_page_rule}，严格按 JSON Schema 输出每页标题与核心内容目标。"
+            f"{plan_page_rule}，严格按 JSON Schema 输出每页标题与核心内容目标。\n"
+            "标题规则：顶层 `title` 只写简洁主题名，严禁包含页数后缀。"
         )
         plan_user = (
             f"课程名称：{bundle.notebook_title}\n"
@@ -1515,7 +1545,11 @@ async def create_presentation(
             )
         plan_parsed = try_parse_json_object(plan_res.text) or {}
         master_plan = _parse_outline_items(_checked_pages(plan_res, plan_parsed.get("slides"), min_n, max_n))
-        planned_title = req.title.strip() or str(plan_parsed.get("title") or "").strip()[:120] or title
+        planned_title = (
+            req.title.strip()
+            or reconcile_generated_title_count(str(plan_parsed.get("title") or ""), unit="页")
+            or title
+        )
 
     theme_line = "" if is_outline_only else f"视觉基调：{PPT_THEME_META[req.theme]['label']}\n"
     batched_mode = bool(master_plan and len(master_plan) > PPT_BATCH_THRESHOLD)
@@ -1588,7 +1622,7 @@ async def create_presentation(
                 )
             parsed_batch = try_parse_json_object(llm_res.text) or {}
             if b_idx == 1 and not req.title.strip():
-                cand_t = str(parsed_batch.get("title") or "").strip()[:120]
+                cand_t = reconcile_generated_title_count(str(parsed_batch.get("title") or ""), unit="页")
                 if cand_t:
                     final_title = cand_t
             collected_raw_slides.extend(_checked_pages(
@@ -1648,7 +1682,11 @@ async def create_presentation(
         parsed = try_parse_json_object(llm_res.text)
         lo, hi = (len(master_plan), len(master_plan)) if master_plan else (min_n, max_n)
         slides = _normalize_slides(_checked_pages(llm_res, (parsed or {}).get("slides"), lo, hi), planned_title)
-        final_title = req.title.strip() or str((parsed or {}).get("title") or "").strip()[:120] or planned_title
+        final_title = (
+            req.title.strip()
+            or reconcile_generated_title_count(str((parsed or {}).get("title") or ""), unit="页")
+            or planned_title
+        )
 
     if is_outline_only:
         slides = [s.model_copy(update={"visual_brief": ""}) for s in slides]
@@ -1906,16 +1944,17 @@ async def refine_presentation(
         )
         evidence_excerpt = ""
         try:
+            ref_budget = resolve_target_grounding_budget(target, 12, 5000)
             bundle = collect_course_evidence(
                 conn,
                 notebook_id,
                 source_ids=current.source_ids,
                 conversation_ids=current.conversation_ids,
                 allow_empty_evidence=True,
-                max_chunks=12,
+                budget=ref_budget,
                 query_hint=req.instruction.strip() or current.title,
             )
-            evidence_excerpt = bundle.render_prompt_context(max_chars=5000)
+            evidence_excerpt = bundle.render_prompt_context(max_chars=ref_budget.max_chars)
         except Exception:
             evidence_excerpt = ""
 
