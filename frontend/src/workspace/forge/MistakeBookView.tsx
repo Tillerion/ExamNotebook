@@ -43,6 +43,7 @@ import {
   type ForgeFolders,
 } from "./forgeApi"
 import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
+import { PassageSelectionBar } from "../selection"
 import "./forge.css"
 
 const MISTAKE_PAGE_SIZE = 24
@@ -123,6 +124,7 @@ export function MistakeBookView({
   onBackToPath,
 }: MistakeBookViewProps) {
   const [showSources] = useForgeShowSources()
+  const viewRef = useRef<HTMLDivElement>(null)
   const notebookSources = useNotebookSourcesForCitations(notebookId)
   const { contentZoomStyle } = useForgeContentZoom()
   const lastView = lastViewByCourse.get(notebookId)
@@ -363,7 +365,7 @@ export function MistakeBookView({
   }
 
   return (
-    <div className="sn-forge-view" data-testid="forge-mistakes-view">
+    <div ref={viewRef} className="sn-forge-view" data-testid="forge-mistakes-view">
       <header className="sn-forge-header">
         <div className="sn-forge-header-left">
           <span className="sn-forge-header-icon sn-forge-tone-mistakes">
@@ -704,6 +706,15 @@ export function MistakeBookView({
       {zoomImage && (
         <ChatImagePreview image={zoomImage} onClose={() => setZoomImage(null)} />
       )}
+      <PassageSelectionBar
+        containerRef={viewRef}
+        notebookId={notebookId}
+        contextTitle={`${notebookTitle} · 错题本`}
+        onAskTutor={onAskTutor ? (prompt) => onAskTutor(prompt) : undefined}
+        onForgeDataChanged={onForgeDataChanged}
+        enabled={!folderSummary}
+        testId="mistakes-selection-toolbar"
+      />
     </div>
   )
 }

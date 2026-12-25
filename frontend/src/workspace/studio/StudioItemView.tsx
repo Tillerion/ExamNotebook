@@ -458,6 +458,7 @@ export function StudioItemView({
         notebookId={notebook.id}
         notebookTitle={notebook.title}
         onOpenSource={onOpenSource}
+        onAskTutor={onAskTutor}
         onForgeDataChanged={onForgeDataChanged}
       />
     )

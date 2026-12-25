@@ -301,8 +301,6 @@
 .pdf-selectable ::selection {background:#148cdb55;color:transparent}
 .reader-phone-only,.sn-workspace .reader-phone-only {display:none}
 .sn-workspace:not([data-fusion=desktop]){
-  & .sn-selection-toolbar {position:fixed;left:8px!important;max-width:calc(100vw - 16px);overflow:auto;box-sizing:border-box}
-  & .sn-selection-toolbar button {min-height:44px;flex:none}
   & .sn-reader-pdf .sn-reader-file-meta:not(:has(.sn-reader-citation-pill)){display:none}
   & .sn-reader-pdf .sn-reader-toolbar-group {justify-content:center;max-width:100%;gap:4px}
   & .sn-reader-pdf .sn-reader-toolbar {min-height:44px;padding-block:0}
@@ -320,9 +318,6 @@
   &:has([data-testid=pdf-annotation-toolbar]) .sn-reader-pdf .sn-reader-toolbar {display:none}
 }
 
-.sn-workspace:not([data-fusion=desktop]) .sn-selection-toolbar {
-  flex-wrap:wrap;white-space:normal;max-height:154px;overflow-y:auto;z-index:120;
-}
 .sn-workspace[data-reading-pane]:not([data-reader-tools]) .sn-book-kicker-model {display:none}
 .sn-workspace[data-reading-pane] .fusion-slide summary {font-weight:600;font-size:16px;line-height:1.5}
 .sn-workspace[data-reading-pane] .fusion-slide[open] {font-size:17px;line-height:1.7;max-height:none}

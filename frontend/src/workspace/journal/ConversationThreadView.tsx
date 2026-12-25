@@ -52,6 +52,7 @@ import {
 } from "../motion"
 import { createFlashcard } from "../forge/forgeApi"
 import { consumeForgeTutorDraft, FORGE_PREFILL_EVENT } from "../forge/ReaderSelectionToolbar"
+import { copyTextSafely, extractSelectedText } from "../selection"
 import type { ForgeTutorAttachment } from "../forge/forgeApi"
 import { evidenceTerms, highlightEvidenceText } from "../markdown/evidenceHighlights"
 import {
@@ -1025,7 +1026,13 @@ export function ConversationThreadView({
   const [selectedTurnIds, setSelectedTurnIds] = useState<Set<string>>(() => new Set())
   const [exportDialogOpen, setExportDialogOpen] = useState(false)
   const [exportInitialIds, setExportInitialIds] = useState<string[] | undefined>(undefined)
-  const [selectedQuote, setSelectedQuote] = useState<string | null>(null)
+  const [selectedQuote, setSelectedQuote] = useState<{
+    fullText: string
+    preview: string
+  } | null>(null)
+  const [quoteCopyState, setQuoteCopyState] = useState<"idle" | "copied" | "failed">("idle")
+  const quoteCopyTimerRef = useRef<number | null>(null)
+  const messagesListRef = useRef<HTMLOListElement | null>(null)
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(conversationTitle)
@@ -2870,26 +2877,117 @@ export function ConversationThreadView({
     })
   }
 
-  function handleMessagesSelectionChange() {
-    const sel = window.getSelection()
-    if (!sel || sel.isCollapsed) {
+  const evaluateMessagesSelection = useCallback(() => {
+    const listEl = messagesListRef.current
+    const sel = window.getSelection?.() ?? null
+    if (!listEl || !sel || sel.isCollapsed || sel.rangeCount === 0) {
       setSelectedQuote(null)
       return
     }
-    const raw = sel.toString().replace(/\s+/g, " ").trim()
-    if (raw.length < 4) {
+    const anchorNode = sel.anchorNode
+    const focusNode = sel.focusNode
+    if (!anchorNode || !listEl.contains(anchorNode)) {
+      setSelectedQuote(null)
+      return
+    }
+    if (focusNode && !listEl.contains(focusNode)) {
       setSelectedQuote(null)
       return
     }
     const anchorEl =
-      sel.anchorNode instanceof Element
-        ? sel.anchorNode
-        : sel.anchorNode?.parentElement
-    if (!anchorEl || !anchorEl.closest('[data-role="assistant"]')) {
+      anchorNode instanceof Element ? anchorNode : anchorNode.parentElement
+    const focusEl =
+      focusNode instanceof Element ? focusNode : focusNode?.parentElement ?? null
+    if (
+      !anchorEl ||
+      !anchorEl.closest('[data-role="assistant"]') ||
+      anchorEl.closest("input, textarea, [contenteditable='true'], [contenteditable=''], button, select") ||
+      focusEl?.closest("input, textarea, [contenteditable='true'], [contenteditable=''], button, select")
+    ) {
       setSelectedQuote(null)
       return
     }
-    setSelectedQuote(raw.slice(0, 180))
+    const extracted = extractSelectedText(sel)
+    const compactPreview = extracted.replace(/\s+/g, " ").trim()
+    if (compactPreview.length < 2) {
+      setSelectedQuote(null)
+      return
+    }
+    setSelectedQuote({
+      fullText: extracted,
+      preview: compactPreview.slice(0, 180),
+    })
+  }, [])
+
+  useEffect(() => {
+    setQuoteCopyState("idle")
+    if (quoteCopyTimerRef.current !== null) {
+      window.clearTimeout(quoteCopyTimerRef.current)
+      quoteCopyTimerRef.current = null
+    }
+  }, [selectedQuote?.fullText])
+
+  useEffect(() => {
+    return () => {
+      if (quoteCopyTimerRef.current !== null) {
+        window.clearTimeout(quoteCopyTimerRef.current)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    let timer: number | null = null
+    const cancel = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer)
+        timer = null
+      }
+    }
+    const handleSelectionChange = () => {
+      const sel = window.getSelection?.() ?? null
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        cancel()
+        setSelectedQuote(null)
+        return
+      }
+      cancel()
+      timer = window.setTimeout(() => {
+        timer = null
+        evaluateMessagesSelection()
+      }, 120)
+    }
+    const handlePointerFinish = (event: Event) => {
+      const target = event.target instanceof Element ? event.target : null
+      if (target?.closest(".sn-selection-followup-bar")) return
+      cancel()
+      evaluateMessagesSelection()
+    }
+    document.addEventListener("selectionchange", handleSelectionChange)
+    document.addEventListener("touchend", handlePointerFinish, { passive: true })
+    document.addEventListener("pointerup", handlePointerFinish)
+    return () => {
+      cancel()
+      document.removeEventListener("selectionchange", handleSelectionChange)
+      document.removeEventListener("touchend", handlePointerFinish)
+      document.removeEventListener("pointerup", handlePointerFinish)
+    }
+  }, [evaluateMessagesSelection])
+
+  function handleMessagesSelectionChange() {
+    evaluateMessagesSelection()
+  }
+
+  async function handleCopySelectedQuote() {
+    if (!selectedQuote) return
+    const ok = await copyTextSafely(selectedQuote.fullText)
+    if (quoteCopyTimerRef.current !== null) {
+      window.clearTimeout(quoteCopyTimerRef.current)
+    }
+    setQuoteCopyState(ok ? "copied" : "failed")
+    quoteCopyTimerRef.current = window.setTimeout(() => {
+      quoteCopyTimerRef.current = null
+      setQuoteCopyState("idle")
+    }, 1200)
   }
 
   function executeTurn(params: ExecuteTurnParams) {
@@ -4377,6 +4475,7 @@ export function ConversationThreadView({
           </div>
         ) : (
           <ol
+            ref={messagesListRef}
             className="sn-journal-messages"
             aria-label="历史消息"
             onMouseUp={handleMessagesSelectionChange}
@@ -5272,16 +5371,39 @@ export function ConversationThreadView({
       >
         <div className="sn-composer-shell">
           {selectedQuote && (
-            <div className="sn-selection-followup-bar" role="region" aria-label="选段追问">
-              <span className="sn-selection-followup-text" title={selectedQuote}>
-                已选片段：「{selectedQuote}」
+            <div
+              className="sn-selection-followup-bar"
+              role="region"
+              aria-label="选段追问"
+              data-testid="conversation-selection-followup-bar"
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerDown={(e) => e.preventDefault()}
+            >
+              <span className="sn-selection-followup-text" title={selectedQuote.preview}>
+                已选片段：「{selectedQuote.preview}」
               </span>
-              <div className="sn-rich-head-tools">
+              <div className="sn-rich-head-tools sn-selection-followup-actions">
+                <button
+                  type="button"
+                  className={`sn-journal-btn sn-selection-followup-copy${quoteCopyState === "copied" ? " is-copied" : ""}`}
+                  data-testid="conversation-selection-copy-btn"
+                  onClick={() => void handleCopySelectedQuote()}
+                >
+                  {quoteCopyState === "copied" ? <Check size={13} /> : <Copy size={13} />}
+                  <span>
+                    {quoteCopyState === "copied"
+                      ? "已复制"
+                      : quoteCopyState === "failed"
+                        ? "请手动复制"
+                        : "复制"}
+                  </span>
+                </button>
                 <button
                   type="button"
                   className="sn-journal-btn sn-journal-btn-primary"
+                  data-testid="conversation-selection-ask-btn"
                   onClick={() =>
-                    handleInsertFollowUp(`> ${selectedQuote}\n\n请进一步解释这段内容：`)
+                    handleInsertFollowUp(`> ${selectedQuote.fullText}\n\n请进一步解释这段内容：`)
                   }
                 >
                   追问选中内容
@@ -5290,6 +5412,7 @@ export function ConversationThreadView({
                   type="button"
                   className="sn-journal-chip-remove"
                   aria-label="取消选段追问"
+                  data-testid="conversation-selection-close-btn"
                   onClick={() => setSelectedQuote(null)}
                 >
                   ×

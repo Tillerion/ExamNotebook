@@ -1,5 +1,11 @@
-import { useEffect, useState, type RefObject } from "react"
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react"
 import { Bookmark, BookMarked, Sparkles, Wand2 } from "lucide-react"
+import {
+  SelectionActionBar,
+  useTextSelection,
+  type ActiveTextSelection,
+  type SelectionActionItem,
+} from "../selection"
 import { createBookmark } from "./forgeApi"
 
 export interface BookSelectionContext {
@@ -23,6 +29,9 @@ export interface BookSelectionBarProps {
   dismissKey?: string | number
 }
 
+const BOOK_SELECTION_EXCLUDE =
+  ".sn-book-quiz-section, .sn-book-fc-section, .sn-book-inline-editor"
+
 export function BookSelectionBar({
   containerRef,
   notebookId,
@@ -36,172 +45,137 @@ export function BookSelectionBar({
   onBookmarkSaved,
   dismissKey,
 }: BookSelectionBarProps) {
-  const [selection, setSelection] = useState<{
-    text: string
-    blockId: string | null
-    x: number
-    y: number
-  } | null>(null)
+  const { selection, dismiss, clearSelection } = useTextSelection({
+    containerRef,
+    excludeSelector: BOOK_SELECTION_EXCLUDE,
+    dismissKey,
+  })
   const [feedback, setFeedback] = useState<string | null>(null)
+  const feedbackTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
-    setSelection(null)
-  }, [dismissKey])
+    setFeedback(null)
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current)
+      feedbackTimerRef.current = null
+    }
+  }, [selection?.text, dismissKey])
 
   useEffect(() => {
-    const updateFromSelection = () => {
-      const container = containerRef.current
-      if (!container) return
-      const sel = window.getSelection()
-      if (!sel || sel.isCollapsed) {
-        setSelection(null)
-        return
-      }
-      const text = sel.toString().trim()
-      if (text.length < 2 || text.length > 2000) {
-        setSelection(null)
-        return
-      }
-      const anchor = sel.anchorNode
-      if (!anchor || !container.contains(anchor)) {
-        setSelection(null)
-        return
-      }
-      const anchorEl = anchor.nodeType === Node.ELEMENT_NODE
-        ? (anchor as HTMLElement)
-        : anchor.parentElement
-      // Skip selections inside interactive inputs, textareas, quiz/flashcard controls, or companion pane
-      if (
-        anchorEl?.closest(
-          "input, textarea, button, .sn-book-quiz-section, .sn-book-fc-section, .sn-book-qa-float, .sn-book-inline-editor",
-        )
-      ) {
-        setSelection(null)
-        return
-      }
-      const range = sel.getRangeAt(0)
-      const rect = range.getBoundingClientRect()
-      if (!rect || (rect.width === 0 && rect.height === 0)) {
-        setSelection(null)
-        return
-      }
-      const blockEl = anchorEl?.closest<HTMLElement>("[data-book-block-id]")
-      const blockId = blockEl?.dataset.bookBlockId ?? null
-      setFeedback(null)
-      setSelection({
-        text,
-        blockId,
-        x: Math.max(16, Math.min(window.innerWidth - 360, rect.left + rect.width / 2 - 165)),
-        y: Math.max(12, rect.top - 46),
-      })
-    }
-
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSelection(null)
-    }
-    const handleScroll = () => setSelection(null)
-
-    document.addEventListener("mouseup", updateFromSelection)
-    document.addEventListener("keydown", handleKey)
-    const scroller = containerRef.current
-    scroller?.addEventListener("scroll", handleScroll, { passive: true })
     return () => {
-      document.removeEventListener("mouseup", updateFromSelection)
-      document.removeEventListener("keydown", handleKey)
-      scroller?.removeEventListener("scroll", handleScroll)
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current)
+      }
     }
-  }, [containerRef])
+  }, [])
 
-  if (!selection) return null
+  const blockId = useMemo(() => {
+    const blockEl = selection?.anchorElement?.closest<HTMLElement>("[data-book-block-id]")
+    return blockEl?.dataset.bookBlockId ?? null
+  }, [selection?.anchorElement])
 
-  const buildContext = (): BookSelectionContext => {
-    const info = getBlockInfo(selection.blockId)
+  const buildContext = (sel: ActiveTextSelection): BookSelectionContext => {
+    const info = getBlockInfo(blockId)
     return {
-      text: selection.text,
-      blockId: selection.blockId,
+      text: sel.text,
+      blockId,
       sectionTitle: info.title,
       sectionMarkdown: info.markdown,
     }
   }
 
+  const actions = useMemo<SelectionActionItem[]>(() => {
+    const list: SelectionActionItem[] = [
+      {
+        id: "ask-ai",
+        label: "问 AI",
+        icon: <Sparkles size={13} />,
+        primary: true,
+        testId: "book-sel-ask-btn",
+        onSelect: (sel) => {
+          const ctx = buildContext(sel)
+          clearSelection()
+          onAskCompanion(ctx)
+        },
+      },
+      {
+        id: "save-note",
+        label: "存为笔记",
+        icon: <BookMarked size={13} />,
+        testId: "book-sel-note-btn",
+        onSelect: (sel) => {
+          const ctx = buildContext(sel)
+          clearSelection()
+          onSaveToNote(ctx)
+        },
+      },
+      {
+        id: "bookmark",
+        label: "加入收藏",
+        icon: <Bookmark size={13} />,
+        testId: "book-sel-bookmark-btn",
+        onSelect: (sel) => {
+          const snippet = sel.text
+          void createBookmark(notebookId, {
+            title: `${bookTitle} · 第${chapterIndex}章：${snippet.slice(0, 28)}`,
+            excerpt: snippet,
+            source_title: `《${bookTitle}》第 ${chapterIndex} 章 · ${chapterTitle}`,
+          })
+            .then(() => {
+              setFeedback("已加入收藏夹")
+              onBookmarkSaved?.()
+              if (feedbackTimerRef.current !== null) {
+                window.clearTimeout(feedbackTimerRef.current)
+              }
+              feedbackTimerRef.current = window.setTimeout(() => {
+                feedbackTimerRef.current = null
+                dismiss()
+              }, 900)
+            })
+            .catch(() => dismiss())
+        },
+      },
+    ]
+
+    if (blockId && onRewriteSection) {
+      list.push({
+        id: "rewrite-section",
+        label: "改写本节",
+        icon: <Wand2 size={13} />,
+        testId: "book-sel-rewrite-btn",
+        onSelect: () => {
+          clearSelection()
+          onRewriteSection(blockId)
+        },
+      })
+    }
+
+    return list
+  }, [
+    blockId,
+    bookTitle,
+    chapterIndex,
+    chapterTitle,
+    clearSelection,
+    dismiss,
+    getBlockInfo,
+    notebookId,
+    onAskCompanion,
+    onBookmarkSaved,
+    onRewriteSection,
+    onSaveToNote,
+  ])
+
   return (
-    <div
+    <SelectionActionBar
+      selection={selection}
+      actions={actions}
+      onDismiss={dismiss}
+      ariaLabel="书页划词操作条"
+      testId="book-selection-toolbar"
       className="sn-book-sel-bar"
-      style={{ left: `${selection.x}px`, top: `${selection.y}px` }}
-      role="toolbar"
-      aria-label="书页划词操作条"
-      data-testid="book-selection-toolbar"
-      onMouseDown={(e) => e.preventDefault()}
-    >
-      {feedback ? (
-        <span className="sn-book-sel-feedback">{feedback}</span>
-      ) : (
-        <>
-          <button
-            type="button"
-            className="is-primary"
-            onClick={() => {
-              const ctx = buildContext()
-              setSelection(null)
-              window.getSelection?.()?.removeAllRanges()
-              onAskCompanion(ctx)
-            }}
-            data-testid="book-sel-ask-btn"
-          >
-            <Sparkles size={12} />
-            <span>问 AI</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const ctx = buildContext()
-              setSelection(null)
-              window.getSelection?.()?.removeAllRanges()
-              onSaveToNote(ctx)
-            }}
-            data-testid="book-sel-note-btn"
-          >
-            <BookMarked size={12} />
-            <span>存为笔记</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const snippet = selection.text
-              void createBookmark(notebookId, {
-                title: `${bookTitle} · 第${chapterIndex}章：${snippet.slice(0, 28)}`,
-                excerpt: snippet,
-                source_title: `《${bookTitle}》第 ${chapterIndex} 章 · ${chapterTitle}`,
-              })
-                .then(() => {
-                  setFeedback("已加入收藏夹")
-                  onBookmarkSaved?.()
-                  window.setTimeout(() => setSelection(null), 900)
-                })
-                .catch(() => setSelection(null))
-            }}
-            data-testid="book-sel-bookmark-btn"
-          >
-            <Bookmark size={12} />
-            <span>加入收藏</span>
-          </button>
-          {selection.blockId && onRewriteSection && (
-            <button
-              type="button"
-              onClick={() => {
-                const bid = selection.blockId!
-                setSelection(null)
-                window.getSelection?.()?.removeAllRanges()
-                onRewriteSection(bid)
-              }}
-              data-testid="book-sel-rewrite-btn"
-            >
-              <Wand2 size={12} />
-              <span>改写本节</span>
-            </button>
-          )}
-        </>
-      )}
-    </div>
+      copyTestId="book-sel-copy-btn"
+      feedback={feedback}
+    />
   )
 }

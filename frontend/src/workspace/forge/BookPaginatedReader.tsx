@@ -88,6 +88,7 @@ function canNestedElementScroll(target: EventTarget | null, boundary: HTMLElemen
   while (cur && cur !== boundary) {
     if (
       cur.classList.contains("sn-book-qa-float") ||
+      cur.classList.contains("sn-sel-action-bar") ||
       cur.classList.contains("sn-book-style-popover") ||
       cur.classList.contains("sn-book-layout-popover") ||
       cur.classList.contains("sn-book-inline-editor")
@@ -632,7 +633,7 @@ export function BookPaginatedReader({
     const target = e.target as HTMLElement | null
     const ignored = Boolean(
       target?.closest(
-        "input, textarea, button, a, select, .sn-v4-widget, .sn-v4-mermaid-stage, .sn-v4-chart, pre, .sn-book-qa-float",
+        "input, textarea, button, a, select, .sn-v4-widget, .sn-v4-mermaid-stage, .sn-v4-chart, pre, .sn-book-qa-float, .sn-sel-action-bar",
       ),
     )
     touchStartRef.current = {

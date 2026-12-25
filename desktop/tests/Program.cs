@@ -14,6 +14,127 @@ internal static class Checks
         Console.WriteLine($"PASS {++count} {name}");
     }
 
+    static void ContextMenuPolicyChecks()
+    {
+        static ContextMenuEntry Cmd(string name) => new(name, ContextMenuEntryKind.Command);
+        static ContextMenuEntry Sep() => new(string.Empty, ContextMenuEntryKind.Separator);
+        static ContextMenuEntry Sub(string name) => new(name, ContextMenuEntryKind.Other);
+
+        // 1. Editable area: keeps only allowed edit commands, strips leading/trailing/duplicate separators
+        //    and every forbidden browser/devtools command.
+        var editableMenu = new[]
+        {
+            Sep(),
+            Cmd("back"),
+            Cmd("forward"),
+            Cmd("reload"),
+            Sep(),
+            Cmd("undo"),
+            Cmd("Redo"),
+            Sep(),
+            Sep(),
+            Cmd("cut"),
+            Cmd("copy"),
+            Cmd("paste"),
+            Cmd("pasteAndMatchStyle"),
+            Sep(),
+            Cmd("selectAll"),
+            Sep(),
+            Cmd("spellCheck"),
+            Sub("copy"),
+            Cmd("print"),
+            Cmd("saveAs"),
+            Cmd("viewSource"),
+            Cmd("inspectElement"),
+            Cmd("devTools"),
+            Cmd("share"),
+            Cmd("openLinkInNewWindow"),
+            Cmd("copyLinkLocation"),
+            Cmd("webCapture"),
+            Sep(),
+        };
+        var editableResult = ContextMenuPolicy.Evaluate(isEditable: true, hasSelection: true, editableMenu);
+        Check(!editableResult.ShouldSuppress, "editable menu is not suppressed");
+        var editableKept = editableResult.KeepIndices.Select(i => editableMenu[i]).ToArray();
+        Check(
+            editableKept.Select(x => x.Kind == ContextMenuEntryKind.Separator ? "|" : x.Name.ToLowerInvariant())
+                .SequenceEqual(["undo", "redo", "|", "cut", "copy", "paste", "pasteandmatchstyle", "|", "selectall"]),
+            "editable menu keeps only whitelisted commands with normalized separators");
+
+        // 2. Read-only area with active selection: keeps only copy & selectAll.
+        var selectionMenu = new[]
+        {
+            Cmd("back"),
+            Cmd("undo"),
+            Cmd("cut"),
+            Cmd("COPY"),
+            Sep(),
+            Cmd("paste"),
+            Cmd("searchWeb"),
+            Sep(),
+            Cmd("SelectAll"),
+            Sep(),
+            Cmd("print"),
+            Cmd("saveAs"),
+            Cmd("inspectElement"),
+            Cmd("devTools"),
+            Cmd("openLinkInNewWindow"),
+        };
+        var selectionResult = ContextMenuPolicy.Evaluate(isEditable: false, hasSelection: true, selectionMenu);
+        Check(!selectionResult.ShouldSuppress, "read-only selection menu is not suppressed");
+        var selectionKept = selectionResult.KeepIndices.Select(i => selectionMenu[i]).ToArray();
+        Check(
+            selectionKept.Select(x => x.Kind == ContextMenuEntryKind.Separator ? "|" : x.Name.ToLowerInvariant())
+                .SequenceEqual(["copy", "|", "selectall"]),
+            "read-only selection keeps only copy and selectAll");
+
+        // 3. Blank page / image / link (not editable, no selection): completely suppressed.
+        var blankMenu = new[]
+        {
+            Cmd("back"),
+            Cmd("forward"),
+            Cmd("reload"),
+            Cmd("saveAs"),
+            Cmd("print"),
+            Cmd("copy"),
+            Cmd("selectAll"),
+            Cmd("openLinkInNewWindow"),
+            Cmd("copyLinkLocation"),
+            Cmd("copyImage"),
+            Cmd("inspectElement"),
+            Cmd("viewSource"),
+        };
+        var blankResult = ContextMenuPolicy.Evaluate(isEditable: false, hasSelection: false, blankMenu);
+        Check(blankResult.ShouldSuppress && blankResult.KeepIndices.Count == 0,
+            "blank/link/image context menu is completely suppressed");
+
+        // 4. Forbidden items are 100% stripped in all contexts; empty remaining menu suppresses popup.
+        var forbiddenOnly = new[]
+        {
+            Sep(),
+            Cmd("inspectElement"),
+            Cmd("devTools"),
+            Cmd("viewSource"),
+            Cmd("print"),
+            Cmd("saveAs"),
+            Cmd("reload"),
+            Cmd("back"),
+            Cmd("forward"),
+            Cmd("share"),
+            Cmd("openLinkInNewWindow"),
+            Cmd("copyLinkLocation"),
+            Cmd("webCapture"),
+            Sub("copy"),
+            Sep(),
+        };
+        foreach (var (editable, hasSel) in new[] { (true, true), (true, false), (false, true), (false, false) })
+        {
+            var res = ContextMenuPolicy.Evaluate(editable, hasSel, forbiddenOnly);
+            Check(res.ShouldSuppress && res.KeepIndices.Count == 0,
+                $"forbidden-only menu suppressed for editable={editable} selection={hasSel}");
+        }
+    }
+
     static async Task NetworkChecks(string root, string path)
     {
         using (var child = new Backend())
@@ -211,6 +332,7 @@ internal static class Checks
                 name => Path.Combine(output, Path.GetFileName(name))));
             return;
         }
+        ContextMenuPolicyChecks();
         using (var occupied = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
         {
             occupied.Start();

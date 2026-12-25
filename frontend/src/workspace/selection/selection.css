@@ -1,0 +1,271 @@
+/* Unified Cross-Platform Text Selection Action Bar
+ * - Desktop wide: floating capsule anchored above/below selection
+ * - Mobile / narrow (<= 768px or non-desktop fusion): bottom selection dock
+ *   anchored cleanly above --sn-chrome-bottom-offset without fighting OS handles.
+ */
+
+.sn-sel-action-bar {
+  position: fixed;
+  z-index: var(--sn-z-selection-bar, 65);
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  font-family: var(--sn-font-sans);
+  color: var(--sn-ink, #1a302c);
+  background: var(--sn-surface-elevated, #ffffff);
+  border: 1px solid var(--sn-border-strong, #becfc7);
+  box-shadow:
+    0 10px 28px rgba(15, 28, 24, 0.16),
+    0 2px 6px rgba(15, 28, 24, 0.08);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+[data-theme="dark"] .sn-sel-action-bar {
+  background: var(--sn-surface-elevated, #22282d);
+  border-color: var(--sn-border-strong, #4b5762);
+  color: var(--sn-ink, #edf1f4);
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.44),
+    0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+/* ---------- Desktop Floating Capsule ---------- */
+
+.sn-sel-action-bar.is-floating {
+  max-width: calc(100vw - 24px);
+  padding: 4px 5px;
+  border-radius: 999px;
+  animation: sn-sel-bar-pop 120ms ease-out;
+}
+
+.sn-sel-capsule-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sn-sel-capsule-row::-webkit-scrollbar {
+  display: none;
+}
+
+.sn-sel-action-bar.is-floating .sn-sel-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--sn-ink, #1a302c);
+  font-family: var(--sn-font-sans);
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.sn-sel-action-bar.is-floating .sn-sel-action-btn:hover {
+  background: var(--sn-accent-soft, #e6efed);
+  color: var(--sn-accent, #106357);
+}
+
+/* ---------- Mobile Bottom Selection Dock ---------- */
+
+.sn-sel-action-bar.is-dock {
+  display: flex;
+  left: 12px;
+  right: 12px;
+  bottom: calc(var(--sn-chrome-bottom-offset, 0px) + 12px);
+  top: auto;
+  width: auto;
+  max-width: min(560px, calc(100vw - 24px));
+  margin-inline: auto;
+  padding: 4px 6px;
+  gap: 4px;
+  border-radius: 16px;
+  animation: sn-sel-dock-rise 140ms ease-out;
+}
+
+.sn-sel-dock-scroll {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.sn-sel-dock-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.sn-sel-action-bar.is-dock .sn-sel-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 9.5px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--sn-ink, #1a302c);
+  font-family: var(--sn-font-sans);
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  touch-action: manipulation;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.sn-sel-action-bar.is-dock .sn-sel-action-btn:hover,
+.sn-sel-action-bar.is-dock .sn-sel-action-btn:active {
+  background: var(--sn-accent-soft, #e6efed);
+  color: var(--sn-accent, #106357);
+}
+
+.sn-sel-dock-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 40px;
+  min-height: 44px;
+  margin-left: 2px;
+  padding: 0 6px;
+  border: 0;
+  border-left: 1px solid var(--sn-border, #d9e4df);
+  border-radius: 0 11px 11px 0;
+  background: transparent;
+  color: var(--sn-ink-muted, #5f706b);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.sn-sel-dock-close:hover,
+.sn-sel-dock-close:active {
+  background: var(--sn-surface-hover, #f2f5f3);
+  color: var(--sn-ink, #1a302c);
+}
+
+/* ---------- Shared Button States & Feedback ---------- */
+
+.sn-sel-action-bar .sn-sel-action-btn.is-primary {
+  background: var(--sn-accent-fill, #106357);
+  color: var(--sn-accent-ink, #ffffff);
+  font-weight: 620;
+}
+
+.sn-sel-action-bar .sn-sel-action-btn.is-primary:hover,
+.sn-sel-action-bar .sn-sel-action-btn.is-primary:active {
+  background: var(--sn-accent-fill-hover, #0f4941);
+  color: var(--sn-accent-ink, #ffffff);
+}
+
+.sn-sel-action-bar .sn-sel-action-btn.is-copied {
+  background: var(--sn-accent-soft, #e6efed);
+  color: var(--sn-accent, #106357);
+  font-weight: 620;
+}
+
+.sn-sel-action-bar .sn-sel-action-btn:focus-visible,
+.sn-sel-dock-close:focus-visible {
+  outline: 2px solid var(--sn-accent, #106357);
+  outline-offset: -2px;
+}
+
+.sn-sel-action-feedback {
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-height: 30px;
+  padding: 4px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--sn-accent, #106357);
+  white-space: nowrap;
+}
+
+.sn-sel-action-bar.is-dock .sn-sel-action-feedback {
+  min-height: 44px;
+  font-size: 13.5px;
+}
+
+/* Ultra-narrow screens (<= 360px): keep all actions visible in viewport without clipping */
+@media (max-width: 360px) {
+  .sn-sel-action-bar.is-dock {
+    left: 8px;
+    right: 8px;
+    max-width: calc(100vw - 16px);
+    padding: 4px;
+    align-items: stretch;
+  }
+
+  .sn-sel-action-bar.is-dock .sn-sel-dock-scroll {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    max-height: 154px;
+    overflow-y: auto;
+    gap: 3px;
+  }
+
+  .sn-sel-action-bar.is-dock .sn-sel-action-btn {
+    padding: 0 9px;
+    font-size: 12.5px;
+  }
+}
+
+@keyframes sn-sel-bar-pop {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes sn-sel-dock-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sn-sel-action-bar.is-floating,
+  .sn-sel-action-bar.is-dock {
+    animation: none;
+  }
+
+  .sn-sel-action-bar .sn-sel-action-btn {
+    transition: none;
+  }
+}
+
+@media print {
+  .sn-sel-action-bar {
+    display: none !important;
+  }
+}
