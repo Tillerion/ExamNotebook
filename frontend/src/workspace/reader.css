@@ -1,6 +1,6 @@
 .map-loading {position:absolute;inset:0;overflow:auto;padding:24px;background:var(--sn-surface);z-index:2}
 .map-loading [role=status] {color:var(--sn-accent);margin-bottom:12px}
-.sn-workspace:not([data-fusion=desktop]) :is(.sn-study-body,.sn-card-stack,.sn-ppt-stage-main){touch-action:pan-y pinch-zoom}
+.sn-workspace:not([data-fusion=desktop]) :is(.sn-study-body,.sn-card-stack,.sn-ppt-stage-main){touch-action:pan-y}
 /* Reading chrome belongs to the active pane. The tab stays mounted. */
 .sn-workspace[data-reading-pane] {
   & .sn-forge-toast-stack .is-success {display:none}

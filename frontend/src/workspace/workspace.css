@@ -1,6 +1,12 @@
 /* ExamNotebook Workbench (Option A Full-Bleed Multi-Tab Layout)
  * Scoped under .sn-workspace. */
 
+html,
+body,
+#root {
+  touch-action: pan-x pan-y;
+}
+
 body:has(#root > .sn-workspace) {
   margin: 0;
 }
@@ -116,6 +122,7 @@ body:has(#root > .sn-workspace) {
   height: 100dvh;
   min-height: 0;
   overflow: hidden;
+  touch-action: pan-x pan-y;
   background: var(--sn-surface-canvas);
   color: var(--sn-ink);
   font-family: var(--sn-font-sans);
@@ -3618,4 +3625,76 @@ body:has(#root > .sn-workspace) {
 
 .sn-tab-menu-item.is-danger {
   color: var(--sn-danger, #b42318);
+}
+
+/* Mobile & touch anti-pinch base for outer shell containers (low specificity via :where so
+   touch-action:none canvases/resizers and pan-y stacks override cleanly). */
+.sn-workspace :where(
+  .sn-topbar,
+  .sn-mobile-nav,
+  .sn-pane,
+  .sn-pane-inner,
+  .sn-sources-panel,
+  .sn-sources-list-scroll,
+  .sn-drawer,
+  .sn-settings-center,
+  .sn-settings-body,
+  .sn-backdrop,
+  .sn-start-hub
+) {
+  touch-action: pan-x pan-y;
+}
+
+/* Global UI Scale HUD Pill (Ctrl+wheel / Ctrl++/Ctrl+-/Ctrl+0) */
+.sn-workspace .sn-ui-scale-hud {
+  position: fixed;
+  left: 50%;
+  bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+  z-index: calc(var(--sn-z-fullscreen, 200) + 40);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--sn-border-strong);
+  background: color-mix(in srgb, var(--sn-surface-elevated) 92%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: var(--sn-ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  box-shadow: 0 8px 24px rgba(10, 28, 24, 0.16);
+  pointer-events: none;
+  user-select: none;
+  transform: translate3d(-50%, 6px, 0) scale(0.97);
+  opacity: 0;
+  transition: opacity 160ms var(--sn-ease-out), transform 160ms var(--sn-ease-out);
+}
+
+.sn-workspace .sn-ui-scale-hud[data-visible="true"] {
+  opacity: 1;
+  transform: translate3d(-50%, 0, 0) scale(1);
+}
+
+.sn-workspace .sn-ui-scale-hud-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sn-accent);
+  flex: none;
+}
+
+.sn-workspace .sn-ui-scale-hud-value {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--sn-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sn-workspace .sn-ui-scale-hud {
+    transition: none;
+    transform: translate3d(-50%, 0, 0);
+  }
 }

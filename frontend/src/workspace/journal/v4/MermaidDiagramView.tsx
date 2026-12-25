@@ -265,9 +265,23 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
     stage.scrollBy({left:point.x-rect.left-rect.width/2,top:point.y-rect.top-rect.height/2,behavior:"smooth"})
   }
   const [zoomScale, setZoomScale] = useState(1)
-  const pinch=usePlotPinch(zoomScale,value=>setZoomScale(clampZoom(value)))
+  const pinch = usePlotPinch(zoomScale, value => setZoomScale(clampZoom(value)), zoomed)
   const [copied, setCopied] = useState(false)
   const lightboxStageRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!zoomed) return
+    const stage = lightboxStageRef.current
+    if (!stage) return
+    const handleWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
+      if (e.cancelable) e.preventDefault()
+      e.stopPropagation()
+      setZoomScale((z) => clampZoom(z + (e.deltaY < 0 ? 0.15 : -0.15)))
+    }
+    stage.addEventListener("wheel", handleWheel, { passive: false })
+    return () => stage.removeEventListener("wheel", handleWheel)
+  }, [zoomed, svgHtml])
   const dragRef = useRef<{ active: boolean; startX: number; startY: number; scrollLeft: number; scrollTop: number }>({
     active: false,
     startX: 0,
@@ -330,7 +344,10 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
       if (e.key === "Escape") {
         e.preventDefault()
         setZoomed(false)
-      } else if (e.key === "+" || e.key === "=") {
+        return
+      }
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return
+      if (e.key === "+" || e.key === "=") {
         e.preventDefault()
         setZoomScale((z) => clampZoom(z + 0.2))
       } else if (e.key === "-") {
@@ -510,14 +527,12 @@ export function MermaidDiagramView({ title, chart, caption }: MermaidDiagramView
               paths.forEach((path,i)=>path.toggleAttribute("data-traced",i===index))
               setRelation(index<0?null:index)
             }}
-            {...pinch} ref={lightboxStageRef}
-            className="sn-v4-mermaid-lightbox-stage"
-            onWheel={(e) => {
-              if (e.ctrlKey || e.metaKey) {
-                e.preventDefault()
-                setZoomScale((z) => clampZoom(z + (e.deltaY < 0 ? 0.15 : -0.15)))
-              }
+            ref={(el) => {
+              lightboxStageRef.current = el
+              pinch.ref(el)
             }}
+            data-plot-pinch={pinch["data-plot-pinch"]}
+            className="sn-v4-mermaid-lightbox-stage"
             onMouseDown={(e) => {
               const stage = lightboxStageRef.current
               if (!stage) return

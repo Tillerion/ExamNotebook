@@ -10,6 +10,11 @@
     sans-serif;
   font-synthesis: none;
 }
+html,
+body,
+#root {
+  touch-action: pan-x pan-y;
+}
 body {
   margin: 0;
 }

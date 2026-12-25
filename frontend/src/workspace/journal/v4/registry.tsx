@@ -311,7 +311,7 @@ export function EChartPanel(rawProps: Record<string, unknown>) {
   const overview = useTouchWorkspace() && !fullscreen
   const [zoom,setZoom]=useState(1)
   const changeZoom=(value:number)=>setZoom(Math.min(3,Math.max(1,Math.round(value*10)/10)))
-  const pinch=usePlotPinch(zoom,changeZoom)
+  const pinch = usePlotPinch(zoom, changeZoom, fullscreen)
   const [expandedChart, setExpandedChart] = useState(false)
   const hostRef = useRef<HTMLDivElement>(null)
   const { dark: isDark, accent, ink, labelSize } = useReadingPalette()
@@ -564,7 +564,7 @@ export function EChartPanel(rawProps: Record<string, unknown>) {
           {!fullscreen && <WideTools always>
             <button className="sn-btn fusion-chart-open" aria-label="全屏读图" onClick={()=>setExpandedChart(true)}>{overflowing?"完整查看":"全屏读图"}</button>
           </WideTools>}
-          <div {...(fullscreen?pinch:{})} className="sn-chart-scroll" tabIndex={0} role="region" aria-label="图表绘图区">
+          <div {...pinch} className="sn-chart-scroll" tabIndex={0} role="region" aria-label="图表绘图区">
             <div ref={hostRef} className="sn-v4-echarts-host"
               style={{width:zoom*100+"%",maxWidth:fullscreen?"none":undefined,minWidth:chartWidth*zoom,height:chartHeight*zoom}} />
           </div>

@@ -135,6 +135,44 @@ internal static class Checks
         }
     }
 
+    static void ZoomPolicyChecks()
+    {
+        var req = ZoomPolicy.RequiredSettings;
+        Check(!req.IsZoomControlEnabled, "webview2 native zoom control disabled");
+        Check(!req.IsPinchZoomEnabled, "webview2 native pinch zoom disabled");
+        Check(Math.Abs(req.TargetZoomFactor - 1.0) <= ZoomPolicy.ResetTolerance, "webview2 target zoom factor is 1.0");
+
+        Check(!ZoomPolicy.NeedsReset(1.0), "exact 1.0 zoom does not need reset");
+        Check(!ZoomPolicy.NeedsReset(1.0 + 1e-7) && !ZoomPolicy.NeedsReset(1.0 - 1e-7),
+            "within tolerance zoom does not trigger recursive reset");
+
+        foreach (var drifted in new[] { 0.5, 0.75, 0.999, 1.001, 1.25, 1.5, 2.0, 0.0, -1.0, double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+        {
+            Check(ZoomPolicy.NeedsReset(drifted), $"drifted or invalid zoom {drifted} requires reset to 1.0");
+        }
+
+        var prevSync = SynchronizationContext.Current;
+        try
+        {
+            using (var freshView = new Microsoft.Web.WebView2.WinForms.WebView2())
+            {
+                Check(!ZoomPolicy.ResetIfDrifted(freshView), "fresh WebView2 at default 1.0 needs no reset");
+                freshView.ZoomFactor = 1.25;
+                Check(ZoomPolicy.ResetIfDrifted(freshView) && Math.Abs(freshView.ZoomFactor - 1.0) <= ZoomPolicy.ResetTolerance,
+                    "drifted WebView2 resets back to 1.0");
+                Check(!ZoomPolicy.ResetIfDrifted(freshView), "already reset WebView2 short-circuits");
+            }
+            var disposedView = new Microsoft.Web.WebView2.WinForms.WebView2();
+            disposedView.Dispose();
+            Check(disposedView.IsDisposed && !ZoomPolicy.ResetIfDrifted(disposedView),
+                "disposed WebView2 safely short-circuits ResetIfDrifted");
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(prevSync);
+        }
+    }
+
     static async Task NetworkChecks(string root, string path)
     {
         using (var child = new Backend())
@@ -333,6 +371,7 @@ internal static class Checks
             return;
         }
         ContextMenuPolicyChecks();
+        ZoomPolicyChecks();
         using (var occupied = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
         {
             occupied.Start();

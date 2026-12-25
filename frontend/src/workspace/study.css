@@ -358,7 +358,7 @@
   position: relative;
   perspective: 1200px;
   margin: 26px 1px 20px;
-  touch-action: pan-y pinch-zoom;
+  touch-action: pan-y;
   user-select: none;
   cursor: pointer;
   isolation: isolate;

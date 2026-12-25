@@ -31,16 +31,21 @@ export function WorkspaceScaleControl({
 }: WorkspaceScaleControlProps) {
   const rangeId = useId()
   const numberInputRef = useRef<HTMLInputElement>(null)
+  const lastTypedPercentRef = useRef<number | null>(null)
   const scalePercent = uiScaleToPercent(value)
   const [draftPercent, setDraftPercent] = useState<string>(() =>
     String(scalePercent),
   )
 
   useEffect(() => {
-    const input = numberInputRef.current
-    if (!input || document.activeElement !== input) {
-      setDraftPercent(String(scalePercent))
+    const lastTyped = lastTypedPercentRef.current
+    lastTypedPercentRef.current = null
+    if (lastTyped === scalePercent) {
+      return
     }
+    // Always sync when value changes externally (e.g. Ctrl+wheel, Ctrl++/Ctrl+-/Ctrl+0,
+    // slider drag, or reset), even if the number input currently holds focus.
+    setDraftPercent(String(scalePercent))
   }, [scalePercent])
 
   const commitPercent = (rawValue: string) => {
@@ -84,6 +89,7 @@ export function WorkspaceScaleControl({
     if (parsed >= MIN_UI_SCALE_PERCENT && parsed <= MAX_UI_SCALE_PERCENT) {
       const nextScale = percentToUiScale(parsed)
       if (nextScale !== value) {
+        lastTypedPercentRef.current = uiScaleToPercent(nextScale)
         onChange(nextScale)
       }
     }
