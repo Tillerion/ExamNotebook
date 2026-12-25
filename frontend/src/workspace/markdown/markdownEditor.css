@@ -47,10 +47,12 @@
   line-height: 1.35;
 }
 
-.sn-cm-heading-1 { font-size: 1.65em; }
-.sn-cm-heading-2 { font-size: 1.4em; }
-.sn-cm-heading-3 { font-size: 1.23em; }
-.sn-cm-heading-4, .sn-cm-heading-5, .sn-cm-heading-6 { font-size: 1.08em; }
+.sn-cm-heading-1 { font-size: 1.42em; line-height: 1.28; }
+.sn-cm-heading-2 { font-size: 1.24em; line-height: 1.32; }
+.sn-cm-heading-3 { font-size: 1.14em; line-height: 1.35; }
+.sn-cm-heading-4 { font-size: 1.06em; line-height: 1.38; }
+.sn-cm-heading-5 { font-size: 1.02em; line-height: 1.4; }
+.sn-cm-heading-6 { font-size: 1em; font-weight: 600; line-height: 1.42; }
 .sn-cm-emphasis { font-style: italic; }
 .sn-cm-strong { font-weight: 700; }
 .sn-cm-strike { text-decoration: line-through; }

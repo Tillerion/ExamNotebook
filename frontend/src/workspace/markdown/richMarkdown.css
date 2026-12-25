@@ -50,42 +50,50 @@
 .sn-rich-markdown h5,
 .sn-rich-markdown h6 {
   font-weight: 750;
-  line-height: 1.35;
+  line-height: 1.34;
   color: var(--sn-text, var(--sn-ink, #111827));
   letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
 }
 
 .sn-rich-markdown h1 {
-  font-size: 1.7em;
+  font-size: 1.42em;
+  line-height: 1.28;
   margin-block: 0.45em 0.65em;
   padding-bottom: 0.28em;
   border-bottom: 1px solid var(--sn-border, #d7ddd9);
 }
 
 .sn-rich-markdown h2 {
-  font-size: 1.48em;
+  font-size: 1.24em;
+  line-height: 1.32;
   margin-block: 1.15em 0.52em;
   padding-bottom: 0.2em;
   border-bottom: 1px solid color-mix(in srgb, var(--sn-border, #d7ddd9) 70%, transparent);
 }
 
 .sn-rich-markdown h3 {
-  font-size: 1.32em;
+  font-size: 1.14em;
+  line-height: 1.35;
   margin-block: 0.95em 0.42em;
 }
 
 .sn-rich-markdown h4 {
-  font-size: 1.21em;
+  font-size: 1.06em;
+  line-height: 1.38;
   margin-block: 0.8em 0.35em;
 }
 
 .sn-rich-markdown h5 {
-  font-size: 1.12em;
+  font-size: 1.02em;
+  line-height: 1.4;
   margin-block: 0.7em 0.3em;
 }
 
 .sn-rich-markdown h6 {
-  font-size: 0.88em;
+  font-size: 1em;
+  font-weight: 600;
+  line-height: 1.42;
   margin-block: 0.65em 0.25em;
   color: var(--sn-ink-muted, #4a5954);
 }

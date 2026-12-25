@@ -220,6 +220,12 @@ class ForgeChoice(BaseModel):
     fast_reasoning_effort: str | None = Field(None, max_length=32, pattern=r"^[a-zA-Z0-9_-]*$")
 
 
+MIN_READING_SIZE = 10.0
+MAX_READING_SIZE = 36.0
+MIN_READING_SPACING = 1.1
+MAX_READING_SPACING = 3.0
+
+
 class DesktopPreferences(BaseModel):
     """Only non-sensitive UI choices. Forge ordering has a separate endpoint."""
 
@@ -247,8 +253,8 @@ class DesktopPreferences(BaseModel):
                 raise ValueError("不可用的快捷键")
         return keys
 
-    readingSize: float = Field(ge=15, le=23, multiple_of=0.1)
-    readingSpacing: float = Field(ge=1.5, le=2.2, multiple_of=0.01)
+    readingSize: float = Field(ge=MIN_READING_SIZE, le=MAX_READING_SIZE, multiple_of=0.1)
+    readingSpacing: float = Field(ge=MIN_READING_SPACING, le=MAX_READING_SPACING, multiple_of=0.01)
     instantGrade: bool
     uiScale: float = Field(ge=0.5, le=2)
     leftWidth: int = Field(ge=200, le=420)

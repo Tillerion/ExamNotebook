@@ -41,7 +41,7 @@
 .sn-keys>div>span{margin-right:auto}
 .sn-keys [aria-invalid=true],.sn-keys [role=alert]:not(:empty){color:var(--sn-danger)}
 .sn-workspace .sn-study-slider output{min-width:6em}
-.sn-workspace .sn-study-slider input{transition:none}
+.sn-workspace .sn-study-slider input[type="range"]{transition:none}
 .sn-guide-copy a{color:var(--sn-accent)}
 .sn-guide-copy nav{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:16px 0}
 

@@ -96,7 +96,7 @@ export function readSandboxThemeSnapshot(): SandboxThemeSnapshot {
     accent: getVar("--sn-accent", isDark ? "#56cbb8" : "#145c52"),
     accentFill: getVar("--sn-accent-fill", isDark ? "#167365" : "#145c52"),
     bg: getVar("--sn-paper", isDark ? "#161b20" : "#ffffff"),
-    labelSize: Math.round((parseFloat(getVar("--sn-study-size", "17.5")) || 17.5) * .8),
+    labelSize: Math.min(24, Math.max(10, Math.round((parseFloat(getVar("--sn-study-size", "17.5")) || 17.5) * .8))),
     surface: isDark ? "#1d242b" : "#f7f8f7",
     text: isDark ? "#edf1f4" : "#16211e",
     muted: isDark ? "#a1aeb8" : "#4a5954",

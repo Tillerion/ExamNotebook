@@ -497,8 +497,8 @@
 .sn-reader-plain-text {
   margin: 0;
   font-family: var(--sn-font-mono, "Cascadia Mono", Consolas, monospace);
-  font-size: var(--sn-type-ui, 14px);
-  line-height: 1.65;
+  font-size: var(--sn-study-font, var(--sn-type-ui, 14px));
+  line-height: var(--sn-study-leading, 1.65);
   white-space: pre-wrap;
   word-break: break-word;
   color: var(--sn-ink, #16211e);
@@ -667,8 +667,8 @@
   margin: 0;
   padding: 0;
   font-family: var(--sn-font-mono, "Cascadia Mono", Consolas, monospace);
-  font-size: var(--sn-type-row, 13.5px);
-  line-height: 1.65;
+  font-size: var(--sn-study-font, var(--sn-type-row, 13.5px));
+  line-height: var(--sn-study-leading, 1.65);
 }
 
 .sn-reader-line-row {
@@ -685,7 +685,7 @@
 .sn-reader-line-num {
   padding-right: 12px;
   text-align: right;
-  font-size: var(--sn-type-meta, 12px);
+  font-size: max(11px, calc(var(--sn-study-font, 13.5px) * 0.8));
   color: var(--sn-ink-muted, #4a5954);
   user-select: none;
 }
@@ -709,8 +709,9 @@
 }
 
 .sn-reader-markdown {
-  font-size: var(--sn-type-body, 15px);
-  line-height: 1.72;
+  font-family: var(--sn-font-serif);
+  font-size: var(--sn-study-font, var(--sn-type-body, 15px));
+  line-height: var(--sn-study-leading, 1.72);
   word-break: break-word;
   width: 100%;
   max-width: var(--sn-md-max-width, min(76ch, 820px));
@@ -738,7 +739,7 @@
   border: 1px solid var(--sn-border, #d7ddd9);
   border-radius: 5px;
   overflow: auto;
-  font-size: var(--sn-type-label, 13px);
+  font-size: max(11px, calc(var(--sn-study-font, 15px) * 0.86));
 }
 
 .sn-reader-markdown code {

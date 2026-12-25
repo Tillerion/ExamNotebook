@@ -175,12 +175,62 @@
 
 /* Shared reading surface */
 .sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
-  .sn-book-quiz-stem, .sn-book-quiz-opt-body, .sn-book-quiz-explain, .sn-book-fc-text,
+  .sn-reader-markdown, .sn-book-quiz-stem, .sn-book-quiz-opt-body, .sn-book-quiz-explain, .sn-book-fc-text,
   .sn-book-quiz-item .sn-rich-markdown, .sn-book-fc-text .sn-rich-markdown, .sn-note-live-editor .cm-content,
   .sn-journal-messages-wrap .sn-journal-message-markdown, .sn-forge-exam-sheet .sn-rich-markdown) {
   font-family: var(--sn-font-serif);
   font-size: var(--sn-study-font);
   line-height: var(--sn-study-leading);
+}
+/* Monotonic reading-area heading scale anchored strictly to --sn-study-font (never affects UI chrome) */
+.sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
+  .sn-reader-markdown, [data-testid="report-content-sheet"] .sn-rich-markdown,
+  .sn-forge-exam-sheet .sn-rich-markdown, .sn-book-paper-prose, .sn-study-text .sn-rich-markdown)
+  :is(h1, h2, h3, h4, h5, h6):not(.sn-v4-block-title):not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  overflow-wrap: anywhere;
+}
+.sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
+  .sn-reader-markdown, [data-testid="report-content-sheet"] .sn-rich-markdown,
+  .sn-forge-exam-sheet .sn-rich-markdown, .sn-book-paper-prose, .sn-study-text .sn-rich-markdown)
+  h1:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h1);
+  line-height: 1.28;
+}
+.sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
+  .sn-reader-markdown, [data-testid="report-content-sheet"] .sn-rich-markdown,
+  .sn-forge-exam-sheet .sn-rich-markdown, .sn-book-paper-prose, .sn-study-text .sn-rich-markdown)
+  h2:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h2);
+  line-height: 1.32;
+}
+.sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
+  .sn-reader-markdown, [data-testid="report-content-sheet"] .sn-rich-markdown,
+  .sn-forge-exam-sheet .sn-rich-markdown, .sn-book-paper-prose, .sn-study-text .sn-rich-markdown)
+  h3:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h3);
+  line-height: 1.35;
+}
+.sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
+  .sn-reader-markdown, [data-testid="report-content-sheet"] .sn-rich-markdown,
+  .sn-forge-exam-sheet .sn-rich-markdown, .sn-book-paper-prose, .sn-study-text .sn-rich-markdown)
+  h4:not(.sn-v4-block-title):not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h4);
+  line-height: 1.38;
+}
+.sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
+  .sn-reader-markdown, [data-testid="report-content-sheet"] .sn-rich-markdown,
+  .sn-forge-exam-sheet .sn-rich-markdown, .sn-book-paper-prose, .sn-study-text .sn-rich-markdown)
+  h5:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h5);
+  line-height: 1.4;
+}
+.sn-workspace :is(.sn-journal-note-markdown, .sn-journal-message-markdown, .sn-v4-message .sn-rich-markdown,
+  .sn-reader-markdown, [data-testid="report-content-sheet"] .sn-rich-markdown,
+  .sn-forge-exam-sheet .sn-rich-markdown, .sn-book-paper-prose, .sn-study-text .sn-rich-markdown)
+  h6:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h6);
+  font-weight: 600;
+  line-height: 1.42;
 }
 .sn-workspace :is(.sn-journal,.sn-book-quiz-item,.sn-book-fc-card) :is(button,input,select,textarea):not(.sn-study-text) { font-family: var(--sn-font-sans); }
 .sn-workspace .sn-journal-editor {
@@ -192,7 +242,7 @@
   width: 100%; max-width: var(--sn-reading-max-width); margin-inline: auto;
 }
 .sn-workspace .sn-journal-editor .sn-journal-title-input {
-  font: 650 var(--sn-type-title)/1.5 var(--sn-font-serif); border: 0; background: transparent; padding-inline: 0;
+  font: 650 var(--sn-study-h1)/1.32 var(--sn-font-serif); border: 0; background: transparent; padding-inline: 0;
 }
 .sn-workspace .sn-journal-editor :is(.sn-note-live-editor, .sn-journal-preview, .cm-editor, .cm-scroller) {
   background: var(--sn-paper); border-radius: 4px;

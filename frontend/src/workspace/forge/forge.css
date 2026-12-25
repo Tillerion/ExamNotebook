@@ -2812,8 +2812,8 @@
 .sn-forge-exam-sheet {
   container-type: inline-size;
   font-family: "Times New Roman", "Source Han Serif SC", "思源宋体", "Noto Serif SC", "STZhongsong", "Songti SC", "SimSun", serif;
-  font-size: calc(15.5px * var(--sn-scale, 1));
-  line-height: 1.92;
+  font-size: var(--sn-study-font, calc(15.5px * var(--sn-scale, 1)));
+  line-height: var(--sn-study-leading, 1.92);
   color: #1e293b;
   background: #ffffff;
   padding: 38px 48px;
@@ -2830,14 +2830,16 @@
 .sn-forge-exam-sheet .sn-rich-markdown p,
 .sn-forge-exam-sheet .sn-markdown-body p {
   margin: 0 0 12px;
-  line-height: 1.92;
+  line-height: var(--sn-study-leading, 1.92);
 }
 
 .sn-forge-exam-sheet .sn-rich-markdown h1,
 .sn-forge-exam-sheet .sn-markdown-body h1,
 .sn-forge-exam-sheet h1 {
   text-align: left;
-  font-size: calc(24px * var(--sn-scale, 1));
+  font-size: var(--sn-study-h1, 1.42em);
+  line-height: 1.28;
+  overflow-wrap: anywhere;
   font-weight: 700;
   letter-spacing: 0.02em;
   color: #163c67;
@@ -2849,7 +2851,9 @@
 .sn-forge-exam-sheet .sn-rich-markdown h2,
 .sn-forge-exam-sheet .sn-markdown-body h2,
 .sn-forge-exam-sheet h2 {
-  font-size: calc(17px * var(--sn-scale, 1));
+  font-size: var(--sn-study-h2, 1.24em);
+  line-height: 1.32;
+  overflow-wrap: anywhere;
   font-weight: 700;
   color: #163c67;
   margin: 28px 0 14px;
@@ -2861,10 +2865,37 @@
 .sn-forge-exam-sheet .sn-rich-markdown h3,
 .sn-forge-exam-sheet .sn-markdown-body h3,
 .sn-forge-exam-sheet h3 {
-  font-size: calc(15.5px * var(--sn-scale, 1));
+  font-size: var(--sn-study-h3, 1.14em);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
   font-weight: 700;
   color: #163c67;
   margin: 18px 0 8px;
+}
+
+.sn-forge-exam-sheet .sn-rich-markdown h4,
+.sn-forge-exam-sheet .sn-markdown-body h4,
+.sn-forge-exam-sheet h4 {
+  font-size: var(--sn-study-h4, 1.06em);
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+}
+
+.sn-forge-exam-sheet .sn-rich-markdown h5,
+.sn-forge-exam-sheet .sn-markdown-body h5,
+.sn-forge-exam-sheet h5 {
+  font-size: var(--sn-study-h5, 1.02em);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.sn-forge-exam-sheet .sn-rich-markdown h6,
+.sn-forge-exam-sheet .sn-markdown-body h6,
+.sn-forge-exam-sheet h6 {
+  font-size: var(--sn-study-h6, 1em);
+  font-weight: 600;
+  line-height: 1.42;
+  overflow-wrap: anywhere;
 }
 
 .sn-forge-exam-sheet .sn-rich-markdown p > strong:first-child,
@@ -2887,7 +2918,7 @@
 .sn-forge-exam-sheet .sn-exam-answer-num {
   font-weight: 700;
   color: #163c67;
-  line-height: 1.92;
+  line-height: var(--sn-study-leading, 1.92);
 }
 
 .sn-forge-exam-sheet.is-standard .sn-exam-answer-num {
@@ -2988,8 +3019,8 @@
 /* Standard Gaokao Exam Style (Pure Black & White) */
 .sn-forge-exam-sheet.is-standard {
   font-family: "Times New Roman", "SimSun", "Source Han Serif SC", "Noto Serif SC", "Songti SC", serif;
-  font-size: calc(15.5px * var(--sn-scale, 1));
-  line-height: 1.98;
+  font-size: var(--sn-study-font, calc(15.5px * var(--sn-scale, 1)));
+  line-height: var(--sn-study-leading, 1.98);
   color: #111111;
   border-color: #d4d4d8;
 }
@@ -3004,7 +3035,9 @@
 .sn-forge-exam-sheet.is-standard h1 {
   font-family: "Times New Roman", "SimHei", "Source Han Sans SC", "Microsoft YaHei", "Heiti SC", sans-serif;
   text-align: center;
-  font-size: calc(22px * var(--sn-scale, 1));
+  font-size: var(--sn-study-h1, 1.42em);
+  line-height: 1.28;
+  overflow-wrap: anywhere;
   font-weight: 400;
   color: #000000;
   border-bottom: 0;
@@ -3016,7 +3049,9 @@
 .sn-forge-exam-sheet.is-standard .sn-markdown-body h2,
 .sn-forge-exam-sheet.is-standard h2 {
   font-family: "Times New Roman", "SimHei", "Source Han Sans SC", "Microsoft YaHei", "Heiti SC", sans-serif;
-  font-size: var(--sn-type-reading, 16px);
+  font-size: var(--sn-study-h2, 1.24em);
+  line-height: 1.32;
+  overflow-wrap: anywhere;
   font-weight: 400;
   color: #000000;
   border-left: 0;
@@ -3029,6 +3064,9 @@
 .sn-forge-exam-sheet.is-standard .sn-markdown-body h3,
 .sn-forge-exam-sheet.is-standard h3 {
   font-family: "Times New Roman", "SimHei", "Source Han Sans SC", "Microsoft YaHei", "Heiti SC", sans-serif;
+  font-size: var(--sn-study-h3, 1.14em);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
   font-weight: 400;
   color: #000000;
 }
@@ -7117,12 +7155,13 @@
 .sn-book-paper-h1 {
   margin: 0 0 12px;
   font-family: var(--sn-font-book-serif);
-  font-size: calc(26px * var(--sn-scale, 1));
+  font-size: var(--sn-study-h1, calc(26px * var(--sn-scale, 1)));
   font-weight: 700;
-  line-height: 1.34;
+  line-height: 1.28;
   letter-spacing: -0.012em;
   color: var(--sn-book-ink);
   font-synthesis-weight: none;
+  overflow-wrap: anywhere;
 }
 
 .sn-book-paper-lead {
@@ -7141,11 +7180,13 @@
 }
 
 .sn-book-anchor-head {
-  font-size: 12px;
+  font-size: var(--sn-study-h4, calc(14px * var(--sn-scale, 1)));
+  line-height: 1.38;
   font-weight: 700;
   color: var(--sn-accent);
-  letter-spacing: 0.03em;
+  letter-spacing: 0.02em;
   margin-bottom: 7px;
+  overflow-wrap: anywhere;
 }
 
 .sn-book-anchor-list {
@@ -7154,8 +7195,8 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  font-size: calc(14px * var(--sn-scale, 1));
-  line-height: 1.7;
+  font-size: var(--sn-study-font, calc(14px * var(--sn-scale, 1)));
+  line-height: var(--sn-study-leading, 1.7);
   color: var(--sn-ink);
 }
 
@@ -7209,13 +7250,14 @@
 .sn-book-paper-h2 {
   margin: 0;
   font-family: var(--sn-font-book-serif);
-  font-size: calc(19.5px * var(--sn-scale, 1));
+  font-size: var(--sn-study-h2, calc(19.5px * var(--sn-scale, 1)));
   font-weight: 700;
-  line-height: 1.38;
+  line-height: 1.32;
   letter-spacing: -0.01em;
   color: var(--sn-book-ink);
   font-synthesis-weight: none;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .sn-book-sec-trigger-group {
@@ -7356,9 +7398,9 @@
 .sn-book-paper-prose li,
 .sn-book-paper-prose blockquote {
   font-family: var(--sn-font-book-serif);
-  font-size: calc(16.5px * var(--sn-scale, 1));
+  font-size: var(--sn-study-font, calc(16.5px * var(--sn-scale, 1)));
   font-weight: 500;
-  line-height: 1.68;
+  line-height: var(--sn-study-leading, 1.68);
   font-synthesis-weight: none;
 }
 
@@ -7373,17 +7415,44 @@
   font-weight: 700;
 }
 
-.sn-book-paper-prose h3,
-.sn-book-paper-prose h4:not(.sn-v4-block-title) {
+.sn-book-paper-prose :is(h1, h2, h3, h4, h5, h6):not(.sn-v4-block-title):not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
   font-family: var(--sn-font-book-serif);
   font-weight: 700;
-  line-height: 1.4;
+  line-height: 1.34;
   margin: 20px 0 9px;
   color: var(--sn-book-ink);
+  overflow-wrap: anywhere;
 }
 
-.sn-book-paper-prose h3 {
-  font-size: calc(17.5px * var(--sn-scale, 1));
+.sn-book-paper-prose h1:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h1, 1.42em);
+  line-height: 1.28;
+}
+
+.sn-book-paper-prose h2:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h2, 1.24em);
+  line-height: 1.32;
+}
+
+.sn-book-paper-prose h3:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h3, 1.14em);
+  line-height: 1.35;
+}
+
+.sn-book-paper-prose h4:not(.sn-v4-block-title):not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h4, 1.06em);
+  line-height: 1.38;
+}
+
+.sn-book-paper-prose h5:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h5, 1.02em);
+  line-height: 1.4;
+}
+
+.sn-book-paper-prose h6:not(:where(foreignObject *, .sn-v4-block *, .sn-v4-card *)) {
+  font-size: var(--sn-study-h6, 1em);
+  font-weight: 600;
+  line-height: 1.42;
 }
 
 .sn-book-paper-prose blockquote {
@@ -7543,11 +7612,13 @@
 .sn-book-callout-tag {
   display: block;
   font-family: var(--sn-font-sans);
-  font-size: 11.5px;
+  font-size: var(--sn-study-h4, 1.06em);
+  line-height: 1.38;
   font-weight: 700;
   color: var(--sn-accent);
-  letter-spacing: 0.03em;
+  letter-spacing: 0.02em;
   margin-bottom: 4px;
+  overflow-wrap: anywhere;
 }
 
 .sn-book-callout-body p:last-child {
@@ -7569,7 +7640,8 @@
 .sn-book-example-label {
   display: inline-block;
   font-family: var(--sn-font-sans);
-  font-size: 11.5px;
+  font-size: var(--sn-study-h4, 1.06em);
+  line-height: 1.38;
   font-weight: 700;
   color: var(--sn-accent);
   margin-bottom: 4px;

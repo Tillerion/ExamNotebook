@@ -830,21 +830,30 @@ def test_desktop_preferences_isolated_validated_and_ordered(tmp_path):
         payload = dict(scope=initial["scope"], revision=2, preferences=prefs)
         assert first.put(api, json=payload).status_code == 403
         for patch in ({"token": "invalid"}, {"forgeTools": []}, {"customAccentHex": "bad"},
-                      {"uiScale": 2.01}, {"readingSize": 14}, {"readingSpacing": 3},
+                      {"uiScale": 2.01}, {"readingSize": 9.9}, {"readingSize": 36.1},
+                      {"readingSpacing": 1.09}, {"readingSpacing": 3.01},
                       {"readingSpacing": 1.711}, {"readingSize": 17.61}, {"shortcuts": {"chat": "Alt+1"}},
                       {"shortcuts": {"chat": "Ctrl+W"}},
                       {"instantGrade": 0}, {"readingPaper": "pink"}, {"themeMode": "auto"}):
             invalid = dict(payload, preferences={**prefs, **patch})
             assert first.put(api, headers=headers, json=invalid).status_code == 422
+        for raw_invalid in (
+            '{"scope":"' + initial["scope"] + '","revision":1,"preferences":' + json.dumps({**prefs, "readingSize": 17.5}).replace("17.5", "NaN") + '}',
+            '{"scope":"' + initial["scope"] + '","revision":1,"preferences":' + json.dumps({**prefs, "readingSpacing": 1.8}).replace("1.8", "Infinity") + '}',
+        ):
+            assert first.put(api, headers={**headers, "Content-Type": "application/json"}, content=raw_invalid).status_code == 422
         assert first.get(api).json() == initial
         assert first.put(api, headers=headers, json=payload).status_code == 409
-        start = dict(payload, revision=1, preferences=dict(prefs, themeMode="dark"))
+        start = dict(payload, revision=1, preferences=dict(prefs, themeMode="dark", readingSize=10.0, readingSpacing=1.1))
         assert first.put(api, headers=headers, json=start).json() == start
+        expanded_max = dict(payload, revision=2, preferences=dict(prefs, readingSize=36.0, readingSpacing=3.0))
+        assert first.put(api, headers=headers, json=expanded_max).json() == expanded_max
+        payload = dict(payload, revision=3)
         assert first.put(api, headers=headers, json=payload).json() == payload
         # Lost receipt and redundant writes return the actual confirmed version.
-        for revision in (2, 3):
+        for revision in (3, 4):
             assert first.put(api, headers=headers, json=dict(payload, revision=revision)).json() == payload
-        for revision in (1, 2, 4):
+        for revision in (1, 2, 5):
             stale = dict(payload, revision=revision, preferences=dict(prefs, themeMode="light"))
             assert first.put(api, headers=headers, json=stale).status_code == 409
     with client("a") as again:
@@ -854,7 +863,7 @@ def test_desktop_preferences_isolated_validated_and_ordered(tmp_path):
         with ThreadPoolExecutor(max_workers=2) as pool:
             attempts = [
                 pool.submit(again.put, api, headers=headers,
-                            json=dict(payload, revision=3, preferences=dict(prefs, themeMode=mode)))
+                            json=dict(payload, revision=4, preferences=dict(prefs, themeMode=mode)))
                 for mode in ("dark", "light")
             ]
             results = [task.result() for task in attempts]
