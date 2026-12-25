@@ -211,6 +211,7 @@ def test_route_allowlist_personal_vs_strict():
         ("PUT", "/api/v1/settings/desktop-preferences"),
         ("PUT", "/api/v1/providers/slots"),
         ("GET", "/api/v1/providers/abc_123/models"),
+        ("GET", "/api/v1/providers/local-cli/agy_cli/usage"),
         ("GET", "/api/v1/knowledge/parsers"),
         ("PUT", "/api/v1/knowledge/parsers/settings"),
     ]:
@@ -224,6 +225,7 @@ def test_route_allowlist_personal_vs_strict():
         ("POST", "/api/v1/skills/import-upload"),
         ("POST", "/api/v1/skills/import-url"),
         ("PUT", "/api/v1/settings/desktop-preferences"),
+        ("GET", "/api/v1/providers/local-cli/agy_cli/usage"),
         ("GET", "/api/v1/knowledge/parsers"),
     ]:
         assert not permitted(method, path, personal=False), f"strict must deny {method} {path}"
@@ -253,6 +255,9 @@ def test_route_allowlist_personal_vs_strict():
         ("POST", "/api/v1/providers/codex/start"),
         ("POST", "/api/v1/providers/codex/logout"),
         ("POST", "/api/v1/providers/local-cli/claude_cli/enable"),
+        ("POST", "/api/v1/providers/local-cli/agy_cli/enable"),
+        ("PUT", "/api/v1/providers/local-cli/agy_cli/personal-sharing"),
+        ("GET", "/api/v1/providers/local-cli/claude_cli/usage"),
         ("PUT", "/api/v1/providers/web-search/config"),
         ("DELETE", "/api/v1/providers/web-search/config"),
         ("POST", "/api/v1/providers/web-search/test"),
@@ -789,6 +794,97 @@ def test_strict_mode_zero_regression(tmp_path: Path):
             API + "/knowledge/parsers/settings",
             json={"retrieval_strategy": "hybrid"},
         ).status_code == 200
+    finally:
+        c.stop()
+        for client in c.clients.values():
+            client.close()
+
+
+def test_personal_gateway_agy_cli_optin_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Full Personal Gateway + Worker E2E: default OFF 403, host opt-in ON desensitized, remote mutation 403."""
+    import sys
+
+    monkeypatch.setenv("EXAMNOTEBOOK_AGY_CLI_PATH", sys.executable)
+    c = Personal(tmp_path / "personal_agy_optin")
+    try:
+        c.run(
+            "-c",
+            "from backend.tests.test_personal import desktop_seed; desktop_seed(composer='hub')",
+            env=c.local(),
+        )
+        c.admin("init")
+        c.admin("create", "alice", c.pw["alice"])
+        seeded = _seed_extra_workspace_state(c.data, c.config)
+
+        # Seed an enabled agy_cli row alongside the existing claude_cli row
+        from backend.workspace.providers.local_cli import LOCAL_CLI_BY_PRESET
+
+        agy_models = [m.model_dump(mode="json") for m in LOCAL_CLI_BY_PRESET["agy_cli"].default_models]
+        conn = sqlite3.connect(c.data / "workspace.sqlite3")
+        try:
+            conn.execute(
+                "INSERT INTO provider_configs "
+                "(id, preset_id, name, protocol, base_url, api_key_encrypted, enabled, models_json, extra_json, created_at, updated_at) "
+                "VALUES (?, 'agy_cli', 'Antigravity CLI (agy)', 'local_cli', '', '', 1, ?, '{}', '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z')",
+                ("prov-agy-e2e", json.dumps(agy_models, ensure_ascii=False)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        c.start()
+        c.login("alice")
+        a = c.clients["alice"]
+
+        # 1. Default OFF: agy_cli hidden, usage 403, remote toggle/enable/claude_cli usage ALL 403
+        off_list = ok(a.get(API + "/providers"))
+        assert off_list["allow_personal_agy_cli"] is False
+        assert all(p["id"] != "prov-agy-e2e" for p in off_list["providers"])
+        assert off_list["local_clis"] == []
+        assert a.get(API + "/providers/local-cli/agy_cli/usage").status_code == 403
+        assert a.get(API + "/providers/local-cli/claude_cli/usage").status_code == 403
+        assert a.put(API + "/providers/local-cli/agy_cli/personal-sharing", json={"enabled": True}).status_code == 403
+        assert a.post(API + "/providers/local-cli/agy_cli/enable").status_code == 403
+
+        # 2. Host explicitly enables personal sharing (persisted file in host config dir -> takes effect immediately)
+        (c.config / "personal-agy-cli.json").write_text(
+            json.dumps({"allow_personal_agy_cli": True}), encoding="utf-8"
+        )
+
+        on_list = ok(a.get(API + "/providers"))
+        assert on_list["allow_personal_agy_cli"] is True
+        prov_by_id = {p["id"]: p for p in on_list["providers"]}
+        assert "prov-agy-e2e" in prov_by_id
+        assert seeded["cli_pid"] not in prov_by_id  # claude_cli still hidden
+        assert len(prov_by_id["prov-agy-e2e"]["models"]) == 8
+        assert len(on_list["local_clis"]) == 1
+        assert on_list["local_clis"][0]["binary_path"] == ""
+        raw_text = json.dumps(on_list, ensure_ascii=False)
+        assert sys.executable not in raw_text
+        assert str(tmp_path) not in raw_text
+
+        # Slot binding & Forge models & usage endpoint all work through Gateway
+        slots_res = ok(
+            a.put(
+                API + "/providers/slots",
+                json={"slots": [{"slot": "chat", "provider_id": "prov-agy-e2e", "model_id": "gemini-4-neon"}]},
+            )
+        )
+        assert next(s for s in slots_res["slots"] if s["slot"] == "chat")["provider_id"] == "prov-agy-e2e"
+
+        forge_models = ok(a.get(API + "/forge/models"))
+        assert any(m["provider_id"] == "prov-agy-e2e" for m in forge_models["models"])
+
+        usage_res = ok(a.get(API + "/providers/local-cli/agy_cli/usage"))
+        assert usage_res["preset_id"] == "agy_cli"
+        assert usage_res["available"] is True
+        assert sys.executable not in json.dumps(usage_res, ensure_ascii=False)
+
+        # Remote mutations still 100% blocked at Gateway
+        assert a.put(API + "/providers/local-cli/agy_cli/personal-sharing", json={"enabled": False}).status_code == 403
+        assert a.post(API + "/providers/local-cli/agy_cli/enable").status_code == 403
+        assert a.patch(API + "/providers/prov-agy-e2e", json={"name": "Nope"}).status_code == 403
+        assert a.delete(API + "/providers/prov-agy-e2e").status_code == 403
     finally:
         c.stop()
         for client in c.clients.values():

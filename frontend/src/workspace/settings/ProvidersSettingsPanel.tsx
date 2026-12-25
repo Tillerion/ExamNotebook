@@ -42,6 +42,7 @@ import {
   createProviderConfig,
   deleteProviderConfig,
   enableLocalCliProvider,
+  fetchAgyCliUsage,
   fetchProviderPresets,
   fetchProvidersOverview,
   getModelOutputKind,
@@ -50,12 +51,14 @@ import {
   isTextChatModel,
   refreshProviderModels,
   saveCapabilitySlots,
+  setPersonalAgyCliSharing,
   testProviderConnection,
   updateProviderConfig,
   VENDOR_DISPLAY_LABELS,
   type CapabilitySlot,
   type InputModality,
   type LocalCliStatus,
+  type LocalCliUsageSummary,
   type OutputModality,
   type ProviderConfig,
   type ProviderListResponse,
@@ -273,6 +276,9 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
   // CLI & Slot states
   const [savingSlots, setSavingSlots] = useState(false)
   const [enablingCliId, setEnablingCliId] = useState<string | null>(null)
+  const [savingAgySharing, setSavingAgySharing] = useState(false)
+  const [refreshingAgyUsage, setRefreshingAgyUsage] = useState(false)
+  const [agyUsageOverride, setAgyUsageOverride] = useState<LocalCliUsageSummary | null | undefined>(undefined)
   const [globalPrefs, setGlobalPrefs] = useState<GlobalLearningSettings | null>(null)
   const [savingGenDefaults, setSavingGenDefaults] = useState(false)
 
@@ -337,15 +343,20 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
     )
   }, [apiProviders, platformSearch])
 
+  const selectableApiTabProviders = useMemo(
+    () => (personalMode ? (overview?.providers ?? []) : apiProviders),
+    [apiProviders, overview, personalMode],
+  )
+
   useEffect(() => {
-    if (apiProviders.length === 0) {
+    if (selectableApiTabProviders.length === 0) {
       setSelectedApiId(null)
       return
     }
-    if (!selectedApiId || !apiProviders.some((p) => p.id === selectedApiId)) {
-      setSelectedApiId(apiProviders[0].id)
+    if (!selectedApiId || !selectableApiTabProviders.some((p) => p.id === selectedApiId)) {
+      setSelectedApiId(selectableApiTabProviders[0].id)
     }
-  }, [apiProviders, selectedApiId])
+  }, [selectableApiTabProviders, selectedApiId])
 
   useEffect(() => {
     if (agentAndPlanProviders.length === 0) {
@@ -681,6 +692,45 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
     }
   }
 
+  const handleTogglePersonalAgySharing = async (nextEnabled: boolean) => {
+    setSavingAgySharing(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await setPersonalAgyCliSharing(nextEnabled)
+      setOverview((prev) =>
+        prev ? { ...prev, allow_personal_agy_cli: res.allow_personal_agy_cli } : prev,
+      )
+      setNotice(
+        res.allow_personal_agy_cli
+          ? "已开启 Antigravity CLI 个人联网共享（手机与个人联网端可只读调用纯文本模型与查看余额）。"
+          : "已关闭 Antigravity CLI 个人联网共享，仅限电脑单机使用。",
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "更新个人联网共享设置失败。")
+    } finally {
+      setSavingAgySharing(false)
+    }
+  }
+
+  const handleRefreshAgyUsage = async () => {
+    setRefreshingAgyUsage(true)
+    setError(null)
+    try {
+      const res = await fetchAgyCliUsage(true)
+      setAgyUsageOverride(res.usage_summary ?? null)
+      setNotice(
+        res.usage_summary?.summary_text
+          ? "已刷新 Antigravity CLI 只读余额。"
+          : "当前未获取到余额信息，请确认电脑端已完成 agy login。",
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "刷新 Antigravity CLI 余额失败。")
+    } finally {
+      setRefreshingAgyUsage(false)
+    }
+  }
+
   const handleSlotChange = async (
     slot: CapabilitySlot,
     providerId: string | null,
@@ -968,7 +1018,9 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
               </div>
               <div className="sn-mhub-detail-sub">
                 {provider.protocol === "local_cli"
-                  ? "本机智能体 CLI（复用本机登录态）"
+                  ? personalMode
+                    ? "已开启个人联网只读共享（纯文本对话与 Forge 编排；防工具沙箱与并发保护已启用）"
+                    : "本机智能体 CLI（复用本机登录态）"
                   : `${provider.base_url || "默认端点"} · 密钥：${provider.has_api_key ? provider.api_key_masked : "未配置"}`}
               </div>
             </div>
@@ -1034,6 +1086,45 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             </button>
           )}
         </div>
+
+        {personalMode && provider.protocol === "local_cli" && provider.preset_id === "agy_cli" && (() => {
+          const agyCliEntry = (overview?.local_clis ?? []).find((c) => c.preset_id === "agy_cli")
+          const usageSummary = agyUsageOverride !== undefined ? agyUsageOverride : (agyCliEntry?.usage_summary ?? null)
+          return (
+            <div className="sn-mhub-personal-usage" data-testid="personal-agy-usage-box">
+              <div className="sn-mhub-personal-usage-head">
+                <div>
+                  <span className="sn-mhub-personal-usage-label">只读剩余额度</span>
+                  <div className="sn-mhub-personal-usage-text" data-testid="personal-agy-usage-text">
+                    {usageSummary?.summary_text || "点击右侧按钮获取当前只读余额"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="sn-v2-btn"
+                  disabled={refreshingAgyUsage}
+                  onClick={() => void handleRefreshAgyUsage()}
+                  data-testid="refresh-agy-usage-btn"
+                >
+                  <RefreshCw size={13} />
+                  <span>{refreshingAgyUsage ? "刷新中…" : "刷新余额"}</span>
+                </button>
+              </div>
+              {usageSummary && usageSummary.buckets.length > 0 && (
+                <div className="sn-mhub-personal-usage-buckets">
+                  {usageSummary.buckets.map((bucket, idx) => (
+                    <span key={`${bucket.group}-${bucket.window}-${idx}`} className="sn-mhub-personal-usage-chip">
+                      <strong>{bucket.group}</strong>
+                      <span>
+                        {bucket.window === "5h" ? "5h" : bucket.window === "weekly" ? "周" : bucket.window} 剩 {bucket.remaining_percent}%
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        })()}
 
         {testRes && (
           <div role="status" className={`sn-v2-test-res ${testRes.ok ? "is-ok" : "is-err"}`}>
@@ -1377,10 +1468,32 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             <strong>{cli.usage_summary.summary_text}</strong>
           </div>
         )}
-        {cli.binary_path && (
+        {cli.binary_path && !personalMode && (
           <code className="sn-mhub-cli-path" title={cli.binary_path}>
             {cli.binary_path}
           </code>
+        )}
+        {!personalMode && !remote && cli.preset_id === "agy_cli" && (
+          <div className="sn-mhub-cli-sharing" data-testid="agy-personal-sharing-box">
+            <div className="sn-mhub-cli-sharing-head">
+              <span className="sn-mhub-cli-sharing-title">允许个人联网（手机端）共享使用</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(overview?.allow_personal_agy_cli)}
+                aria-label="允许个人联网（手机端）共享使用"
+                disabled={savingAgySharing}
+                className={`sn-mhub-switch${overview?.allow_personal_agy_cli ? " is-on" : ""}`}
+                onClick={() => void handleTogglePersonalAgySharing(!overview?.allow_personal_agy_cli)}
+                data-testid="agy-personal-sharing-switch"
+              >
+                <span className="sn-mhub-switch-thumb" />
+              </button>
+            </div>
+            <p className="sn-mhub-cli-sharing-desc">
+              开启后，你的手机和个人联网客户端可只读调用本机已登录的 Antigravity 纯文本模型与查看余额（仍保留全部防工具沙箱隔离与并发保护；公共云端始终禁用）。
+            </p>
+          </div>
         )}
         <div className="sn-mhub-cli-foot">
           {isReady ? (
@@ -1415,6 +1528,9 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
       {personalMode && (
         <div className="sn-v2-banner" role="note" data-testid="personal-providers-notice">
           个人联网下可自由切换默认模型与刷新目录；新增或修改 API Key 请切回电脑单机模式。
+          {!overview?.allow_personal_agy_cli && (
+            <> 如需在个人联网下共享本机 Antigravity CLI，请在电脑单机模式设置中显式开启。</>
+          )}
         </div>
       )}
       {/* Three-section top switcher (Cherry Studio + Orca clear separation) */}

@@ -353,4 +353,221 @@ describe("Issue #5 Plan A ProvidersSettingsPanel UI", () => {
     expect(groupLabels).toContain("Antigravity CLI (agy) · 本机 CLI")
     expect(groupLabels).toContain("智谱 GLM Coding Plan · 订阅套餐")
   })
+
+  test("desktop agy_cli card renders personal sharing opt-in switch (default OFF) and toggles via API", async () => {
+    const toggleSpy = vi.fn(async (enabled: boolean) => ({ allow_personal_agy_cli: enabled }))
+    vi.doMock("../../cloud/client", () => ({
+      remote: false,
+      gateway: false,
+      isPersonalCloud: () => false,
+      supports: () => true,
+      canSearch: () => true,
+      subscribe: () => () => {},
+      account: () => null,
+      apiFetch: vi.fn(),
+    }))
+    vi.doMock("./CodexLogin", () => ({
+      CodexLogin: () => <div data-testid="mock-codex-login">Codex 订阅</div>,
+    }))
+    vi.doMock("./providerHubApi", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("./providerHubApi")>()
+      return {
+        ...actual,
+        fetchProviderPresets: vi.fn(async () => samplePresets),
+        fetchProvidersOverview: vi.fn(async () => ({
+          providers: [],
+          codex_siwc: { enabled: false, authorized: false, available: false },
+          allow_personal_agy_cli: false,
+          local_clis: [
+            {
+              preset_id: "agy_cli",
+              name: "Antigravity CLI (agy)",
+              binary: "agy",
+              detected: true,
+              launchable: true,
+              binary_path: "C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe",
+              description: "仅限电脑单机纯文本对话与 Forge 编排",
+              primary: true,
+              configured_provider_id: "p-agy",
+              configured_enabled: true,
+              status_message: "已检测到本机 agy",
+              usage_summary: { summary_text: "Gemini 5h 剩 90% · 周剩 98%", buckets: [] },
+            },
+          ],
+          slots: [],
+          slot_metadata: {},
+        })),
+        setPersonalAgyCliSharing: toggleSpy,
+      }
+    })
+    vi.doMock("./learningPersonalizationApi", () => ({
+      DEFAULT_GENERATION_PARAMS: { preset: "balanced", temperature: null, top_p: null, top_k: null, max_tokens: null },
+      fetchGlobalLearningSettings: vi.fn(async () => ({
+        default_reasoning_effort: "auto",
+        generation_params: { preset: "balanced", temperature: null, top_p: null, top_k: null, max_tokens: null },
+      })),
+      updateGlobalLearningSettings: vi.fn(),
+    }))
+    vi.doMock("../forge/forgeModelCatalog", () => ({
+      getSharedForgeModels: vi.fn(async () => null),
+    }))
+
+    const { ProvidersSettingsPanel } = await import("./ProvidersSettingsPanel")
+    const el = mount(<ProvidersSettingsPanel initialTab="agents" />)
+    await flushPromises()
+
+    const switchBtn = el.querySelector('[data-testid="agy-personal-sharing-switch"]') as HTMLButtonElement
+    expect(switchBtn).not.toBeNull()
+    expect(switchBtn.getAttribute("aria-checked")).toBe("false")
+    expect(el.textContent).toContain("允许个人联网（手机端）共享使用")
+    expect(el.textContent).toContain("公共云端始终禁用")
+
+    act(() => switchBtn.click())
+    await flushPromises()
+    expect(toggleSpy).toHaveBeenCalledWith(true)
+    expect(switchBtn.getAttribute("aria-checked")).toBe("true")
+  })
+
+  test("personal mode readonly view displays opted-in agy_cli with usage refresh and zero local paths or write controls", async () => {
+    const fetchUsageSpy = vi.fn(async () => ({
+      preset_id: "agy_cli",
+      available: true,
+      usage_summary: {
+        summary_text: "Gemini 5h 剩 92% · 周剩 99%",
+        buckets: [{ group: "Gemini", window: "5h", remaining_percent: 92, reset_time: "2026-12-25T20:00:00Z" }],
+      },
+    }))
+    vi.doMock("../../cloud/client", () => ({
+      remote: true,
+      gateway: true,
+      isPersonalCloud: () => true,
+      supports: () => true,
+      canSearch: () => true,
+      subscribe: () => () => {},
+      account: () => ({ name: "owner", allow_web_search: 1, profile: "personal" }),
+      apiFetch: vi.fn(),
+    }))
+    vi.doMock("./providerHubApi", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("./providerHubApi")>()
+      return {
+        ...actual,
+        fetchProviderPresets: vi.fn(async () => samplePresets),
+        fetchProvidersOverview: vi.fn(async () => ({
+          providers: [
+            {
+              id: "p-gemini-first",
+              preset_id: "gemini",
+              name: "Google Gemini",
+              protocol: "gemini" as const,
+              base_url: "https://generativelanguage.googleapis.com/v1beta",
+              has_api_key: true,
+              api_key_masked: "••••",
+              enabled: true,
+              models: [
+                {
+                  id: "gemini-2.5-flash",
+                  display_name: "Gemini 2.5 Flash",
+                  enabled: true,
+                  supports_vision: true,
+                  supports_reasoning: true,
+                  reasoning_efforts: ["low", "medium", "high"],
+                  default_reasoning_effort: "medium",
+                  supports_structured_outputs: true,
+                  slots: ["chat" as const, "vision" as const, "reasoning" as const],
+                },
+              ],
+              extra: {},
+              created_at: "2026-12-25T00:00:00Z",
+              updated_at: "2026-12-25T00:00:00Z",
+            },
+            {
+              id: "p-agy",
+              preset_id: "agy_cli",
+              name: "Antigravity CLI (agy)",
+              protocol: "local_cli" as const,
+              base_url: "",
+              has_api_key: false,
+              api_key_masked: "",
+              enabled: true,
+              models: [
+                {
+                  id: "gemini-4-neon",
+                  display_name: "Gemini 4 Neon",
+                  enabled: true,
+                  supports_vision: false,
+                  supports_reasoning: true,
+                  reasoning_efforts: ["low", "medium", "high", "xhigh"],
+                  default_reasoning_effort: "medium",
+                  supports_structured_outputs: true,
+                  slots: ["chat" as const, "reasoning" as const],
+                },
+              ],
+              extra: {},
+              created_at: "2026-12-25T00:00:00Z",
+              updated_at: "2026-12-25T00:00:00Z",
+            },
+          ],
+          codex_siwc: { enabled: false, authorized: false, available: false },
+          allow_personal_agy_cli: true,
+          local_clis: [
+            {
+              preset_id: "agy_cli",
+              name: "Antigravity CLI (agy)",
+              binary: "agy",
+              detected: true,
+              launchable: true,
+              binary_path: "",
+              description: "已由电脑主人开启个人联网共享",
+              primary: true,
+              configured_provider_id: "p-agy",
+              configured_enabled: true,
+              usage_summary: {
+                summary_text: "Gemini 5h 剩 84% · 周剩 96%",
+                buckets: [{ group: "Gemini", window: "5h", remaining_percent: 84, reset_time: null }],
+              },
+            },
+          ],
+          slots: [],
+          slot_metadata: {},
+        })),
+        fetchAgyCliUsage: fetchUsageSpy,
+      }
+    })
+    vi.doMock("./learningPersonalizationApi", () => ({
+      DEFAULT_GENERATION_PARAMS: { preset: "balanced", temperature: null, top_p: null, top_k: null, max_tokens: null },
+      fetchGlobalLearningSettings: vi.fn(async () => ({
+        default_reasoning_effort: "auto",
+        generation_params: { preset: "balanced", temperature: null, top_p: null, top_k: null, max_tokens: null },
+      })),
+      updateGlobalLearningSettings: vi.fn(),
+    }))
+    vi.doMock("../forge/forgeModelCatalog", () => ({
+      getSharedForgeModels: vi.fn(async () => null),
+    }))
+
+    const { ProvidersSettingsPanel } = await import("./ProvidersSettingsPanel")
+    const el = mount(<ProvidersSettingsPanel initialTab="api" />)
+    await flushPromises()
+
+    // Selecting agy_cli when an API provider is first must NOT snap back to the API provider
+    const agyItem = Array.from(el.querySelectorAll(".sn-mhub-side-item")).find((b) =>
+      b.textContent?.includes("Antigravity CLI"),
+    ) as HTMLButtonElement
+    expect(agyItem).toBeDefined()
+    act(() => agyItem.click())
+    await flushPromises()
+
+    expect(el.querySelector('[data-testid="personal-agy-usage-box"]')).not.toBeNull()
+    expect(el.querySelector('[data-testid="personal-agy-usage-text"]')?.textContent).toContain("Gemini 5h 剩 84%")
+    expect(el.querySelector('[data-testid="agy-personal-sharing-switch"]')).toBeNull()
+    expect(el.textContent).not.toContain("C:\\")
+    expect(el.textContent).not.toContain("编辑连接 / 密钥")
+    expect(el.textContent).not.toContain("移除")
+
+    const refreshBtn = el.querySelector('[data-testid="refresh-agy-usage-btn"]') as HTMLButtonElement
+    act(() => refreshBtn.click())
+    await flushPromises()
+    expect(fetchUsageSpy).toHaveBeenCalledWith(true)
+    expect(el.querySelector('[data-testid="personal-agy-usage-text"]')?.textContent).toContain("Gemini 5h 剩 92%")
+  })
 })

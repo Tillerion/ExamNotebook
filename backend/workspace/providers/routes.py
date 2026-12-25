@@ -16,7 +16,16 @@ from ..common import WorkspaceError, get_workspace, verify_workspace_action
 from ..db import WorkspaceStore
 from ..knowledge.provider import is_responses_available
 from .adapters import fetch_provider_models, run_hub_completion, test_provider_connection
-from .local_cli import LOCAL_CLI_BY_PRESET, LocalCliStatus, detect_local_clis, fetch_local_cli_models
+from .local_cli import (
+    LOCAL_CLI_BY_PRESET,
+    LocalCliStatus,
+    LocalCliUsageSummary,
+    _get_cached_agy_usage,
+    detect_local_clis,
+    fetch_local_cli_models,
+    is_agy_personal_sharing_allowed,
+    local_cli_launch_path,
+)
 from .web_search import SearchUpdate, changed, configure, load_search, search
 from .registry import (
     PROVIDER_PRESETS,
@@ -67,8 +76,29 @@ class ProviderListResponse(BaseModel):
     providers: list[ProviderConfigResponse]
     codex_siwc: CodexStatusSummary
     local_clis: list[LocalCliStatus] = []
+    allow_personal_agy_cli: bool = False
     slots: list[SlotBinding]
     slot_metadata: dict[str, dict[str, str]]
+
+
+class PersonalAgySharingPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
+
+
+class PersonalAgySharingResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    allow_personal_agy_cli: bool
+
+
+class LocalCliUsageResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preset_id: str = "agy_cli"
+    available: bool
+    usage_summary: LocalCliUsageSummary | None = None
 
 
 class ProviderPresetsResponse(BaseModel):
@@ -159,14 +189,25 @@ async def get_providers(store: WorkspaceStore = Depends(get_workspace)) -> Provi
 
     from ..knowledge.provider import is_workspace_responses_enabled
 
-    from ...cloud.policy import CLOUD
+    from ...cloud import policy
     codex_enabled = is_workspace_responses_enabled()
     codex_auth = subscription.has_usable_grant(subscription.grant())
-    configured_cli_map = {
-        str(row["preset_id"]): (str(row["id"]), bool(row["enabled"]))
-        for row in raw_cli_rows
-    }
-    local_clis = [] if CLOUD else await asyncio.to_thread(detect_local_clis, configured_cli_map)
+    configured_cli_map: dict[str, tuple[str, bool]] = {}
+    for row in raw_cli_rows:
+        preset_key = str(row["preset_id"])
+        row_enabled = bool(row["enabled"])
+        prev = configured_cli_map.get(preset_key)
+        if prev is None or (row_enabled and not prev[1]):
+            configured_cli_map[preset_key] = (str(row["id"]), row_enabled)
+    allow_personal_agy_cli = (
+        policy.is_personal_agy_cli_allowed()
+        if policy.CLOUD
+        else policy.get_allow_personal_agy_cli()
+    )
+    if policy.CLOUD and not policy.is_personal_agy_cli_allowed():
+        local_clis: list[LocalCliStatus] = []
+    else:
+        local_clis = await asyncio.to_thread(detect_local_clis, configured_cli_map)
     return ProviderListResponse(
         providers=providers,
         codex_siwc=CodexStatusSummary(
@@ -175,8 +216,58 @@ async def get_providers(store: WorkspaceStore = Depends(get_workspace)) -> Provi
             available=is_responses_available(),
         ),
         local_clis=local_clis,
+        allow_personal_agy_cli=allow_personal_agy_cli,
         slots=slots,
         slot_metadata=SLOT_METADATA,
+    )
+
+
+@router.put(
+    "/providers/local-cli/agy_cli/personal-sharing",
+    response_model=PersonalAgySharingResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+def set_agy_personal_sharing(
+    payload: PersonalAgySharingPayload = Body(...),
+) -> PersonalAgySharingResponse:
+    """Host-only desktop switch to explicitly opt in/out of sharing agy_cli in personal cloud."""
+    from ...cloud import policy
+    if policy.CLOUD:
+        policy.forbidden()
+    saved = policy.set_allow_personal_agy_cli(payload.enabled)
+    return PersonalAgySharingResponse(allow_personal_agy_cli=saved)
+
+
+@router.get(
+    "/providers/local-cli/agy_cli/usage",
+    response_model=LocalCliUsageResponse,
+)
+async def get_agy_cli_usage(
+    refresh: bool = False,
+    store: WorkspaceStore = Depends(get_workspace),
+) -> LocalCliUsageResponse:
+    """Read-only sanitized quota lookup for Antigravity CLI (agy_cli)."""
+    from ...cloud import policy
+    if policy.CLOUD:
+        if not is_agy_personal_sharing_allowed():
+            policy.forbidden()
+        policy.enabled()
+        with store.transaction(write=False) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM provider_configs WHERE protocol = 'local_cli' AND preset_id = 'agy_cli' AND enabled = 1 LIMIT 1"
+            ).fetchone()
+        if row is None:
+            policy.forbidden()
+    path = local_cli_launch_path("agy_cli")
+    if path is None:
+        if policy.CLOUD:
+            policy.forbidden()
+        return LocalCliUsageResponse(preset_id="agy_cli", available=False, usage_summary=None)
+    summary = await asyncio.to_thread(_get_cached_agy_usage, path, force_refresh=refresh)
+    return LocalCliUsageResponse(
+        preset_id="agy_cli",
+        available=True,
+        usage_summary=summary,
     )
 
 
@@ -290,6 +381,9 @@ async def test_provider(
     """Test connectivity and persist the discovered catalog on success."""
     with store.transaction(write=False) as conn:
         runtime = get_provider_runtime(conn, provider_id, require_enabled=False)
+    from ...cloud import policy
+    if policy.CLOUD and (policy.PERSONAL or runtime.protocol == "local_cli") and not runtime.enabled:
+        policy.forbidden()
     result = await test_provider_connection(runtime)
     models = result["models"]
     message = str(result["message"])
@@ -316,8 +410,15 @@ async def get_provider_models(
     policy.catalog_read(refresh)
     with store.transaction(write=False) as conn:
         runtime = get_provider_runtime(conn, provider_id, require_enabled=False)
-    if policy.CLOUD and runtime.protocol in ("local_cli", "codex_siwc"):
-        policy.forbidden()
+    if policy.CLOUD:
+        if runtime.protocol == "codex_siwc":
+            policy.forbidden()
+        if runtime.protocol == "local_cli":
+            if not (
+                policy.is_personal_agy_cli(runtime.preset_id, runtime.protocol, persisted=True)
+                and runtime.enabled
+            ):
+                policy.forbidden()
     if policy.CLOUD and not refresh:
         return ProviderModelsResponse(provider_id=provider_id, models=list(runtime.models))
     if policy.CLOUD and policy.PERSONAL and not runtime.enabled:

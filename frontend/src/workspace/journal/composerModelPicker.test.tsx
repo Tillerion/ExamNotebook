@@ -330,4 +330,36 @@ describe("ConversationThreadView unified Subscription / Local CLI vs API model p
     // Underlying active model remains intact (CLI badge preserved)
     expect(host.querySelector('[data-testid="composer-model-identity"]')?.textContent).toBe("CLI")
   })
+
+  test("personal cloud mode exposes opted-in Antigravity CLI with folded models and effort slider under 订阅 / 本机 CLI", async () => {
+    vi.doMock("../../cloud/client", () => ({
+      remote: true,
+      gateway: true,
+      isPersonalCloud: () => true,
+      canSearch: () => true,
+      supports: () => true,
+      account: () => ({ name: "owner", allow_web_search: 1, profile: "personal" }),
+      subscribe: () => () => {},
+      apiFetch: (...args: Parameters<typeof fetch>) => fetch(...args),
+      storage: () => localStorage,
+      storageKey: (k: string) => k,
+    }))
+    mockWorkspaceFetch({
+      providers: [AGY_PROVIDER, GEMINI_API_PROVIDER],
+      responsesAvailable: false,
+      chatSlot: { provider_id: "prov-agy", model_id: "gemini-4-neon" },
+    })
+
+    const host = await mountConversation()
+    const trigger = host.querySelector('[data-testid="composer-model-trigger"]') as HTMLButtonElement
+    expect(trigger).not.toBeNull()
+    act(() => trigger.click())
+    await flush()
+
+    const subTab = host.querySelector('[data-testid="model-camp-subscription_cli"]') as HTMLButtonElement
+    expect(subTab.getAttribute("aria-checked")).toBe("true")
+    expect(host.querySelector('[data-testid="hub-provider-opt-prov-agy"]')?.textContent).toContain("Antigravity CLI")
+    expect(host.querySelector('[data-testid="hub-model-opt-gemini-4-neon"]')).not.toBeNull()
+    expect(host.querySelector('[data-testid="hub-reasoning-effort-group"]')?.textContent).toContain("极高")
+  })
 })
