@@ -86,7 +86,7 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
   {
     id: "wenyuan-serif",
     label: "文渊宋体",
-    hint: "出版级衬线 · 真粗体阶梯",
+    hint: "出版级 · 真粗体阶梯",
     family: '"SNWenYuanSerifSC", "WenYuan Serif SC", "Songti SC", "SimSun", serif',
     synthesis: "none",
     visualScale: 1.0,
@@ -95,7 +95,7 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
   {
     id: "wenyuan-sans",
     label: "文渊黑体",
-    hint: "清晰无衬线 · 真粗体阶梯",
+    hint: "清晰锐利 · 真粗体阶梯",
     family: '"SNWenYuanSansSC", "WenYuan Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
     synthesis: "none",
     visualScale: 1.0,
@@ -124,7 +124,7 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
   {
     id: "system-yahei",
     label: "微软雅黑 / 苹方",
-    hint: "系统自带无衬线",
+    hint: "系统自带字体",
     family: '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
     synthesis: "none",
     visualScale: 1.0,
@@ -132,7 +132,7 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
   },
   {
     id: "system-simsun",
-    label: "原生宋体",
+    label: "宋体",
     hint: "传统考卷风格",
     family: '"Songti SC", "SimSun", "NSimSun", "STSong", serif',
     synthesis: "auto",
@@ -141,7 +141,7 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
   },
   {
     id: "system-kaiti",
-    label: "原生楷体",
+    label: "楷体",
     hint: "书卷手写感 · 自动 +6% 字面补偿",
     family: '"KaiTi", "STKaiti", "Kaiti SC", "BiauKai", serif',
     synthesis: "auto",
@@ -153,13 +153,13 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
 export const READING_LATIN_FONTS: readonly ReadingLatinFontOption[] = [
   {
     id: "serif-classic",
-    label: "经典学术衬线",
+    label: "Times New Roman",
     hint: "保留真斜体与书卷气",
-    family: '"SNBookLatin", "SNBookLatinFallback"',
+    family: '"Times New Roman", Times, Georgia',
   },
   {
     id: "outfit",
-    label: "Outfit 几何无衬线",
+    label: "Outfit",
     hint: "现代利落 · 清晰数字",
     family: '"Outfit"',
   },
@@ -171,13 +171,13 @@ export const READING_LATIN_FONTS: readonly ReadingLatinFontOption[] = [
   },
   {
     id: "system-sans",
-    label: "系统无衬线",
+    label: "Segoe UI / SF Pro",
     hint: "跟随操作系统界面字形",
     family: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial',
   },
   {
     id: "mono-tabular",
-    label: "清晰等宽数字",
+    label: "Cascadia Mono / Consolas",
     hint: "表格与推导数字严格对齐",
     family: '"SNMonoLatin"',
     tabularNumeric: true,
@@ -223,12 +223,12 @@ export const UI_LATIN_FONTS: readonly UiLatinFontOption[] = [
   {
     id: "outfit",
     label: "Outfit",
-    hint: "现代几何无衬线",
+    hint: "现代利落",
     family: '"Outfit"',
   },
   {
     id: "system-sans",
-    label: "系统无衬线",
+    label: "Segoe UI / SF Pro",
     hint: "跟随系统原生拉丁字母",
     family: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial',
   },
@@ -245,7 +245,7 @@ export const FONT_PRESETS: readonly FontPresetDefinition[] = [
   {
     id: "academic",
     label: "学术出版",
-    hint: "文渊宋体 + 经典衬线 · 默认",
+    hint: "文渊宋体 + Times New Roman · 默认",
     selection: {
       readingZhFont: "wenyuan-serif",
       readingLatinFont: "serif-classic",
@@ -278,7 +278,7 @@ export const FONT_PRESETS: readonly FontPresetDefinition[] = [
   {
     id: "classic-exam",
     label: "传统考卷",
-    hint: "原生宋体 + 微软雅黑",
+    hint: "宋体 + 微软雅黑",
     selection: {
       readingZhFont: "system-simsun",
       readingLatinFont: "serif-classic",

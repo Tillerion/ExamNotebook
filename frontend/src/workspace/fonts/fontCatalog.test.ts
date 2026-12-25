@@ -3,6 +3,10 @@ import { afterEach, describe, expect, it } from "vitest"
 import {
   FONT_DEFAULTS,
   FONT_PRESETS,
+  READING_LATIN_FONTS,
+  READING_ZH_FONTS,
+  UI_LATIN_FONTS,
+  UI_ZH_FONTS,
   detectLocalFontAvailable,
   getFontPreferenceCssVars,
   matchFontPreset,
@@ -54,8 +58,11 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
 
   it("emits calibrated CSS variables per font family (WenYuan, KaiTi +6%, SimSun auto synthesis, tabular mono)", () => {
     const academic = getFontPreferenceCssVars(FONT_DEFAULTS)
-    expect(academic["--sn-font-serif"]).toContain("SNBookLatin")
-    expect(academic["--sn-font-serif"]).toContain("SNWenYuanSerifSC")
+    expect(academic["--sn-font-serif"].startsWith('"Times New Roman", Times, Georgia, "SNWenYuanSerifSC"')).toBe(true)
+    expect(academic["--sn-font-serif"]).not.toContain("SNBookLatin")
+    expect(academic["--sn-font-serif"].indexOf('"Times New Roman"')).toBeLessThan(
+      academic["--sn-font-serif"].indexOf("SNWenYuanSerifSC"),
+    )
     expect(academic["--sn-font-book-serif"]).toBe(academic["--sn-font-serif"])
     expect(academic["--sn-font-sans"]).toContain("Google Sans Text")
     expect(academic["--sn-font-sans"]).toContain("SNWenYuanSansSC")
@@ -99,5 +106,53 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
     expect(detectLocalFontAvailable("__NonExistentExamNotebookFont__")).toBe(false)
     expect(detectLocalFontAvailable('bad"font;name')).toBe(false)
     expect(typeof detectLocalFontAvailable("HarmonyOS Sans SC")).toBe("boolean")
+  })
+
+  it("uses real font family names across all zone options and preset hints without abstract serif/sans jargon", () => {
+    const forbidden = /衬线|无衬线|等宽|经典学术|几何|原生宋体|原生楷体/
+    for (const entry of [
+      ...READING_ZH_FONTS,
+      ...READING_LATIN_FONTS,
+      ...UI_ZH_FONTS,
+      ...UI_LATIN_FONTS,
+      ...FONT_PRESETS,
+    ]) {
+      expect(entry.label).not.toMatch(forbidden)
+      expect(entry.hint).not.toMatch(forbidden)
+    }
+
+    expect(READING_LATIN_FONTS.map((o) => o.label)).toEqual([
+      "Times New Roman",
+      "Outfit",
+      "Google Sans Text",
+      "Segoe UI / SF Pro",
+      "Cascadia Mono / Consolas",
+    ])
+    expect(UI_LATIN_FONTS.map((o) => o.label)).toEqual([
+      "Google Sans Text",
+      "Outfit",
+      "Segoe UI / SF Pro",
+    ])
+    expect(READING_ZH_FONTS.map((o) => o.label)).toEqual([
+      "文渊宋体",
+      "文渊黑体",
+      "文渊圆体",
+      "鸿蒙黑体（本机）",
+      "微软雅黑 / 苹方",
+      "宋体",
+      "楷体",
+    ])
+    expect(UI_ZH_FONTS.map((o) => o.label)).toEqual([
+      "文渊黑体",
+      "文渊圆体",
+      "鸿蒙黑体（本机）",
+      "微软雅黑 / 苹方",
+    ])
+    expect(FONT_PRESETS.find((p) => p.id === "academic")?.hint).toBe(
+      "文渊宋体 + Times New Roman · 默认",
+    )
+    expect(FONT_PRESETS.find((p) => p.id === "classic-exam")?.hint).toBe(
+      "宋体 + 微软雅黑",
+    )
   })
 })
