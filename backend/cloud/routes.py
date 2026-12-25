@@ -107,6 +107,11 @@ GET,POST /notebooks/:id/forge/audio-overviews
 DELETE,GET /notebooks/:id/forge/audio-overviews/:id
 GET /notebooks/:id/forge/audio-overviews/:id/stream
 POST /notebooks/:id/forge/audio-overviews/script
+GET /notebooks/:id/forge/batch-scope-suggestions
+GET,POST /notebooks/:id/forge/batches
+GET /notebooks/:id/forge/batches/:id
+POST /notebooks/:id/forge/batches/:id/cancel
+POST /notebooks/:id/forge/batches/:id/retry
 GET,POST /notebooks/:id/forge/bookmarks
 DELETE /notebooks/:id/forge/bookmarks/:id
 GET /notebooks/:id/forge/books

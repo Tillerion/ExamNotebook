@@ -14,6 +14,7 @@ import {
   Download,
   Ellipsis,
   FileText,
+  Layers,
   Plus,
   Printer,
   RefreshCw,
@@ -26,6 +27,7 @@ import { Badge } from "../../components/ui/badge"
 import { Button } from "../../components/ui/button"
 import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import { ForgeHandoffBanner, type ForgeLaunchIntent } from "./forgeLaunchIntent"
+import { ForgeBatchModal } from "./ForgeBatchModal"
 import { ForgeModelPicker } from "./ForgeModelPicker"
 import { DraftCardSkeleton, HoldConfirmButton, NotchSlider, SplitActionButton } from "../motion"
 import { ReaderSelectionToolbar } from "./ReaderSelectionToolbar"
@@ -172,10 +174,13 @@ export function ExamPaperView({
   const [dismissedL3PaperId, setDismissedL3PaperId] = useState<string | null>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
   const [modelAvailable, setModelAvailable] = useState(false)
+  const [modelLabel, setModelLabel] = useState("")
+  const [batchModalOpen, setBatchModalOpen] = useState(false)
   const handleModelChange = useCallback(
     (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
       setModelSelection(sel)
       setModelAvailable(meta.available)
+      setModelLabel(meta.label)
     },
     [],
   )
@@ -966,34 +971,86 @@ export function ExamPaperView({
             </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelsReady}>{durationMinutes + " 分钟 · " + paperCount + " 套"}</PlanSummary>
-              <Button
-                type="button"
-                variant="default"
-                disabled={busy || loadingBlueprint || !modelsReady}
-                onClick={() => {
-                  if (confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft) {
-                    void handlePreviewBlueprint()
-                  } else {
-                    void handleGenerate(blueprintDraft)
-                  }
-                }}
-                data-testid="exam-generate-btn"
-              >
-                <Sparkles size={14} />
-                <span>
-                  {loadingBlueprint
-                    ? "正在规划命题蓝图…"
-                    : busy
-                      ? "正在提交任务…"
-                      : confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft
-                        ? "先规划命题蓝图"
-                        : blueprintDraft
-                          ? "确认蓝图并生成模拟试卷"
-                          : "生成模拟试卷"}
-                </span>
-              </Button>
+              <div className="sn-forge-form-footer-actions">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy || loadingBlueprint || !modelsReady}
+                  onClick={() => setBatchModalOpen(true)}
+                  data-allow-without-source="true"
+                  data-testid="exam-batch-open-btn"
+                >
+                  <Layers size={14} />
+                  <span>批量生成</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="default"
+                  disabled={busy || loadingBlueprint || !modelsReady}
+                  onClick={() => {
+                    if (confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft) {
+                      void handlePreviewBlueprint()
+                    } else {
+                      void handleGenerate(blueprintDraft)
+                    }
+                  }}
+                  data-testid="exam-generate-btn"
+                >
+                  <Sparkles size={14} />
+                  <span>
+                    {loadingBlueprint
+                      ? "正在规划命题蓝图…"
+                      : busy
+                        ? "正在提交任务…"
+                        : confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft
+                          ? "先规划命题蓝图"
+                          : blueprintDraft
+                            ? "确认蓝图并生成模拟试卷"
+                            : "生成模拟试卷"}
+                  </span>
+                </Button>
+              </div>
             </div>
           </div>
+          <ForgeBatchModal
+            open={batchModalOpen}
+            onClose={() => setBatchModalOpen(false)}
+            notebookId={notebookId}
+            notebookTitle={notebookTitle}
+            kind="exam_paper"
+            sources={sources}
+            initialSourceIds={selectedSourceIds}
+            sharedConfig={{
+              difficulty,
+              creativity_level: creativityLevel,
+              exam_style: examStyle,
+              answer_mode: answerMode,
+              smart_whitespace: answerMode === "blank_plus_key" ? smartWhitespace : "off",
+              structure_mode: structureMode,
+              sections: structureMode === "custom" ? sections : [],
+              duration_minutes: durationMinutes,
+              allow_free_generation: allowFreeGen,
+              focus_weak_points: focusWeakPoints,
+              quality_mode: qualityMode,
+              ...(qualityMode === "deep"
+                ? buildCriticSelectionPayload(criticOverride, criticCatalog, modelSelection)
+                : {}),
+              ...modelSelection,
+            }}
+            initialPrompt={extraPrompt}
+            modelLabel={modelLabel}
+            modelAvailable={modelsReady}
+            summaryTags={[
+              examStyle === "standard" ? "全真标准卷" : "模拟训练卷",
+              structureMode === "mimic_past_exam" ? "仿照真题结构" : "自定义大题结构",
+              `${durationMinutes} 分钟`,
+              forgeDifficultyLabel(difficulty),
+            ]}
+            onCreated={(batch) => {
+              setNotice(`已创建批量试卷队列「${batch.title}」（共 ${batch.total_items} 项），可在右侧 Forge 批量队列查看进度。`)
+              onForgeDataChanged?.()
+            }}
+          />
         </div>
       ) : (
         /* Rendered Exam Paper + Multi-turn Refinement */

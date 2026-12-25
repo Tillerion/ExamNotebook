@@ -16,6 +16,7 @@ import { PaperFoldLoader } from "../motion"
 import type { ForgeFeedItem, ForgeJob, ForgeLibraryMode } from "../forge/forgeApi"
 import { isActiveForgeJob } from "../forge/forgeApi"
 import { FeedKindIcon, ForgeFeedList, forgeColorTone } from "../forge/ForgeFeedList"
+import { ForgeBatchProgressPanel } from "../forge/ForgeBatchProgressPanel"
 const ForgeLibraryView=lazy(()=>import("../forge/ForgeLibraryView").then(m=>({default:m.ForgeLibraryView})))
 import { useForgeShowSources } from "../forge/SourceChip"
 import { StudioKindIcon } from "../icons"
@@ -95,6 +96,7 @@ export interface StudioPanelProps {
   onDismissForgeJob?: (jobId: string) => void
   onRetryForgeJob?: (jobId: string) => void
   onOpenForgeJob?: (job: ForgeJob) => void
+  onOpenBatchResult?: (resultKind: string, resultId: string | null, title?: string) => void
   onOpenLibrary?: (mode: ForgeLibraryMode) => void
   onOpenObsidianSync?: () => void
 }
@@ -122,6 +124,7 @@ export function StudioPanel({
   onRetryForgeJob,
   mobile, historyOpen, onNew, onHistory,
   onOpenForgeJob,
+  onOpenBatchResult,
   onOpenLibrary,
   onOpenObsidianSync,
 }: StudioPanelProps) {
@@ -406,6 +409,27 @@ export function StudioPanel({
               })}
             </section>
           )}
+
+          {/* Zone 2.5: Persistent Serial Batch Queue Panel (auto-hides when empty) */}
+          <ForgeBatchProgressPanel
+            notebookId={notebookId}
+            onOpenResult={(resultKind, resultId, title) => {
+              if (onOpenBatchResult) {
+                onOpenBatchResult(resultKind, resultId, title)
+              } else if (onOpenFeedItem && resultId) {
+                onOpenFeedItem({
+                  id: resultId,
+                  kind: resultKind as ForgeFeedItem["kind"],
+                  title: title ?? "",
+                  subtitle: "",
+                  badge: "",
+                  model: "",
+                  updated_at: "",
+                })
+              }
+            }}
+            onForgeDataChanged={onForgeDataChanged}
+          />
 
           {/* Zone 3: Unified Generated Content Feed */}
           <Card className="sn-forge-index-card sn-forge-zone-feed">

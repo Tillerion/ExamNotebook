@@ -1558,6 +1558,60 @@ MIGRATIONS: tuple[tuple[int, str, tuple[str, ...]], ...] = (
             "ON message_versions(conversation_id, run_id) WHERE run_id IS NOT NULL",
         ),
     ),
+    (
+        38,
+        "0038_forge_batch_queue",
+        (
+            """
+            CREATE TABLE IF NOT EXISTS forge_batch_jobs (
+                id TEXT PRIMARY KEY,
+                notebook_id TEXT NOT NULL REFERENCES notebooks(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK (kind IN ('quiz', 'flashcards', 'report', 'exam_paper')),
+                title TEXT NOT NULL,
+                split_mode TEXT NOT NULL CHECK (split_mode IN ('per_source', 'per_scope')),
+                shared_payload_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'queued' CHECK (
+                    status IN ('queued', 'running', 'completed', 'partial_failed', 'paused_error', 'cancelled')
+                ),
+                total_items INTEGER NOT NULL DEFAULT 0 CHECK (total_items >= 0),
+                completed_items INTEGER NOT NULL DEFAULT 0 CHECK (completed_items >= 0),
+                failed_items INTEGER NOT NULL DEFAULT 0 CHECK (failed_items >= 0),
+                concurrency INTEGER NOT NULL DEFAULT 1 CHECK (concurrency >= 1),
+                error_message TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_forge_batch_jobs_nb_created "
+            "ON forge_batch_jobs(notebook_id, created_at DESC, id ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_forge_batch_jobs_status "
+            "ON forge_batch_jobs(status, updated_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS forge_batch_items (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL REFERENCES forge_batch_jobs(id) ON DELETE CASCADE,
+                item_index INTEGER NOT NULL CHECK (item_index >= 0),
+                label TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'queued' CHECK (
+                    status IN ('queued', 'running', 'completed', 'failed', 'cancelled')
+                ),
+                result_id TEXT,
+                result_kind TEXT,
+                result_title TEXT,
+                result_count INTEGER,
+                error_message TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (batch_id, item_index)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_forge_batch_items_batch_order "
+            "ON forge_batch_items(batch_id, item_index ASC)",
+        ),
+    ),
 )
 
 
@@ -1705,6 +1759,8 @@ _VERIFIED_TABLES = (
     "forge_book_chapters",
     "forge_book_blocks",
     "forge_book_reader_state",
+    "forge_batch_jobs",
+    "forge_batch_items",
 )
 
 

@@ -33,6 +33,7 @@ from .workspace.sandbox_host import (
 )
 from .workspace.conversations import router as conversations_router
 from .workspace.db import WorkspaceManager
+from .workspace.forge.batch_service import recover_interrupted_forge_batches
 from .workspace.forge.router import router as forge_router
 from .workspace.knowledge.answer import validate_answer
 from .workspace.knowledge.index_queue import attach_index_service
@@ -101,12 +102,21 @@ async def lifespan(app: FastAPI):
     )
     app.state.turn_service = service
     index_service = attach_index_service(app, app.state.workspace)
+    if app.state.workspace is not None:
+        try:
+            with app.state.workspace.lease() as store:
+                recover_interrupted_forge_batches(store)
+        except Exception:
+            pass
     try:
         await index_service.start()
         yield
     finally:
         siwc.login.cancel()
         try:
+            if batches := getattr(app.state, "forge_batches", None):
+                await batches.aclose()
+                app.state.forge_batches = None
             if jobs := getattr(app.state, "forge_jobs", None):
                 await jobs.aclose()
                 app.state.forge_jobs = None

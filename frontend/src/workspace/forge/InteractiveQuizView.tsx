@@ -7,9 +7,10 @@ import { Choice } from "./../Choice"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreviewDraft } from "./usePreviewDraft"
-import { FileCheck2, ListChecks, Plus, Sparkles } from "lucide-react"
+import { FileCheck2, Layers, ListChecks, Plus, Sparkles } from "lucide-react"
 import { Button } from "../../components/ui/button"
 import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
+import { ForgeBatchModal } from "./ForgeBatchModal"
 import { QuizReader, quizAccuracy } from "./QuizReader"
 import type { ForgeTutorAttachment } from "./forgeApi"
 import {
@@ -133,10 +134,13 @@ export function InteractiveQuizView({
   const [collectingKey, setCollectingKey] = useState<string | null>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
   const [modelAvailable, setModelAvailable] = useState(false)
+  const [modelLabel, setModelLabel] = useState("")
+  const [batchModalOpen, setBatchModalOpen] = useState(false)
   const handleModelChange = useCallback(
     (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
       setModelSelection(sel)
       setModelAvailable(meta.available)
+      setModelLabel(meta.label)
     },
     [],
   )
@@ -912,41 +916,98 @@ export function InteractiveQuizView({
                       ? " · 跟随参考资料"
                       : " · " + requestedTotal + " 题")}
               </PlanSummary>
-              <Button
-                type="button"
-                variant="default"
-                disabled={
-                  busy ||
-                  loadingBlueprint ||
-                  (mode !== "mistake_retry" &&
-                    (!modelsReady || (countMode === "fixed" && requestedTotal === 0)))
-                }
-                onClick={() => {
-                  if (mode !== "mistake_retry" && confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft) {
-                    void handlePreviewBlueprint()
-                  } else {
-                    void handleCreate(blueprintDraft)
+              <div className="sn-forge-form-footer-actions">
+                {mode !== "mistake_retry" && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy || loadingBlueprint || !modelsReady || (countMode === "fixed" && requestedTotal === 0)}
+                    onClick={() => setBatchModalOpen(true)}
+                    data-allow-without-source="true"
+                    data-testid="quiz-batch-open-btn"
+                  >
+                    <Layers size={14} />
+                    <span>批量生成</span>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="default"
+                  disabled={
+                    busy ||
+                    loadingBlueprint ||
+                    (mode !== "mistake_retry" &&
+                      (!modelsReady || (countMode === "fixed" && requestedTotal === 0)))
                   }
-                }}
-                data-testid="quiz-generate-btn"
-              >
-                <Sparkles size={14} />
-                <span>
-                  {loadingBlueprint
-                    ? "正在规划测验蓝图…"
-                    : busy
-                      ? "正在提交任务…"
-                      : mode === "mistake_retry"
-                        ? "立即开始错题重刷"
-                        : confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft
-                          ? "先规划测验蓝图"
-                          : blueprintDraft
-                            ? "确认蓝图并开始测验"
-                            : "开始交互测验"}
-                </span>
-              </Button>
+                  onClick={() => {
+                    if (mode !== "mistake_retry" && confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft) {
+                      void handlePreviewBlueprint()
+                    } else {
+                      void handleCreate(blueprintDraft)
+                    }
+                  }}
+                  data-testid="quiz-generate-btn"
+                >
+                  <Sparkles size={14} />
+                  <span>
+                    {loadingBlueprint
+                      ? "正在规划测验蓝图…"
+                      : busy
+                        ? "正在提交任务…"
+                        : mode === "mistake_retry"
+                          ? "立即开始错题重刷"
+                          : confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft
+                            ? "先规划测验蓝图"
+                            : blueprintDraft
+                              ? "确认蓝图并开始测验"
+                              : "开始交互测验"}
+                  </span>
+                </Button>
+              </div>
             </div>
           </div>
+          <ForgeBatchModal
+            open={batchModalOpen}
+            onClose={() => setBatchModalOpen(false)}
+            notebookId={notebookId}
+            notebookTitle={notebookTitle}
+            kind="quiz"
+            sources={sources}
+            initialSourceIds={selectedSourceIds}
+            sharedConfig={{
+              mode: mode === "mock" ? "mock" : "instant",
+              count_mode: countMode,
+              auto_strategy: autoStrategy,
+              max_total_count: maxTotalCount,
+              counts: countMode === "auto" ? {} : counts,
+              difficulty,
+              creativity_level: creativityLevel,
+              allow_free_generation: allowFreeGen,
+              allow_mock_hints: mode === "mock" && allowMockHints,
+              focus_weak_points: focusWeakPoints,
+              quality_mode: qualityMode,
+              ...(qualityMode === "deep"
+                ? buildCriticSelectionPayload(criticOverride, criticCatalog, modelSelection)
+                : {}),
+              ...modelSelection,
+            }}
+            initialPrompt={extraPrompt}
+            modelLabel={modelLabel}
+            modelAvailable={modelsReady}
+            summaryTags={[
+              MODE_LABELS[mode === "mock" ? "mock" : "instant"],
+              countMode === "auto"
+                ? autoStrategy === "follow_source"
+                  ? "跟随原卷（自动题量）"
+                  : "智能覆盖（自动题量）"
+                : `固定 ${requestedTotal} 题`,
+              FORGE_DIFFICULTY_OPTIONS.find((d) => d.value === difficulty)?.shortLabel ?? difficulty,
+            ]}
+            onCreated={(batch) => {
+              setNotice(`已创建批量测验队列「${batch.title}」（共 ${batch.total_items} 项），可在右侧 Forge 批量队列查看进度。`)
+              onForgeDataChanged?.()
+            }}
+          />
         </div>
       ) : (
         <QuizReader key={activeSession.id} session={activeSession} sources={sources} zoom={contentZoomStyle}
