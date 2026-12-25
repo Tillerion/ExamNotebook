@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 from pathlib import Path
@@ -13,6 +13,7 @@ from typing import Any
 from ..common import WorkspaceError
 from ..preferences import ForgeDifficulty, resolve_effective_learning_profile
 from ..sources import OBSIDIAN_SOURCE_VISIBLE_SQL
+from .execution_plan import resolve_model_capability
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,6 +65,152 @@ EXAM_CRAFT_RUBRIC = (
 )
 
 
+_TRAILING_TITLE_COUNT_RE_MAP: dict[str, re.Pattern[str]] = {
+    "题": re.compile(r"[（(][ \t]*(?:共[ \t]*)?\d{1,4}[ \t]*(?:道)?题[ \t]*[）)]$"),
+    "页": re.compile(r"[（(][ \t]*(?:共[ \t]*)?\d{1,4}[ \t]*(?:张|页)[ \t]*[）)]$"),
+}
+
+
+def reconcile_generated_title_count(title: str, unit: str = "题") -> str:
+    """Strip stale trailing count suffixes like '（20题）' or '(15页)' from LLM-generated titles.
+
+    Intended ONLY for model-generated titles; user-supplied titles must be preserved verbatim.
+    """
+    cleaned = (title or "").strip()[:512].strip()
+    if not cleaned:
+        return ""
+    pattern = _TRAILING_TITLE_COUNT_RE_MAP.get(unit)
+    if pattern is None:
+        pattern = re.compile(rf"[（(][ \t]*(?:共[ \t]*)?\d{{1,4}}[ \t]*{re.escape(unit)}[ \t]*[）)]$")
+    while True:
+        next_val = pattern.sub("", cleaned).strip()
+        if next_val == cleaned:
+            break
+        cleaned = next_val
+    return cleaned[:120]
+
+
+@dataclass(frozen=True, slots=True)
+class GroundingBudget:
+    max_chunks: int
+    max_chars: int
+    context_window: int | None
+    tier: str
+
+
+def resolve_grounding_budget(
+    base_max_chunks: int,
+    base_max_chars: int,
+    *,
+    context_window: int | None = None,
+    max_output_tokens: int = 0,
+    follow_source: bool = False,
+) -> GroundingBudget:
+    """Compute dynamic grounding chunk & char budgets from the target model's context window.
+
+    Preserves base floors on standard/large context models, while enforcing a hard input safety cap
+    last so small-context (8K/16K/32K) or high-output-reserve models never overflow context window.
+    """
+    floor_chunks = max(1, int(base_max_chunks))
+    floor_chars = max(500, int(base_max_chars))
+    if context_window is None or int(context_window) <= 0:
+        return GroundingBudget(
+            max_chunks=floor_chunks,
+            max_chars=floor_chars,
+            context_window=None,
+            tier="default",
+        )
+    ctx = int(context_window)
+    if ctx <= 48_000:
+        tier = "32k"
+        tier_chunks, tier_chars = (32, 16_000) if follow_source else (28, 14_000)
+    elif ctx <= 96_000:
+        tier = "64k"
+        tier_chunks, tier_chars = (64, 32_000) if follow_source else (56, 28_000)
+    elif ctx <= 160_000:
+        tier = "128k"
+        tier_chunks, tier_chars = (128, 64_000) if follow_source else (108, 54_000)
+    elif ctx <= 400_000:
+        tier = "200k"
+        tier_chunks, tier_chars = (140, 72_000) if follow_source else (132, 68_000)
+    else:
+        tier = "1m"
+        tier_chunks, tier_chars = (220, 120_000) if follow_source else (196, 108_000)
+
+    ratio = 1.0 if follow_source else min(1.0, max(0.45, floor_chars / 7500.0))
+    target_chunks = int(round(tier_chunks * ratio))
+    target_chars = int(round(tier_chars * ratio))
+
+    final_chars = max(floor_chars, target_chars)
+    final_chunks = max(floor_chunks, target_chunks)
+
+    # Apply hard safety ceiling LAST so small context windows (8K/16K/32K) or large output reserves
+    # never overflow remaining_context in build_execution_plan.
+    if max_output_tokens > 0 or ctx <= 24_000:
+        if max_output_tokens > 0:
+            effective_out_reserve = min(int(max_output_tokens), max(1536, int(ctx * 0.55)))
+        else:
+            effective_out_reserve = min(4096, int(ctx * 0.45))
+        ctx_safety = min(2048, max(512, int(ctx * 0.08)))
+        avail_input_tokens = max(1600, ctx - effective_out_reserve - ctx_safety)
+        char_per_token = 0.65 if ctx <= 16_384 else 0.72
+        safe_char_cap = max(1200, int(avail_input_tokens * char_per_token))
+        final_chars = min(final_chars, safe_char_cap)
+        if final_chars < floor_chars:
+            final_chunks = max(4, min(final_chunks, final_chars // 350 + 2))
+
+    return GroundingBudget(
+        max_chunks=final_chunks,
+        max_chars=final_chars,
+        context_window=ctx,
+        tier=tier,
+    )
+
+
+def resolve_target_grounding_budget(
+    target: Any | None,
+    base_max_chunks: int,
+    base_max_chars: int,
+    *,
+    follow_source: bool = False,
+) -> GroundingBudget:
+    """Resolve GroundingBudget directly from a ForgeRuntimeTarget (or None)."""
+    if target is None:
+        return resolve_grounding_budget(
+            base_max_chunks,
+            base_max_chars,
+            context_window=None,
+            follow_source=follow_source,
+        )
+    cap = resolve_model_capability(
+        provider_kind=str(getattr(target, "kind", "hub") or "hub"),
+        cfg=getattr(target, "cfg", None),
+        model_id=str(getattr(target, "model_id", "") or ""),
+        reasoning_effort=getattr(target, "reasoning_effort", None),
+    )
+    output_reserve = min(int(cap.max_output_tokens or 16_384), 20_480)
+    return resolve_grounding_budget(
+        base_max_chunks,
+        base_max_chars,
+        context_window=cap.context_window,
+        max_output_tokens=output_reserve,
+        follow_source=follow_source,
+    )
+
+
+FORGE_TOOL_GROUNDING_DEFAULTS: dict[str, tuple[int, int]] = {
+    "quiz": (16, 7500),
+    "exam_paper": (24, 10000),
+    "flashcards": (16, 7500),
+    "report": (18, 8500),
+    "mindmap": (16, 7500),
+    "interactive_html": (10, 5000),
+    "presentation": (20, 9500),
+    "study_book": (26, 11000),
+    "audio_overview": (16, 7500),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class GroundedChunk:
     source_id: str
@@ -94,32 +241,92 @@ class CourseEvidenceBundle:
     has_past_exam_hint: bool
     past_exam_excerpt: str
     outline_digest: str = ""
+    total_available_chars: int = 0
+    included_chars: int = 0
+    total_available_chunks: int = 0
+    included_chunks: int = 0
+    truncated: bool = False
+    budget_chars: int = 0
+    budget_chunks: int = 0
+    model_context_window: int | None = None
+    per_source_coverage: list[dict[str, Any]] = field(default_factory=list)
+    past_exam_fully_in_chunks: bool = False
+    pairing_note: str = ""
 
-    def render_prompt_context(self, *, max_chars: int = 16000) -> str:
+    def coverage_summary(self) -> dict[str, Any]:
+        total_avail = int(self.total_available_chars)
+        inc_chars = int(self.included_chars)
+        ratio = round(min(1.0, inc_chars / total_avail), 4) if total_avail > 0 else 1.0
+        return {
+            "source_count": len(self.per_source_coverage) or len(self.source_ids),
+            "total_available_chars": total_avail,
+            "included_chars": inc_chars,
+            "total_available_chunks": int(self.total_available_chunks),
+            "included_chunks": int(self.included_chunks or len(self.chunks)),
+            "budget_chars": int(self.budget_chars),
+            "budget_chunks": int(self.budget_chunks),
+            "model_context_window": self.model_context_window,
+            "coverage_ratio": ratio,
+            "truncated": bool(self.truncated),
+            "pairing_active": bool(self.pairing_note),
+            "per_source_coverage": list(self.per_source_coverage),
+        }
+
+    def render_prompt_context(self, *, max_chars: int | None = None) -> str:
+        effective_max = (
+            int(max_chars)
+            if max_chars is not None
+            else (int(self.budget_chars) if self.budget_chars > 0 else 16000)
+        )
         parts: list[str] = []
         used = 0
-        if self.outline_digest:
-            cap = min(1800, int(max_chars * 0.14))
-            block = f"【课程资料章节骨架（供把握全书结构）】\n{self.outline_digest[:cap].strip()}\n"
-            parts.append(block)
-            used += len(block)
-        if self.chunks:
-            parts.append("【课程已索引资料摘录】")
-            for idx, chunk in enumerate(self.chunks, 1):
-                entry = f"[S{idx}] {chunk.filename} ({chunk.locator_label}):\n{chunk.text.strip()}\n"
-                if used + len(entry) > max_chars * 0.78:
-                    break
-                parts.append(entry)
-                used += len(entry)
+
+        # Dynamically reserve space for conversation excerpts (up to 22%) ONLY when present;
+        # when conversation_excerpts is empty, 100% of remaining budget is reclaimed for source chunks!
+        conv_header = "【课程对话与学习进度摘录】"
+        conv_entries: list[str] = []
         if self.conversation_excerpts:
-            parts.append("【课程对话与学习进度摘录】")
             for idx, msg in enumerate(self.conversation_excerpts, 1):
                 role_label = "用户提问" if msg.role == "user" else "导师讲解"
-                entry = f"[C{idx}] 会话「{msg.title}」({role_label}): {msg.content.strip()}\n"
-                if used + len(entry) > max_chars:
+                conv_entries.append(f"[C{idx}] 会话「{msg.title}」({role_label}): {msg.content.strip()}\n")
+        conv_actual = (len(conv_header) + 1 + sum(len(e) + 1 for e in conv_entries)) if conv_entries else 0
+        conv_reserve = min(int(effective_max * 0.22), conv_actual) if conv_actual > 0 else 0
+        pairing_reserve = (len(self.pairing_note) + 2) if self.pairing_note else 0
+        chunks_gate = max(0, effective_max - conv_reserve - pairing_reserve)
+
+        if self.outline_digest:
+            cap = min(1800, int(effective_max * 0.14))
+            block = f"【课程资料章节骨架（供把握全书结构）】\n{self.outline_digest[:cap].strip()}\n"
+            parts.append(block)
+            used += len(block) + 1
+        if self.chunks:
+            chunk_header = "【课程已索引资料摘录】"
+            parts.append(chunk_header)
+            used += len(chunk_header) + 1
+            for idx, chunk in enumerate(self.chunks, 1):
+                entry = f"[S{idx}] {chunk.filename} ({chunk.locator_label}):\n{chunk.text.strip()}\n"
+                if used + len(entry) > chunks_gate:
+                    remaining = chunks_gate - used
+                    prefix = f"[S{idx}] {chunk.filename} ({chunk.locator_label}):\n"
+                    if remaining - len(prefix) >= 200:
+                        trimmed = chunk.text.strip()[: max(0, remaining - len(prefix) - 4)].rstrip()
+                        if trimmed:
+                            parts.append(f"{prefix}{trimmed}…\n")
+                            used += len(prefix) + len(trimmed) + 3
                     break
                 parts.append(entry)
-                used += len(entry)
+                used += len(entry) + 1
+        if self.pairing_note:
+            parts.append(self.pairing_note)
+            used += len(self.pairing_note) + 1
+        if conv_entries:
+            parts.append(conv_header)
+            used += len(conv_header) + 1
+            for entry in conv_entries:
+                if used + len(entry) > effective_max:
+                    break
+                parts.append(entry)
+                used += len(entry) + 1
         if not parts:
             return (
                 "【自由命题模式】用户已主动开启不限课程资料的自由生成模式，"
@@ -639,6 +846,176 @@ def _read_plain_text_source_fallback(conn: sqlite3.Connection, storage_key: str)
         return ""
 
 
+_ANSWER_KEY_FILENAME_KEYWORDS = (
+    "答案", "解析", "参考答案", "解答", "评分标准", "详答", "详解", "题解",
+    "answer", "solution", "solutions", "key", "marking", "rubric",
+)
+_ANSWER_KEY_CONTENT_SIGNAL_RE = re.compile(
+    r"(?:参考答案|标准答案|答案解析|详细解析|评分标准|【[ \t]*答案[ \t]*】|【[ \t]*解析[ \t]*】|答案[ \t]*[:：]|解析[ \t]*[:：]|解答[ \t]*[:：])"
+)
+_TEXTBOOK_EXAMPLE_SIGNAL_RE = re.compile(r"^[ \t]*例[ \t]*\d+(?:\.\d+)?\b", re.MULTILINE)
+_QUESTION_ANCHOR_LINE_RE = re.compile(
+    r"^[ \t]*(?:(?:【[ \t]*)?第[ \t]*(\d{1,3})[ \t]*[题小题][ \t]*】?|(\d{1,3})[ \t]*[.、．)）](?!\d)|[Qq][ \t]*(\d{1,3})[ \t]*[.、．:：)）\t ])",
+    re.MULTILINE,
+)
+_QUESTION_ANCHOR_INLINE_RE = re.compile(r"第[ \t]*(\d{1,3})[ \t]*[题小题]")
+_SECTION_HEADING_RE = re.compile(
+    r"^[ \t]*([一二三四五六七八九十百]+[、.．][ \t]*[^\n]{1,24})",
+    re.MULTILINE,
+)
+_SECTION_KEYWORD_RE = re.compile(
+    r"(?:单项选择题|单选题|多项选择题|多选题|选择题|判断题|填空题|名词解释|简答题|计算题|分析题|应用题|综合题|编程题|设计题|论述题|证明题|案例分析)"
+)
+_MAX_GROUNDING_ID_LIST = 200
+
+
+def _detect_answer_key_source(
+    filename: str,
+    sample_text: str,
+    outline_nodes: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Detect whether a source is primarily an answer key / solution manual."""
+    low_name = (filename or "").lower()
+    if any(kw in low_name for kw in _ANSWER_KEY_FILENAME_KEYWORDS):
+        return True
+    if outline_nodes:
+        joined_outline = " ".join(str(n.get("title") or "") for n in outline_nodes[:24]).lower()
+        if any(kw in joined_outline for kw in _ANSWER_KEY_FILENAME_KEYWORDS):
+            return True
+    sample = (sample_text or "")[:6000]
+    hits = len(_ANSWER_KEY_CONTENT_SIGNAL_RE.findall(sample))
+    example_hits = len(_TEXTBOOK_EXAMPLE_SIGNAL_RE.findall(sample))
+    return hits >= 3 and hits > example_hits
+
+
+def _extract_question_anchors(text: str) -> tuple[set[int], set[str]]:
+    """Extract numeric question anchors (1..200) and major section tags from text."""
+    q_nums: set[int] = set()
+    raw = text or ""
+    for m in _QUESTION_ANCHOR_LINE_RE.finditer(raw):
+        val_str = m.group(1) or m.group(2) or m.group(3)
+        if val_str:
+            num = int(val_str)
+            if 1 <= num <= 200:
+                q_nums.add(num)
+    for m in _QUESTION_ANCHOR_INLINE_RE.finditer(raw):
+        num = int(m.group(1))
+        if 1 <= num <= 200:
+            q_nums.add(num)
+    sections: set[str] = set()
+    for m in _SECTION_HEADING_RE.finditer(raw):
+        heading = re.sub(r"\s+", "", m.group(1))
+        if heading:
+            sections.add(heading)
+    for m in _SECTION_KEYWORD_RE.finditer(raw):
+        sections.add(m.group(0))
+    return q_nums, sections
+
+
+def _select_paired_answer_chunks(
+    all_rows: list[Any],
+    *,
+    exam_q_nums: set[int],
+    exam_sections: set[str],
+    max_chunks: int,
+    max_chars: int = 0,
+    filename: str = "",
+    chunk_char_cap: int = 1800,
+) -> list[Any] | None:
+    """Select contiguous answer-key chunks aligned with the question numbers/sections of a paired exam."""
+    if not all_rows or max_chunks <= 0 or (not exam_q_nums and not exam_sections):
+        return None
+    min_q = min(exam_q_nums) if exam_q_nums else None
+    max_q = max(exam_q_nums) if exam_q_nums else None
+
+    direct_hits: list[tuple[int, int, float, int]] = []  # (priority_tier, sort_q, -score, idx)
+    section_only_hits: list[tuple[float, int]] = []
+    for idx, row in enumerate(all_rows):
+        txt = str(row["text"] or "").strip()
+        if not txt:
+            continue
+        c_nums, c_secs = _extract_question_anchors(txt)
+        matched_qs = c_nums & exam_q_nums
+        matched_secs = c_secs & exam_sections
+        in_range = (
+            min_q is not None
+            and max_q is not None
+            and any(min_q <= n <= max_q for n in c_nums)
+        )
+        if matched_qs:
+            score = len(matched_qs) * 6.0 + len(matched_secs) * 2.5
+            direct_hits.append((0, min(matched_qs), -score, idx))
+        elif in_range:
+            score = 2.0 + len(matched_secs) * 2.0
+            direct_hits.append((1, min(c_nums), -score, idx))
+        elif matched_secs:
+            section_only_hits.append((len(matched_secs) * 2.5, idx))
+
+    if not direct_hits and not section_only_hits:
+        return None
+
+    direct_hits.sort()
+    section_only_hits.sort(key=lambda item: (-item[0], item[1]))
+
+    def _chunk_cost(row_idx: int) -> int:
+        row = all_rows[row_idx]
+        txt = str(row["text"] or "").strip()[:chunk_char_cap]
+        loc = _format_locator(row["locator_json"])
+        return len(txt) + len(filename) + len(loc) + 20
+
+    picked: set[int] = set()
+    used_chars = 0
+
+    def _try_add(row_idx: int) -> bool:
+        nonlocal used_chars
+        if row_idx < 0 or row_idx >= len(all_rows) or row_idx in picked:
+            return False
+        if len(picked) >= max_chunks:
+            return False
+        cost = _chunk_cost(row_idx)
+        if max_chars > 0 and picked and used_chars + cost > max_chars:
+            return False
+        picked.add(row_idx)
+        used_chars += cost
+        return True
+
+    # Phase 1: Add direct question-number hit chunks plus immediate +-1 neighbors (防跨页断裂)
+    for _, _, _, idx in direct_hits:
+        if len(picked) >= max_chunks:
+            break
+        added = _try_add(idx)
+        if added or idx in picked:
+            _try_add(idx - 1)
+            _try_add(idx + 1)
+
+    # Phase 2: If room remains, add section-matching chunks + immediate neighbors
+    for _, idx in section_only_hits:
+        if len(picked) >= max_chunks:
+            break
+        added = _try_add(idx)
+        if added:
+            _try_add(idx + 1)
+
+    # Phase 3: Expand contiguously outward around matched spans if budget still permits
+    if picked and len(picked) < max_chunks:
+        frontier = sorted(picked)
+        for radius in (2, 3):
+            progressed = False
+            for idx in frontier:
+                if len(picked) >= max_chunks:
+                    break
+                if _try_add(idx + radius):
+                    progressed = True
+                if _try_add(idx - radius):
+                    progressed = True
+            if not progressed:
+                break
+
+    if not picked:
+        return None
+    return [all_rows[i] for i in sorted(picked)]
+
+
 def collect_course_evidence(
     conn: sqlite3.Connection,
     notebook_id: str,
@@ -650,9 +1027,16 @@ def collect_course_evidence(
     max_chunks: int = 36,
     max_messages: int = 24,
     query_hint: str | None = None,
+    max_chars: int | None = None,
+    context_window: int | None = None,
+    follow_source: bool = False,
+    max_output_tokens: int = 0,
+    budget: GroundingBudget | None = None,
 ) -> CourseEvidenceBundle:
     """Load strictly course-scoped indexed source chunks and/or conversation messages.
 
+    Supports precomputed or dynamic context-window budgeting, lossless short-doc retention,
+    small-exam + large-answer PDF question-anchor pairing, and transparent coverage metadata.
     Raises 400 (forge_grounding_required) when a course has neither indexed source
     chunks nor conversation messages, preventing empty-air hallucination.
     """
@@ -661,179 +1045,39 @@ def collect_course_evidence(
         conn, notebook_id, requested_difficulty
     )
 
+    if budget is not None:
+        effective_max_chunks = max(1, int(budget.max_chunks))
+        effective_max_chars = max(500, int(budget.max_chars))
+        enforce_char_budget = True
+        resolved_ctx_window: int | None = budget.context_window
+    elif context_window is not None and int(context_window) > 0:
+        resolved_budget = resolve_grounding_budget(
+            max_chunks,
+            max_chars if max_chars is not None else 16000,
+            context_window=int(context_window),
+            max_output_tokens=max_output_tokens,
+            follow_source=follow_source,
+        )
+        effective_max_chunks = resolved_budget.max_chunks
+        effective_max_chars = resolved_budget.max_chars
+        enforce_char_budget = True
+        resolved_ctx_window = resolved_budget.context_window
+    else:
+        effective_max_chunks = max(1, int(max_chunks))
+        effective_max_chars = int(max_chars) if max_chars is not None else 0
+        enforce_char_budget = max_chars is not None
+        resolved_ctx_window = None
+
     source_ids_explicit = source_ids is not None
     conv_ids_explicit = conversation_ids is not None
-    clean_source_ids = [s.strip() for s in (source_ids or []) if s and s.strip()]
-    clean_conv_ids = [c.strip() for c in (conversation_ids or []) if c and c.strip()]
+    clean_source_ids = list(
+        dict.fromkeys(s.strip() for s in (source_ids or []) if s and s.strip())
+    )[:_MAX_GROUNDING_ID_LIST]
+    clean_conv_ids = list(
+        dict.fromkeys(c.strip() for c in (conversation_ids or []) if c and c.strip())
+    )[:_MAX_GROUNDING_ID_LIST]
 
-    # Load indexed chunks for selected sources (or all ready sources only when source_ids is omitted/None).
-    # An explicit empty list `source_ids=[]` means the user intentionally cleared all sources!
-    chunks: list[GroundedChunk] = []
-    used_source_ids: list[str] = []
-    used_source_names: list[str] = []
-    seen_sources: set[str] = set()
-
-    if source_ids_explicit:
-        if clean_source_ids:
-            placeholders = ",".join("?" for _ in clean_source_ids)
-            src_rows = conn.execute(
-                f"""
-                SELECT s.id, s.filename, s.version, s.index_status, s.forge_provenance_json, s.kind, s.size, s.storage_key
-                FROM sources s
-                WHERE s.notebook_id = ? AND s.id IN ({placeholders}) AND {OBSIDIAN_SOURCE_VISIBLE_SQL}
-                ORDER BY s.created_at DESC
-                """,
-                (notebook_id, *clean_source_ids),
-            ).fetchall()
-        else:
-            src_rows = []
-    else:
-        src_rows = conn.execute(
-            f"""
-            SELECT s.id, s.filename, s.version, s.index_status, s.forge_provenance_json, s.kind, s.size, s.storage_key
-            FROM sources s
-            WHERE s.notebook_id = ? AND (s.index_status = 'ready' OR s.kind IN ('markdown', 'text'))
-              AND {OBSIDIAN_SOURCE_VISIBLE_SQL}
-            ORDER BY s.created_at DESC
-            LIMIT 20
-            """,
-            (notebook_id,),
-        ).fetchall()
-
-    # Preload chunks per source so short Markdown/text syllabus & exam-outline docs are NEVER
-    # truncated or buried behind giant 500-page PDFs (ports V2-4 Phase D short-file guarantee to Forge).
-    source_entries: list[dict[str, Any]] = []
-    for srow in src_rows:
-        sid = str(srow["id"])
-        fname = str(srow["filename"])
-        ver = int(srow["version"])
-        kind = str(srow["kind"] or "")
-        size_bytes = int(srow["size"] or 0)
-        storage_key = str(srow["storage_key"] or "")
-        all_chunk_rows: list[Any] = list(conn.execute(
-            """
-            SELECT id, ordinal, text, locator_json
-            FROM source_chunks
-            WHERE notebook_id = ? AND source_id = ? AND source_version = ?
-              AND index_version = (
-                  SELECT MAX(index_version) FROM source_chunks
-                  WHERE notebook_id = ? AND source_id = ? AND source_version = ?
-              )
-            ORDER BY ordinal ASC
-            """,
-            (notebook_id, sid, ver, notebook_id, sid, ver),
-        ).fetchall())
-        if not all_chunk_rows and kind in ("markdown", "text"):
-            fallback_txt = _read_plain_text_source_fallback(conn, storage_key)
-            if fallback_txt:
-                all_chunk_rows = [{
-                    "id": f"fallback:{sid}",
-                    "ordinal": 1,
-                    "text": fallback_txt,
-                    "locator_json": '{"kind":"text","line_start":1}',
-                }]
-        if not all_chunk_rows:
-            continue
-        total_chars = sum(len(str(r["text"] or "")) for r in all_chunk_rows)
-        full_preview = "\n".join(str(r["text"] or "").strip() for r in all_chunk_rows[:12])
-        is_short_doc = (
-            (kind in ("markdown", "text") and size_bytes <= 24_000 and total_chars <= 8_000)
-            or (len(all_chunk_rows) <= 6 and total_chars <= 5_000)
-        )
-        is_exam_file = _detect_exam_blueprint_source(
-            fname, full_preview, bool(srow["forge_provenance_json"])
-        )
-        source_entries.append({
-            "id": sid,
-            "filename": fname,
-            "all_rows": all_chunk_rows,
-            "is_short_doc": is_short_doc,
-            "is_exam_file": is_exam_file,
-            "total_chars": total_chars,
-        })
-
-    # Priority order: exam blueprint / short markdown notes FIRST, then large textbooks/slides
-    source_entries.sort(
-        key=lambda e: (
-            0 if (e["is_exam_file"] and e["is_short_doc"]) else
-            1 if e["is_short_doc"] else
-            2 if e["is_exam_file"] else
-            3
-        )
-    )
-
-    large_count = sum(1 for e in source_entries if not e["is_short_doc"])
-    short_chunk_total = sum(len(e["all_rows"]) for e in source_entries if e["is_short_doc"])
-    remaining_for_large = max(1, max_chunks - min(short_chunk_total, max_chunks // 2)) if large_count else 0
-    per_large_limit = max(1, remaining_for_large // max(1, large_count)) if large_count else 0
-
-    large_ids = [str(e["id"]) for e in source_entries if not e["is_short_doc"]]
-    outlines_by_source = _load_usable_source_outlines(conn, notebook_id, large_ids)
-    semantic_scores = _compute_optional_semantic_scores(conn, notebook_id, large_ids, query_hint)
-
-    outline_digest_lines: list[str] = []
-    for entry in source_entries:
-        sid = str(entry["id"])
-        onodes = outlines_by_source.get(sid)
-        if not onodes:
-            continue
-        top = [str(n.get("title") or "").strip() for n in onodes if int(n.get("level") or 2) == 1]
-        picked_titles = top[:24] if len(top) >= 3 else [str(n.get("title") or "").strip() for n in onodes[:18]]
-        picked_titles = [t for t in picked_titles if t]
-        if picked_titles:
-            outline_digest_lines.append(f"- {entry['filename']}：{' / '.join(picked_titles)}")
-    outline_digest = "\n".join(outline_digest_lines)
-
-    has_past_exam = False
-    past_exam_parts: list[str] = []
-    past_exam_chars = 0
-
-    for entry in source_entries:
-        sid = entry["id"]
-        fname = entry["filename"]
-        all_chunk_rows = entry["all_rows"]
-        is_short_doc = bool(entry["is_short_doc"])
-        is_exam_file = bool(entry["is_exam_file"])
-
-        if is_short_doc:
-            # Preserve EVERY chunk of short .md/.txt outlines in full without lexical dropping
-            chunk_rows = list(all_chunk_rows)
-        else:
-            chunk_rows = _select_source_chunks(
-                all_chunk_rows,
-                limit=per_large_limit,
-                query_hint=query_hint,
-                outline_nodes=outlines_by_source.get(sid),
-                semantic_scores=semantic_scores,
-            )
-        if not chunk_rows:
-            continue
-        if sid not in seen_sources:
-            seen_sources.add(sid)
-            used_source_ids.append(sid)
-            used_source_names.append(fname)
-        if is_exam_file:
-            has_past_exam = True
-        chunk_char_cap = 3500 if is_short_doc else 1300
-        for crow in chunk_rows:
-            text = str(crow["text"] or "").strip()
-            if not text:
-                continue
-            loc = _format_locator(crow["locator_json"])
-            chunks.append(GroundedChunk(source_id=sid, filename=fname, locator_label=loc, text=text[:chunk_char_cap]))
-            if is_exam_file and past_exam_chars < 4500:
-                piece = f"[{fname} {loc}]\n{text[:chunk_char_cap]}"
-                past_exam_parts.append(piece)
-                past_exam_chars += len(piece)
-            if not is_short_doc and len(chunks) >= max_chunks:
-                break
-        if not is_short_doc and len(chunks) >= max_chunks:
-            break
-
-    # Load conversation messages:
-    # - If conversation_ids is explicitly provided: load ONLY those conversations (empty [] => none).
-    # - If conversation_ids is omitted (None): only include recent conversations when source_ids was ALSO omitted (default course scope),
-    #   preventing silent conversation leakage when the user explicitly scoped or cleared sources.
+    # Load conversation messages first so we know the exact conversation reserve (0 when empty!).
     conv_excerpts: list[GroundedConversationExcerpt] = []
     used_conv_ids: list[str] = []
     seen_convs: set[str] = set()
@@ -887,12 +1131,357 @@ def collect_course_evidence(
             )
         )
 
+    # Load indexed chunks for selected sources (or all ready sources only when source_ids is omitted/None).
+    chunks: list[GroundedChunk] = []
+    used_source_ids: list[str] = []
+    used_source_names: list[str] = []
+    seen_sources: set[str] = set()
+
+    if source_ids_explicit:
+        if clean_source_ids:
+            placeholders = ",".join("?" for _ in clean_source_ids)
+            src_rows = conn.execute(
+                f"""
+                SELECT s.id, s.filename, s.version, s.index_status, s.forge_provenance_json, s.kind, s.size, s.storage_key
+                FROM sources s
+                WHERE s.notebook_id = ? AND s.id IN ({placeholders}) AND {OBSIDIAN_SOURCE_VISIBLE_SQL}
+                ORDER BY s.created_at DESC
+                """,
+                (notebook_id, *clean_source_ids),
+            ).fetchall()
+        else:
+            src_rows = []
+    else:
+        src_rows = conn.execute(
+            f"""
+            SELECT s.id, s.filename, s.version, s.index_status, s.forge_provenance_json, s.kind, s.size, s.storage_key
+            FROM sources s
+            WHERE s.notebook_id = ? AND (s.index_status = 'ready' OR s.kind IN ('markdown', 'text'))
+              AND {OBSIDIAN_SOURCE_VISIBLE_SQL}
+            ORDER BY s.created_at DESC
+            LIMIT 20
+            """,
+            (notebook_id,),
+        ).fetchall()
+
+    source_entries: list[dict[str, Any]] = []
+    for srow in src_rows:
+        sid = str(srow["id"])
+        fname = str(srow["filename"])
+        ver = int(srow["version"])
+        kind = str(srow["kind"] or "")
+        size_bytes = int(srow["size"] or 0)
+        storage_key = str(srow["storage_key"] or "")
+        all_chunk_rows: list[Any] = list(conn.execute(
+            """
+            SELECT id, ordinal, text, locator_json
+            FROM source_chunks
+            WHERE notebook_id = ? AND source_id = ? AND source_version = ?
+              AND index_version = (
+                  SELECT MAX(index_version) FROM source_chunks
+                  WHERE notebook_id = ? AND source_id = ? AND source_version = ?
+              )
+            ORDER BY ordinal ASC
+            """,
+            (notebook_id, sid, ver, notebook_id, sid, ver),
+        ).fetchall())
+        if not all_chunk_rows and kind in ("markdown", "text"):
+            fallback_txt = _read_plain_text_source_fallback(conn, storage_key)
+            if fallback_txt:
+                all_chunk_rows = [{
+                    "id": f"fallback:{sid}",
+                    "ordinal": 1,
+                    "text": fallback_txt,
+                    "locator_json": '{"kind":"text","line_start":1}',
+                }]
+        if not all_chunk_rows:
+            continue
+        total_chars = sum(len(str(r["text"] or "").strip()) for r in all_chunk_rows)
+        full_preview = "\n".join(str(r["text"] or "").strip() for r in all_chunk_rows[:12])
+        # Relaxed short-doc protection: protect 3,000-8,000 char PDF/text exams (up to 16 chunks)
+        # so overlapping PDF chunking never drops a short exam paper into lossy sampling.
+        is_short_doc = (
+            (kind in ("markdown", "text") and size_bytes <= 32_000 and total_chars <= 8_000)
+            or (total_chars <= 8_000 and len(all_chunk_rows) <= 16)
+        )
+        is_exam_file = _detect_exam_blueprint_source(
+            fname, full_preview, bool(srow["forge_provenance_json"])
+        )
+        source_entries.append({
+            "id": sid,
+            "filename": fname,
+            "all_rows": all_chunk_rows,
+            "is_short_doc": is_short_doc,
+            "is_exam_file": is_exam_file,
+            "is_answer_key": False,
+            "full_preview": full_preview,
+            "total_chars": total_chars,
+        })
+
+    large_ids = [str(e["id"]) for e in source_entries if not e["is_short_doc"]]
+    outlines_by_source = _load_usable_source_outlines(conn, notebook_id, large_ids)
+    semantic_scores = _compute_optional_semantic_scores(conn, notebook_id, large_ids, query_hint)
+
+    for entry in source_entries:
+        sid = str(entry["id"])
+        entry["is_answer_key"] = _detect_answer_key_source(
+            str(entry["filename"]),
+            str(entry["full_preview"]),
+            outlines_by_source.get(sid),
+        )
+
+    # Priority order: short exam sheet first, then other short docs, then large exam / answer docs, then other large docs
+    source_entries.sort(
+        key=lambda e: (
+            0 if (e["is_short_doc"] and e["is_exam_file"] and not e["is_answer_key"]) else
+            1 if e["is_short_doc"] else
+            2 if e["is_exam_file"] else
+            3
+        )
+    )
+
+    outline_digest_lines: list[str] = []
+    for entry in source_entries:
+        sid = str(entry["id"])
+        onodes = outlines_by_source.get(sid)
+        if not onodes:
+            continue
+        top = [str(n.get("title") or "").strip() for n in onodes if int(n.get("level") or 2) == 1]
+        picked_titles = top[:24] if len(top) >= 3 else [str(n.get("title") or "").strip() for n in onodes[:18]]
+        picked_titles = [t for t in picked_titles if t]
+        if picked_titles:
+            outline_digest_lines.append(f"- {entry['filename']}：{' / '.join(picked_titles)}")
+    outline_digest = "\n".join(outline_digest_lines)
+
+    # Compute exact remaining character budget for chunks (reclaiming 100% of unused conversation quota)
+    if enforce_char_budget:
+        conv_actual_len = 0
+        if conv_excerpts:
+            conv_actual_len = 24 + sum(len(m.title) + len(m.content) + 28 for m in conv_excerpts)
+        conv_reserve = min(int(effective_max_chars * 0.22), conv_actual_len) if conv_actual_len > 0 else 0
+        outline_overhead = (
+            min(1800, int(effective_max_chars * 0.14)) + 32 if outline_digest else 0
+        )
+        # Keep small buffer for section headers & optional pairing notice
+        chunk_char_budget_total = max(500, effective_max_chars - conv_reserve - outline_overhead - 200)
+    else:
+        chunk_char_budget_total = 0
+
+    # Detect paired short question sheet(s) + large answer-key PDF(s)
+    paired_exam_q_nums: set[int] = set()
+    paired_exam_sections: set[str] = set()
+    if len(source_entries) >= 2:
+        has_large_answer_key = any(not e["is_short_doc"] and e["is_answer_key"] for e in source_entries)
+        if has_large_answer_key:
+            for e in source_entries:
+                if e["is_short_doc"] and not e["is_answer_key"]:
+                    full_short_text = "\n".join(str(r["text"] or "").strip() for r in e["all_rows"])
+                    q_nums, sec_tags = _extract_question_anchors(full_short_text)
+                    if e["is_exam_file"] or len(q_nums) >= 2 or len(sec_tags) >= 1:
+                        paired_exam_q_nums.update(q_nums)
+                        paired_exam_sections.update(sec_tags)
+
+    large_entries = [e for e in source_entries if not e["is_short_doc"]]
+    large_count = len(large_entries)
+    short_chunk_total = sum(len(e["all_rows"]) for e in source_entries if e["is_short_doc"])
+    remaining_for_large = max(1, effective_max_chunks - short_chunk_total) if large_count else 0
+
+    has_past_exam = False
+    past_exam_parts_by_src: dict[str, list[str]] = {}
+    past_exam_chars_by_src: dict[str, int] = {}
+    exam_source_ids: set[str] = set()
+    included_chars_by_src: dict[str, int] = {str(e["id"]): 0 for e in source_entries}
+    included_chunks_by_src: dict[str, int] = {str(e["id"]): 0 for e in source_entries}
+    used_render_chars = 0
+    pairing_note = ""
+
+    remaining_large_sources = large_count
+    for entry in source_entries:
+        sid = str(entry["id"])
+        fname = str(entry["filename"])
+        all_chunk_rows = entry["all_rows"]
+        is_short_doc = bool(entry["is_short_doc"])
+        is_exam_file = bool(entry["is_exam_file"])
+        is_answer_key = bool(entry["is_answer_key"])
+
+        # Answer-key PDFs (even if filename contains '期末'/'真题') must NOT pollute exam_source_ids
+        # or past_exam_excerpt, avoiding false truncation and duplicate injection of a full short exam.
+        is_non_answer_exam = is_exam_file and not is_answer_key
+        if is_non_answer_exam:
+            has_past_exam = True
+            exam_source_ids.add(sid)
+
+        if is_short_doc:
+            # Preserve short docs first without lossy sampling, while still honoring real total budget below
+            chunk_rows = list(all_chunk_rows)
+            chunk_char_cap = 8000
+        else:
+            rem_chunks_now = max(0, effective_max_chunks - len(chunks))
+            if rem_chunks_now <= 0:
+                chunk_rows = []
+            else:
+                per_this_large = max(1, rem_chunks_now // max(1, remaining_large_sources))
+                rem_chars_now = (
+                    max(0, chunk_char_budget_total - used_render_chars)
+                    if enforce_char_budget
+                    else 0
+                )
+                per_this_char_budget = (
+                    max(0, rem_chars_now // max(1, remaining_large_sources))
+                    if enforce_char_budget
+                    else 0
+                )
+                # Check if the ENTIRE large document fits cleanly inside remaining chunk & char budget
+                full_entry_render_cost = sum(
+                    len(str(r["text"] or "").strip()[:1800]) + len(fname) + 24
+                    for r in all_chunk_rows
+                )
+                fits_all = len(all_chunk_rows) <= per_this_large and (
+                    not enforce_char_budget or full_entry_render_cost <= per_this_char_budget
+                )
+                if fits_all:
+                    chunk_rows = list(all_chunk_rows)
+                elif is_answer_key and (paired_exam_q_nums or paired_exam_sections):
+                    paired_rows = _select_paired_answer_chunks(
+                        all_chunk_rows,
+                        exam_q_nums=paired_exam_q_nums,
+                        exam_sections=paired_exam_sections,
+                        max_chunks=per_this_large,
+                        max_chars=per_this_char_budget,
+                        filename=fname,
+                        chunk_char_cap=1800,
+                    )
+                    if paired_rows is not None:
+                        chunk_rows = paired_rows
+                        pairing_note = (
+                            "【原卷与答案解析对齐提示】答案/解析资料超出当前模型单次输入预算，"
+                            "系统已按原卷题号与大题锚点优先提取对应连续解析片段（每段均标注来源文件名与页码）。"
+                            "请严格按原卷题号逐题对齐答案与解析，切勿错位。"
+                        )
+                    else:
+                        chunk_rows = _select_source_chunks(
+                            all_chunk_rows,
+                            limit=per_this_large,
+                            query_hint=query_hint,
+                            outline_nodes=outlines_by_source.get(sid),
+                            semantic_scores=semantic_scores,
+                        )
+                elif follow_source and len(source_entries) <= 3 and not query_hint:
+                    # Follow-source mode: preserve sequential order from the beginning rather than scattered stride
+                    chunk_rows = list(all_chunk_rows[:per_this_large])
+                else:
+                    chunk_rows = _select_source_chunks(
+                        all_chunk_rows,
+                        limit=per_this_large,
+                        query_hint=query_hint,
+                        outline_nodes=outlines_by_source.get(sid),
+                        semantic_scores=semantic_scores,
+                    )
+            remaining_large_sources = max(0, remaining_large_sources - 1)
+            chunk_char_cap = 1800
+
+        if not chunk_rows:
+            continue
+
+        for crow in chunk_rows:
+            if enforce_char_budget and len(chunks) >= effective_max_chunks:
+                break
+            raw_text = str(crow["text"] or "").strip()
+            if not raw_text:
+                continue
+            clipped = raw_text[:chunk_char_cap]
+            loc = _format_locator(crow["locator_json"])
+            entry_render_len = len(f"[S{len(chunks) + 1}] {fname} ({loc}):\n{clipped}\n") + 1
+
+            # Honest budget accounting for ALL documents (including multiple short documents):
+            # never report 100% coverage when render_prompt_context would truncate them.
+            if enforce_char_budget:
+                if used_render_chars + entry_render_len > chunk_char_budget_total:
+                    if chunk_char_budget_total - used_render_chars >= 260 and (
+                        included_chunks_by_src[sid] == 0 or is_short_doc
+                    ):
+                        prefix_len = len(f"[S{len(chunks) + 1}] {fname} ({loc}):\n") + 4
+                        allow_len = max(0, chunk_char_budget_total - used_render_chars - prefix_len)
+                        clipped = clipped[:allow_len].rstrip()
+                        if not clipped:
+                            break
+                        entry_render_len = prefix_len + len(clipped)
+                    else:
+                        break
+
+            if sid not in seen_sources:
+                seen_sources.add(sid)
+                used_source_ids.append(sid)
+                used_source_names.append(fname)
+
+            chunks.append(GroundedChunk(source_id=sid, filename=fname, locator_label=loc, text=clipped))
+            used_render_chars += entry_render_len
+            included_chars_by_src[sid] += len(clipped)
+            included_chunks_by_src[sid] += 1
+
+            if is_non_answer_exam and past_exam_chars_by_src.get(sid, 0) < 4500:
+                piece = f"[{fname} {loc}]\n{clipped}"
+                past_exam_parts_by_src.setdefault(sid, []).append(piece)
+                past_exam_chars_by_src[sid] = past_exam_chars_by_src.get(sid, 0) + len(piece)
+
+            if len(chunks) >= effective_max_chunks and (enforce_char_budget or not is_short_doc):
+                break
+
     if not chunks and not conv_excerpts and not allow_empty_evidence:
         raise WorkspaceError(
             400,
             "forge_grounding_required",
             "Forge 默认依托课程资料生成：请先导入并索引至少 1 份资料，或勾选「自由命题（不限课程资料）」后直接生成。",
         )
+
+    total_available_chars = sum(int(e["total_chars"]) for e in source_entries)
+    total_available_chunks = sum(len(e["all_rows"]) for e in source_entries)
+    per_source_coverage: list[dict[str, Any]] = []
+    for e in source_entries:
+        sid = str(e["id"])
+        src_total_chars = int(e["total_chars"])
+        src_total_chunks = len(e["all_rows"])
+        src_inc_chars = min(src_total_chars, int(included_chars_by_src.get(sid, 0)))
+        src_inc_chunks = int(included_chunks_by_src.get(sid, 0))
+        ratio = round(src_inc_chars / src_total_chars, 4) if src_total_chars > 0 else 1.0
+        src_truncated = (src_inc_chunks < src_total_chunks) or (src_inc_chars < src_total_chars)
+        per_source_coverage.append({
+            "source_id": sid,
+            "title": str(e["filename"]),
+            "total_chars": src_total_chars,
+            "included_chars": src_inc_chars,
+            "total_chunks": src_total_chunks,
+            "included_chunks": src_inc_chunks,
+            "coverage_ratio": ratio,
+            "truncated": src_truncated,
+        })
+
+    included_chars = sum(int(item["included_chars"]) for item in per_source_coverage)
+    included_chunks = len(chunks)
+    truncated = any(bool(item["truncated"]) for item in per_source_coverage)
+    cov_by_sid = {str(item["source_id"]): item for item in per_source_coverage}
+    past_exam_fully_in_chunks = bool(
+        has_past_exam
+        and exam_source_ids
+        and all(
+            not bool(cov_by_sid[sid]["truncated"])
+            for sid in exam_source_ids
+            if sid in cov_by_sid
+        )
+    )
+    # When dynamic char budget is active, omit non-answer exam sources that are already 100% included
+    # in bundle.chunks from past_exam_excerpt so small exams are never double-billed in prompts.
+    final_past_exam_parts: list[str] = []
+    acc_pe_chars = 0
+    for sid, parts_list in past_exam_parts_by_src.items():
+        if enforce_char_budget and sid in cov_by_sid and not bool(cov_by_sid[sid]["truncated"]):
+            continue
+        for piece in parts_list:
+            if acc_pe_chars >= 4500:
+                break
+            final_past_exam_parts.append(piece)
+            acc_pe_chars += len(piece)
+    reported_budget_chars = effective_max_chars if effective_max_chars > 0 else max(16000, included_chars)
 
     return CourseEvidenceBundle(
         notebook_id=notebook_id,
@@ -905,6 +1494,17 @@ def collect_course_evidence(
         chunks=chunks,
         conversation_excerpts=conv_excerpts,
         has_past_exam_hint=has_past_exam,
-        past_exam_excerpt="\n\n".join(past_exam_parts),
+        past_exam_excerpt="\n\n".join(final_past_exam_parts),
         outline_digest=outline_digest,
+        total_available_chars=total_available_chars,
+        included_chars=included_chars,
+        total_available_chunks=total_available_chunks,
+        included_chunks=included_chunks,
+        truncated=truncated,
+        budget_chars=reported_budget_chars,
+        budget_chunks=effective_max_chunks,
+        model_context_window=resolved_ctx_window,
+        per_source_coverage=per_source_coverage,
+        past_exam_fully_in_chunks=past_exam_fully_in_chunks,
+        pairing_note=pairing_note,
     )

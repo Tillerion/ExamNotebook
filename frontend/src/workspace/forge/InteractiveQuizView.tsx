@@ -7,8 +7,9 @@ import { Choice } from "./../Choice"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreviewDraft } from "./usePreviewDraft"
-import { ListChecks, Plus, Sparkles } from "lucide-react"
+import { FileCheck2, ListChecks, Plus, Sparkles } from "lucide-react"
 import { Button } from "../../components/ui/button"
+import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { QuizReader, quizAccuracy } from "./QuizReader"
 import type { ForgeTutorAttachment } from "./forgeApi"
 import {
@@ -47,6 +48,8 @@ import {
   type ForgeModelSelection,
   type PropositionBlueprint,
   type QualityMode,
+  type QuizAutoStrategy,
+  type QuizCountMode,
   type QuizCreatePayload,
   type QuizMode,
   type QuizQuestionType,
@@ -144,6 +147,9 @@ export function InteractiveQuizView({
 
   // Builder state
   const [mode, setMode] = useState<QuizMode>("instant")
+  const [countMode, setCountMode] = useState<QuizCountMode>("fixed")
+  const [autoStrategy, setAutoStrategy] = useState<QuizAutoStrategy>("follow_source")
+  const [maxTotalCount, setMaxTotalCount] = useState(60)
   const [allowMockHints, setAllowMockHints] = useState(false)
   const [difficulty, setDifficulty] = useState<ForgeDifficulty>(defaultDifficulty)
   const [creativityLevel, setCreativityLevel] = useState<ForgeCreativityLevel>(3)
@@ -164,6 +170,19 @@ export function InteractiveQuizView({
   const [extraPrompt, setExtraPrompt] = useState(initialExtraPrompt)
   const [allowFreeGen, setAllowFreeGen] = useState(false)
   const [focusWeakPoints, setFocusWeakPoints] = useState(false)
+  const isImportPaperPresetActive =
+    mode === "instant" &&
+    countMode === "auto" &&
+    autoStrategy === "follow_source" &&
+    creativityLevel === 1 &&
+    !allowFreeGen
+  const applyImportPaperPreset = () => {
+    setMode("instant")
+    setCountMode("auto")
+    setAutoStrategy("follow_source")
+    setCreativityLevel(1)
+    setAllowFreeGen(false)
+  }
   const [qualityMode, setQualityMode] = useState<QualityMode>("fast")
   const [confirmBlueprintFirst, setConfirmBlueprintFirst] = useState(false)
   const criticCatalog = useCriticCatalog(qualityMode)
@@ -298,11 +317,14 @@ export function InteractiveQuizView({
 
   const buildQuizPayload = (confirmedBlueprint?: PropositionBlueprint | null): QuizCreatePayload => ({
     mode,
+    count_mode: mode === "mistake_retry" ? undefined : countMode,
+    auto_strategy: mode === "mistake_retry" || countMode !== "auto" ? undefined : autoStrategy,
+    max_total_count: mode === "mistake_retry" || countMode !== "auto" ? undefined : maxTotalCount,
     allow_mock_hints: mode === "mock" && allowMockHints,
     difficulty,
     creativity_level: mode === "mistake_retry" ? undefined : creativityLevel,
     source_ids: selectedSourceIds,
-    counts: mode === "mistake_retry" ? undefined : counts,
+    counts: mode === "mistake_retry" ? undefined : countMode === "auto" ? {} : counts,
     extra_prompt: extraPrompt.trim(),
     allow_free_generation: mode === "mistake_retry" ? false : allowFreeGen,
     focus_weak_points: mode === "mistake_retry" ? false : focusWeakPoints,
@@ -344,9 +366,13 @@ export function InteractiveQuizView({
       if (mode !== "mistake_retry" && onStartForgeJob) {
         const total = requestedTotal
         const modeTag = mode === "mock" ? "模拟小测" : "即时刷题"
+        const jobTitle =
+          countMode === "auto"
+            ? `${notebookTitle} · ${modeTag}（跟随参考资料）`
+            : `${notebookTitle} · ${modeTag} (${total} 题)`
         await onStartForgeJob(
           "quiz",
-          `${notebookTitle} · ${modeTag} (${total} 题)`,
+          jobTitle,
           payload as unknown as Record<string, unknown>,
         )
         setBlueprintDraft(null)
@@ -385,7 +411,7 @@ export function InteractiveQuizView({
     }
   }
 
-  const handleInstantGrade = async (qIndex: number, answer: unknown, self_correct?: boolean) => {
+  const handleInstantGrade = async (qIndex: number, answer: unknown, self_correct?: boolean, give_up?: boolean) => {
     if (!activeSession || busy || activeSession.mode === "mock" || activeSession.answers[qIndex]) return
     setBusy(true)
     setError(null)
@@ -393,7 +419,9 @@ export function InteractiveQuizView({
     try {
       const res = await answerQuizQuestion(notebookId, activeSession.id, {
         question_index: qIndex,
-        user_answer: answer, self_correct,
+        user_answer: answer,
+        self_correct,
+        ...(give_up ? { give_up: true } : {}),
       })
       setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)))
       if (res.is_correct && res.retry_correct_count !== null) {
@@ -546,9 +574,29 @@ export function InteractiveQuizView({
       ) : creatingMode || !activeSession ? (
         <div className="sn-forge-body">
           <div className="sn-plan-form sn-forge-form-card sn-quiz-create-form" style={contentZoomStyle}>
-            <CreationPlan kind="quiz" title={notebookTitle} summary={MODE_LABELS[mode] + (mode === "mistake_retry" ? "" : " · " + requestedTotal + " 题")}>
-              {mode === "mistake_retry" ? <p>从本课错题重练</p> :
-                <ol>{(Object.keys(counts) as QuizQuestionType[]).filter(q => counts[q]).map(q => <li key={q}>{QTYPE_LABELS[q]} · {counts[q]} 题</li>)}</ol>}
+            <CreationPlan
+              kind="quiz"
+              title={notebookTitle}
+              summary={
+                MODE_LABELS[mode] +
+                (mode === "mistake_retry"
+                  ? ""
+                  : countMode === "auto"
+                    ? " · 跟随参考资料"
+                    : " · " + requestedTotal + " 题")
+              }
+            >
+              {mode === "mistake_retry" ? (
+                <p>从本课错题重练</p>
+              ) : countMode === "auto" ? (
+                <p>
+                  {autoStrategy === "follow_source"
+                    ? `原卷导入 · 自动识别全部题目与题型（上限 ${maxTotalCount} 题）`
+                    : `智能覆盖 · 按资料密度自主定题（上限 ${maxTotalCount} 题）`}
+                </p>
+              ) : (
+                <ol>{(Object.keys(counts) as QuizQuestionType[]).filter(q => counts[q]).map(q => <li key={q}>{QTYPE_LABELS[q]} · {counts[q]} 题</li>)}</ol>
+              )}
               <small>{mode === "instant" ? "逐题作答，及时反馈" : "完成后对照解析"}</small>
             </CreationPlan>
             <ForgeModelPicker preferFastEffort disabled={busy} onChange={handleModelChange} />
@@ -560,8 +608,15 @@ export function InteractiveQuizView({
                     selectedSourceIds={selectedSourceIds}
                     onChange={setSelectedSourceIds}
                   />
-
-
+                  <EvidenceCoverageNotice
+                    notebookId={notebookId}
+                    toolKind="quiz"
+                    sourceIds={selectedSourceIds}
+                    allowFreeGeneration={allowFreeGen}
+                    followSource={countMode === "auto" && autoStrategy === "follow_source"}
+                    queryHint={extraPrompt}
+                    modelSelection={modelSelection}
+                  />
             </>}
             <ForgeHandoffBanner
               intent={launchIntent}
@@ -621,63 +676,146 @@ export function InteractiveQuizView({
             {mode !== "mistake_retry" && <>
             <section className="sn-core-option secondary">
             <h3><Settings2 size={17} aria-hidden="true"/>题型与题数</h3>
-                  <div className="sn-forge-group-head">
-                    <div className="sn-forge-group-head-row">
-                      <div>
+                  <div className="sn-quiz-count-mode-bar">
+                    <div className="sn-forge-seg sn-quiz-count-mode-seg" role="group" aria-label="题量模式">
+                      <button
+                        type="button"
+                        className={countMode === "fixed" ? "is-active" : ""}
+                        aria-pressed={countMode === "fixed"}
+                        onClick={() => setCountMode("fixed")}
+                        data-testid="quiz-count-mode-fixed"
+                      >
+                        固定题量
+                      </button>
+                      <button
+                        type="button"
+                        className={countMode === "auto" ? "is-active" : ""}
+                        aria-pressed={countMode === "auto"}
+                        onClick={() => setCountMode("auto")}
+                        data-testid="quiz-count-mode-auto"
+                      >
+                        跟随参考（自动）
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className={`sn-quiz-preset-chip${isImportPaperPresetActive ? " is-active" : ""}`}
+                      aria-pressed={isImportPaperPresetActive}
+                      onClick={applyImportPaperPreset}
+                      data-testid="quiz-preset-import-paper"
+                    >
+                      <FileCheck2 size={14} aria-hidden="true" />
+                      <span>原卷导入</span>
+                    </button>
+                  </div>
 
-                        <p className="sn-forge-group-desc">
-                          当前合计 {requestedTotal} 题{mode === "instant" && "，每种最多 100 题，分批生成"}
-                        </p>
-                      </div>
-                      <div className="sn-forge-sources-ops">
-                        <button
-                          type="button"
-                          className="sn-forge-link-btn"
-                          onClick={() =>
-                            setCounts({
-                              single_choice: 0,
-                              multiple_choice: 0,
-                              true_false: 0,
-                              fill_blank: 0,
-                            })
-                          }
-                        >
-                          全部归零
-                        </button>
-                        <button
-                          type="button"
-                          className="sn-forge-link-btn"
-                          onClick={() => setCounts(null)}
-                        >
-                          恢复默认
-                        </button>
+                  {countMode === "auto" ? (
+                    <div className="sn-quiz-auto-panel" data-testid="quiz-auto-mode-panel">
+                      <p className="sn-quiz-auto-hint">
+                        {autoStrategy === "follow_source"
+                          ? "自动识别原卷全部题目与题型，无需手猜题数（严格按原卷题号顺序还原，配合题号锚点对齐答案解析）。"
+                          : "按课程资料的知识密度与考点覆盖智能决定题量，宁精勿凑。"}
+                      </p>
+                      <div className="sn-forge-form-grid">
+                        <div className="sn-forge-field">
+                          <span>提取策略</span>
+                          <div className="sn-forge-seg" role="group" aria-label="自动提取策略">
+                            <button
+                              type="button"
+                              className={autoStrategy === "follow_source" ? "is-active" : ""}
+                              aria-pressed={autoStrategy === "follow_source"}
+                              onClick={() => setAutoStrategy("follow_source")}
+                              data-testid="quiz-auto-strategy-follow"
+                            >
+                              按原卷完整提取
+                            </button>
+                            <button
+                              type="button"
+                              className={autoStrategy === "coverage" ? "is-active" : ""}
+                              aria-pressed={autoStrategy === "coverage"}
+                              onClick={() => setAutoStrategy("coverage")}
+                              data-testid="quiz-auto-strategy-coverage"
+                            >
+                              按考点密度覆盖
+                            </button>
+                          </div>
+                        </div>
+                        <div className="sn-forge-field">
+                          <span>最多提取上限</span>
+                          <NumberStepper
+                            value={maxTotalCount}
+                            onChange={(next) => setMaxTotalCount(next)}
+                            min={5}
+                            max={120}
+                            step={5}
+                            unit="题"
+                            defaultValue={60}
+                            ariaLabel="最多提取上限"
+                          />
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <div className="sn-forge-form-grid">
-                    {(Object.keys(QTYPE_LABELS) as QuizQuestionType[]).filter(qt => mode === "instant" || qt !== "short_answer").map((qt) => (
-                      <div key={qt} className="sn-forge-field">
-                        <span>{QTYPE_LABELS[qt]}</span>
-                        <NumberStepper
-                          value={counts[qt] ?? 0}
-                          onChange={(next) =>
-                            setCounts((prev) => ({
-                              ...(prev ?? defaultCounts),
-                              [qt]: next,
-                            }))
-                          }
-                          min={0}
-                          max={QUIZ_COUNT_LIMITS[mode]}
-                          step={1}
-                          unit="题"
-                          allowResetZero
-                          defaultValue={defaultCounts[qt] ?? 0}
-                          ariaLabel={QTYPE_LABELS[qt]}
-                          repeatOnHold={mode === "instant"}
-                        />
+                  ) : (
+                    <>
+                      <div className="sn-forge-group-head">
+                        <div className="sn-forge-group-head-row">
+                          <div>
+
+                            <p className="sn-forge-group-desc">
+                              当前合计 {requestedTotal} 题{mode === "instant" && "，每种最多 100 题，分批生成"}
+                            </p>
+                          </div>
+                          <div className="sn-forge-sources-ops">
+                            <button
+                              type="button"
+                              className="sn-forge-link-btn"
+                              onClick={() =>
+                                setCounts({
+                                  single_choice: 0,
+                                  multiple_choice: 0,
+                                  true_false: 0,
+                                  fill_blank: 0,
+                                })
+                              }
+                            >
+                              全部归零
+                            </button>
+                            <button
+                              type="button"
+                              className="sn-forge-link-btn"
+                              onClick={() => setCounts(null)}
+                            >
+                              恢复默认
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    ))}
-                  </div>
+                      <div className="sn-forge-form-grid">
+                        {(Object.keys(QTYPE_LABELS) as QuizQuestionType[]).filter(qt => mode === "instant" || qt !== "short_answer").map((qt) => (
+                          <div key={qt} className="sn-forge-field">
+                            <span>{QTYPE_LABELS[qt]}</span>
+                            <NumberStepper
+                              value={counts[qt] ?? 0}
+                              onChange={(next) =>
+                                setCounts((prev) => ({
+                                  ...(prev ?? defaultCounts),
+                                  [qt]: next,
+                                }))
+                              }
+                              min={0}
+                              max={QUIZ_COUNT_LIMITS[mode]}
+                              step={1}
+                              unit="题"
+                              allowResetZero
+                              defaultValue={defaultCounts[qt] ?? 0}
+                              ariaLabel={QTYPE_LABELS[qt]}
+                              repeatOnHold={mode === "instant"}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
             </section>
             <CustomOptions error={error} preview={blueprintDraft} tags={[allowFreeGen && "自由出题",allowMockHints && "提示",qualityMode!=="fast" && "命题质量",confirmBlueprintFirst && "先看蓝图",!!extraPrompt && "补充要求",creativityLevel!==3 && "发散度",focusWeakPoints && "薄弱点"]}>
                   <label className="sn-forge-free-toggle" data-testid="quiz-free-gen-toggle">
@@ -766,11 +904,23 @@ export function InteractiveQuizView({
             </CustomOptions>
             </>}
             <div className="sn-plan-submit sn-forge-form-footer">
-              <PlanSummary count={mode === "mistake_retry" ? undefined : selectedSourceIds.length} free={allowFreeGen} available={modelsReady}>{MODE_LABELS[mode] + (mode === "mistake_retry" ? "" : " · " + requestedTotal + " 题")}</PlanSummary>
+              <PlanSummary count={mode === "mistake_retry" ? undefined : selectedSourceIds.length} free={allowFreeGen} available={modelsReady}>
+                {MODE_LABELS[mode] +
+                  (mode === "mistake_retry"
+                    ? ""
+                    : countMode === "auto"
+                      ? " · 跟随参考资料"
+                      : " · " + requestedTotal + " 题")}
+              </PlanSummary>
               <Button
                 type="button"
                 variant="default"
-                disabled={busy || loadingBlueprint || (mode !== "mistake_retry" && (!modelsReady || requestedTotal === 0))}
+                disabled={
+                  busy ||
+                  loadingBlueprint ||
+                  (mode !== "mistake_retry" &&
+                    (!modelsReady || (countMode === "fixed" && requestedTotal === 0)))
+                }
                 onClick={() => {
                   if (mode !== "mistake_retry" && confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft) {
                     void handlePreviewBlueprint()

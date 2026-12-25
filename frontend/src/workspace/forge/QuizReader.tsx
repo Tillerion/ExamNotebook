@@ -4,7 +4,7 @@ import { ChatSheet } from "../journal/ChatSheet"
 import { storage as scopedStorage } from "../../cloud/client"
 import { useContext, useEffect, useRef, useState, type CSSProperties } from "react"
 import {
-  ArrowRight, BookmarkCheck, BookmarkPlus, CheckCircle2, ChevronLeft, SlidersHorizontal,
+  ArrowRight, BookmarkCheck, BookmarkPlus, CheckCircle2, ChevronLeft, HelpCircle, SlidersHorizontal,
   Square, SquareCheck, Trash2, XCircle,
 } from "lucide-react"
 import { Button } from "../../components/ui/button"
@@ -27,7 +27,7 @@ type QuizReaderProps = Pick<InteractiveQuizViewProps, "onAskTutor" | "onOpenSour
   busy: boolean
   collecting: boolean
   onReference: (index: number, text: string) => void
-  onGrade: (index: number, value: unknown, selfCorrect?: boolean) => void
+  onGrade: (index: number, value: unknown, selfCorrect?: boolean, giveUp?: boolean) => void
   onCollect: (sessionId: string, index: number) => void
   onSubmit: (drafts: Drafts) => void
   onDelete: (id: string) => void
@@ -145,6 +145,20 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
           const fill = q.type === "fill_blank"
           const short = q.type === "short_answer"
           const submitted = session.pending_short?.[i]
+          const canGiveUp = !mock && !grade && !(short && submitted)
+          const giveUpBtn = canGiveUp ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="sn-study-giveup-btn"
+              disabled={busy}
+              onClick={() => onGrade(i, null, undefined, true)}
+              data-testid={`quiz-give-up-${i}`}
+            >
+              <HelpCircle size={14} aria-hidden="true" /> 我不会
+            </Button>
+          ) : null
           const confirm = !short && !mock && !grade && (multi || fill || !instant)
           const saved = session.in_mistake_book_indices?.includes(i)
           const collected = grade?.is_correct ? session.collected_indices?.includes(i) : saved
@@ -167,7 +181,7 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
             <div className="sn-study-text sn-study-stem"><SafeMarkdownContent content={stripInlineCitationNoise(q.stem)} /></div>
             {short ? <section className="sn-essay">
               <label>我的答案
-                <textarea className="sn-study-text" value={String(submitted ?? value ?? "")}
+                <textarea className="sn-study-text" value={String(submitted ?? (grade?.give_up ? "未作答（我不会）" : value) ?? "")}
                   disabled={busy} readOnly={!!submitted || !!grade} maxLength={8000}
                   placeholder="写下思路，提交后对照参考答案自评。提交后不能修改。"
                   onChange={event => change(event.target.value)} />
@@ -208,11 +222,24 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
                   </button>
                 })}
               </div>}
-            {!grade && !short && q.hint && (!pending || draft === undefined) && <StudyHint hint={q.hint}/>}
+            {!grade && !short && q.hint && (!pending || draft === undefined) ? (
+              <StudyHint hint={q.hint} extraAction={giveUpBtn} />
+            ) : giveUpBtn ? (
+              <div className="sn-study-hint">
+                <div className="sn-study-hint-bar">{giveUpBtn}</div>
+              </div>
+            ) : null}
             {grade && <section className="sn-study-answer" data-testid={`quiz-explanation-${i}`}>
               <div className="sn-study-row" role="status">
                 <strong data-state={grade.is_correct ? "correct" : "wrong"}>
-                  {short && "自评 · "}{grade.is_correct ? <><CheckCircle2 size={17}/>回答正确</> : <><XCircle size={17}/>回答错误</>}
+                  {short && !grade.give_up && "自评 · "}
+                  {grade.is_correct ? (
+                    <><CheckCircle2 size={17}/>回答正确</>
+                  ) : grade.give_up ? (
+                    <><XCircle size={17}/>未作答（我不会）</>
+                  ) : (
+                    <><XCircle size={17}/>回答错误</>
+                  )}
                 </strong>
                 <div className="sn-expected">{short ? "参考答案" : "正确答案"} <div className="sn-study-text"><SafeMarkdownContent content={expected(q)} /></div></div>
               </div>

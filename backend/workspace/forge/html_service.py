@@ -15,7 +15,7 @@ from ..common import WorkspaceError, require_notebook, utc_now
 from ..db import WorkspaceStore
 from ..preferences import resolve_notebook_code_language
 from ..skills import resolve_skills_prompt
-from .grounding import collect_course_evidence
+from .grounding import collect_course_evidence, resolve_target_grounding_budget
 from .html_bundler import (
     bundle_interactive_html,
     extract_html_document,
@@ -447,23 +447,32 @@ async def create_interactive_html_artifact(
         default_scope = not req.allow_free_generation and not (
             {"source_ids", "conversation_ids"} & req.model_fields_set
         )
+        target_err: WorkspaceError | None = None
+        try:
+            target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+                prefer_fast=True,
+            )
+        except WorkspaceError as exc:
+            target = None
+            target_err = exc
+        html_budget = resolve_target_grounding_budget(target, 10, 5_000)
         evidence = collect_course_evidence(
             conn,
             notebook_id,
             source_ids=None if default_scope else req.source_ids,
             conversation_ids=None if default_scope else req.conversation_ids,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=10,
+            budget=html_budget,
             query_hint=user_topic_hint or None,
         )
-        target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-            prefer_fast=True,
-        )
+        if target_err is not None:
+            raise target_err
+        assert target is not None
         skill_prompt = resolve_skills_prompt(conn, notebook_id, scope="html").prompt_block
 
     system_instructions = _build_generation_system_prompt(
@@ -478,7 +487,7 @@ async def create_interactive_html_artifact(
         else "- 请自主搭配最直观的可视化交互与随堂快检。"
     )
     user_topic = req.prompt.strip() or (req.title or "").strip() or f"围绕《{nb_title}》核心知识点制作交互式学习网页"
-    evidence_block = evidence.render_prompt_context(max_chars=5_000).strip()
+    evidence_block = evidence.render_prompt_context(max_chars=html_budget.max_chars).strip()
 
     user_prompt = (
         f"课程：《{nb_title}》｜形态：{PAGE_TYPE_LABELS[req.page_type]}｜深度：{DEPTH_LABELS[req.depth]}\n"
@@ -627,13 +636,14 @@ async def refine_interactive_html_artifact(
             prefer_fast=True,
         )
         skill_prompt = resolve_skills_prompt(conn, notebook_id, scope="html").prompt_block
+        ref_budget = resolve_target_grounding_budget(target, 8, 3_000)
         evidence = collect_course_evidence(
             conn,
             notebook_id,
             source_ids=art.source_ids,
             conversation_ids=art.conversation_ids,
             allow_empty_evidence=True,
-            max_chunks=8,
+            budget=ref_budget,
             query_hint=f"{art.title} {req.instruction.strip()}",
         )
 
@@ -645,7 +655,7 @@ async def refine_interactive_html_artifact(
         f"- **局部修改强烈推荐极速补丁格式**（仅输出 1–5 段 `<<<<<<< SEARCH\\n原代码\\n=======\\n新代码\\n>>>>>>> REPLACE` 替换块，耗时仅数秒）；\n"
         f"- 若指令涉及全页大幅重构，可直接输出完整 HTML5 文档（`<!DOCTYPE html>` 开头，`</html>` 结尾）。\n\n"
         f"## 用户修改指令\n{req.instruction.strip()}\n\n"
-        f"## 精选课程参考（如涉及）\n{evidence.render_prompt_context(max_chars=3_000)}\n\n"
+        f"## 精选课程参考（如涉及）\n{evidence.render_prompt_context(max_chars=ref_budget.max_chars)}\n\n"
         f"## 当前版本 HTML 源码\n```html\n{art.current_html[:55_000]}\n```"
     )
 

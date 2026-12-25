@@ -121,6 +121,9 @@ def build_fallback_quiz_blueprint(
     title: str,
     counts: dict[QuizQuestionType, int],
     bundle: CourseEvidenceBundle,
+    *,
+    count_mode: str = "fixed",
+    max_total_count: int = 60,
 ) -> PropositionBlueprint:
     bp_sections: list[BlueprintSection] = []
     bp_items: list[BlueprintItem] = []
@@ -151,6 +154,11 @@ def build_fallback_quiz_blueprint(
                 )
             )
             q_num += 1
+    notes = (
+        f"自动题量模式（按参考资料动态提取，上限 {max_total_count} 题；正文阶段将按原卷/考点密度自动展开）"
+        if count_mode == "auto" and not bp_items
+        else "按题型配比生成的测验蓝图"
+    )
     return PropositionBlueprint(
         target_kind="quiz",
         title=title,
@@ -158,7 +166,7 @@ def build_fallback_quiz_blueprint(
         sections=bp_sections,
         items=bp_items,
         discipline_hint=bundle.notebook_title[:60],
-        notes="按题型配比生成的测验蓝图",
+        notes=notes,
     )
 
 
@@ -295,7 +303,7 @@ async def generate_exam_blueprint(
     ]
     if req.extra_prompt.strip():
         user_parts.append(f"用户补充要求：{req.extra_prompt.strip()}")
-    user_parts.append(bundle.render_prompt_context(max_chars=6500))
+    user_parts.append(bundle.render_prompt_context(max_chars=bundle.budget_chars or 6500))
 
     try:
         bp_user = "\n\n".join(user_parts)
@@ -338,12 +346,21 @@ async def generate_quiz_blueprint(
     on_stage: Callable[[str, str, int, str | None], None] | None = None,
 ) -> PropositionBlueprint:
     """Stage 1: Plan a structured quiz proposition blueprint."""
-    fallback = build_fallback_quiz_blueprint(title, req.counts, bundle)
+    is_auto_count = getattr(req, "count_mode", "fixed") == "auto"
+    fallback = build_fallback_quiz_blueprint(
+        title,
+        req.counts,
+        bundle,
+        count_mode="auto" if is_auto_count else "fixed",
+        max_total_count=int(getattr(req, "max_total_count", 60) or 60),
+    )
     if on_stage:
         on_stage("blueprint", "正在规划测验考点蓝图…", 18, target.display_label)
 
-    count_desc = "、".join(
-        f"{_QUIZ_TYPE_LABELS[k]} {v} 题" for k, v in req.counts.items() if v > 0
+    count_desc = (
+        f"自动题量（跟随参考资料提取/智能决定题量，最多 {int(getattr(req, 'max_total_count', 60) or 60)} 题）"
+        if is_auto_count
+        else "、".join(f"{_QUIZ_TYPE_LABELS[k]} {v} 题" for k, v in req.counts.items() if v > 0)
     )
     sys_prompt = (
         "你是高校课程测验命题组长。请规划无重复、有梯度的测验蓝图，严格输出单个合法 JSON 对象：\n"
@@ -351,7 +368,7 @@ async def generate_quiz_blueprint(
         '"sections":[{"label":"单选题","question_type":"single_choice","count":5,"points_each":1}],'
         '"items":[{"number":1,"section_label":"单选题","question_type":"single_choice","points":1,'
         '"knowledge_point":"具体考点","difficulty_tag":"基础|中等|压轴","verify_kind":"none|math|python|sql","design_note":"考查切入点"}]}\n'
-        "要求：严格匹配各类题型题量；各题考点分散不重复；verify_kind 按实际计算/代码/SQL/概念如实标注。"
+        "要求：严格匹配各类题型题量（自动题量模式则按资料原卷/密度规划）；各题考点分散不重复；verify_kind 按实际计算/代码/SQL/概念如实标注。"
     )
     user_parts = [
         f"课程：《{bundle.notebook_title}》",
@@ -361,7 +378,7 @@ async def generate_quiz_blueprint(
     ]
     if req.extra_prompt.strip():
         user_parts.append(f"用户补充要求：{req.extra_prompt.strip()}")
-    user_parts.append(bundle.render_prompt_context(max_chars=5500))
+    user_parts.append(bundle.render_prompt_context(max_chars=bundle.budget_chars or 5500))
 
     try:
         qbp_user = "\n\n".join(user_parts)
@@ -397,6 +414,8 @@ async def generate_quiz_blueprint(
 
 def render_blueprint_prompt_block(bp: PropositionBlueprint) -> str:
     """Format a confirmed/generated blueprint into a concise mandatory prompt block for Stage 2."""
+    if not bp.sections and not bp.items:
+        return ""
     lines = [
         "【已确认命题蓝图（请严格按以下大题结构、题号、考点、难度与分值逐题命制，不得漏题或擅自更改题数）】",
         f"计划总分：{bp.total_score:g} 分",

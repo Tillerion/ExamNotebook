@@ -151,6 +151,8 @@ class ForgeCourseSummaryResponse(BaseModel):
 # ---------- Stage 2: Interactive Quiz, Mistakes & FSRS Flashcards ----------
 
 QuizMode = Literal["instant", "mock", "mistake_retry"]
+QuizCountMode = Literal["fixed", "auto"]
+QuizAutoStrategy = Literal["follow_source", "coverage"]
 QuizQuestionType = Literal["single_choice", "multiple_choice", "true_false", "fill_blank", "short_answer"]
 
 
@@ -170,6 +172,9 @@ class QuizQuestion(BaseModel):
 class QuizCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
     title: str = Field(default="", max_length=120)
     mode: QuizMode = "instant"
+    count_mode: QuizCountMode = "fixed"
+    auto_strategy: QuizAutoStrategy = "follow_source"
+    max_total_count: int = Field(default=60, ge=5, le=120)
     difficulty: ForgeDifficulty | None = None
     creativity_level: int = Field(default=2, ge=1, le=5)
     source_ids: list[str] | None = None
@@ -187,6 +192,10 @@ class QuizCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
     def validate_instant_counts(self):
         if self.mode != "instant" and self.counts.get("short_answer", 0):
             raise ValueError("简答自评仅适用于随堂测验。")
+        if self.count_mode == "auto":
+            if any(not 0 <= value <= 100 for value in self.counts.values()):
+                raise ValueError("题型数量须在 0–100 之间。")
+            return self
         if self.mode == "instant" and (
             not any(self.counts.values()) or any(not 0 <= value <= 100 for value in self.counts.values())
         ):
@@ -202,7 +211,8 @@ class QuizReferenceRequest(BaseModel, extra="forbid"):
 class QuizAnswerRequest(BaseModel):
     self_correct: bool | None = Field(default=None, strict=True)
     question_index: int = Field(ge=0, strict=True)
-    user_answer: Any
+    user_answer: Any = None
+    give_up: bool = False
     elapsed_ms: int = Field(default=0, ge=0)
 
 
@@ -630,6 +640,42 @@ class ForgeJobCreateRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
+class ForgeEvidenceCoverageRequest(ForgeModelSelectionMixin):
+    tool_kind: ForgeArtifactKind = "quiz"
+    source_ids: list[str] | None = Field(default=None, max_length=200)
+    conversation_ids: list[str] | None = Field(default=None, max_length=200)
+    allow_free_generation: bool = False
+    follow_source: bool = False
+    query_hint: str = Field(default="", max_length=2000)
+
+
+class SourceCoverageItem(BaseModel):
+    source_id: str
+    title: str
+    total_chars: int
+    included_chars: int
+    total_chunks: int
+    included_chunks: int
+    coverage_ratio: float
+    truncated: bool
+
+
+class ForgeEvidenceCoverageResponse(BaseModel):
+    source_count: int = 0
+    total_available_chars: int = 0
+    included_chars: int = 0
+    total_available_chunks: int = 0
+    included_chunks: int = 0
+    budget_chars: int = 0
+    budget_chunks: int = 0
+    model_context_window: int | None = None
+    model_label: str = ""
+    coverage_ratio: float = 1.0
+    truncated: bool = False
+    pairing_active: bool = False
+    per_source_coverage: list[SourceCoverageItem] = Field(default_factory=list)
+
+
 class ForgeJobResponse(BaseModel):
     id: str
     notebook_id: str
@@ -645,6 +691,7 @@ class ForgeJobResponse(BaseModel):
     result_title: str | None = None
     result_count: int | None = None
     error_message: str | None = None
+    evidence_coverage: dict[str, Any] | None = None
     created_at: str
     updated_at: str
     finished_at: str | None = None

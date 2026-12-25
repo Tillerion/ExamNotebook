@@ -25,6 +25,7 @@ from .grounding import (
     EXAM_CRAFT_RUBRIC,
     CourseEvidenceBundle,
     collect_course_evidence,
+    resolve_target_grounding_budget,
 )
 from . import llm_bridge
 from .llm_bridge import (
@@ -412,7 +413,10 @@ def _build_exam_user_prompt(
                 "（例如资料要求考判断、名词解释、简答辨析、代码/案例排错、推导计算或综合应用，就必须按这些大题与分值出题，"
                 "**严禁擅自改回默认的单选/多选/填空/计算/简答模板**！）："
             )
-            lines.append(f"【考试题型与分值/真题依据（必须严格遵守）】\n{bundle.past_exam_excerpt}")
+            if bundle.past_exam_fully_in_chunks:
+                lines.append("【提示：已完整收录本课原卷/考纲全文（见下方资料摘录），请严格参照其题型、分值与口吻命题，无需重复摘抄。】")
+            else:
+                lines.append(f"【考试题型与分值/真题依据（必须严格遵守）】\n{bundle.past_exam_excerpt}")
         else:
             lines.append(f"默认参考总分：{_format_points(total_score)} 分（若下方课程资料或用户说明另有总分与题型规定，必须以资料为准！）")
             lines.append(
@@ -439,7 +443,7 @@ def _build_exam_user_prompt(
     if req.extra_prompt.strip():
         lines.append(f"\n【用户补充说明（请优先满足）】\n{req.extra_prompt.strip()}")
 
-    lines.append("\n" + bundle.render_prompt_context(max_chars=10000))
+    lines.append("\n" + bundle.render_prompt_context(max_chars=bundle.budget_chars or 10000))
     return "\n".join(lines)
 
 
@@ -487,6 +491,19 @@ async def preview_exam_blueprint(
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
         exam_query = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        budget = resolve_target_grounding_budget(runtime_target, 24, 6500)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -494,16 +511,12 @@ async def preview_exam_blueprint(
             conversation_ids=req.conversation_ids,
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=24,
+            budget=budget,
             query_hint=exam_query or None,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
     sections = _resolve_sections(req)
     style_label = "全真模拟卷" if req.exam_style == "standard" else "模拟训练卷"
     title = req.title.strip() or f"{bundle.notebook_title} · {style_label}"
@@ -532,6 +545,20 @@ async def create_exam_paper(
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
         exam_query = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        follow_src = req.structure_mode == "mimic_past_exam" and int(req.creativity_level) == 1
+        budget = resolve_target_grounding_budget(runtime_target, 24, 10000, follow_source=follow_src)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -539,16 +566,13 @@ async def create_exam_paper(
             conversation_ids=req.conversation_ids,
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=24,
+            budget=budget,
+            follow_source=follow_src,
             query_hint=exam_query or None,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
         critic_target = (
             resolve_critic_provider_runtime(
                 conn,
@@ -787,6 +811,19 @@ async def refine_exam_paper(
             req.answer_mode or current.config.get("answer_mode", "blank_plus_key")
         )
         next_diff = req.difficulty or current.difficulty
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind or current.config.get("provider_kind"),
+                provider_id=req.provider_id or current.config.get("provider_id"),
+                model=req.model or current.config.get("model"),
+                reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        refine_budget = resolve_target_grounding_budget(runtime_target, 36, 8000)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -794,14 +831,11 @@ async def refine_exam_paper(
             conversation_ids=current.conversation_ids,
             requested_difficulty=next_diff,
             allow_empty_evidence=bool(current.config.get("allow_free_generation")) or not current.source_ids,
+            budget=refine_budget,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind or current.config.get("provider_kind"),
-            provider_id=req.provider_id or current.config.get("provider_id"),
-            model=req.model or current.config.get("model"),
-            reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
 
     sys_prompt = _build_exam_system_prompt(
         next_style, next_answer, bundle.effective_difficulty,
@@ -825,7 +859,7 @@ async def refine_exam_paper(
         f"请根据用户的微调指令修改下方已有内容。\n\n"
         f"【用户微调指令】\n{req.instruction.strip()}\n\n"
         f"【当前试卷内容（第 {current.revision} 版）】\n{original_content}\n\n"
-        f"{bundle.render_prompt_context(max_chars=8000)}"
+        f"{bundle.render_prompt_context(max_chars=refine_budget.max_chars)}"
     )
 
     if on_stage:

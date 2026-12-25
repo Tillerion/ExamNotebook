@@ -21,7 +21,11 @@ from ..preferences import (
 )
 from .execution_plan import assemble_forge_prompt
 from .flashcard_service import create_flashcard
-from .grounding import CONDENSED_TYPESETTING_RULES, collect_course_evidence
+from .grounding import (
+    CONDENSED_TYPESETTING_RULES,
+    collect_course_evidence,
+    resolve_target_grounding_budget,
+)
 from .html_bundler import sanitize_source_html
 from . import llm_bridge
 from .llm_bridge import (
@@ -1482,24 +1486,33 @@ async def create_book_outline(
             [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
         )
         query_hint = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
+        explicit_sel = _has_explicit_model_selection(req) or bool(req.reasoning_effort)
+        target_err: WorkspaceError | None = None
+        try:
+            target: ForgeRuntimeTarget | None = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+                prefer_fast=not explicit_sel,
+            )
+        except WorkspaceError as exc:
+            target = None
+            target_err = exc
+        outline_budget = resolve_target_grounding_budget(target, 26, 11000)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
             source_ids=effective_source_ids,
             conversation_ids=req.conversation_ids,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=26,
+            budget=outline_budget,
             query_hint=query_hint or None,
         )
-        explicit_sel = _has_explicit_model_selection(req) or bool(req.reasoning_effort)
-        target: ForgeRuntimeTarget = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-            prefer_fast=not explicit_sel,
-        )
+        if target_err is not None:
+            raise target_err
+        assert target is not None
         weakness_prompt = ""
         if req.focus_weak_points:
             from ..learning_profile import build_forge_weakness_focus_prompt
@@ -1538,7 +1551,7 @@ async def create_book_outline(
         f"教材档位：{depth_meta['label']}\n"
         + (f"用户补充要求：{req.extra_prompt.strip()}\n" if req.extra_prompt.strip() else "")
         + "\n"
-        + bundle.render_prompt_context(max_chars=11000)
+        + bundle.render_prompt_context(max_chars=outline_budget.max_chars)
     )
 
     if on_stage:
@@ -1825,13 +1838,14 @@ async def suggest_book_chapter_goals(
         book = get_book_detail(conn, notebook_id, book_id)
         target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=True)
         query_hint = " ".join(f"{c.title} {c.hint}".strip() for c in req.chapters)
+        goal_budget = resolve_target_grounding_budget(target, 12, 6000)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
             source_ids=book.source_ids,
             conversation_ids=book.conversation_ids,
             allow_empty_evidence=True,
-            max_chunks=12,
+            budget=goal_budget,
             query_hint=query_hint or book.title,
         )
 
@@ -1856,7 +1870,7 @@ async def suggest_book_chapter_goals(
         f"教材档位：{depth_meta['label']}\n"
         f"当前全书目录上下文：\n{toc_preview}\n\n"
         f"需要补全学习目标与核心概念的章节：\n{requested_lines}\n\n"
-        + bundle.render_prompt_context(max_chars=6000)
+        + bundle.render_prompt_context(max_chars=goal_budget.max_chars)
     )
     goal_plan = llm_bridge.plan_forge_execution(
         target,
@@ -2096,13 +2110,14 @@ async def compile_book_chapter(
         query_hint = " ".join(
             p for p in (chapter.title, chapter.goal, " ".join(chapter.key_concepts), req.extra_instruction.strip()) if p
         )
+        ch_budget = resolve_target_grounding_budget(target, 20, 12000)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
             source_ids=book.source_ids,
             conversation_ids=book.conversation_ids,
             allow_empty_evidence=True,
-            max_chunks=20,
+            budget=ch_budget,
             query_hint=query_hint or book.title,
         )
         effective_style = _normalize_writing_style(req.writing_style or book.config.get("writing_style"))
@@ -2205,7 +2220,7 @@ async def compile_book_chapter(
         f"本章核心概念：{', '.join(chapter.key_concepts) if chapter.key_concepts else '由资料提炼'}\n"
         + (f"用户补充要求：{req.extra_instruction.strip() or book.config.get('extra_prompt', '')}\n" if (req.extra_instruction.strip() or book.config.get("extra_prompt")) else "")
         + "\n"
-        + bundle.render_prompt_context(max_chars=12000)
+        + bundle.render_prompt_context(max_chars=ch_budget.max_chars)
     )
 
     chapter_timeout = (
@@ -2926,13 +2941,14 @@ async def rewrite_book_block(
         if block.block_type == "looseleaf_ref":
             raise WorkspaceError(422, "invalid_block_type", "活页引用块不支持 AI 重写。")
         target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=False)
+        rw_budget = resolve_target_grounding_budget(target, 10, 5500)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
             source_ids=book.source_ids,
             conversation_ids=book.conversation_ids,
             allow_empty_evidence=True,
-            max_chunks=10,
+            budget=rw_budget,
             query_hint=f"{chapter.title} {block.title} {req.instruction}".strip(),
         )
         effective_style = _normalize_writing_style(req.writing_style or book.config.get("writing_style"))
@@ -2964,7 +2980,7 @@ async def rewrite_book_block(
         f"原学习块类型：{block.block_type}\n"
         f"原学习块内容：\n{json.dumps({'title': block.title, 'source_refs': block.source_refs, **block.content}, ensure_ascii=False)}\n\n"
         + (f"用户补充改写要求：{req.instruction.strip()}\n\n" if req.instruction.strip() else "")
-        + bundle.render_prompt_context(max_chars=5500)
+        + bundle.render_prompt_context(max_chars=rw_budget.max_chars)
     )
     rewrite_plan = llm_bridge.plan_forge_execution(
         target,
@@ -3193,13 +3209,14 @@ async def ask_book_companion(
             custom_style_note=str(book.config.get("custom_style_note") or ""),
         )
         query_text = f"{chapter.title} {req.selected_text[:180]} {req.question}".strip()
+        comp_budget = resolve_target_grounding_budget(target, 8, 4500)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
             source_ids=book.source_ids,
             conversation_ids=book.conversation_ids,
             allow_empty_evidence=True,
-            max_chunks=8,
+            budget=comp_budget,
             query_hint=query_text,
         )
 
@@ -3237,7 +3254,7 @@ async def ask_book_companion(
     if history_lines:
         user_parts.append("本轮小窗前序交流：\n" + "\n".join(history_lines))
     user_parts.append(f"读者当前提问：{clean_question}")
-    ev_ctx = bundle.render_prompt_context(max_chars=4500)
+    ev_ctx = bundle.render_prompt_context(max_chars=comp_budget.max_chars)
     if ev_ctx.strip():
         user_parts.append(ev_ctx)
 

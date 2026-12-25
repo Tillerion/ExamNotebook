@@ -22,7 +22,12 @@ from ..providers.tts_adapter import (
     synthesize_cached_preview,
 )
 from .analytics import compute_course_analytics
-from .grounding import indexed_exam_references
+from .grounding import (
+    FORGE_TOOL_GROUNDING_DEFAULTS,
+    collect_course_evidence,
+    indexed_exam_references,
+    resolve_target_grounding_budget,
+)
 from .audio_service import (
     AudioOverviewCreateRequest,
     AudioOverviewResponse,
@@ -135,7 +140,7 @@ from .html_service import (
 )
 from .jobs import ForgeJobManager, get_forge_job_manager, list_forge_feed
 from .library import ForgeLibraryPage, browse_library
-from .llm_bridge import list_selectable_forge_models_from_store
+from .llm_bridge import list_selectable_forge_models_from_store, resolve_forge_provider_runtime
 from .mistake_browse import MistakeBrowseRequest, MistakePage, browse_mistakes
 from .models import (
     BookmarkCreateRequest,
@@ -152,11 +157,14 @@ from .models import (
     ForgeAssetResponse,
     ForgeArtifactKind,
     ForgeCourseSummaryResponse,
+    ForgeEvidenceCoverageRequest,
+    ForgeEvidenceCoverageResponse,
     ForgeFeedItem,
     ForgeJobCreateRequest,
     ForgeJobResponse,
     ForgeModelsResponse,
     ForgeRenameRequest,
+    SourceCoverageItem,
     InteractiveHtmlArtifactResponse,
     InteractiveHtmlCreateRequest,
     InteractiveHtmlRefineRequest,
@@ -618,6 +626,70 @@ def api_exam_references(
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
         return indexed_exam_references(conn, notebook_id)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/forge/evidence-coverage",
+    response_model=ForgeEvidenceCoverageResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+def api_estimate_forge_evidence_coverage(
+    notebook_id: str,
+    payload: ForgeEvidenceCoverageRequest,
+    store: WorkspaceStore = Depends(get_workspace),
+) -> ForgeEvidenceCoverageResponse:
+    """Fast read-only preview of grounding coverage & truncation without calling any LLM."""
+    base_chunks, base_chars = FORGE_TOOL_GROUNDING_DEFAULTS.get(payload.tool_kind, (16, 7500))
+    with store.transaction(write=False) as conn:
+        _ensure_notebook_exists(conn, notebook_id)
+        target = None
+        model_label = ""
+        try:
+            target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=payload.provider_kind,
+                provider_id=payload.provider_id,
+                model=payload.model,
+                reasoning_effort=payload.reasoning_effort,
+            )
+            model_label = target.display_label or target.model_id or ""
+        except WorkspaceError:
+            target = None
+        budget = resolve_target_grounding_budget(
+            target,
+            base_chunks,
+            base_chars,
+            follow_source=payload.follow_source,
+        )
+        effective_source_ids = (
+            [] if (payload.allow_free_generation and payload.source_ids is None) else payload.source_ids
+        )
+        bundle = collect_course_evidence(
+            conn,
+            notebook_id,
+            source_ids=effective_source_ids,
+            conversation_ids=payload.conversation_ids,
+            allow_empty_evidence=True,
+            budget=budget,
+            follow_source=payload.follow_source,
+            query_hint=payload.query_hint.strip() or None,
+        )
+    summary = bundle.coverage_summary()
+    return ForgeEvidenceCoverageResponse(
+        source_count=int(summary["source_count"]),
+        total_available_chars=int(summary["total_available_chars"]),
+        included_chars=int(summary["included_chars"]),
+        total_available_chunks=int(summary["total_available_chunks"]),
+        included_chunks=int(summary["included_chunks"]),
+        budget_chars=int(summary["budget_chars"]),
+        budget_chunks=int(summary["budget_chunks"]),
+        model_context_window=summary["model_context_window"],
+        model_label=model_label,
+        coverage_ratio=float(summary["coverage_ratio"]),
+        truncated=bool(summary["truncated"]),
+        pairing_active=bool(summary["pairing_active"]),
+        per_source_coverage=[SourceCoverageItem(**item) for item in summary["per_source_coverage"]],
+    )
 
 
 @router.post(

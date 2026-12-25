@@ -22,6 +22,7 @@ from .grounding import (
     DIFFICULTY_DESCRIPTIONS,
     EXAM_CRAFT_RUBRIC,
     collect_course_evidence,
+    resolve_target_grounding_budget,
 )
 from . import llm_bridge
 from .llm_bridge import (
@@ -450,6 +451,24 @@ async def generate_flashcards_batch(
         fc_query = " ".join(
             p for p in (*(req.focus_tags or []), req.extra_prompt.strip()) if str(p).strip()
         )
+        target_err: WorkspaceError | None = None
+        try:
+            runtime_target = resolve_forge_provider_runtime(
+                conn,
+                provider_kind=req.provider_kind,
+                provider_id=req.provider_id,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+            )
+        except WorkspaceError as exc:
+            runtime_target = None
+            target_err = exc
+        fc_budget = resolve_target_grounding_budget(
+            runtime_target,
+            16,
+            7500,
+            follow_source=(req.count_mode == "auto"),
+        )
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -457,16 +476,13 @@ async def generate_flashcards_batch(
             conversation_ids=req.conversation_ids,
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
-            max_chunks=16,
+            budget=fc_budget,
+            follow_source=(req.count_mode == "auto"),
             query_hint=fc_query or None,
         )
-        runtime_target = resolve_forge_provider_runtime(
-            conn,
-            provider_kind=req.provider_kind,
-            provider_id=req.provider_id,
-            model=req.model,
-            reasoning_effort=req.reasoning_effort,
-        )
+        if target_err is not None:
+            raise target_err
+        assert runtime_target is not None
         weakness_prompt = ""
         if req.focus_weak_points:
             from ..learning_profile import build_forge_weakness_focus_prompt
@@ -510,7 +526,7 @@ async def generate_flashcards_batch(
     # Retry state contains only normalized front hashes, never prior answers or edited cards.
     target_total -= len(saved_fronts)
     max_batches = max(1, (target_total + _FLASHCARD_BATCH_SIZE - 1) // _FLASHCARD_BATCH_SIZE)
-    evidence_ctx = bundle.render_prompt_context(max_chars=7500)
+    evidence_ctx = bundle.render_prompt_context(max_chars=fc_budget.max_chars)
 
     created: list[FlashcardResponse] = []
     seen_fronts = set(saved_fronts)
