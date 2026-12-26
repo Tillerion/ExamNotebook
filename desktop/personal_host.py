@@ -285,7 +285,7 @@ def serve(role, port, ip=None):
     server = OwnedServer(uvicorn.Config(
         app, host=host, port=int(port), **tls, lifespan="on",
         loop="backend.cloud.event_loop:safe_loop_factory", proxy_headers=False,
-        access_log=False, limit_concurrency=64, timeout_keep_alive=5,
+        access_log=False, limit_concurrency=256, timeout_keep_alive=5,
         timeout_graceful_shutdown=20))
 
     source_local_slots = threading.BoundedSemaphore(4)

@@ -1,8 +1,10 @@
 /* Self-hosted & local Latin/numeric webfonts for ExamNotebook Workspace.
  * - Google Sans Text (opsz=17, wght=400..700): /fonts/google-sans-text/OFL.txt (OFL-1.1)
  * - Outfit (wght=100..900, declared 400..700, 31.5 KB): /fonts/outfit/OFL.txt (OFL-1.1)
- * - SNBookLatin: optical 104%-105% size-adjust strictly for Times New Roman / Liberation Serif
- * - SNBookLatinFallback: unscaled (100%) Georgia fallback for macOS/Linux (never bloated to 106%)
+ * - SNTimesNative: exact PostScript local() names for native Times New Roman on Windows/macOS
+ *   (0 bytes downloaded, 0 size-adjust distortion; never uses family-name local() for Times New Roman so Android fonts.xml cannot intercept).
+ * - SNTimesCompat (TeX Gyre Termes v2.004, 400/700 × normal/italic): /fonts/tex-gyre-termes/GUST-FONT-LICENSE.txt
+ *   Authentic Times Roman digits/boldness with calibrated 97% size-adjust & 88%/-12% vertical metrics for Android/HarmonyOS/Linux.
  * - SNMonoLatin: crisp tabular monospace Latin/digits with compact 88%/12% vertical metrics
  */
 
@@ -27,57 +29,98 @@
   unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033, U+20AC, U+2122, U+2190-2193, U+2212;
 }
 
-/* Optical size-adjust applies ONLY to Times New Roman / Liberation Serif (smaller x-height). */
+/* Layer 1: Native Times New Roman via exact PostScript local() names (0 bytes downloaded, no size-adjust).
+ * Listed BEFORE SNTimesCompat and "Times New Roman" to preserve unscaled native rendering on Windows/macOS
+ * while cleanly missing on Android (where /system/etc/fonts.xml aliases "Times New Roman" to wide Noto Serif).
+ * Never use the family-name local() form for Times New Roman here or Android fonts.xml aliases will intercept it. */
 @font-face {
-  font-family: "SNBookLatin";
-  src: local("Times New Roman"), local("Liberation Serif");
+  font-family: "SNTimesNative";
   font-style: normal;
-  font-weight: 400 500;
-  size-adjust: 105%;
-  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+  font-weight: 400;
+  font-display: swap;
+  src: local("TimesNewRomanPSMT");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013-2014, U+2018-2019, U+201C-201D, U+2020-2022, U+2026, U+2032-2033;
 }
 
 @font-face {
-  font-family: "SNBookLatin";
-  src: local("Times New Roman Bold"), local("Times New Roman"), local("Liberation Serif Bold");
+  font-family: "SNTimesNative";
   font-style: normal;
-  font-weight: 600 700;
-  size-adjust: 104%;
-  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+  font-weight: 700;
+  font-display: swap;
+  src: local("TimesNewRomanPS-BoldMT");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013-2014, U+2018-2019, U+201C-201D, U+2020-2022, U+2026, U+2032-2033;
 }
 
 @font-face {
-  font-family: "SNBookLatin";
-  src: local("Times New Roman Italic"), local("Times New Roman"), local("Liberation Serif Italic");
+  font-family: "SNTimesNative";
   font-style: italic;
-  font-weight: 400 700;
-  size-adjust: 105%;
-  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
-}
-
-/* Georgia already has a generous x-height; keep at natural 100% scale on macOS/Linux. */
-@font-face {
-  font-family: "SNBookLatinFallback";
-  src: local("Georgia");
-  font-style: normal;
-  font-weight: 400 500;
-  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+  font-weight: 400;
+  font-display: swap;
+  src: local("TimesNewRomanPS-ItalicMT");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013-2014, U+2018-2019, U+201C-201D, U+2020-2022, U+2026, U+2032-2033;
 }
 
 @font-face {
-  font-family: "SNBookLatinFallback";
-  src: local("Georgia Bold"), local("Georgia");
-  font-style: normal;
-  font-weight: 600 700;
-  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
-}
-
-@font-face {
-  font-family: "SNBookLatinFallback";
-  src: local("Georgia Italic"), local("Georgia");
+  font-family: "SNTimesNative";
   font-style: italic;
-  font-weight: 400 700;
-  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013, U+2020-2022, U+2032-2033;
+  font-weight: 700;
+  font-display: swap;
+  src: local("TimesNewRomanPS-BoldItalicMT");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013-2014, U+2018-2019, U+201C-201D, U+2020-2022, U+2026, U+2032-2033;
+}
+
+/* Layer 2: Self-hosted TeX Gyre Termes v2.004 fallback for Android/HarmonyOS/Linux (GUST Font License).
+ * Optical size-adjust: 97% matches Windows ClearType Times New Roman compactness and 700 boldness on grayscale AA. */
+@font-face {
+  font-family: "SNTimesCompat";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  ascent-override: 88%;
+  descent-override: 12%;
+  line-gap-override: 0%;
+  size-adjust: 97%;
+  src: url("/fonts/tex-gyre-termes/termes-400.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013-2014, U+2018-2019, U+201C-201D, U+2020-2022, U+2026, U+2032-2033;
+}
+
+@font-face {
+  font-family: "SNTimesCompat";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  ascent-override: 88%;
+  descent-override: 12%;
+  line-gap-override: 0%;
+  size-adjust: 97%;
+  src: url("/fonts/tex-gyre-termes/termes-700.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013-2014, U+2018-2019, U+201C-201D, U+2020-2022, U+2026, U+2032-2033;
+}
+
+@font-face {
+  font-family: "SNTimesCompat";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  ascent-override: 88%;
+  descent-override: 12%;
+  line-gap-override: 0%;
+  size-adjust: 97%;
+  src: url("/fonts/tex-gyre-termes/termes-400-italic.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013-2014, U+2018-2019, U+201C-201D, U+2020-2022, U+2026, U+2032-2033;
+}
+
+@font-face {
+  font-family: "SNTimesCompat";
+  font-style: italic;
+  font-weight: 700;
+  font-display: swap;
+  ascent-override: 88%;
+  descent-override: 12%;
+  line-gap-override: 0%;
+  size-adjust: 97%;
+  src: url("/fonts/tex-gyre-termes/termes-700-italic.woff2") format("woff2");
+  unicode-range: U+0020-007E, U+00A0-00B6, U+00B8-024F, U+2010, U+2013-2014, U+2018-2019, U+201C-201D, U+2020-2022, U+2026, U+2032-2033;
 }
 
 /* Tabular monospace Latin & digits for technical reading without stealing CJK punctuation. */

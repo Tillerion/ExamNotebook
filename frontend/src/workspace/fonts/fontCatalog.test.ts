@@ -58,8 +58,18 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
 
   it("emits calibrated CSS variables per font family (WenYuan, KaiTi +6%, SimSun auto synthesis, tabular mono)", () => {
     const academic = getFontPreferenceCssVars(FONT_DEFAULTS)
-    expect(academic["--sn-font-serif"].startsWith('"Times New Roman", Times, Georgia, "SNWenYuanSerifSC"')).toBe(true)
+    expect(
+      academic["--sn-font-serif"].startsWith(
+        '"SNTimesNative", "SNTimesCompat", "Times New Roman", Times, Georgia, "SNWenYuanSerifSC"',
+      ),
+    ).toBe(true)
     expect(academic["--sn-font-serif"]).not.toContain("SNBookLatin")
+    expect(academic["--sn-font-serif"].indexOf('"SNTimesNative"')).toBeLessThan(
+      academic["--sn-font-serif"].indexOf('"SNTimesCompat"'),
+    )
+    expect(academic["--sn-font-serif"].indexOf('"SNTimesCompat"')).toBeLessThan(
+      academic["--sn-font-serif"].indexOf('"Times New Roman"'),
+    )
     expect(academic["--sn-font-serif"].indexOf('"Times New Roman"')).toBeLessThan(
       academic["--sn-font-serif"].indexOf("SNWenYuanSerifSC"),
     )
@@ -154,5 +164,60 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
     expect(FONT_PRESETS.find((p) => p.id === "classic-exam")?.hint).toBe(
       "宋体 + 微软雅黑",
     )
+  })
+
+  it("guards SNTimesNative and SNTimesCompat against Android fonts.xml alias interception and desktop scaling distortion", async () => {
+    const load = (specifier: string) => import(/* @vite-ignore */ specifier)
+    const { readFileSync } = (await load("node:fs")) as {
+      readFileSync: (path: string, encoding: "utf8") => string
+    }
+    const { resolve } = (await load("node:path")) as {
+      resolve: (...parts: string[]) => string
+    }
+    const { cwd } = (await load("node:process")) as { cwd: () => string }
+    const base = resolve(cwd(), "src", "workspace")
+    const latinCss = readFileSync(resolve(base, "fonts", "latin-fonts.css"), "utf8")
+    const workspaceCss = readFileSync(resolve(base, "workspace.css"), "utf8")
+
+    const serifVarMatch = workspaceCss.match(/--sn-font-serif:\s*([^;]+);/)
+    expect(serifVarMatch).not.toBeNull()
+    const serifVar = serifVarMatch![1]
+    expect(serifVar.indexOf('"SNTimesNative"')).toBeGreaterThanOrEqual(0)
+    expect(serifVar.indexOf('"SNTimesNative"')).toBeLessThan(serifVar.indexOf('"SNTimesCompat"'))
+    expect(serifVar.indexOf('"SNTimesCompat"')).toBeLessThan(serifVar.indexOf('"Times New Roman"'))
+
+    const blocks = [...latinCss.matchAll(/@font-face\s*\{([\s\S]*?)\}/g)].map((m) => m[1])
+    const nativeBlocks = blocks.filter((b) => b.includes('font-family: "SNTimesNative"'))
+    const compatBlocks = blocks.filter((b) => b.includes('font-family: "SNTimesCompat"'))
+    expect(nativeBlocks).toHaveLength(4)
+    expect(compatBlocks).toHaveLength(4)
+
+    for (const psName of [
+      "TimesNewRomanPSMT",
+      "TimesNewRomanPS-BoldMT",
+      "TimesNewRomanPS-ItalicMT",
+      "TimesNewRomanPS-BoldItalicMT",
+    ]) {
+      expect(nativeBlocks.some((b) => b.includes(`local("${psName}")`))).toBe(true)
+    }
+    for (const b of nativeBlocks) {
+      expect(b).not.toContain("url(")
+      expect(b).not.toContain("size-adjust")
+      expect(b).not.toContain('local("Times New Roman")')
+    }
+
+    for (const woff2 of [
+      "/fonts/tex-gyre-termes/termes-400.woff2",
+      "/fonts/tex-gyre-termes/termes-700.woff2",
+      "/fonts/tex-gyre-termes/termes-400-italic.woff2",
+      "/fonts/tex-gyre-termes/termes-700-italic.woff2",
+    ]) {
+      expect(compatBlocks.some((b) => b.includes(woff2) && b.includes("size-adjust:"))).toBe(true)
+    }
+    for (const b of compatBlocks) {
+      expect(b).not.toContain("local(")
+    }
+    expect(latinCss).not.toContain('local("Times New Roman")')
+    expect(latinCss).not.toContain("liberation-serif")
   })
 })
