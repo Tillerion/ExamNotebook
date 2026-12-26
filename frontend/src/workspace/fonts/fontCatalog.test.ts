@@ -58,8 +58,15 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
 
   it("emits calibrated CSS variables per font family (WenYuan, KaiTi +6%, SimSun auto synthesis, tabular mono)", () => {
     const academic = getFontPreferenceCssVars(FONT_DEFAULTS)
-    expect(academic["--sn-font-serif"].startsWith('"SNTimesCompat", "Times New Roman", Times, Georgia, "SNWenYuanSerifSC"')).toBe(true)
+    expect(
+      academic["--sn-font-serif"].startsWith(
+        '"SNTimesNative", "SNTimesCompat", "Times New Roman", Times, Georgia, "SNWenYuanSerifSC"',
+      ),
+    ).toBe(true)
     expect(academic["--sn-font-serif"]).not.toContain("SNBookLatin")
+    expect(academic["--sn-font-serif"].indexOf('"SNTimesNative"')).toBeLessThan(
+      academic["--sn-font-serif"].indexOf('"SNTimesCompat"'),
+    )
     expect(academic["--sn-font-serif"].indexOf('"SNTimesCompat"')).toBeLessThan(
       academic["--sn-font-serif"].indexOf('"Times New Roman"'),
     )
@@ -159,7 +166,7 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
     )
   })
 
-  it("guards SNTimesCompat against Android fonts.xml alias interception", async () => {
+  it("guards SNTimesNative and SNTimesCompat against Android fonts.xml alias interception and desktop scaling distortion", async () => {
     const load = (specifier: string) => import(/* @vite-ignore */ specifier)
     const { readFileSync } = (await load("node:fs")) as {
       readFileSync: (path: string, encoding: "utf8") => string
@@ -175,16 +182,42 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
     const serifVarMatch = workspaceCss.match(/--sn-font-serif:\s*([^;]+);/)
     expect(serifVarMatch).not.toBeNull()
     const serifVar = serifVarMatch![1]
-    expect(serifVar.indexOf('"SNTimesCompat"')).toBeGreaterThanOrEqual(0)
+    expect(serifVar.indexOf('"SNTimesNative"')).toBeGreaterThanOrEqual(0)
+    expect(serifVar.indexOf('"SNTimesNative"')).toBeLessThan(serifVar.indexOf('"SNTimesCompat"'))
     expect(serifVar.indexOf('"SNTimesCompat"')).toBeLessThan(serifVar.indexOf('"Times New Roman"'))
 
-    const srcLines = [...latinCss.matchAll(/^\s*src:\s*([^;]+);/gm)].map((m) => m[1])
-    expect(srcLines.some((src) => src.includes('local("TimesNewRomanPSMT")') && src.includes("liberation-serif-400.woff2"))).toBe(true)
-    expect(srcLines.some((src) => src.includes('local("TimesNewRomanPS-BoldMT")') && src.includes("liberation-serif-700.woff2"))).toBe(true)
-    expect(srcLines.some((src) => src.includes('local("TimesNewRomanPS-ItalicMT")') && src.includes("liberation-serif-400-italic.woff2"))).toBe(true)
-    expect(srcLines.some((src) => src.includes('local("TimesNewRomanPS-BoldItalicMT")') && src.includes("liberation-serif-700-italic.woff2"))).toBe(true)
-    for (const src of srcLines) {
-      expect(src).not.toContain('local("Times New Roman")')
+    const blocks = [...latinCss.matchAll(/@font-face\s*\{([\s\S]*?)\}/g)].map((m) => m[1])
+    const nativeBlocks = blocks.filter((b) => b.includes('font-family: "SNTimesNative"'))
+    const compatBlocks = blocks.filter((b) => b.includes('font-family: "SNTimesCompat"'))
+    expect(nativeBlocks).toHaveLength(4)
+    expect(compatBlocks).toHaveLength(4)
+
+    for (const psName of [
+      "TimesNewRomanPSMT",
+      "TimesNewRomanPS-BoldMT",
+      "TimesNewRomanPS-ItalicMT",
+      "TimesNewRomanPS-BoldItalicMT",
+    ]) {
+      expect(nativeBlocks.some((b) => b.includes(`local("${psName}")`))).toBe(true)
     }
+    for (const b of nativeBlocks) {
+      expect(b).not.toContain("url(")
+      expect(b).not.toContain("size-adjust")
+      expect(b).not.toContain('local("Times New Roman")')
+    }
+
+    for (const woff2 of [
+      "/fonts/tex-gyre-termes/termes-400.woff2",
+      "/fonts/tex-gyre-termes/termes-700.woff2",
+      "/fonts/tex-gyre-termes/termes-400-italic.woff2",
+      "/fonts/tex-gyre-termes/termes-700-italic.woff2",
+    ]) {
+      expect(compatBlocks.some((b) => b.includes(woff2) && b.includes("size-adjust:"))).toBe(true)
+    }
+    for (const b of compatBlocks) {
+      expect(b).not.toContain("local(")
+    }
+    expect(latinCss).not.toContain('local("Times New Roman")')
+    expect(latinCss).not.toContain("liberation-serif")
   })
 })

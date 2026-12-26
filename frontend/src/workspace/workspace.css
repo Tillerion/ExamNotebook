@@ -62,8 +62,8 @@ body:has(#root > .sn-workspace) {
     "Google Sans Text", "SNWenYuanSansSC", "WenYuan Sans SC", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --sn-font-serif:
-    "SNTimesCompat", "Times New Roman", Times, Georgia, "SNWenYuanSerifSC",
-    "WenYuan Serif SC", "Songti SC", "SimSun", serif;
+    "SNTimesNative", "SNTimesCompat", "Times New Roman", Times, Georgia,
+    "SNWenYuanSerifSC", "WenYuan Serif SC", "Songti SC", "SimSun", serif;
   --sn-font-book-serif: var(--sn-font-serif);
   --sn-font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
   --sn-reading-font-synthesis: none;

@@ -411,7 +411,7 @@ class Gateway:
                     req.method in ("GET", "HEAD")
                     and (
                         re.fullmatch(
-                            rb"/(?:sw[.]js|manifest[.]webmanifest|icons/(?:app[.]svg|(?:192|512)[.]png)|assets/[A-Za-z0-9._-]+|fonts/(?:google-sans-text|outfit|liberation-serif|wenyuan-serif-sc|wenyuan-sans-sc|wenyuan-rounded-sc)/[A-Za-z0-9_-]+[.]woff2)?",
+                            rb"/(?:sw[.]js|manifest[.]webmanifest|icons/(?:app[.]svg|(?:192|512)[.]png)|assets/[A-Za-z0-9._-]+|fonts/(?:google-sans-text|outfit|tex-gyre-termes|wenyuan-serif-sc|wenyuan-sans-sc|wenyuan-rounded-sc)/[A-Za-z0-9_-]+[.]woff2)?",
                             req.scope["raw_path"],
                         )
                         or (

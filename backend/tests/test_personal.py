@@ -334,30 +334,32 @@ def test_personal_access(personal):
     )
     for font_path in (
         "/fonts/google-sans-text/GoogleSansText-Variable.woff2",
-        "/fonts/liberation-serif/liberation-serif-400.woff2",
-        "/fonts/liberation-serif/liberation-serif-700.woff2",
-        "/fonts/liberation-serif/liberation-serif-400-italic.woff2",
-        "/fonts/liberation-serif/liberation-serif-700-italic.woff2",
-        "/fonts/wenyuan-serif-sc/wenyuan-serif-400-000.woff2",
-        "/fonts/wenyuan-serif-sc/wenyuan-serif-600-000.woff2",
-        "/fonts/wenyuan-serif-sc/wenyuan-serif-700-000.woff2",
-        "/fonts/wenyuan-sans-sc/wenyuan-sans-sc-000.woff2",
-        "/fonts/wenyuan-rounded-sc/wenyuan-rounded-sc-000.woff2",
+        "/fonts/tex-gyre-termes/termes-400.woff2",
+        "/fonts/tex-gyre-termes/termes-700.woff2",
+        "/fonts/tex-gyre-termes/termes-400-italic.woff2",
+        "/fonts/tex-gyre-termes/termes-700-italic.woff2",
+        "/fonts/wenyuan-serif-sc/wenyuan-serif-400-000-core.woff2",
+        "/fonts/wenyuan-serif-sc/wenyuan-serif-600-000-core.woff2",
+        "/fonts/wenyuan-serif-sc/wenyuan-serif-700-000-core.woff2",
+        "/fonts/wenyuan-sans-sc/wenyuan-sans-sc-000-core.woff2",
+        "/fonts/wenyuan-rounded-sc/wenyuan-rounded-sc-000-core.woff2",
         "/fonts/outfit/outfit-latin.woff2",
     ):
         font_res = a.get(font_path)
         assert font_res.status_code == 200, font_path
         assert font_res.headers["content-type"] == "font/woff2", font_path
-        if font_path.startswith(("/fonts/liberation-serif/", "/fonts/wenyuan-serif-sc/", "/fonts/wenyuan-sans-sc/", "/fonts/wenyuan-rounded-sc/", "/fonts/outfit/")):
-            assert font_res.content[:4] == b"wOF2", font_path
+        assert font_res.content[:4] == b"wOF2", font_path
         assert font_res.headers.get("cache-control") == "public, max-age=31536000, immutable", font_path
         assert "no-store" not in font_res.headers.get("cache-control", ""), font_path
         assert font_res.headers.get_list("cache-control") == ["public, max-age=31536000, immutable"], font_path
     for blocked_font_path in (
         "/fonts/google-sans-text/OFL.txt",
-        "/fonts/liberation-serif/OFL.txt",
-        "/fonts/liberation-serif/LiberationSerif-Regular.ttf",
+        "/fonts/tex-gyre-termes/GUST-FONT-LICENSE.txt",
+        "/fonts/tex-gyre-termes/texgyretermes-regular.otf",
+        "/fonts/liberation-serif/liberation-serif-400.woff2",
         "/fonts/wenyuan-serif-sc/OFL.txt",
+        "/fonts/wenyuan-sans-sc/OFL.txt",
+        "/fonts/wenyuan-rounded-sc/OFL.txt",
         "/fonts/outfit/OFL.txt",
         "/fonts/wenyuan-serif-sc/WenYuanSerifSCVF.ttf",
         "/fonts/unknown-dir/evil.woff2",
@@ -900,3 +902,15 @@ def test_personal_no_execution(monkeypatch):
     assert visual_rasterizer._resolve_node_executable() is None
     report = asyncio.run(html_verifier.verify_bundled_html_async("<html></html>"))
     assert report.status == "skipped" and not report.passed
+
+
+def test_gateway_limit_concurrency_at_least_256():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in ("backend/cloud/__main__.py", "desktop/personal_host.py"):
+        src = (root / rel).read_text(encoding="utf-8")
+        matches = [int(m) for m in re.findall(r"limit_concurrency\s*=\s*(\d+)", src)]
+        assert matches, f"limit_concurrency missing in {rel}"
+        assert all(v >= 256 for v in matches), f"{rel} has limit_concurrency < 256: {matches}"
