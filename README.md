@@ -8,8 +8,8 @@
 <p>按课程组织讲义、笔记、防幻觉问答、精讲教材、验算模拟卷、错题本与 FSRS 闪卡，<br />内置 Pandas 学情分析，并与本地 Obsidian 知识库零插件双向融合。</p>
 
 <p>
-  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.6">
-    <img src="https://img.shields.io/badge/Release-v1.0.6-0f5f53?style=flat-square" alt="Release v1.0.6" />
+  <a href="https://github.com/Tillerion/ExamNotebook/releases/tag/v1.0.7">
+    <img src="https://img.shields.io/badge/Release-v1.0.7-0f5f53?style=flat-square" alt="Release v1.0.7" />
   </a>
   <a href="https://github.com/Tillerion/ExamNotebook/releases">
     <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%2B%20Android%20APK-1d7a6c?style=flat-square" alt="Windows x64 + Android APK" />
@@ -28,7 +28,7 @@
 </p>
 
 <p>
-  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ 下载 v1.0.6 桌面便携版与安卓 APK</a></strong>
+  <strong><a href="https://github.com/Tillerion/ExamNotebook/releases">⬇ 下载 v1.0.7 桌面便携版与安卓 APK</a></strong>
   &nbsp;·&nbsp;
   <a href="#核心功能一览">核心功能一览</a>
   &nbsp;·&nbsp;
