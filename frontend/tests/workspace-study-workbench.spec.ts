@@ -2729,7 +2729,7 @@ test("D3 大字号图表分栏重排、暗色交互与导图", async ({ page, re
   const theme = page.getByRole("button", { name: "切换明暗", exact: true })
   const resize = page.getByLabel("调整来源栏宽度", { exact: true })
   await expect(page.locator(".sn-book-paper-prose .katex .mathnormal").first()).toHaveCSS("font-family", /KaTeX/)
-  await expect(page.locator(".sn-book-paper-prose th").first()).toHaveCSS("font-family", /"Times New Roman".*SNWenYuanSerifSC/)
+  await expect(page.locator(".sn-book-paper-prose th").first()).toHaveCSS("font-family", /"Times New Roman", Times, "SNTimesCompat", Georgia, "SNWenYuanSerifSC"/)
   await resize.press("ArrowRight")
   const mermaid = page.locator(".sn-v4-mermaid")
   await expect(mermaid.locator("svg").first()).toBeVisible()

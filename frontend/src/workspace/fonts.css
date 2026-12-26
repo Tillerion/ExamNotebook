@@ -1,6 +1,6 @@
 /* Self-hosted official webfont subsets for ExamNotebook Workspace.
- * - Latin & numeric: Google Sans Text + Outfit + SNBookLatin/SNBookLatinFallback + SNMonoLatin
- * - Chinese VF (wght=400..700, compact 880/-120 metrics): WenYuan Serif / Sans / Rounded SC (OFL-1.1)
+ * - Latin & numeric: Google Sans Text + Outfit + SNTimesCompat (Liberation Serif) + SNMonoLatin
+ * - Chinese (compact 880/-120 metrics, OFL-1.1): WenYuan Serif SC (static 400/600@630/700) + Sans / Rounded VF
  * All font-faces are lazily loaded by the browser only when referenced by active font stacks.
  * License files are bundled alongside each font directory under /fonts/.
  */

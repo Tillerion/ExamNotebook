@@ -58,9 +58,12 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
 
   it("emits calibrated CSS variables per font family (WenYuan, KaiTi +6%, SimSun auto synthesis, tabular mono)", () => {
     const academic = getFontPreferenceCssVars(FONT_DEFAULTS)
-    expect(academic["--sn-font-serif"].startsWith('"Times New Roman", Times, Georgia, "SNWenYuanSerifSC"')).toBe(true)
+    expect(academic["--sn-font-serif"].startsWith('"Times New Roman", Times, "SNTimesCompat", Georgia, "SNWenYuanSerifSC"')).toBe(true)
     expect(academic["--sn-font-serif"]).not.toContain("SNBookLatin")
     expect(academic["--sn-font-serif"].indexOf('"Times New Roman"')).toBeLessThan(
+      academic["--sn-font-serif"].indexOf('"SNTimesCompat"'),
+    )
+    expect(academic["--sn-font-serif"].indexOf('"SNTimesCompat"')).toBeLessThan(
       academic["--sn-font-serif"].indexOf("SNWenYuanSerifSC"),
     )
     expect(academic["--sn-font-book-serif"]).toBe(academic["--sn-font-serif"])

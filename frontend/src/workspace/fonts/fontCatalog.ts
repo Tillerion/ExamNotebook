@@ -155,7 +155,7 @@ export const READING_LATIN_FONTS: readonly ReadingLatinFontOption[] = [
     id: "serif-classic",
     label: "Times New Roman",
     hint: "保留真斜体与书卷气",
-    family: '"Times New Roman", Times, Georgia',
+    family: '"Times New Roman", Times, "SNTimesCompat", Georgia',
   },
   {
     id: "outfit",
