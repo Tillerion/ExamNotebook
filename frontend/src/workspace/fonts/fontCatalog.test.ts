@@ -58,12 +58,12 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
 
   it("emits calibrated CSS variables per font family (WenYuan, KaiTi +6%, SimSun auto synthesis, tabular mono)", () => {
     const academic = getFontPreferenceCssVars(FONT_DEFAULTS)
-    expect(academic["--sn-font-serif"].startsWith('"Times New Roman", Times, "SNTimesCompat", Georgia, "SNWenYuanSerifSC"')).toBe(true)
+    expect(academic["--sn-font-serif"].startsWith('"SNTimesCompat", "Times New Roman", Times, Georgia, "SNWenYuanSerifSC"')).toBe(true)
     expect(academic["--sn-font-serif"]).not.toContain("SNBookLatin")
-    expect(academic["--sn-font-serif"].indexOf('"Times New Roman"')).toBeLessThan(
-      academic["--sn-font-serif"].indexOf('"SNTimesCompat"'),
-    )
     expect(academic["--sn-font-serif"].indexOf('"SNTimesCompat"')).toBeLessThan(
+      academic["--sn-font-serif"].indexOf('"Times New Roman"'),
+    )
+    expect(academic["--sn-font-serif"].indexOf('"Times New Roman"')).toBeLessThan(
       academic["--sn-font-serif"].indexOf("SNWenYuanSerifSC"),
     )
     expect(academic["--sn-font-book-serif"]).toBe(academic["--sn-font-serif"])
@@ -157,5 +157,34 @@ describe("fontCatalog whitelist, presets, and optical calibration", () => {
     expect(FONT_PRESETS.find((p) => p.id === "classic-exam")?.hint).toBe(
       "宋体 + 微软雅黑",
     )
+  })
+
+  it("guards SNTimesCompat against Android fonts.xml alias interception", async () => {
+    const load = (specifier: string) => import(/* @vite-ignore */ specifier)
+    const { readFileSync } = (await load("node:fs")) as {
+      readFileSync: (path: string, encoding: "utf8") => string
+    }
+    const { resolve } = (await load("node:path")) as {
+      resolve: (...parts: string[]) => string
+    }
+    const { cwd } = (await load("node:process")) as { cwd: () => string }
+    const base = resolve(cwd(), "src", "workspace")
+    const latinCss = readFileSync(resolve(base, "fonts", "latin-fonts.css"), "utf8")
+    const workspaceCss = readFileSync(resolve(base, "workspace.css"), "utf8")
+
+    const serifVarMatch = workspaceCss.match(/--sn-font-serif:\s*([^;]+);/)
+    expect(serifVarMatch).not.toBeNull()
+    const serifVar = serifVarMatch![1]
+    expect(serifVar.indexOf('"SNTimesCompat"')).toBeGreaterThanOrEqual(0)
+    expect(serifVar.indexOf('"SNTimesCompat"')).toBeLessThan(serifVar.indexOf('"Times New Roman"'))
+
+    const srcLines = [...latinCss.matchAll(/^\s*src:\s*([^;]+);/gm)].map((m) => m[1])
+    expect(srcLines.some((src) => src.includes('local("TimesNewRomanPSMT")') && src.includes("liberation-serif-400.woff2"))).toBe(true)
+    expect(srcLines.some((src) => src.includes('local("TimesNewRomanPS-BoldMT")') && src.includes("liberation-serif-700.woff2"))).toBe(true)
+    expect(srcLines.some((src) => src.includes('local("TimesNewRomanPS-ItalicMT")') && src.includes("liberation-serif-400-italic.woff2"))).toBe(true)
+    expect(srcLines.some((src) => src.includes('local("TimesNewRomanPS-BoldItalicMT")') && src.includes("liberation-serif-700-italic.woff2"))).toBe(true)
+    for (const src of srcLines) {
+      expect(src).not.toContain('local("Times New Roman")')
+    }
   })
 })
