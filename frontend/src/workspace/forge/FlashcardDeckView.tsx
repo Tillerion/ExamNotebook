@@ -3,7 +3,14 @@ import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { LayoutTemplate } from "lucide-react"
 import { HotPreview } from "../HotPreview"
 import {ReaderSlot} from "../ReaderBar"
-import { canSwipe } from "../usePageSwipe"
+import {
+  cancelSpringTransitionCleanup,
+  hasActiveTextSelection,
+  prefersReducedMotion,
+  scheduleSpringTransitionCleanup,
+  SWIPE_SPRING_TRANSITION,
+  useSwipePager,
+} from "../useSwipePager"
 import { OfflinePack } from "../OfflinePack"
 import { useConnection } from "../useConnection"
 import { storage } from "../../cloud/client"
@@ -291,12 +298,19 @@ export function FlashcardDeckView({
   // Keep the order stable while FSRS removes rated cards from the server's
   // due queue. Unrated cards still have to be due unless practice was explicit.
   const reviewPane = useRef<HTMLDivElement>(null)
+  const stackRef = useRef<HTMLDivElement | null>(null)
+  const depthRef = useRef<HTMLDivElement>(null)
+  const flipPulseRef = useRef<Animation | null>(null)
+  const flyoutGhostsRef = useRef<Set<{ node: HTMLElement; anim: Animation }>>(new Set())
   const ratingPending = useRef(false)
-  const pointer = useRef<{ id:number; x:number; y:number; axis?:"x"|"y"; moved:boolean } | null>(null)
-  function settle(stack:HTMLElement){
-    stack.removeAttribute("data-dragging")
-    stack.style.removeProperty("translate")
-  }
+  const clearFlyoutGhosts = useCallback(() => {
+    for (const item of flyoutGhostsRef.current) {
+      item.anim.cancel()
+      item.node.remove()
+    }
+    flyoutGhostsRef.current.clear()
+  }, [])
+  useEffect(() => clearFlyoutGhosts, [clearFlyoutGhosts, notebookId, tab])
   const queue = useMemo(() => {
     if (!deck) return []
     if (!round) return deck.due_queue
@@ -325,31 +339,150 @@ export function FlashcardDeckView({
   }
 
   const slide = useRef<HTMLDivElement>(null)
-  const incoming = useRef<{id:string;direction:number}|null>(null)
-  const sliding = useRef<Animation|null>(null)
-  useLayoutEffect(()=>{
-    const target=incoming.current
-    incoming.current=null
-    if(!target||target.id!==currentCard?.id||!slide.current||matchMedia("(prefers-reduced-motion: reduce)").matches)return
-    const animation=slide.current.animate([
-      {transform:`translateX(${target.direction*18}%)`,opacity:.45},
-      {transform:"translateX(0)",opacity:1},
-    ],{duration:220,easing:"cubic-bezier(.22,1,.36,1)"})
-    sliding.current=animation
-    return ()=>{animation.cancel();sliding.current=null}
-  },[currentCard?.id])
+  const incoming = useRef<{ id: string; direction: number; swipe: boolean } | null>(null)
+  const sliding = useRef<Animation | null>(null)
+  useLayoutEffect(() => {
+    const target = incoming.current
+    incoming.current = null
+    if (slide.current) {
+      cancelSpringTransitionCleanup(slide.current)
+      slide.current.removeAttribute("data-swipe-dragging")
+      slide.current.style.transition = ""
+      slide.current.style.transform = ""
+    }
+    if (!target || target.id !== currentCard?.id || !slide.current || prefersReducedMotion()) return
+    const keyframes: Keyframe[] = target.swipe
+      ? [
+          { transform: `scale(0.95) translate3d(${target.direction * 28}px, 0, 0)`, opacity: 0.45 },
+          { transform: "scale(1) translate3d(0, 0, 0)", opacity: 1 },
+        ]
+      : [
+          { transform: `translate3d(${target.direction * 18}%, 0, 0)`, opacity: 0.45 },
+          { transform: "translate3d(0, 0, 0)", opacity: 1 },
+        ]
+    const animation = slide.current.animate(keyframes, {
+      duration: target.swipe ? 210 : 220,
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    })
+    sliding.current = animation
+    return () => {
+      animation.cancel()
+      sliding.current = null
+    }
+  }, [currentCard?.id])
 
-  const move = useCallback((next: number, swipe=false) => {
+  const move = useCallback((next: number, swipe = false) => {
     if (ratingPending.current || next < 0 || next >= queue.length) return
-    incoming.current=swipe?null:{id:queue[next].id,direction:Math.sign(next-safeIndex)}
+    incoming.current = { id: queue[next].id, direction: Math.sign(next - safeIndex), swipe }
     setRevealedVersion(null)
     setActiveIndex(next)
     reviewPane.current?.scrollTo(0, 0)
     reviewPane.current?.focus({ preventScroll: true })
-  }, [queue,safeIndex])
+  }, [queue, safeIndex])
+
+  const spawnFlyoutGhost = useCallback((delta: 1 | -1, startDx: number) => {
+    if (prefersReducedMotion()) return
+    const stackEl = stackRef.current
+    const slideEl = slide.current
+    if (!stackEl || !slideEl) return
+    clearFlyoutGhosts()
+    const ghost = slideEl.cloneNode(true) as HTMLDivElement
+    ghost.className = "sn-card-flyout-ghost"
+    ghost.setAttribute("aria-hidden", "true")
+    ghost.inert = true
+    ghost.removeAttribute("data-testid")
+    ghost.querySelectorAll(".sn-card-leaf").forEach((node) => {
+      node.classList.remove("sn-card-leaf")
+      node.classList.add("sn-card-ghost-leaf")
+    })
+    ghost.querySelectorAll("[id], [data-testid]").forEach((node) => {
+      node.removeAttribute("id")
+      node.removeAttribute("data-testid")
+    })
+    const startTilt = Math.max(-8, Math.min(8, startDx / 38))
+    const endSign = delta === 1 ? -1 : 1
+    stackEl.appendChild(ghost)
+    const anim = ghost.animate(
+      [
+        { transform: `translate3d(${startDx.toFixed(2)}px, 0, 0) rotate(${startTilt.toFixed(2)}deg)`, opacity: 1 },
+        { transform: `translate3d(${endSign * 112}%, 0, 0) rotate(${endSign * 12}deg)`, opacity: 0 },
+      ],
+      { duration: 195, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+    )
+    const entry = { node: ghost, anim }
+    flyoutGhostsRef.current.add(entry)
+    const cleanup = () => {
+      flyoutGhostsRef.current.delete(entry)
+      ghost.remove()
+    }
+    anim.onfinish = cleanup
+    anim.oncancel = cleanup
+  }, [clearFlyoutGhosts])
+
+  const cardSwipe = useSwipePager({
+    enabled: tab === "review" && Boolean(currentCard) && !busy && queue.length > 1,
+    canPrev: safeIndex > 0,
+    canNext: safeIndex + 1 < queue.length,
+    allowMouseDrag: false,
+    allowInteractiveSelector: ".sn-card-face",
+    onDragStart: () => {
+      sliding.current?.cancel()
+      cancelSpringTransitionCleanup(slide.current)
+    },
+    onDragMove: (state, stack) => {
+      const slideEl = slide.current
+      if (!slideEl) return
+      cancelSpringTransitionCleanup(slideEl)
+      slideEl.setAttribute("data-swipe-dragging", "true")
+      const tilt = Math.max(-8, Math.min(8, state.dx / 38))
+      slideEl.style.transition = "none"
+      slideEl.style.transform = `translate3d(${state.dx.toFixed(2)}px, 0, 0) rotate(${tilt.toFixed(2)}deg)`
+      stack.style.setProperty("--sn-drag-p", String(Math.min(1, Math.abs(state.dx) / 140)))
+    },
+    onDragEnd: (result, stack) => {
+      stack.style.setProperty("--sn-drag-p", "0")
+      const slideEl = slide.current
+      if (!slideEl) return
+      cancelSpringTransitionCleanup(slideEl)
+      slideEl.removeAttribute("data-swipe-dragging")
+      if (!result.committed) {
+        if (prefersReducedMotion()) {
+          slideEl.style.transition = ""
+          slideEl.style.transform = ""
+        } else {
+          slideEl.style.transition = `transform ${SWIPE_SPRING_TRANSITION}`
+          slideEl.style.transform = ""
+          scheduleSpringTransitionCleanup(slideEl)
+        }
+      }
+    },
+    onTurn: (delta, meta) => {
+      if (ratingPending.current) return
+      const next = safeIndex + delta
+      if (next < 0 || next >= queue.length) return
+      spawnFlyoutGhost(delta, meta.dx)
+      move(next, true)
+    },
+  })
+
+  const bindStackRef = useCallback((node: HTMLDivElement | null) => {
+    stackRef.current = node
+    cardSwipe.ref(node)
+  }, [cardSwipe.ref])
 
   const flip = useCallback(() => {
     if (!currentCard || ratingPending.current) return
+    if (depthRef.current && !prefersReducedMotion()) {
+      flipPulseRef.current?.cancel()
+      flipPulseRef.current = depthRef.current.animate(
+        [
+          { transform: "scale(1)" },
+          { transform: "scale(0.945)", offset: 0.45 },
+          { transform: "scale(1)" },
+        ],
+        { duration: 380, easing: "cubic-bezier(0.32, 0.72, 0, 1)" },
+      )
+    }
     setRevealedVersion(revealed ? null : currentCard.id + currentCard.updated_at)
     reviewPane.current?.focus({ preventScroll: true })
   }, [currentCard, revealed])
@@ -384,16 +517,6 @@ export function FlashcardDeckView({
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [tab, currentCard, flip, move, safeIndex])
-
-  useEffect(() => {
-    if (!revealed) return
-    const pane = reviewPane.current
-    const controls = pane?.querySelector(".sn-card-mastery")
-    const card = pane?.querySelector(".sn-card-stack")
-    if (!pane || !controls || !card) return
-    const extra = controls.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom + 10
-    if (extra > 0) pane.scrollTop += Math.max(0, Math.min(extra, card.getBoundingClientRect().top - pane.getBoundingClientRect().top))
-  }, [revealed])
 
   async function syncPending(){
     if (ratingPending.current || !online) return
@@ -622,52 +745,17 @@ export function FlashcardDeckView({
                 </div>
               </section>
             ) : <>
-              <div className="sn-card-stack" data-testid="flashcard-content-zoom-layer" style={contentZoomStyle}
-                onPointerDown={e => {
-                  sliding.current?.cancel()
-                  if(!e.isPrimary){
-                    if(pointer.current){pointer.current.id=-1;pointer.current.moved=true}
-                    settle(e.currentTarget)
-                    return
-                  }
-                  pointer.current = !ratingPending.current && canSwipe(e.target as Element,e.clientX)
-                    ? {id:e.pointerId,x:e.clientX,y:e.clientY,moved:false} : null
-                }}
-                onPointerMove={e => {
-                  const p=pointer.current
-                  if(!p || p.id!==e.pointerId)return
-                  const dx=e.clientX-p.x,dy=e.clientY-p.y
-                  if(!p.axis && Math.hypot(dx,dy)>9){
-                    p.moved=true
-                    p.axis=Math.abs(dx)>1.5*Math.abs(dy)?"x":"y"
-                  }
-                  if(p.axis!=="x" || e.pointerType==="mouse" || window.getSelection()?.toString())return
-                  const edge=dx>0?safeIndex===0:safeIndex===queue.length-1
-                  e.currentTarget.dataset.dragging=""
-                  e.currentTarget.style.translate=(edge?dx*.18:dx)+"px"
-                }}
-                onPointerCancel={e => {
-                  settle(e.currentTarget)
-                  if(pointer.current){pointer.current.id=-1;pointer.current.moved=true}
-                }}
-                onPointerUp={e => {
-                  const p=pointer.current
-                  settle(e.currentTarget)
-                  if(!p || p.id!==e.pointerId)return
-                  const dx=e.clientX-p.x
-                  p.id=-1
-                  if(p.axis!=="y" && Math.abs(dx)>48 && Math.abs(dx)>1.5*Math.abs(e.clientY-p.y)
-                    && !window.getSelection()?.toString().trim()){
-                    p.moved=true
-                    move(safeIndex+(dx>0?-1:1),true)
-                  }
-                }}
+              <div className="sn-card-stack" ref={bindStackRef} data-testid="flashcard-content-zoom-layer" style={contentZoomStyle}
                 onClick={e => {
-                  if (pointer.current?.moved || (e.target as Element).closest("button, a, .sn-study-hint")
-                    || window.getSelection()?.toString().trim()) return
+                  if (
+                    cardSwipe.isClickSuppressed() ||
+                    (e.target as Element).closest("button, a, .sn-study-hint, [data-no-swipe]") ||
+                    hasActiveTextSelection()
+                  ) return
                   flip()
                 }}>
                 <div key={currentCard.id} className="sn-card-slide" ref={slide}>
+                <div className="sn-card-depth" ref={depthRef}>
                 <div className="sn-card-leaf" data-flipped={revealed}>
                   {[false, true].map(back => (
                     <div key={String(back)} className={`sn-card-face${back ? " is-back" : ""}`}
@@ -682,16 +770,17 @@ export function FlashcardDeckView({
                         {(back || currentCard.card_type !== "cloze") &&
                           <SafeMarkdownContent content={stripInlineCitationNoise(back ? currentCard.back : currentCard.front)} />}
                         {back && showSources && currentCard.source_citation &&
-                          <SourceChip label={currentCard.source_citation} sourceId={currentCard.source_id} onOpenSource={onOpenSource}/>}
+                          <span data-no-swipe=""><SourceChip label={currentCard.source_citation} sourceId={currentCard.source_id} onOpenSource={onOpenSource}/></span>}
                       </div>
                       <div className="sn-card-cue">
-                        {!back && !revealed && currentCard.hint && <StudyHint key={currentCard.id} hint={currentCard.hint}/>}
-                        <button type="button" onClick={flip} data-testid={back ? "flashcard-flip-back" : "flashcard-reveal-btn"}>
+                        {!back && !revealed && currentCard.hint && <span data-no-swipe=""><StudyHint key={currentCard.id} hint={currentCard.hint}/></span>}
+                        <button type="button" data-no-swipe="" onClick={flip} data-testid={back ? "flashcard-flip-back" : "flashcard-reveal-btn"}>
                           <FlipHorizontal size={15}/>{back ? "点击返回题面" : "点击卡片查看答案"}
                         </button>
                       </div>
                     </div>
                   ))}
+                </div>
                 </div>
                 </div>
               </div>

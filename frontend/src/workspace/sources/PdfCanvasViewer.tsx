@@ -1,4 +1,5 @@
 import { attachDocumentPinch, documentPinch } from "../documentPinch"
+import { useSwipePager } from "../useSwipePager"
 import { flushSync } from "react-dom"
 import { HotPreview } from "../HotPreview"
 import { HeaderFold } from "../HeaderFold"
@@ -1568,6 +1569,44 @@ export default function PdfCanvasViewer({
     })
   },[pdfDoc,rememberZoomAnchor,applyProgrammaticScroll])
   const [flow,setFlow]=useState(false)
+  const [flowTurnDir, setFlowTurnDir] = useState<"next" | "prev" | null>(null)
+  const prevFlowPageRef = useRef(page)
+  useEffect(() => {
+    if (!flow) {
+      setFlowTurnDir(null)
+    } else if (page !== prevFlowPageRef.current) {
+      setFlowTurnDir(page > prevFlowPageRef.current ? "next" : "prev")
+    }
+    prevFlowPageRef.current = page
+  }, [flow, page])
+
+  const flowSwipe = useSwipePager({
+    enabled: flow && numPages > 1,
+    canPrev: page > 1,
+    canNext: page < numPages,
+    allowMouseDrag: false,
+    getDragTarget: (el) => el.querySelector<HTMLElement>("[data-document-layer]"),
+    maxDragOffset: 100,
+    dragFade: 0.14,
+    onTurn: (delta) => {
+      const nextPage = page + delta
+      if (nextPage < 1 || nextPage > numPages) return
+      setFlowTurnDir(delta > 0 ? "next" : "prev")
+      goToPage(nextPage)
+    },
+  })
+
+  const bindFlowRef = useCallback(
+    (node: HTMLElement | null) => {
+      flowSwipe.ref(node)
+      const cleanPinch = documentPinch(node)
+      return () => {
+        flowSwipe.ref(null)
+        cleanPinch?.()
+      }
+    },
+    [flowSwipe.ref],
+  )
   const pdfFlowPref = useContext(PdfFlowPrefContext)
   const [localFlowSize,setLocalFlowSize]=useState(DEFAULT_PDF_FLOW_SIZE)
   const flowSize = pdfFlowPref ? pdfFlowPref.flowSize : localFlowSize
@@ -1973,7 +2012,7 @@ export default function PdfCanvasViewer({
               <button type="button" disabled={isActivePageRendering} onClick={cropMargins}>裁白边</button>
             )}
           </div>
-          {flow && <article key={page} ref={documentPinch} className="fusion-pdf-text" style={{fontSize:flowSize}}>
+          {flow && <article key={page} ref={bindFlowRef} className="fusion-pdf-text" data-turn-dir={flowTurnDir ?? undefined} style={{fontSize:flowSize}}>
             <button type="button" onClick={()=>{setFlow(false);goToPage(page)}}>原件第 {page} 页 ↗</button>
             <p data-document-layer>{pageText}</p>
           </article>}

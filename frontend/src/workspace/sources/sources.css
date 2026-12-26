@@ -1112,3 +1112,49 @@
   padding: 10px 8px;
   box-sizing: border-box;
 }
+
+.sn-epub-chapter-body,
+.fusion-pdf-text > [data-document-layer] {
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sn-epub-chapter-body[data-turn-dir="next"],
+  .fusion-pdf-text[data-turn-dir="next"] > [data-document-layer] {
+    animation: snReaderSlideNext 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+
+  .sn-epub-chapter-body[data-turn-dir="prev"],
+  .fusion-pdf-text[data-turn-dir="prev"] > [data-document-layer] {
+    animation: snReaderSlidePrev 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+}
+
+.sn-epub-chapter-body[data-swipe-dragging="true"],
+.fusion-pdf-text > [data-document-layer][data-swipe-dragging="true"],
+[data-document-scale]:not([data-document-scale="1"]) > .sn-epub-chapter-body,
+.fusion-pdf-text[data-document-scale]:not([data-document-scale="1"]) > [data-document-layer] {
+  animation: none;
+}
+
+@keyframes snReaderSlideNext {
+  from {
+    opacity: 0.55;
+    transform: translate3d(24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes snReaderSlidePrev {
+  from {
+    opacity: 0.55;
+    transform: translate3d(-24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}

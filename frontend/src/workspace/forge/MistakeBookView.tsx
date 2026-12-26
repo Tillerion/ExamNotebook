@@ -129,6 +129,7 @@ export function MistakeBookView({
   const { contentZoomStyle } = useForgeContentZoom()
   const lastView = lastViewByCourse.get(notebookId)
   const [page, setPage] = useState<MistakePage | null>(null)
+  const listBodyRef = useRef<HTMLDivElement>(null)
   const [filters, setFilters] = useState<MistakeFilters>(() => lastView?.filters ?? {})
   const deferredFilters = useDeferredValue(filters)
   const [offset, setOffset] = useState(() => lastView?.offset ?? 0)
@@ -483,8 +484,8 @@ export function MistakeBookView({
           </div>}
         </div>
       ) : (
-        <div className="sn-forge-body">
-          <div className="sn-forge-zoom-content" style={contentZoomStyle}>
+        <div className="sn-forge-body" ref={listBodyRef}>
+          <div key={offset} className="sn-forge-zoom-content sn-mistake-page-list" style={contentZoomStyle}>
           {page.items.map((m) => {
             const original = editableFields(m)
             const draft = drafts[m.id]
@@ -679,9 +680,15 @@ export function MistakeBookView({
             </article>
           )})}
           {page.total > MISTAKE_PAGE_SIZE && <nav className="sn-collection-controls" aria-label="题目分页">
-            <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => setOffset(offset - MISTAKE_PAGE_SIZE)}>上一页</Button>
+            <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => {
+              setOffset(offset - MISTAKE_PAGE_SIZE)
+              listBodyRef.current?.scrollTo({ top: 0, behavior: "auto" })
+            }}>上一页</Button>
             <span className="sn-collection-count">{1 + Math.floor(offset / MISTAKE_PAGE_SIZE)} / {Math.ceil(page.total / MISTAKE_PAGE_SIZE)}</span>
-            <Button size="sm" variant="outline" disabled={offset + MISTAKE_PAGE_SIZE >= page.total} onClick={() => setOffset(offset + MISTAKE_PAGE_SIZE)}>下一页</Button>
+            <Button size="sm" variant="outline" disabled={offset + MISTAKE_PAGE_SIZE >= page.total} onClick={() => {
+              setOffset(offset + MISTAKE_PAGE_SIZE)
+              listBodyRef.current?.scrollTo({ top: 0, behavior: "auto" })
+            }}>下一页</Button>
           </nav>}
           </div>
         </div>

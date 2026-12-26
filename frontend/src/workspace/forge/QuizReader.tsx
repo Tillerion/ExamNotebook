@@ -1,4 +1,4 @@
-import { usePageSwipe } from "../usePageSwipe"
+import { useSwipePager } from "../useSwipePager"
 import { useTabWork } from "../tabs/tabProtection"
 import { ChatSheet } from "../journal/ChatSheet"
 import { storage as scopedStorage } from "../../cloud/client"
@@ -92,6 +92,7 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
   const accuracy = quizAccuracy(session)
   const [byItem,setByItem]=useState(false)
   const [confirmSubmit,setConfirmSubmit]=useState(false)
+  const [turnDir, setTurnDir] = useState<"next" | "prev" | null>(null)
   const continuous=mock && !pending && !byItem
   const shown = continuous ? questions : questions.slice(position, position + 1)
 
@@ -102,8 +103,12 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
     } catch { /* Keep the live in-memory draft. */ }
   }, [key, drafts, position, answers, session.pending_short])
 
-  function navigate(next: number) {
+  function navigate(next: number, explicitDir?: 1 | -1) {
     if(busy)return
+    const dir = explicitDir ?? (next > position ? 1 : next < position ? -1 : 0)
+    if (dir === 1) setTurnDir("next")
+    else if (dir === -1) setTurnDir("prev")
+    else setTurnDir(null)
     if(continuous)setByItem(true)
     setSheet(false)
     setProgress(prev => ({ ...prev, position: next }))
@@ -111,10 +116,20 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
     scroll.current?.focus({ preventScroll: true })
   }
 
-  const swipe=usePageSwipe(delta=>{
-    const next=position+delta
-    if(!busy && !continuous && next>=0 && next<questions.length)navigate(next)
-  },true,!busy && !continuous && !sheet && !confirmSubmit)
+  useSwipePager({
+    containerRef: scroll,
+    enabled: !busy && !continuous && !sheet && !confirmSubmit && questions.length > 1,
+    canPrev: position > 0,
+    canNext: position + 1 < questions.length,
+    allowInteractiveSelector: ".sn-study-option",
+    getDragTarget: (el) => el.querySelector<HTMLElement>(".sn-study-question"),
+    maxDragOffset: 120,
+    dragFade: 0.16,
+    onTurn: (delta) => {
+      const next = position + delta
+      if (!busy && !continuous && next >= 0 && next < questions.length) navigate(next, delta)
+    },
+  })
   const numbers=<nav className="sn-study-nav" aria-label="测验题号">
           {questions.map((q, n) => {
             const result = pending ? undefined : answers[q.index]
@@ -125,7 +140,7 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
           })}
         </nav>
   return (
-    <div {...swipe} className="sn-forge-body sn-study-body" ref={scroll} tabIndex={-1}>
+    <div className="sn-forge-body sn-study-body" ref={scroll} tabIndex={-1}>
       <div className="sn-study-doc" data-testid="quiz-content-zoom-layer" style={zoom}>
         <div className="sn-study-heading">
           <h3>{session.title}</h3>
@@ -169,7 +184,7 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
             if (!short && !mock && !confirm) onGrade(i, answer)
           }
 
-          return <article key={i} className="sn-study-question" data-testid={`quiz-question-${i}`}>
+          return <article key={i} className="sn-study-question" data-turn-dir={!continuous ? (turnDir ?? undefined) : undefined} data-testid={`quiz-question-${i}`}>
             <div className="sn-study-row sn-question-meta">
               <span><strong>{pad(i + 1)}</strong> / {pad(total)}　{QUIZ_QUESTION_TYPE_LABELS[q.type]}</span>
               {grade && (!grade.is_correct || session.mode === "instant") && (collected
@@ -209,10 +224,11 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
                   const right = !!grade && (multi ? Array.isArray(q.answer) && q.answer.includes(letter)
                     : truth ? q.answer === choice : String(q.answer).toUpperCase() === choice)
                   const state = grade ? right ? "correct" : picked ? "wrong" : "" : picked ? "selected" : ""
+                  const optionLocked = Boolean(grade || busy)
                   return <button key={idx} type="button" className="sn-study-option" data-state={state}
-                    disabled={!!grade || busy} aria-pressed={picked}
+                    aria-disabled={optionLocked || undefined} aria-pressed={picked}
                     aria-label={grade ? undefined : opt}
-                    onClick={() => change(multi ? picked ? list.filter(x => x !== letter) : [...list, letter] : choice)}>
+                    onClick={() => { if (!optionLocked) change(multi ? picked ? list.filter(x => x !== letter) : [...list, letter] : choice) }}>
                     {!truth && <b>{letter}</b>}
                     <div className="sn-study-text"><SafeMarkdownContent content={opt.slice(prefix?.[0].length ?? 0)} /></div>
                     {grade && (right || picked) ? <span className="sn-study-verdict">

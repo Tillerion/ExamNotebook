@@ -255,11 +255,7 @@
 .sn-workspace .sn-book-quiz-opt[aria-pressed=true]:not(.is-right,.is-wrong) { background: var(--sn-accent-soft); border-color: var(--sn-accent); }
 .sn-workspace .sn-book-quiz-opt.is-right { background: var(--sn-option-correct); color: var(--sn-option-correct-ink); }
 .sn-workspace .sn-book-quiz-opt.is-wrong { background: var(--sn-option-wrong); color: var(--sn-option-wrong-ink); }
-.sn-workspace .sn-book-fc-face { perspective: 800px; }
-@media (prefers-reduced-motion: no-preference) {
-  .sn-book-fc-text { animation: sn-book-turn 480ms ease-out; }
-  @keyframes sn-book-turn { from { transform: rotateY(90deg); } to { transform: rotateY(0deg); } }
-}
+.sn-workspace .sn-book-fc-face { perspective: 900px; }
 .sn-workspace [data-testid="forge-mistakes-view"] .sn-forge-body { background: var(--sn-reader-stage-bg); }
 .sn-workspace [data-testid="forge-mistakes-view"] .sn-forge-quiz-card {
   max-width: min(var(--sn-reading-max-width), 100%); margin-inline: auto; background: var(--sn-paper); border-radius: 12px; width: 100%;

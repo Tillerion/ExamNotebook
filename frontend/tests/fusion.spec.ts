@@ -732,28 +732,44 @@ for(const [kind,label,submit] of [
       }
       if(kind==="flashcards"){
         const stack=reader.locator(".sn-card-stack")
-        const drag=async (dx:number,dy:number,cancel=false)=>{
+        const drag=async (dx:number,dy:number,cancel=false,pointerType="touch")=>{
           const rect=(await stack.boundingBox())!
-          const point={pointerId:9,pointerType:"touch",isPrimary:true,clientX:rect.x+rect.width/2,clientY:rect.y+100}
+          const point={pointerId:9,pointerType,isPrimary:true,clientX:rect.x+rect.width/2,clientY:rect.y+100}
           await stack.dispatchEvent("pointerdown",point)
           const end={...point,clientX:point.clientX+dx,clientY:point.clientY+dy}
           await stack.dispatchEvent("pointermove",end)
-          const offset=await stack.evaluate(el=>parseFloat(el.style.translate)||0)
+          const offset=await stack.locator(".sn-card-slide").first().evaluate(el=>{
+            const m=el.style.transform.match(/translate3d\(\s*([-\d.]+)px/)
+            return m ? parseFloat(m[1]) : 0
+          })
           await stack.dispatchEvent(cancel?"pointercancel":"pointerup",end)
           await expect(stack).not.toHaveAttribute("data-dragging","")
           return offset
         }
         expect(await drag(80,0)).toBeLessThan(25)
         expect(await drag(-80,140)).toBe(0)
-        expect(await drag(-80,2,true)).toBe(-80)
+        expect(await drag(-80,2,true)).toBeCloseTo(-80,0)
+        // Desktop mouse drag must never accidentally turn cards
+        expect(await drag(-120,0,false,"mouse")).toBe(0)
         await expect(stack).toContainText("01")
+        // Rapid mid-flip double tap reverses cleanly without getting stuck
         await stack.tap()
         await expect(reader.locator(".sn-card-leaf")).toHaveAttribute("data-flipped","true")
-        await gesture(page,stack,"swipe")
+        await stack.tap()
+        await expect(reader.locator(".sn-card-leaf")).toHaveAttribute("data-flipped","false")
+        await stack.tap()
+        await expect(reader.locator(".sn-card-leaf")).toHaveAttribute("data-flipped","true")
+        // Verify swipe-in / fly-out animations actually run on swipe commit
+        await drag(-110,0)
         await expect(reader.locator(".sn-card-leaf")).toHaveAttribute("data-flipped","false")
         await expect(stack).toContainText("02")
-        expect(await stack.locator(".sn-card-slide").evaluate(el=>el.getAnimations().length)).toBe(0)
-        await drag(80,0)
+        expect(await stack.locator(".sn-card-slide").first().evaluate(el=>el.getAnimations().length)).toBeGreaterThan(0)
+        // Swiping right returns to card 01, and swiping from the front <Brain/> icon advances cleanly
+        await drag(110,0)
+        await expect(stack).toContainText("01")
+        await gesture(page,stack.locator(".sn-study-seal").first(),"swipe")
+        await expect(stack).toContainText("02")
+        await drag(110,0)
         await expect(stack).toContainText("01")
         await stack.tap()
         const reviews:string[]=[]

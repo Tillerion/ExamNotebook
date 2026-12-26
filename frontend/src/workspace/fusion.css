@@ -849,7 +849,6 @@ dialog.photo-studio[open]{margin:0;padding:max(12px,env(safe-area-inset-top)) 12
 }
 @media(prefers-reduced-motion:no-preference) {
   .sn-workspace[data-fusion]:not([data-fusion=desktop]) {
-    & .sn-card-stack:not([data-dragging]) {transition:translate 165ms ease-out}
     & dialog[open], & .sn-choice-list:popover-open {animation:touch-in 145ms ease-out}
     & dialog[open]::backdrop {animation:touch-fade 145ms ease-out}
     & :is(.sn-pane:not([aria-hidden=true]),.sn-tabpanel:not([hidden]),.sn-mobile-nav-btn.is-active) {animation:touch-fade 145ms ease-out}

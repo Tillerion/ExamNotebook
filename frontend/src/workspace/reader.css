@@ -330,7 +330,7 @@
 .sn-workspace[data-reading-pane] .sn-forge-body:has(.sn-exam-question-selection) .sn-forge-paper-sheet {min-height:56dvh}
 .sn-workspace[data-reading-pane] .sn-forge-view [data-testid=mistakes-start-retry-btn] {min-height:44px}
 .sn-workspace[data-reading-pane] .sn-forge-view .sn-ppt-nav-bar button {min-height:44px}
-.sn-workspace[data-reading-pane] .sn-study-body:has(.sn-markdown-table-scroll,.katex-display) {touch-action:pan-x pan-y}
+.sn-workspace[data-reading-pane] .sn-study-body :is(.sn-markdown-table-scroll,.sn-math-block,.katex-display,pre) {touch-action:pan-x pan-y}
 
 .sn-workspace div.mistake-details {display:contents}
 .mistake-details > summary {cursor:pointer;min-height:44px;padding:10px 0;color:var(--sn-accent)}
