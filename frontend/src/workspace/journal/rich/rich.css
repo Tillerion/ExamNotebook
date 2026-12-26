@@ -1086,6 +1086,32 @@ dialog.sn-save-note-modal::backdrop {
 .sn-flashcard-stage {
   min-inline-size: 0; max-inline-size: 100%; overflow-wrap: anywhere; white-space: normal;
   min-height: 126px;
+  border-radius: 10px;
+  cursor: pointer;
+  perspective: 1000px;
+  touch-action: pan-y;
+}
+
+.sn-flashcard-slide {
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.sn-flashcard-leaf {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 126px;
+  transform-style: preserve-3d;
+  will-change: transform;
+  transition: transform 320ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.sn-flashcard-leaf[data-flipped="true"] {
+  transform: rotateY(180deg);
+}
+
+.sn-flashcard-side {
+  grid-area: 1 / 1;
   padding: 14px 16px;
   border-radius: 10px;
   border: 1.5px solid var(--journal-border-strong, #9faea7);
@@ -1094,17 +1120,27 @@ dialog.sn-save-note-modal::backdrop {
   flex-direction: column;
   justify-content: space-between;
   gap: 10px;
-  cursor: pointer;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+  transform: rotateY(0deg) translateZ(1px);
   transition: border-color 160ms ease, background-color 160ms ease;
 }
 
-.sn-flashcard-stage.is-flipped {
+.sn-flashcard-side.is-back {
+  transform: rotateY(180deg) translateZ(1px);
   border-color: var(--journal-accent, #145c52);
   background: color-mix(in srgb, var(--journal-surface-active, #e2efec) 42%, var(--journal-surface-elevated, #ffffff));
 }
 
-.sn-flashcard-stage.is-mastered {
+.sn-flashcard-stage.is-mastered .sn-flashcard-side {
   box-shadow: inset 3px 0 0 var(--journal-accent, #145c52);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sn-flashcard-leaf,
+  .sn-flashcard-slide {
+    transition: none;
+  }
 }
 
 .sn-flashcard-meta {

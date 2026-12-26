@@ -1,5 +1,11 @@
 import { documentPinch } from "../documentPinch"
 import {
+  cancelSpringTransitionCleanup,
+  scheduleSpringTransitionCleanup,
+  SWIPE_SPRING_TRANSITION,
+  useSwipePager,
+} from "../useSwipePager"
+import {
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -264,8 +270,14 @@ export function BookPaginatedReader({
   const prevLayoutRef = useRef(effectiveLayout)
   const turnTokenRef = useRef(0)
   const turnTimerRef = useRef<number | null>(null)
-  const lastWheelTurnRef = useRef(0)
-  const touchStartRef = useRef<{ x: number; y: number; time: number; ignored: boolean } | null>(null)
+  const liveSurfaceRef = useRef<HTMLDivElement | null>(null)
+  const wheelStateRef = useRef<{ lastTurnAt: number; lastEventAt: number; peakDelta: number; lastSign: number; locked: boolean }>({
+    lastTurnAt: 0,
+    lastEventAt: 0,
+    peakDelta: 0,
+    lastSign: 0,
+    locked: false,
+  })
 
   const clearTurnOverlay = useCallback(() => {
     if (turnTimerRef.current !== null) {
@@ -602,7 +614,7 @@ export function BookPaginatedReader({
     return () => window.removeEventListener("keydown", handleKeyDown)
   }, [goNext, goPrev])
 
-  // Throttled mouse wheel navigation via native non-passive listener (yields to nested scrollable containers!)
+  // Inertial-aware mouse wheel & trackpad navigation via native non-passive listener
   useEffect(() => {
     const stageEl = resolvedStageRef.current
     if (!stageEl) return
@@ -612,12 +624,32 @@ export function BookPaginatedReader({
         return
       }
       const primaryDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX
-      if (Math.abs(primaryDelta) < 12) return
+      const absDelta = Math.abs(primaryDelta)
+      if (absDelta < 12) return
       e.preventDefault()
       const now = Date.now()
-      if (now - lastWheelTurnRef.current < 220) return
-      lastWheelTurnRef.current = now
-      if (primaryDelta > 0) {
+      const sign = primaryDelta > 0 ? 1 : -1
+      const st = wheelStateRef.current
+      if (now - st.lastEventAt > 160 || (st.lastSign !== 0 && sign !== st.lastSign)) {
+        st.locked = false
+        st.peakDelta = 0
+      }
+      st.lastEventAt = now
+      st.lastSign = sign
+      if (st.locked) {
+        // Track decaying trackpad inertia; only re-trigger on a fresh deliberate flick
+        if (absDelta > st.peakDelta * 1.45 && absDelta >= 28 && now - st.lastTurnAt >= 260) {
+          st.locked = false
+        } else {
+          st.peakDelta = Math.min(st.peakDelta, absDelta)
+          return
+        }
+      }
+      if (now - st.lastTurnAt < 240) return
+      st.lastTurnAt = now
+      st.peakDelta = absDelta
+      st.locked = true
+      if (sign > 0) {
         goNext()
       } else {
         goPrev()
@@ -627,38 +659,77 @@ export function BookPaginatedReader({
     return () => stageEl.removeEventListener("wheel", onNativeWheel)
   }, [goNext, goPrev, resolvedStageRef])
 
-  // Touch horizontal swipe navigation (yields to text selection & interactive widgets)
-  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1 || (e.target as Element).closest("[data-document-scale]:not([data-document-scale='1'])")) {touchStartRef.current=null;return}
-    const target = e.target as HTMLElement | null
-    const ignored = Boolean(
-      target?.closest(
-        "input, textarea, button, a, select, .sn-v4-widget, .sn-v4-mermaid-stage, .sn-v4-chart, pre, .sn-book-qa-float, .sn-sel-action-bar",
-      ),
-    )
-    touchStartRef.current = {
-      x: e.touches[0].clientX,
-      y: e.touches[0].clientY,
-      time: Date.now(),
-      ignored,
+  const indicator = formatPageIndicator(currentPage, totalPages, metrics.pagesPerView)
+  const maxStart = snapPageToSpread(totalPages - 1, totalPages, metrics.pagesPerView)
+  const isAtFirstPage = currentPage <= 0
+  const isAtLastPage = currentPage >= maxStart
+  const canGoPrev = !isAtFirstPage || hasPrevChapter
+  const canGoNext = !isAtLastPage || hasNextChapter
+
+  const bindLiveSurface = useCallback((node: HTMLDivElement | null) => {
+    liveSurfaceRef.current = node
+    const cleanPinch = documentPinch(node)
+    return () => {
+      cancelSpringTransitionCleanup(node)
+      liveSurfaceRef.current = null
+      cleanPinch?.()
     }
   }, [])
 
-  const handleTouchEnd = useCallback(
-    (e: React.TouchEvent<HTMLDivElement>) => {
-      const start = touchStartRef.current
-      touchStartRef.current = null
-      if (!start || start.ignored || e.changedTouches.length !== 1) return
-      if (hasActiveTextSelection()) return
-      const dx = e.changedTouches[0].clientX - start.x
-      const dy = e.changedTouches[0].clientY - start.y
-      const elapsed = Date.now() - start.time
-      if (elapsed > 600 || Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.5) return
-      if (dx < 0) goNext()
+  useSwipePager({
+    containerRef: resolvedStageRef,
+    enabled: true,
+    canPrev: canGoPrev,
+    canNext: canGoNext,
+    allowMouseDrag: false,
+    ignoreSelector: ".sn-v4-widget, .sn-v4-mermaid-stage, .sn-v4-chart, .sn-book-qa-float, .sn-book-edge-zone",
+    onDragMove: (state) => {
+      const surface = liveSurfaceRef.current
+      if (!surface) return
+      cancelSpringTransitionCleanup(surface)
+      surface.setAttribute("data-swipe-dragging", "true")
+      surface.style.transition = "none"
+      if (effect === "flip3d" && !prefersReducedMotion()) {
+        const tilt = Math.max(-14, Math.min(14, state.dx / 22))
+        const shift = Math.max(-24, Math.min(24, state.dx * 0.14))
+        surface.style.transformOrigin = state.dx < 0 ? "left center" : "right center"
+        surface.style.transform = `perspective(1400px) translate3d(${shift.toFixed(2)}px, 0, 0) rotateY(${tilt.toFixed(2)}deg)`
+      } else {
+        const capped = Math.max(-120, Math.min(120, state.dx))
+        surface.style.transformOrigin = ""
+        surface.style.transform = `translate3d(${capped.toFixed(2)}px, 0, 0)`
+        if (effect === "fade") {
+          surface.style.opacity = String(Math.max(0.65, 1 - state.progress * 0.25))
+        }
+      }
+    },
+    onDragEnd: (result) => {
+      const surface = liveSurfaceRef.current
+      if (!surface) return
+      cancelSpringTransitionCleanup(surface)
+      surface.removeAttribute("data-swipe-dragging")
+      if (result.committed || prefersReducedMotion()) {
+        surface.style.transition = "none"
+        surface.style.transform = ""
+        surface.style.transformOrigin = ""
+        surface.style.opacity = ""
+        requestAnimationFrame(() => {
+          if (surface.style.transition === "none") surface.style.transition = ""
+        })
+      } else {
+        surface.style.transition = `transform ${SWIPE_SPRING_TRANSITION}, opacity 180ms ease-out`
+        surface.style.transform = ""
+        surface.style.opacity = ""
+        scheduleSpringTransitionCleanup(surface, () => {
+          surface.style.transformOrigin = ""
+        })
+      }
+    },
+    onTurn: (delta) => {
+      if (delta > 0) goNext()
       else goPrev()
     },
-    [goNext, goPrev],
-  )
+  })
 
   const handleEdgeClick = useCallback(
     (dir: "prev" | "next") => {
@@ -668,13 +739,6 @@ export function BookPaginatedReader({
     },
     [goNext, goPrev],
   )
-
-  const indicator = formatPageIndicator(currentPage, totalPages, metrics.pagesPerView)
-  const maxStart = snapPageToSpread(totalPages - 1, totalPages, metrics.pagesPerView)
-  const isAtFirstPage = currentPage <= 0
-  const isAtLastPage = currentPage >= maxStart
-  const canGoPrev = !isAtFirstPage || hasPrevChapter
-  const canGoNext = !isAtLastPage || hasNextChapter
 
   const sheetAnimClass = activeTurn
     ? `is-turning is-turn-${activeTurn.effect} is-dir-${activeTurn.direction}${activeTurn.isSpread ? " is-spread-turn" : ""}`
@@ -704,8 +768,6 @@ export function BookPaginatedReader({
     <main
       className={`sn-book-paper-stage is-paginated is-layout-${metrics.effectiveLayout}`}
       ref={resolvedStageRef}
-      onTouchStart={handleTouchStart}
-      onTouchEnd={handleTouchEnd}
       data-testid="book-paginated-stage"
       data-effective-layout={metrics.effectiveLayout}
       data-turn-effect={effect}
@@ -744,7 +806,7 @@ export function BookPaginatedReader({
           data-total-pages={indicator.totalPages}
         >
           {/* Live Interactive Layer (NEVER unmounts on turn so widgets/state stay alive!) */}
-          <div ref={documentPinch} className="sn-book-live-surface" style={liveSurfaceStyle}>
+          <div ref={bindLiveSurface} className="sn-book-live-surface" style={liveSurfaceStyle}>
             <div
               className="sn-book-col-viewport"
               style={{

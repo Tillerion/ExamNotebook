@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type ComponentPropsWithoutRef } from "react"
+import { prefersReducedMotion } from "../useSwipePager"
 
 // React removes the dialog synchronously. Fade only the surfaces behind the
 // controls, without delaying focus restoration or retaining any live content.
@@ -67,37 +68,72 @@ export function ChatSheet({ dismiss, ...props }: ComponentPropsWithoutRef<"dialo
     </dialog>
 }
 
+function springResetSheet(el: HTMLElement, animate: boolean) {
+  if (animate && !prefersReducedMotion()) {
+    el.style.transition = "translate 180ms cubic-bezier(0.22, 1, 0.36, 1)"
+    el.style.translate = ""
+    const cleanup = () => {
+      el.style.transition = ""
+      el.removeEventListener("transitionend", cleanup)
+    }
+    el.addEventListener("transitionend", cleanup, { once: true })
+    window.setTimeout(cleanup, 220)
+  } else {
+    el.style.transition = ""
+    el.style.translate = ""
+  }
+}
+
 export function SheetGrip(){
-  const drag=useRef<{id:number,y:number,h:number,dy:number,frame:number}|null>(null)
+  const drag=useRef<{id:number,y:number,h:number,dy:number,lastY:number,lastT:number,vy:number,frame:number}|null>(null)
   const moved=useRef(false)
-  function clear(el:HTMLElement){
+  function clear(el:HTMLElement, animate=false){
     if(drag.current)cancelAnimationFrame(drag.current.frame)
     drag.current=null
-    el.style.translate=""
+    springResetSheet(el, animate)
   }
   return <button type="button" className="fusion-grip" aria-label="切换抽屉高度"
     onPointerDown={e=>{
       if(drag.current)return
       moved.current=false
-      drag.current={id:e.pointerId,y:e.clientY,h:e.currentTarget.parentElement!.offsetHeight,dy:0,frame:0}
-      e.currentTarget.setPointerCapture(e.pointerId)
+      const host=e.currentTarget.parentElement!
+      host.style.transition="none"
+      drag.current={id:e.pointerId,y:e.clientY,h:host.offsetHeight,dy:0,lastY:e.clientY,lastT:performance.now(),vy:0,frame:0}
+      try{e.currentTarget.setPointerCapture(e.pointerId)}catch{}
     }}
     onPointerMove={e=>{
       const d=drag.current,host=e.currentTarget.parentElement!
       if(!d || e.pointerId!==d.id)return
+      const now=performance.now()
+      const dt=now-d.lastT
+      if(dt>=4){
+        d.vy=(e.clientY-d.lastY)/dt
+        d.lastY=e.clientY
+        d.lastT=now
+      }
       d.dy=Math.max(d.h-innerHeight*.92,e.clientY-d.y)
       if(Math.abs(d.dy)>5)moved.current=true
       if(!d.frame)d.frame=requestAnimationFrame(()=>{host.style.translate="0 "+d.dy+"px";d.frame=0})
     }}
-    onLostPointerCapture={e=>{if(drag.current?.id===e.pointerId)clear(e.currentTarget.parentElement!)}}
-    onPointerCancel={e=>clear(e.currentTarget.parentElement!)}
+    onLostPointerCapture={e=>{if(drag.current?.id===e.pointerId)clear(e.currentTarget.parentElement!, true)}}
+    onPointerCancel={e=>clear(e.currentTarget.parentElement!, true)}
     onPointerUp={e=>{
       const d=drag.current,host=e.currentTarget.parentElement!
       if(!d || d.id!==e.pointerId)return
-      clear(host)
-      if(!moved.current)return
-      if(d.dy>d.h*.48 && host instanceof HTMLDialogElement)host.dispatchEvent(new Event("cancel",{cancelable:true}))
-      else host.style.height=Math.min(92,Math.max(35,(d.h-d.dy)*100/innerHeight))+"dvh"
+      const stale = performance.now() - d.lastT > 85
+      const vy = stale ? 0 : d.vy
+      const shouldClose = moved.current && (d.dy > d.h * .48 || (vy > 0.5 && d.dy > 48))
+      if(!moved.current){
+        clear(host, false)
+        return
+      }
+      if(shouldClose && host instanceof HTMLDialogElement){
+        clear(host, false)
+        host.dispatchEvent(new Event("cancel",{cancelable:true}))
+      } else {
+        clear(host, true)
+        host.style.height=Math.min(92,Math.max(35,(d.h-d.dy)*100/innerHeight))+"dvh"
+      }
     }}
     onClick={e=>{
       const host=e.currentTarget.parentElement!
@@ -108,14 +144,15 @@ export function SheetGrip(){
 // Own vertical motion only on long phone sheets. Native scroll cannot hand
 // a gesture back after the browser has dispatched pointercancel.
 function bindSheetScroll(sheet:HTMLDialogElement){
-  let start:Touch|undefined, top=0, distance=0, blockUntil=0
-  function reset(){
+  let start:Touch|undefined, top=0, distance=0, blockUntil=0, lastY=0, lastT=0, vy=0
+  function reset(animate=false){
     start=undefined
     distance=0
-    sheet.style.translate=""
+    vy=0
+    springResetSheet(sheet, animate)
   }
   function begin(e:TouchEvent){
-    reset()
+    reset(false)
     blockUntil=0
     const target=e.target as HTMLElement
     if(e.touches.length!==1 || !sheet.closest("[data-fusion=phone]") ||
@@ -127,22 +164,35 @@ function bindSheetScroll(sheet:HTMLDialogElement){
     }
     top=sheet.scrollTop
     start=e.touches[0]
+    lastY=start.clientY
+    lastT=performance.now()
+    vy=0
   }
   function move(e:TouchEvent){
     if(!start)return
-    if(e.touches.length!==1 || !e.cancelable)return reset()
-    const dy=e.touches[0].clientY-start.clientY
+    if(e.touches.length!==1 || !e.cancelable)return reset(true)
+    const curY=e.touches[0].clientY
+    const dy=curY-start.clientY
     if(Math.abs(dy)<6 && !distance)return
-    if(Math.abs(e.touches[0].clientX-start.clientX)>Math.abs(dy))return reset()
+    if(Math.abs(e.touches[0].clientX-start.clientX)>Math.abs(dy))return reset(true)
     e.preventDefault()
-    blockUntil=performance.now()+350
+    const now=performance.now()
+    const dt=now-lastT
+    if(dt>=4){
+      vy=(curY-lastY)/dt
+      lastY=curY
+      lastT=now
+    }
+    blockUntil=now+350
     sheet.scrollTop=Math.max(0,top-dy)
     distance=Math.max(0,dy-top)
+    sheet.style.transition="none"
     sheet.style.translate="0 "+distance+"px"
   }
   function end(){
-    const close=distance>sheet.offsetHeight*.42
-    reset()
+    const stale=performance.now()-lastT>85
+    const close=distance>sheet.offsetHeight*.42 || (!stale && vy>0.5 && distance>48)
+    reset(!close && distance>0)
     if(close)sheet.dispatchEvent(new Event("cancel",{cancelable:true}))
   }
   const block=(e:MouseEvent)=>{
@@ -152,7 +202,7 @@ function bindSheetScroll(sheet:HTMLDialogElement){
   sheet.addEventListener("touchstart",begin,{signal,passive:true})
   sheet.addEventListener("touchmove",move,{signal,passive:false})
   sheet.addEventListener("touchend",end,{signal})
-  sheet.addEventListener("touchcancel",reset,{signal})
+  sheet.addEventListener("touchcancel",()=>reset(true),{signal})
   sheet.addEventListener("click",block,{signal,capture:true})
   return ()=>c.abort()
 }

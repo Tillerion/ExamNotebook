@@ -3,6 +3,7 @@ import { AutoGrowTextarea } from "../../components/AutoGrowTextarea"
 import {useTouchWorkspace} from "../../ReaderBar"
 import { ReadingTable } from "../../ReadingTable"
 import { usePlotPinch } from "./usePlotPinch"
+import { hasActiveTextSelection, useSwipePager } from "../../useSwipePager"
 import { WideTools } from "../../WideTools"
 import { usePaneActive } from "../../forge/paneActive"
 import { ChatSheet } from "../ChatSheet"
@@ -1936,10 +1937,6 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
         const masteredSet = new Set(Array.isArray(saved.mastered) ? saved.mastered : [])
         const [showHint, setShowHint] = useState(false)
 
-        const card = cards[safeIndex]
-        if (!card) return null
-        const isMastered = masteredSet.has(safeIndex)
-
         const patch = (next: Partial<typeof saved>) => {
           set(statePath, {
             index: safeIndex,
@@ -1950,9 +1947,26 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
         }
 
         const goTo = (nextIdx: number) => {
+          if (total <= 0) return
           setShowHint(false)
           patch({ index: (nextIdx + total) % total, flipped: false })
         }
+
+        const cardSwipe = useSwipePager({
+          enabled: total > 1,
+          canPrev: total > 1,
+          canNext: total > 1,
+          allowMouseDrag: false,
+          allowInteractiveSelector: ".sn-flashcard-stage",
+          getDragTarget: (el) => el.querySelector<HTMLElement>(".sn-flashcard-slide"),
+          maxDragOffset: 90,
+          dragFade: 0,
+          onTurn: (delta) => goTo(safeIndex + delta),
+        })
+
+        const card = cards[safeIndex]
+        if (!card) return null
+        const isMastered = masteredSet.has(safeIndex)
 
         return (
           <section className="sn-v4-block sn-v4-flashcards" data-v4-component="Flashcards">
@@ -1968,11 +1982,15 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
             </div>
 
             <div
+              ref={cardSwipe.ref}
               className={`sn-flashcard-stage${flipped ? " is-flipped" : ""}${isMastered ? " is-mastered" : ""}`}
               role="button"
               tabIndex={0}
               aria-pressed={flipped}
-              onClick={() => patch({ flipped: !flipped })}
+              onClick={() => {
+                if (cardSwipe.isClickSuppressed() || hasActiveTextSelection()) return
+                patch({ flipped: !flipped })
+              }}
               onKeyDown={(e) => {
                 if (e.key === " " || e.key === "Enter") {
                   e.preventDefault()
@@ -1986,31 +2004,49 @@ export const { registry: studyRegistry, handlers: buildStudyActionHandlers } = d
                 }
               }}
             >
-              <div className="sn-flashcard-meta">
-                <span className="sn-flashcard-side-badge">
-                  {flipped ? "背面 · 要点解析" : "正面 · 主动回忆"}
-                </span>
-                {card.tag && <span className="sn-flashcard-tag">{card.tag}</span>}
-              </div>
-              <div className="sn-flashcard-body">
-                <SafeMarkdownContent
-                  content={flipped ? card.back : card.front}
-                  citations={env.citations}
-                  citationDisplay={env.citationDisplay}
-                  onOpenCitation={env.onOpenCitation}
-                />
-              </div>
-              {!flipped && card.hint && showHint && (
-                <div className="sn-flashcard-hint" onClick={(e) => e.stopPropagation()}>
-                  <span className="sn-flashcard-hint-label">提示：</span>
-                  <SafeMarkdownContent
-                    content={card.hint}
-                    citations={env.citations}
-                    citationDisplay={env.citationDisplay}
-                    onOpenCitation={env.onOpenCitation}
-                  />
+              <div className="sn-flashcard-slide">
+                <div className="sn-flashcard-leaf" data-flipped={flipped}>
+                  <div className="sn-flashcard-side is-front" aria-hidden={flipped} inert={flipped}>
+                    <div className="sn-flashcard-meta">
+                      <span className="sn-flashcard-side-badge">正面 · 主动回忆</span>
+                      {card.tag && <span className="sn-flashcard-tag">{card.tag}</span>}
+                    </div>
+                    <div className="sn-flashcard-body">
+                      <SafeMarkdownContent
+                        content={card.front}
+                        citations={env.citations}
+                        citationDisplay={env.citationDisplay}
+                        onOpenCitation={env.onOpenCitation}
+                      />
+                    </div>
+                    {card.hint && showHint && (
+                      <div className="sn-flashcard-hint" onClick={(e) => e.stopPropagation()}>
+                        <span className="sn-flashcard-hint-label">提示：</span>
+                        <SafeMarkdownContent
+                          content={card.hint}
+                          citations={env.citations}
+                          citationDisplay={env.citationDisplay}
+                          onOpenCitation={env.onOpenCitation}
+                        />
+                      </div>
+                    )}
+                  </div>
+                  <div className="sn-flashcard-side is-back" aria-hidden={!flipped} inert={!flipped}>
+                    <div className="sn-flashcard-meta">
+                      <span className="sn-flashcard-side-badge">背面 · 要点解析</span>
+                      {card.tag && <span className="sn-flashcard-tag">{card.tag}</span>}
+                    </div>
+                    <div className="sn-flashcard-body">
+                      <SafeMarkdownContent
+                        content={card.back}
+                        citations={env.citations}
+                        citationDisplay={env.citationDisplay}
+                        onOpenCitation={env.onOpenCitation}
+                      />
+                    </div>
+                  </div>
                 </div>
-              )}
+              </div>
             </div>
 
             <div className="sn-flashcard-actions">

@@ -1,7 +1,8 @@
 import { documentPinch } from "../documentPinch"
+import { useSwipePager } from "../useSwipePager"
 import { Choice } from "./../Choice"
 import { WorkspaceLink } from "../../cloud/Media"
-import { useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { IconDownload, SourceKindIcon } from "../icons"
 import { TideRingLoader } from "../motion"
 import { formatFileSize } from "./formatters"
@@ -35,6 +36,7 @@ export function EpubChapterViewer({
   const [error, setError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [chapterIndex, setChapterIndex] = useState(1)
+  const [chapterDir, setChapterDir] = useState<"next" | "prev" | null>(null)
   const [tocOpen, setTocOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 640 : true,
   )
@@ -84,6 +86,42 @@ export function EpubChapterViewer({
     return book.chapters.findIndex((ch) => ch.index === activeChapter.index)
   }, [book, activeChapter])
 
+  const goToChapterPos = useCallback(
+    (nextPos: number) => {
+      if (!book || nextPos < 0 || nextPos >= book.chapters.length) return
+      const target = book.chapters[nextPos]
+      if (!target) return
+      setChapterDir(nextPos > activePos ? "next" : nextPos < activePos ? "prev" : null)
+      setChapterIndex(target.index)
+    },
+    [book, activePos],
+  )
+
+  const epubSwipe = useSwipePager({
+    enabled: Boolean(book && book.chapters.length > 1 && activeChapter),
+    canPrev: activePos > 0,
+    canNext: Boolean(book && activePos >= 0 && activePos < book.chapters.length - 1),
+    allowMouseDrag: false,
+    getDragTarget: (el) => el.querySelector<HTMLElement>(".sn-epub-chapter-body"),
+    maxDragOffset: 100,
+    dragFade: 0.14,
+    onTurn: (delta) => {
+      goToChapterPos(activePos + delta)
+    },
+  })
+
+  const bindEpubScroll = useCallback(
+    (node: HTMLDivElement | null) => {
+      epubSwipe.ref(node)
+      const cleanPinch = documentPinch(node)
+      return () => {
+        epubSwipe.ref(null)
+        cleanPinch?.()
+      }
+    },
+    [epubSwipe.ref],
+  )
+
   return (
     <div className="sn-reader-doc-view" data-testid="epub-chapter-viewer">
       <div className="sn-reader-toolbar" role="toolbar" aria-label="EPUB 阅读工具栏">
@@ -118,11 +156,7 @@ export function EpubChapterViewer({
                 type="button"
                 className="sn-reader-btn"
                 disabled={activePos <= 0}
-                onClick={() => {
-                  if (activePos > 0) {
-                    setChapterIndex(book.chapters[activePos - 1].index)
-                  }
-                }}
+                onClick={() => goToChapterPos(activePos - 1)}
               >
                 上一章
               </button>
@@ -131,7 +165,12 @@ export function EpubChapterViewer({
                 className="sn-reader-btn"
                 style={{ maxWidth: 220 }}
                 value={activeChapter?.index ?? 1}
-                onChange={(e) => setChapterIndex(Number(e.target.value))}
+                onChange={(e) => {
+                  const nextIdx = Number(e.target.value)
+                  const nextPos = book.chapters.findIndex((c) => c.index === nextIdx)
+                  if (nextPos >= 0) goToChapterPos(nextPos)
+                  else setChapterIndex(nextIdx)
+                }}
               >
                 {book.chapters.map((ch) => (
                   <option key={ch.index} value={ch.index}>
@@ -143,11 +182,7 @@ export function EpubChapterViewer({
                 type="button"
                 className="sn-reader-btn"
                 disabled={activePos < 0 || activePos >= book.chapters.length - 1}
-                onClick={() => {
-                  if (activePos >= 0 && activePos < book.chapters.length - 1) {
-                    setChapterIndex(book.chapters[activePos + 1].index)
-                  }
-                }}
+                onClick={() => goToChapterPos(activePos + 1)}
               >
                 下一章
               </button>
@@ -255,10 +290,14 @@ export function EpubChapterViewer({
             </aside>
           )}
           <div
-            key={activeChapter.index} ref={documentPinch} className="sn-reader-scroll"
+            key={activeChapter.index} ref={bindEpubScroll} className="sn-reader-scroll"
             style={{ flex: "1 1 auto", minWidth: 0, overflowY: "auto" }}
           >
-            <div style={{ maxWidth: 820, margin: "0 auto", padding: "24px 32px 64px" }}>
+            <div
+              className="sn-epub-chapter-body"
+              data-turn-dir={chapterDir ?? undefined}
+              style={{ maxWidth: 820, margin: "0 auto", padding: "24px 32px 64px" }}
+            >
               <div
                 style={{
                   fontSize: 12,
@@ -284,11 +323,7 @@ export function EpubChapterViewer({
                   type="button"
                   className="sn-reader-btn"
                   disabled={activePos <= 0}
-                  onClick={() => {
-                    if (activePos > 0) {
-                      setChapterIndex(book.chapters[activePos - 1].index)
-                    }
-                  }}
+                  onClick={() => goToChapterPos(activePos - 1)}
                 >
                   ← 上一章
                 </button>
@@ -296,11 +331,7 @@ export function EpubChapterViewer({
                   type="button"
                   className="sn-reader-btn"
                   disabled={activePos < 0 || activePos >= book.chapters.length - 1}
-                  onClick={() => {
-                    if (activePos >= 0 && activePos < book.chapters.length - 1) {
-                      setChapterIndex(book.chapters[activePos + 1].index)
-                    }
-                  }}
+                  onClick={() => goToChapterPos(activePos + 1)}
                 >
                   下一章 →
                 </button>

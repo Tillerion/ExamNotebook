@@ -1,4 +1,5 @@
 import { documentPinch } from "../documentPinch"
+import { hasActiveTextSelection } from "../useSwipePager"
 import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate, Settings2 } from "lucide-react"
@@ -4387,12 +4388,13 @@ export function StudyBookView({
                                             className="sn-book-fc-face" aria-pressed={flipped}
                                             role="button"
                                             tabIndex={0}
-                                            onClick={() =>
+                                            onClick={() => {
+                                              if (hasActiveTextSelection()) return
                                               setFlippedCardMap((p) => ({
                                                 ...p,
                                                 [cKey]: !p[cKey],
                                               }))
-                                            }
+                                            }}
                                             onKeyDown={(e) => {
                                               if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
                                                 const faces = Array.from(e.currentTarget.closest(".sn-book-fc-card")?.parentElement
@@ -4409,21 +4411,27 @@ export function StudyBookView({
                                               }
                                             }}
                                           >
-                                            <span className="sn-book-fc-tag">
-                                              {flipped
-                                                ? "答案"
-                                                : card.card_type === "cloze"
-                                                  ? "挖空卡 · 点击翻面"
-                                                  : "记忆卡 · 点击翻面"}
-                                            </span>
-                                            <div className="sn-book-fc-text" key={String(flipped)}>
-                                              <SafeMarkdownContent
-                                                content={
-                                                  flipped
-                                                    ? formatFlashcardFace(card.back, true)
-                                                    : formatFlashcardFace(card.front, false)
-                                                }
-                                              />
+                                            <div className="sn-book-fc-leaf" data-flipped={flipped}>
+                                              <div className="sn-book-fc-side is-front" aria-hidden={flipped} inert={flipped}>
+                                                <span className="sn-book-fc-tag">
+                                                  {card.card_type === "cloze"
+                                                    ? "挖空卡 · 点击翻面"
+                                                    : "记忆卡 · 点击翻面"}
+                                                </span>
+                                                <div className="sn-book-fc-text">
+                                                  <SafeMarkdownContent
+                                                    content={formatFlashcardFace(card.front, false)}
+                                                  />
+                                                </div>
+                                              </div>
+                                              <div className="sn-book-fc-side is-back" aria-hidden={!flipped} inert={!flipped}>
+                                                <span className="sn-book-fc-tag">答案</span>
+                                                <div className="sn-book-fc-text">
+                                                  <SafeMarkdownContent
+                                                    content={formatFlashcardFace(card.back, true)}
+                                                  />
+                                                </div>
+                                              </div>
                                             </div>
                                           </div>
                                           <div className="sn-book-fc-foot">

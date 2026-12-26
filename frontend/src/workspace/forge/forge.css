@@ -4852,17 +4852,59 @@
 
 @keyframes snPptSlideEnter {
   from {
-    opacity: 0;
-    transform: translateY(8px);
+    opacity: 0.6;
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+  }
+}
+
+@keyframes snPptSlideEnterNext {
+  from {
+    opacity: 0.55;
+    transform: translate3d(32px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes snPptSlideEnterPrev {
+  from {
+    opacity: 0.55;
+    transform: translate3d(-32px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
   }
 }
 
 .sn-ppt-slide-transition-frame {
-  animation: snPptSlideEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: snPptSlideEnter 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  will-change: transform;
+}
+
+.sn-ppt-slide-transition-frame[data-slide-dir="next"] {
+  animation-name: snPptSlideEnterNext;
+  animation-duration: 210ms;
+}
+
+.sn-ppt-slide-transition-frame[data-slide-dir="prev"] {
+  animation-name: snPptSlideEnterPrev;
+  animation-duration: 210ms;
+}
+
+.sn-ppt-slide-transition-frame[data-swipe-dragging="true"],
+.sn-ppt-slide-transition-frame[data-document-scale]:not([data-document-scale="1"]) {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sn-ppt-slide-transition-frame {
+    animation: none;
+  }
 }
 
 .sn-ppt-anim-item {
@@ -8427,10 +8469,61 @@
 .sn-book-fc-face {
   padding: 13px 14px;
   cursor: pointer;
+  min-height: 86px;
+  perspective: 900px;
+}
+
+.sn-book-fc-leaf {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  transform-style: preserve-3d;
+  will-change: transform;
+  transition: transform 320ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.sn-book-fc-leaf[data-flipped="true"] {
+  transform: rotateY(180deg);
+}
+
+.sn-book-fc-side {
+  grid-area: 1 / 1;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  min-height: 86px;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+  transform: rotateY(0deg) translateZ(1px);
+}
+
+.sn-book-fc-side.is-back {
+  transform: rotateY(180deg) translateZ(1px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sn-book-fc-leaf {
+    transition: none;
+  }
+}
+
+.sn-mistake-page-list {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sn-mistake-page-list {
+    animation: snMistakePageFade 150ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+}
+
+@keyframes snMistakePageFade {
+  from {
+    opacity: 0.45;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 .sn-book-fc-tag {
@@ -9904,21 +9997,27 @@
     transform: rotateY(0deg);
     opacity: 1;
   }
-  75% {
-    opacity: 0.96;
+  60% {
+    opacity: 0.94;
+  }
+  85% {
+    opacity: 0.55;
   }
   100% {
-    transform: rotateY(-102deg);
-    opacity: 0.15;
+    transform: rotateY(-115deg);
+    opacity: 0;
   }
 }
 
 @keyframes snBookFlipSinglePrev {
   0% {
-    transform: rotateY(-96deg);
-    opacity: 0.25;
+    transform: rotateY(-115deg);
+    opacity: 0;
   }
-  30% {
+  20% {
+    opacity: 0.6;
+  }
+  55% {
     opacity: 0.96;
   }
   100% {

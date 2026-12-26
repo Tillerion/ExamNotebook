@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { hasActiveTextSelection, useSwipePager } from "../../useSwipePager"
 import { SafeMarkdownContent } from "../SafeMarkdownContent"
 import type { FlashcardsRichBlock } from "./types"
 
@@ -24,17 +25,31 @@ export function RichFlashcardsBlock({
 
   const total = block.cards.length
   const safeIndex = Math.max(0, Math.min(total - 1, index))
-  const card = block.cards[safeIndex]
-  if (!card) return null
-
-  const isMastered = mastered.has(safeIndex)
 
   const goTo = (nextIdx: number) => {
+    if (total <= 0) return
     const clamped = (nextIdx + total) % total
     setIndex(clamped)
     setFlipped(false)
     setShowHint(false)
   }
+
+  const cardSwipe = useSwipePager({
+    enabled: total > 1,
+    canPrev: total > 1,
+    canNext: total > 1,
+    allowMouseDrag: false,
+    allowInteractiveSelector: ".sn-flashcard-stage",
+    getDragTarget: (el) => el.querySelector<HTMLElement>(".sn-flashcard-slide"),
+    maxDragOffset: 90,
+    dragFade: 0,
+    onTurn: (delta) => goTo(safeIndex + delta),
+  })
+
+  const card = block.cards[safeIndex]
+  if (!card) return null
+
+  const isMastered = mastered.has(safeIndex)
 
   const toggleMastered = () => {
     setMastered((prev) => {
@@ -68,12 +83,16 @@ export function RichFlashcardsBlock({
       </div>
 
       <div
+        ref={cardSwipe.ref}
         className={`sn-flashcard-stage${flipped ? " is-flipped" : ""}${isMastered ? " is-mastered" : ""}`}
         role="button"
         tabIndex={0}
         aria-pressed={flipped}
         aria-label={flipped ? "闪卡背面，点击翻回正面" : "闪卡正面，点击查看答案"}
-        onClick={() => setFlipped((prev) => !prev)}
+        onClick={() => {
+          if (cardSwipe.isClickSuppressed() || hasActiveTextSelection()) return
+          setFlipped((prev) => !prev)
+        }}
         onKeyDown={(e) => {
           if (e.key === " " || e.key === "Enter") {
             e.preventDefault()
@@ -87,25 +106,37 @@ export function RichFlashcardsBlock({
           }
         }}
       >
-        <div className="sn-flashcard-meta">
-          <span className="sn-flashcard-side-badge">
-            {flipped ? "背面 · 要点解析" : "正面 · 主动回忆"}
-          </span>
-          {card.tag && <span className="sn-flashcard-tag">{card.tag}</span>}
-        </div>
-        <div className="sn-flashcard-body">
-          <SafeMarkdownContent content={flipped ? card.back : card.front} />
-        </div>
-        {!flipped && card.hint && showHint && (
-          <div
-            className="sn-flashcard-hint"
-            onClick={(e) => e.stopPropagation()}
-          >
-            提示：{card.hint}
+        <div className="sn-flashcard-slide">
+          <div className="sn-flashcard-leaf" data-flipped={flipped}>
+            <div className="sn-flashcard-side is-front" aria-hidden={flipped} inert={flipped}>
+              <div className="sn-flashcard-meta">
+                <span className="sn-flashcard-side-badge">正面 · 主动回忆</span>
+                {card.tag && <span className="sn-flashcard-tag">{card.tag}</span>}
+              </div>
+              <div className="sn-flashcard-body">
+                <SafeMarkdownContent content={card.front} />
+              </div>
+              {card.hint && showHint && (
+                <div
+                  className="sn-flashcard-hint"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  提示：{card.hint}
+                </div>
+              )}
+              <div className="sn-flashcard-tap-cue">点击或按空格翻面查看答案</div>
+            </div>
+            <div className="sn-flashcard-side is-back" aria-hidden={!flipped} inert={!flipped}>
+              <div className="sn-flashcard-meta">
+                <span className="sn-flashcard-side-badge">背面 · 要点解析</span>
+                {card.tag && <span className="sn-flashcard-tag">{card.tag}</span>}
+              </div>
+              <div className="sn-flashcard-body">
+                <SafeMarkdownContent content={card.back} />
+              </div>
+              <div className="sn-flashcard-tap-cue">点击或按空格翻回正面</div>
+            </div>
           </div>
-        )}
-        <div className="sn-flashcard-tap-cue">
-          {flipped ? "点击或按空格翻回正面" : "点击或按空格翻面查看答案"}
         </div>
       </div>
 

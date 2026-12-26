@@ -3,7 +3,7 @@ import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate, Settings2 } from "lucide-react"
 import {ReaderDelete, ReaderSlot, ReaderSubpage, useTouchWorkspace} from "../ReaderBar"
-import { usePageSwipe } from "../usePageSwipe"
+import { hasActiveTextSelection, useSwipePager } from "../useSwipePager"
 import { useTabWork } from "../tabs/tabProtection"
 import { usePaneActive } from "./paneActive"
 import { Choice } from "./../Choice"
@@ -277,6 +277,7 @@ function ScaledSlideViewport({
       style={{ height: `${Math.max(48, Math.round(LOGICAL_H * scale))}px` }}
       onClick={event=>{
         if(Number(event.currentTarget.parentElement?.dataset.documentScale)>1)return
+        if(hasActiveTextSelection())return
         onStageClick?.()
       }}
     >
@@ -976,6 +977,12 @@ export function PresentationView({
     setRevealedSteps(activeSlide.layout === "quiz_check" ? Math.min(4, activeSlide.quiz?.options?.length ?? 0) : 1)
   }, [activeDeck?.id, currentSlideIdx, activeSlide?.layout])
 
+  const [slideDir, setSlideDir] = useState<"next" | "prev" | null>(null)
+
+  useEffect(() => {
+    setSlideDir(null)
+  }, [activeDeck?.id])
+
   const handleAdvance = useCallback(() => {
     if (!activeDeck || !activeSlide || isOutlineOnlyDeck) return
     if (stepMode && revealedSteps < activeMaxSteps) {
@@ -983,6 +990,7 @@ export function PresentationView({
       return
     }
     if (currentSlideIdx < activeDeck.slides.length - 1) {
+      setSlideDir("next")
       setCurrentSlideIdx((i) => i + 1)
     }
   }, [activeDeck, activeSlide, isOutlineOnlyDeck, stepMode, revealedSteps, activeMaxSteps, currentSlideIdx])
@@ -994,10 +1002,35 @@ export function PresentationView({
       return
     }
     if (currentSlideIdx > 0) {
+      setSlideDir("prev")
       setCurrentSlideIdx((i) => i - 1)
     }
   }, [activeDeck, isOutlineOnlyDeck, stepMode, revealedSteps, activeSlide?.layout, currentSlideIdx])
-  const swipe=usePageSwipe(delta=>delta>0?handleAdvance():handleRetreat())
+
+  const canPptPrev = Boolean(
+    activeDeck &&
+      !isOutlineOnlyDeck &&
+      ((stepMode && revealedSteps > 1 && activeSlide?.layout !== "quiz_check") || currentSlideIdx > 0),
+  )
+  const canPptNext = Boolean(
+    activeDeck &&
+      activeSlide &&
+      !isOutlineOnlyDeck &&
+      ((stepMode && revealedSteps < activeMaxSteps) || currentSlideIdx < activeDeck.slides.length - 1),
+  )
+  const pptSwipe = useSwipePager({
+    enabled: Boolean(paneActive && activeDeck && activeSlide && !isOutlineOnlyDeck),
+    canPrev: canPptPrev,
+    canNext: canPptNext,
+    allowMouseDrag: false,
+    getDragTarget: (el) => el.querySelector<HTMLElement>(".sn-ppt-slide-transition-frame"),
+    maxDragOffset: 110,
+    dragFade: 0.14,
+    onTurn: (delta) => {
+      if (delta > 0) handleAdvance()
+      else handleRetreat()
+    },
+  })
 
   useEffect(() => {
     if (!paneActive || creatingMode || !activeDeck || isOutlineOnlyDeck) return
@@ -2030,7 +2063,10 @@ export function PresentationView({
                   key={`${activeDeck.id}-${s.index}`}
                   type="button"
                   className={`sn-ppt-mini-thumb${idx === currentSlideIdx ? " is-active" : ""}`}
-                  onClick={() => setCurrentSlideIdx(idx)}
+                  onClick={() => {
+                    if (idx !== currentSlideIdx) setSlideDir(idx > currentSlideIdx ? "next" : "prev")
+                    setCurrentSlideIdx(idx)
+                  }}
                   title={`${idx + 1}. ${s.title}`}
                 >
                   <div className="sn-ppt-mini-preview-box">
@@ -2051,10 +2087,21 @@ export function PresentationView({
               ))}
             </aside></ReaderSubpage></ReaderSlot>
 
-            <div {...swipe} className="sn-ppt-stage-main">
+            <div ref={pptSwipe.ref} className="sn-ppt-stage-main">
               {paneActive && activeSlide && (
-                <div key={`${activeDeck.id}-${currentSlideIdx}`} ref={documentPinch} className="sn-ppt-slide-transition-frame">
-                  <ScaledSlideViewport interactive onStageClick={handleAdvance}>
+                <div
+                  key={`${activeDeck.id}-${currentSlideIdx}`}
+                  ref={documentPinch}
+                  className="sn-ppt-slide-transition-frame"
+                  data-slide-dir={slideDir ?? undefined}
+                >
+                  <ScaledSlideViewport
+                    interactive
+                    onStageClick={() => {
+                      if (pptSwipe.isClickSuppressed()) return
+                      handleAdvance()
+                    }}
+                  >
                     <SlideStageCanvas
                       slide={activeSlide}
                       theme={activeDeck.theme}
