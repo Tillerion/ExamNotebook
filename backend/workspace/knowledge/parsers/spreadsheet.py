@@ -8,7 +8,7 @@ from typing import Any
 
 import python_calamine as pc
 
-from ...common import WorkspaceError
+from ...common import WorkspaceError, sanitize_error_text
 from ...sheets import (
     CSV_SHEET_NAME,
     MAX_SHEET_CELLS,
@@ -192,7 +192,11 @@ def extract_spreadsheet_source(
                         break
                     raw_rows.append([_normalize_csv_cell(c) for c in row[:MAX_INDEX_COLS]])
         except (UnicodeDecodeError, csv.Error, OSError) as exc:
-            raise WorkspaceError(422, "index_parse_failed", f"解析分隔符表格失败：{exc}") from exc
+            raise WorkspaceError(
+                422,
+                "index_parse_failed",
+                f"解析分隔符表格失败：{sanitize_error_text(str(exc), max_len=240, collapse_whitespace=True)}",
+            ) from exc
         sheet_segs, _ = _emit_sheet_segments(
             CSV_SHEET_NAME, 0, raw_rows, total_chars_budget=remaining_chars
         )
@@ -240,6 +244,10 @@ def extract_spreadsheet_source(
     except WorkspaceError:
         raise
     except Exception as exc:
-        raise WorkspaceError(422, "index_parse_failed", f"解析工作簿失败：{exc}") from exc
+        raise WorkspaceError(
+            422,
+            "index_parse_failed",
+            f"解析工作簿失败：{sanitize_error_text(str(exc), max_len=240, collapse_whitespace=True)}",
+        ) from exc
 
     return ExtractionResult(segments=segments, assets=[])

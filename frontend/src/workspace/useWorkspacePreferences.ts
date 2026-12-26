@@ -208,6 +208,8 @@ export function useWorkspacePreferences() {
 
   const copyDesktopAppearance = useCallback(async (): Promise<boolean> => {
     if (recovering.current) return false
+    const startedProfile = profileRef.current
+    const startedEpoch = epoch.current
     if (!desktop) {
       const desktopLocal = loadPreferences(undefined, "desktop")
       updatePrefs(pickDeviceAppearance(desktopLocal, "desktop"))
@@ -217,6 +219,13 @@ export function useWorkspacePreferences() {
       const response = await fetch(`${endpoint}?device_profile=desktop`, { cache: "no-store" })
       if (!response.ok) return false
       const payload: { preferences: Partial<WorkspacePreferences> | null } = await response.json()
+      if (
+        recovering.current ||
+        profileRef.current !== startedProfile ||
+        epoch.current !== startedEpoch
+      ) {
+        return false
+      }
       const source = payload.preferences ?? getProfileDefaults("desktop")
       updatePrefs(pickDeviceAppearance(source, "desktop"))
       return true

@@ -77,8 +77,8 @@ class ExamSectionSpec(BaseModel):
 
 class ExamPaperCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
     title: str = Field(default="", max_length=120)
-    source_ids: list[str] | None = None
-    conversation_ids: list[str] | None = None
+    source_ids: list[str] | None = Field(default=None, max_length=200)
+    conversation_ids: list[str] | None = Field(default=None, max_length=200)
     difficulty: ForgeDifficulty | None = None
     creativity_level: int = Field(default=2, ge=1, le=5)
     paper_count: int = Field(default=1, ge=1, le=10)
@@ -86,7 +86,7 @@ class ExamPaperCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
     answer_mode: ExamAnswerMode = "blank_plus_key"
     smart_whitespace: ExamSmartWhitespace = "standard"
     structure_mode: ExamStructureMode = "mimic_past_exam"
-    sections: list[ExamSectionSpec] = Field(default_factory=list)
+    sections: list[ExamSectionSpec] = Field(default_factory=list, max_length=30)
     duration_minutes: int = Field(default=120, ge=15, le=300)
     extra_prompt: str = Field(default="", max_length=2000)
     allow_free_generation: bool = False
@@ -177,12 +177,12 @@ class QuizCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
     max_total_count: int = Field(default=60, ge=5, le=120)
     difficulty: ForgeDifficulty | None = None
     creativity_level: int = Field(default=2, ge=1, le=5)
-    source_ids: list[str] | None = None
-    conversation_ids: list[str] | None = None
+    source_ids: list[str] | None = Field(default=None, max_length=200)
+    conversation_ids: list[str] | None = Field(default=None, max_length=200)
     counts: dict[QuizQuestionType, int] = Field(
         default_factory=lambda: QuizQuestionCounts().model_dump(),
     )
-    mistake_ids: list[str] = Field(default_factory=list)
+    mistake_ids: list[str] = Field(default_factory=list, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
     allow_free_generation: bool = False
     allow_mock_hints: bool = False
@@ -324,7 +324,7 @@ class FlashcardCreateRequest(BaseModel):
     hint: str = Field(default="", max_length=100)
     source_citation: str = Field(default="", max_length=300)
     source_id: str | None = None
-    tags: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list, max_length=50)
     difficulty: ForgeDifficulty = "default"
 
 
@@ -335,7 +335,7 @@ class FlashcardUpdateRequest(BaseModel):
     back: str | None = Field(default=None, min_length=1, max_length=3000)
     hint: str | None = Field(default=None, max_length=100)
     source_citation: str | None = Field(default=None, max_length=300)
-    tags: list[str] | None = None
+    tags: list[str] | None = Field(default=None, max_length=50)
     difficulty: ForgeDifficulty | None = None
 
 
@@ -345,10 +345,10 @@ FlashcardCountMode = Literal["fixed", "auto"]
 class FlashcardGenerateRequest(ForgeModelSelectionMixin):
     count: int = Field(default=8, ge=1, le=200)
     count_mode: FlashcardCountMode = "fixed"
-    focus_tags: list[str] = Field(default_factory=list)
-    card_types: list[FlashcardType] = Field(default_factory=lambda: ["qa", "cloze"], min_length=1)
-    source_ids: list[str] | None = None
-    conversation_ids: list[str] | None = None
+    focus_tags: list[str] = Field(default_factory=list, max_length=32)
+    card_types: list[FlashcardType] = Field(default_factory=lambda: ["qa", "cloze"], min_length=1, max_length=4)
+    source_ids: list[str] | None = Field(default=None, max_length=200)
+    conversation_ids: list[str] | None = Field(default=None, max_length=200)
     difficulty: ForgeDifficulty | None = None
     extra_prompt: str = Field(default="", max_length=2000)
     allow_free_generation: bool = False
@@ -407,8 +407,8 @@ class ReportCreateRequest(ForgeModelSelectionMixin):
     title: str = Field(default="", max_length=120)
     preset: ReportPreset = "core_keypoints"
     difficulty: ForgeDifficulty | None = None
-    source_ids: list[str] | None = None
-    conversation_ids: list[str] | None = None
+    source_ids: list[str] | None = Field(default=None, max_length=200)
+    conversation_ids: list[str] | None = Field(default=None, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
     allow_free_generation: bool = False
 
@@ -435,8 +435,8 @@ class MindMapCreateRequest(ForgeModelSelectionMixin):
     difficulty: ForgeDifficulty | None = None
     layout: MindMapLayoutType = "mindMap"
     style_mode: MindMapStyleType = "card"
-    source_ids: list[str] | None = None
-    conversation_ids: list[str] | None = None
+    source_ids: list[str] | None = Field(default=None, max_length=200)
+    conversation_ids: list[str] | None = Field(default=None, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
     allow_free_generation: bool = False
 
@@ -455,7 +455,7 @@ class BookmarkCreateRequest(BaseModel):
     conversation_id: str | None = None
     message_id: str | None = None
     note: str = Field(default="", max_length=2000)
-    tags: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list, max_length=50)
 
 
 class BookmarkResponse(BaseModel):
@@ -576,8 +576,8 @@ class InteractiveHtmlCreateRequest(BaseModel):
     depth: InteractiveHtmlDepth = "detailed"
     visual_style: InteractiveHtmlVisualStyle = "lab"
     features: list[InteractiveHtmlFeature] = Field(default_factory=list, max_length=8)
-    source_ids: list[str] = Field(default_factory=list)
-    conversation_ids: list[str] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list, max_length=200)
+    conversation_ids: list[str] = Field(default_factory=list, max_length=200)
     allow_free_generation: bool = False
     auto_verify: bool = True
     provider_kind: ForgeProviderKind | None = None

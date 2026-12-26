@@ -31,7 +31,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
-from .common import WorkspaceError, get_workspace, utc_now, verify_workspace_action
+from .common import WorkspaceError, get_workspace, sanitize_error_text, utc_now, verify_workspace_action
 from .db import COPY_CHUNK_BYTES, WorkspaceStore
 from .providers.public_network import public_egress_enabled
 from .sources import (
@@ -1086,7 +1086,7 @@ class _WarmOfficeComWorker:
             self._kill_locked()
             raise WorkspaceError(422, "conversion_failed", f"本机 {self.engine} 预览进程握手失败。")
         if not payload.get("ready"):
-            err = str(payload.get("error") or "")
+            err = sanitize_error_text(str(payload.get("error") or ""), max_len=240, collapse_whitespace=True)
             self._kill_locked()
             raise WorkspaceError(422, "conversion_failed", f"本机 {self.engine} 初始化失败。{err}".strip())
 

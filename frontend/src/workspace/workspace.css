@@ -622,6 +622,11 @@ body:has(#root > .sn-workspace) {
   font-weight: 600;
 }
 
+/* Ensure HTML [hidden] always wins over author display: flex/grid/inline-flex rules */
+.sn-workspace [hidden] {
+  display: none !important;
+}
+
 /* ===== Buttons ===== */
 .sn-workspace .sn-btn {
   display: inline-flex;
@@ -703,6 +708,27 @@ body:has(#root > .sn-workspace) {
 .sn-workspace .sn-btn-warn:hover:not(:disabled) {
   background: var(--sn-warn-hover);
   border-color: var(--sn-warn-hover);
+}
+
+.sn-workspace .sn-btn-danger {
+  background: var(--sn-danger-soft);
+  border-color: var(--sn-danger-border);
+  color: var(--sn-danger);
+}
+
+.sn-workspace .sn-btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sn-danger) 16%, var(--sn-danger-soft));
+  border-color: var(--sn-danger);
+}
+
+.sn-workspace .sn-btn-outline {
+  background: transparent;
+  border-color: var(--sn-border-strong);
+  color: var(--sn-ink);
+}
+
+.sn-workspace .sn-btn-outline:hover:not(:disabled) {
+  background: var(--sn-surface-hover);
 }
 
 .sn-workspace .sn-icon-btn {

@@ -81,7 +81,9 @@ internal sealed partial class MainWindow
             if (menu.Width < 18 || menu.Height < 18) return;
             using var path = new System.Drawing.Drawing2D.GraphicsPath();
             path.AddRoundedRectangle(new Rectangle(0, 0, menu.Width, menu.Height), new Size(9, 9));
+            var previousRegion = menu.Region;
             menu.Region = new Region(path);
+            previousRegion?.Dispose();
         };
         tray.ContextMenuStrip.Opening += (_, _) =>
         {

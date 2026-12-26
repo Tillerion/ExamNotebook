@@ -281,8 +281,8 @@ class BookOutlineCreateRequest(ForgeModelSelectionMixin):
     custom_style_note: str = Field(default="", max_length=160)
     widget_mode: BookWidgetMode | None = None
     chapter_count_hint: int | None = Field(default=None, ge=2, le=20)
-    source_ids: list[str] | None = None
-    conversation_ids: list[str] | None = None
+    source_ids: list[str] | None = Field(default=None, max_length=200)
+    conversation_ids: list[str] | None = Field(default=None, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
     allow_free_generation: bool = False
     focus_weak_points: bool = False
@@ -317,7 +317,7 @@ class BookOutlineUpdateRequest(BaseModel):
     depth_preset: BookDepthPreset | None = None
     writing_style: BookWritingStyle | None = None
     custom_style_note: str | None = Field(default=None, max_length=160)
-    source_ids: list[str] | None = None
+    source_ids: list[str] | None = Field(default=None, max_length=200)
     chapters: list[BookChapterOutlinePatchItem] = Field(min_length=1, max_length=20)
 
 
@@ -349,7 +349,7 @@ class BookChapterGoalSuggestResponse(BaseModel):
 
 class BookConfirmRequest(ForgeModelSelectionMixin):
     compile_first_chapter: bool = True
-    chapter_ids: list[str] | None = None
+    chapter_ids: list[str] | None = Field(default=None, max_length=60)
 
 
 class BookChapterCompileRequest(ForgeModelSelectionMixin):
@@ -369,7 +369,7 @@ class BookWidgetGenerateRequest(ForgeModelSelectionMixin):
 
 class BookCompileAllRequest(ForgeModelSelectionMixin):
     book_id: str | None = Field(default=None, max_length=80)
-    chapter_ids: list[str] | None = None
+    chapter_ids: list[str] | None = Field(default=None, max_length=60)
     confirm_outline: bool = False
     force_compiled: bool = False
     retry_failed: bool = True
@@ -429,7 +429,7 @@ class BookLooseleafAddRequest(BaseModel):
 
 class BookReaderStatePatchRequest(BaseModel):
     last_chapter_id: str | None = Field(default=None, max_length=80)
-    completed_chapters: list[str] | None = None
+    completed_chapters: list[str] | None = Field(default=None, max_length=200)
     chapter_doubts: dict[str, str | None] | None = None
     quiz_answers: dict[str, Any] | None = None
     block_notes: dict[str, list[dict[str, Any]]] | None = None
@@ -1695,7 +1695,7 @@ def update_book_outline(
     next_source_ids_json: str | None = None
     next_source_filenames: list[str] | None = None
     if req.source_ids is not None:
-        clean_sids = list(dict.fromkeys(str(s).strip() for s in req.source_ids if str(s).strip()))
+        clean_sids = list(dict.fromkeys(str(s).strip() for s in req.source_ids if str(s).strip()))[:200]
         if clean_sids:
             placeholders = ",".join("?" for _ in clean_sids)
             srows = conn.execute(

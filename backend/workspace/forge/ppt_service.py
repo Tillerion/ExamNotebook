@@ -228,8 +228,8 @@ class PresentationOutlineResponse(BaseModel):
 
 class PresentationCreateRequest(ForgeModelSelectionMixin):
     title: str = Field(default="", max_length=120)
-    source_ids: list[str] | None = None
-    conversation_ids: list[str] | None = None
+    source_ids: list[str] | None = Field(default=None, max_length=200)
+    conversation_ids: list[str] | None = Field(default=None, max_length=200)
     difficulty: ForgeDifficulty | None = None
     output_mode: PptOutputMode = "full_deck"
     purpose: PptPurpose = "lecture"
@@ -1062,13 +1062,14 @@ def _resolve_slide_range(req: PresentationCreateRequest) -> tuple[int, int, str]
 
 
 def _resolve_conversation_titles(conn: sqlite3.Connection, notebook_id: str, conv_ids: list[str]) -> list[str]:
-    if not conv_ids:
+    clean_ids = list(dict.fromkeys(str(c).strip() for c in conv_ids if str(c).strip()))[:200]
+    if not clean_ids:
         return []
-    placeholders = ",".join("?" for _ in conv_ids)
+    placeholders = ",".join("?" for _ in clean_ids)
     try:
         rows = conn.execute(
             f"SELECT title FROM conversations WHERE notebook_id = ? AND id IN ({placeholders})",
-            (notebook_id, *conv_ids),
+            (notebook_id, *clean_ids),
         ).fetchall()
         return [str(r["title"]).strip() for r in rows if str(r["title"]).strip()]
     except sqlite3.OperationalError:

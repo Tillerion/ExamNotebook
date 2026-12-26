@@ -122,7 +122,7 @@ class GenerateConceptGraphPayload(BaseModel):
     replace_existing: bool = False
     max_nodes: int = Field(default=16, ge=4, le=30)
     user_prompt: StrictStr = Field(default="", max_length=2000)
-    source_ids: list[StrictStr] | None = None
+    source_ids: list[StrictStr] | None = Field(default=None, max_length=200)
     provider_kind: ForgeProviderKind | None = None
     provider_id: StrictStr | None = None
     model: StrictStr | None = None
@@ -134,7 +134,7 @@ class EnrichConceptNodesPayload(BaseModel):
 
     titles: list[StrictStr] = Field(min_length=1, max_length=20)
     user_prompt: StrictStr = Field(default="", max_length=2000)
-    source_ids: list[StrictStr] | None = None
+    source_ids: list[StrictStr] | None = Field(default=None, max_length=200)
     priority_tier: PriorityTier = "auto"
     provider_kind: ForgeProviderKind | None = None
     provider_id: StrictStr | None = None
@@ -702,7 +702,7 @@ def _collect_course_curriculum_evidence(
     """Collect indexed filenames, real outlines (plus TOC-page fallback), evenly sampled/matched chunks, and topics."""
     from .forge.grounding import _read_plain_text_source_fallback
 
-    clean_sids = [str(s).strip() for s in (source_ids or []) if str(s).strip()]
+    clean_sids = list(dict.fromkeys(str(s).strip() for s in (source_ids or []) if str(s).strip()))[:200]
     if clean_sids:
         ph = ",".join("?" for _ in clean_sids)
         sources = conn.execute(

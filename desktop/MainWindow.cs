@@ -275,7 +275,15 @@ internal sealed partial class MainWindow : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { tray.Dispose(); backend?.Dispose(); gateway?.Dispose(); subscriptionOwner?.Dispose(); startup.Dispose(); }
+        if (disposing)
+        {
+            tray.ContextMenuStrip?.Dispose();
+            tray.Dispose();
+            backend?.Dispose();
+            gateway?.Dispose();
+            subscriptionOwner?.Dispose();
+            startup.Dispose();
+        }
         base.Dispose(disposing);
     }
 }

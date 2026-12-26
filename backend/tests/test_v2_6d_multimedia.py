@@ -1381,8 +1381,12 @@ def test_forge_content_containers_enforce_canvas_max_width() -> None:
         assert m is not None, f"Missing CSS rule for {selector}"
         assert "max-width: 100%" in m.group(1), f"{selector} should be fluid 100%"
 
+    preferences_ts = (repo_root / "frontend" / "src" / "workspace" / "preferences.ts").read_text(encoding="utf-8")
+
     assert "var(--sn-chat-max-width" in journal_css
     assert '.sn-split-host[data-split-active="true"]' in workspace_css
-    assert "--sn-reading-max-width: 100%" in workspace_css
+    # Split columns intentionally inherit --sn-reading-max-width and shrink to column width;
+    # the 100% fluid option is driven by ReadingWidth === "full" in preferences.ts.
+    assert '"--sn-reading-max-width": "100%"' in preferences_ts
 
 

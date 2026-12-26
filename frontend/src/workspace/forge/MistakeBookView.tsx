@@ -194,9 +194,12 @@ export function MistakeBookView({
   }
 
   useEffect(() => {
+    if (folderSummary) {
+      setLoading(false)
+      return
+    }
     const controller = new AbortController()
     setLoading(true)
-    if (folderSummary) return
     void browseMistakes(notebookId, { ...deferredFilters, folder_id: folderMode ? folderId : undefined, limit: MISTAKE_PAGE_SIZE, offset }, controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return

@@ -223,7 +223,14 @@ export function AudioOverviewView({
     setTtsSpeed((prev) => Math.max(found.speed_min, Math.min(found.speed_max, prev)))
   }
 
+  const previewSeqRef = useRef(0)
+  const loadAudiosSeqRef = useRef(0)
+  const lastRefreshNonceRef = useRef(refreshNonce)
+  const activeNotebookIdRef = useRef(notebookId)
+  activeNotebookIdRef.current = notebookId
+
   const stopPreviewAudio = useCallback(() => {
+    previewSeqRef.current += 1
     if (previewAudioRef.current) {
       previewAudioRef.current.pause()
       previewAudioRef.current.src = ""
@@ -246,6 +253,7 @@ export function AudioOverviewView({
     const model = selectedTtsModel
     if (!model) return
     stopPreviewAudio()
+    const seq = ++previewSeqRef.current
     const voice = slot === "guest" ? guestVoice : hostVoice
     setPreviewingSlot(slot)
     setError(null)
@@ -257,6 +265,7 @@ export function AudioOverviewView({
         voice,
         speed: ttsSpeed,
       })
+      if (seq !== previewSeqRef.current) return
       const url = URL.createObjectURL(blob)
       previewObjectUrlRef.current = url
       const el = new Audio()
@@ -271,20 +280,33 @@ export function AudioOverviewView({
       setPlayingPreviewSlot(slot)
       await el.play()
     } catch (err) {
+      if (seq !== previewSeqRef.current) return
       stopPreviewAudio()
       setError(err instanceof Error ? err.message : "试听失败")
     } finally {
-      setPreviewingSlot(null)
+      if (seq === previewSeqRef.current) setPreviewingSlot(null)
     }
   }
 
   const loadAudios = useCallback(
     async (opts?: { silent?: boolean; preferId?: string | null; forceCreate?: boolean }) => {
-      if (!opts?.silent && !audioCache.has(notebookId)) setLoading(true)
+      const seq = ++loadAudiosSeqRef.current
+      const targetNb = notebookId
+      const cached = audioCache.get(targetNb)
+      if (!opts?.silent) {
+        if (cached) {
+          setItems(cached)
+          setLoading(false)
+        } else {
+          setItems([])
+          setLoading(true)
+        }
+      }
       setError(null)
       try {
-        const list = await listAudioOverviews(notebookId)
-        audioCache.set(notebookId, list)
+        const list = await listAudioOverviews(targetNb)
+        audioCache.set(targetNb, list)
+        if (seq !== loadAudiosSeqRef.current || activeNotebookIdRef.current !== targetNb) return
         setItems(list)
         if (list.length > 0) {
           if (opts?.forceCreate) {
@@ -302,9 +324,12 @@ export function AudioOverviewView({
           setCreatingMode(true)
         }
       } catch (err) {
+        if (seq !== loadAudiosSeqRef.current || activeNotebookIdRef.current !== targetNb) return
         setError(err instanceof Error ? err.message : "加载音频概览失败")
       } finally {
-        if (!opts?.silent) setLoading(false)
+        if (seq === loadAudiosSeqRef.current && activeNotebookIdRef.current === targetNb) {
+          setLoading(false)
+        }
       }
     },
     [notebookId, focusMode],
@@ -312,10 +337,14 @@ export function AudioOverviewView({
 
   useEffect(() => {
     void loadAudios({ preferId: focusAssetId, forceCreate: focusMode === "create" })
+    return () => {
+      loadAudiosSeqRef.current += 1
+    }
   }, [loadAudios])
 
   useEffect(() => {
-    if (refreshNonce > 0) {
+    if (refreshNonce > 0 && refreshNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = refreshNonce
       void loadAudios({ silent: true, preferId: focusMode === "view" ? focusAssetId : null })
     }
   }, [refreshNonce, focusAssetId, focusMode, loadAudios])

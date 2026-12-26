@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from ...common import WorkspaceError
+from ...common import WorkspaceError, sanitize_error_text
 from ...providers.public_network import (
     PublicSyncTransport,
     public_egress_enabled,
@@ -136,7 +136,11 @@ class MarkItDownParser:
         except WorkspaceError:
             raise
         except Exception as exc:
-            raise WorkspaceError(422, "index_parse_failed", f"MarkItDown 解析失败：{exc}") from exc
+            raise WorkspaceError(
+                422,
+                "index_parse_failed",
+                f"MarkItDown 解析失败：{sanitize_error_text(str(exc), max_len=240, collapse_whitespace=True)}",
+            ) from exc
 
 
 class DoclingParser:
@@ -271,4 +275,8 @@ class DoclingParser:
             md_text = res.document.export_to_markdown()
             return ExtractionResult(segments=_markdown_to_segments(kind, md_text), assets=[])
         except Exception as exc:
-            raise WorkspaceError(422, "index_parse_failed", f"Docling 解析失败：{exc}") from exc
+            raise WorkspaceError(
+                422,
+                "index_parse_failed",
+                f"Docling 解析失败：{sanitize_error_text(str(exc), max_len=240, collapse_whitespace=True)}",
+            ) from exc

@@ -185,16 +185,24 @@ export function InteractiveHtmlView({
   const [refineText, setRefineText] = useState("")
   const readerRef = useRef<HTMLDivElement | null>(null)
   const refreshSeqRef = useRef(0)
+  const detailSeqRef = useRef(0)
+  const activeNotebookIdRef = useRef(notebookId)
   const activeArtifactIdRef = useRef<string | null>(null)
+  activeNotebookIdRef.current = notebookId
 
   useEffect(() => {
     activeArtifactIdRef.current = activeArtifact?.id ?? null
   }, [activeArtifact?.id])
 
   useEffect(() => {
+    activeNotebookIdRef.current = notebookId
     setFullscreen(false)
     setShowVerifDetails(false)
     setViewingRevision(null)
+    return () => {
+      refreshSeqRef.current += 1
+      detailSeqRef.current += 1
+    }
   }, [notebookId])
 
   const handleModelChange = useCallback(
@@ -216,32 +224,46 @@ export function InteractiveHtmlView({
 
   const loadArtifactDetail = useCallback(
     async (artifactId: string, revision?: number | null) => {
+      const seq = ++detailSeqRef.current
+      const targetNb = notebookId
       const theme =
         document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light"
-      const detail = await getInteractiveHtmlArtifact(notebookId, artifactId, {
-        revision: revision ?? null,
-        theme,
-      })
-      setActiveArtifact(detail)
-      setViewingRevision(revision ?? null)
-      onTargetTitle?.(detail.title)
-      return detail
+      try {
+        const detail = await getInteractiveHtmlArtifact(targetNb, artifactId, {
+          revision: revision ?? null,
+          theme,
+        })
+        if (seq !== detailSeqRef.current || activeNotebookIdRef.current !== targetNb) {
+          return null
+        }
+        setActiveArtifact(detail)
+        setViewingRevision(revision ?? null)
+        onTargetTitle?.(detail.title)
+        return detail
+      } catch (err) {
+        if (seq !== detailSeqRef.current || activeNotebookIdRef.current !== targetNb) {
+          return null
+        }
+        throw err
+      }
     },
     [notebookId, onTargetTitle],
   )
 
   const refreshList = useCallback(async () => {
     const seq = ++refreshSeqRef.current
+    const targetNb = notebookId
     setLoading(true)
     setError(null)
     try {
-      const list = await listInteractiveHtmlArtifacts(notebookId)
-      if (seq !== refreshSeqRef.current) return
+      const list = await listInteractiveHtmlArtifacts(targetNb)
+      if (seq !== refreshSeqRef.current || activeNotebookIdRef.current !== targetNb) return
       setArtifacts(list)
       if (focusAssetId) {
         setCreatingMode(false)
         await loadArtifactDetail(focusAssetId, focusRevision)
       } else if (focusMode === "create") {
+        detailSeqRef.current += 1
         setCreatingMode(true)
       } else if (list.length > 0) {
         setCreatingMode(false)
@@ -251,14 +273,17 @@ export function InteractiveHtmlView({
           : list[0].id
         await loadArtifactDetail(targetId, null)
       } else {
+        detailSeqRef.current += 1
         setActiveArtifact(null)
         setCreatingMode(true)
       }
     } catch (err) {
-      if (seq !== refreshSeqRef.current) return
+      if (seq !== refreshSeqRef.current || activeNotebookIdRef.current !== targetNb) return
       setError(err instanceof Error ? err.message : "加载交互式网页列表失败。")
     } finally {
-      if (seq === refreshSeqRef.current) setLoading(false)
+      if (seq === refreshSeqRef.current && activeNotebookIdRef.current === targetNb) {
+        setLoading(false)
+      }
     }
   }, [notebookId, focusAssetId, focusRevision, focusMode, loadArtifactDetail])
 
@@ -270,15 +295,31 @@ export function InteractiveHtmlView({
   useEffect(() => {
     if (!paneActive || creatingMode || !activeArtifact) return
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       if (e.key === "Escape" && fullscreen) {
+        e.preventDefault()
         setFullscreen(false)
         return
       }
       if (e.key.toLowerCase() !== "f" || e.ctrlKey || e.metaKey || e.altKey) return
       const targetEl = e.target as HTMLElement | null
       const tag = targetEl?.tagName?.toLowerCase()
-      if (tag === "input" || tag === "textarea" || tag === "select") return
-      if (targetEl?.isContentEditable) return
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        targetEl?.isContentEditable ||
+        targetEl?.closest(
+          'input, textarea, select, [contenteditable], [role="textbox"], dialog, [role="dialog"]',
+        )
+      ) {
+        return
+      }
+      if (
+        document.querySelector('dialog[open], [role="dialog"]:not([hidden]):not([aria-hidden="true"])')
+      ) {
+        return
+      }
       // Only trigger when focus is inside the reader or on body/document root (never hijack other split panes)
       if (
         readerRef.current &&
@@ -390,6 +431,7 @@ export function InteractiveHtmlView({
     setBusyMsg("正在由 AI 迭代修改网页…")
     try {
       const updated = await refineInteractiveHtmlArtifact(notebookId, activeArtifact.id, payload)
+      detailSeqRef.current += 1
       setActiveArtifact(updated)
       setViewingRevision(null)
       setRefineText((draft) => (draft === refineText ? "" : draft))
@@ -408,6 +450,7 @@ export function InteractiveHtmlView({
     setError(null)
     try {
       const restored = await restoreInteractiveHtmlVersion(notebookId, activeArtifact.id, rev)
+      detailSeqRef.current += 1
       setActiveArtifact(restored)
       setViewingRevision(null)
       setReaderTab("preview")
@@ -427,6 +470,7 @@ export function InteractiveHtmlView({
     setError(null)
     try {
       const updated = await reverifyInteractiveHtmlArtifact(notebookId, activeArtifact.id)
+      detailSeqRef.current += 1
       setActiveArtifact(updated)
       setShowVerifDetails(true)
       onForgeDataChanged?.()
@@ -443,6 +487,7 @@ export function InteractiveHtmlView({
     setError(null)
     try {
       await deleteInteractiveHtmlArtifact(notebookId, activeArtifact.id)
+      detailSeqRef.current += 1
       setFullscreen(false)
       setActiveArtifact(null)
       onForgeDataChanged?.()
@@ -504,7 +549,9 @@ export function InteractiveHtmlView({
                 onClick={() => {
                   setCreatingMode(false)
                   if (!activeArtifact && artifacts[0]) {
-                    void loadArtifactDetail(artifacts[0].id, null)
+                    void loadArtifactDetail(artifacts[0].id, null).catch((err) => {
+                      setError(err instanceof Error ? err.message : "加载交互式网页详情失败。")
+                    })
                   }
                 }}
               >
@@ -734,7 +781,9 @@ export function InteractiveHtmlView({
                 void loadArtifactDetail(
                   activeArtifact.id,
                   rev === latestRevision ? null : rev,
-                )
+                ).catch((err) => {
+                  setError(err instanceof Error ? err.message : "加载交互式网页详情失败。")
+                })
               }}
               data-testid="html-version-select"
             >
@@ -1023,7 +1072,9 @@ export function InteractiveHtmlView({
                         void loadArtifactDetail(
                           activeArtifact.id,
                           ver.revision === latestRevision ? null : ver.revision,
-                        )
+                        ).catch((err) => {
+                          setError(err instanceof Error ? err.message : "加载交互式网页详情失败。")
+                        })
                         setReaderTab("preview")
                       }}
                     >
@@ -1059,7 +1110,9 @@ export function InteractiveHtmlView({
                           if (onOpenItemInTab) {
                             onOpenItemInTab(other.id, other.title)
                           } else {
-                            void loadArtifactDetail(other.id, null)
+                            void loadArtifactDetail(other.id, null).catch((err) => {
+                              setError(err instanceof Error ? err.message : "加载交互式网页详情失败。")
+                            })
                             setReaderTab("preview")
                           }
                         }}

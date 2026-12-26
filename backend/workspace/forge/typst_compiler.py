@@ -58,7 +58,7 @@ _PRECEDING_CURRENCY_CUE_RE = re.compile(
 
 # Inline citation noise fallback stripper (e.g. （依据：微观经济学.pdf 第 12 页） / [依据：...])
 _INLINE_CITATION_NOISE_RE = re.compile(
-    r"\s*(?:（(?:依据|出处|来源|参考来源)\s*[：:][^（）\n]{1,120}）"
+    r"(?<!\s)\s*(?:（(?:依据|出处|来源|参考来源)\s*[：:][^（）\n]{1,120}）"
     r"|\((?:依据|出处|来源|参考来源)\s*[：:][^()\n]{1,120}\)"
     r"|\[(?:依据|出处|来源|参考来源)\s*[：:][^\[\]\n]{1,120}\]"
     r"|【(?:依据|出处|来源|参考来源)\s*[：:][^【】\n]{1,120}】)",
@@ -90,7 +90,7 @@ def strip_inline_citation_noise(text: str) -> str:
         return ""
     cleaned = _INLINE_CITATION_NOISE_RE.sub("", text)
     # Collapse double spaces left behind before punctuation
-    cleaned = re.sub(r"[ \t]+([。，、；：！？])", r"\1", cleaned)
+    cleaned = re.sub(r"(?<![ \t])[ \t]+([。，、；：！？])", r"\1", cleaned)
     return cleaned
 
 
@@ -254,7 +254,7 @@ def _extract_safe_svg_css_rules(root: ET.Element) -> list[tuple[str, dict[str, t
         css_text = re.sub(r"/\*[\s\S]*?\*/", "", "".join(el.itertext()))
         if _UNSAFE_SVG_CSS_RE.search(css_text):
             continue
-        for m in re.finditer(r"([^{}@]+)\{([^{}]*)\}", css_text):
+        for m in re.finditer(r"(?<![^{}@])([^{}@]+)\{([^{}]*)\}", css_text):
             decls = _parse_safe_svg_css_decls(m.group(2))
             if not decls:
                 continue
@@ -597,8 +597,55 @@ _NEW_QUESTION_NUM_RE = re.compile(
 _QUESTION_SCORE_CUE_RE = re.compile(r"[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[)）]")
 _CHOICE_OPTION_RE = re.compile(r"^(?:[-*+•]\s+)?(?:\*\*)?([A-F])\s*[.、．](?:\*\*)?\s+(.+)$")
 _TRAILING_ANSWER_BLANK_RE = re.compile(
-    r"(?:[\s　]*(?:参考)?答\s*[：:]\s*(?:[_＿—\-]{2,}|（\s*）|\(\s*\))\s*)+$"
+    r"(?:参考)?答[ \t\u3000]*[：:][ \t\u3000]*(?:[_＿—\-]{2,}|（[ \t\u3000]*）|\([ \t\u3000]*\))$"
 )
+_ANSWER_BLANK_HORIZ_WS = frozenset(" \t\u3000")
+_ANSWER_BLANK_RULE_CHARS = frozenset("_＿—-")
+
+
+def _strip_trailing_answer_blanks(text: str) -> str:
+    """Strip one or more trailing '答：____' / '参考答：（ ）' blanks in strict O(N) time."""
+    if not text:
+        return ""
+    end = len(text)
+    while end > 0:
+        i = end
+        while i > 0 and (text[i - 1].isspace() or text[i - 1] == "\u3000"):
+            i -= 1
+        if i == 0:
+            break
+        ch = text[i - 1]
+        if ch in _ANSWER_BLANK_RULE_CHARS:
+            j = i - 1
+            while j > 0 and text[j - 1] in _ANSWER_BLANK_RULE_CHARS:
+                j -= 1
+            if i - j < 2:
+                break
+            i = j
+        elif ch == "）" or ch == ")":
+            open_ch = "（" if ch == "）" else "("
+            j = i - 1
+            while j > 0 and text[j - 1] in _ANSWER_BLANK_HORIZ_WS:
+                j -= 1
+            if j == 0 or text[j - 1] != open_ch:
+                break
+            i = j - 1
+        else:
+            break
+        while i > 0 and text[i - 1] in _ANSWER_BLANK_HORIZ_WS:
+            i -= 1
+        if i == 0 or text[i - 1] not in ("：", ":"):
+            break
+        i -= 1
+        while i > 0 and text[i - 1] in _ANSWER_BLANK_HORIZ_WS:
+            i -= 1
+        if i == 0 or text[i - 1] != "答":
+            break
+        i -= 1
+        if i >= 2 and text[i - 2 : i] == "参考":
+            i -= 2
+        end = i
+    return text[:end].strip()
 _LEADING_REPEAT_SCORE_RE = re.compile(
     r"^((?:\*\*)?(?:\d+\s*[.、．](?:\*\*)?\s*|第\s*\d+\s*题(?:\*\*)?\s*))[（(]\s*\d+(?:\.\d+)?\s*分\s*[)）](?:\*\*)?\s*"
 )
@@ -884,18 +931,19 @@ def _strip_student_inline_answers(markdown: str, answer_mode: str = "blank_plus_
 
 def _split_section_heading(text: str) -> tuple[str, str]:
     """Split '一、单项选择题（本大题共 5 小题，每小题 4 分，共 20 分）' into (left, right)."""
-    m = re.match(r"^(.*?)\s*[（(]([^（）()]{3,48}分[^（）()]*)[）)]\s*$", text.strip())
+    s = text.strip()
+    m = re.match(r"^(.*?)[（(]([^（）()]{3,48}分[^（）()]*)[）)]\s*$", s)
     if m:
         return m.group(1).strip(), m.group(2).strip()
     # Also handle Gaokao colon style in training mode: '一、选择题：本题共 4 小题，每小题 5 分，共 20 分。...'
-    m_colon = re.match(r"^(.*?)\s*[：:]\s*((?:本(?:大)?题共|共)\s*\d+\s*(?:小)?题[^。]{0,36}分)(?:[。．]\s*(.*))?$", text.strip())
+    m_colon = re.match(r"^(.*?)[：:]\s*((?:本(?:大)?题共|共)\s*\d+\s*(?:小)?题[^。]{0,36}分)(?:[。．]\s*(.*))?$", s)
     if m_colon:
         return m_colon.group(1).strip(), m_colon.group(2).strip()
     # Also handle space-separated score summary like "一、判断题   10 题，每题 1 分，共 10 分"
-    m2 = re.match(r"^(.*?)\s{2,}(\d+\s*(?:小)?题.{0,36}分.*)$", text.strip())
+    m2 = re.match(r"^(.*?\S)\s{2,}(\d+\s*(?:小)?题.{0,36}分.*)$", s)
     if m2:
         return m2.group(1).strip(), m2.group(2).strip()
-    return text.strip(), ""
+    return s, ""
 
 
 def _parse_markdown_table(lines: list[str], start: int) -> tuple[list[list[str]], int]:
@@ -1027,7 +1075,7 @@ _NUMBERED_ANS_KEY_RE = re.compile(
     r"^(?:\*\*)?(\d+)\s*[.、．](?:\*\*)?\s*(?:\*\*)?(?:[\[【]?(?:参考答案|标准答案|参考解答|答案)[\]】]?(?:\*\*)?[：:])\s*(.*)$"
 )
 _TRAILING_SCORE_DOTS_RE = re.compile(
-    r"(?:\s*(?:……|\.{3,6}|···)\s*)?[（(]\s*(\d+(?:\.\d+)?\s*分)\s*[)）]\s*$"
+    r"(?<!\s)\s*(?:(?:……|\.{3,6}|···)\s*)?[（(]\s*(\d+(?:\.\d+)?\s*分)\s*[)）]\s*$"
 )
 _SUBSTEP_LEADER_RE = re.compile(
     r"^(?:\*\*)?([（(]\d+[)）]|[（(][ivxIVX]+[)）]|[A-F]\s*[.、．：:])(?:\*\*)?\s*(.+)$"
@@ -1221,7 +1269,7 @@ def _clean_question_stem(text: str, *, strip_repeat_score: bool) -> str:
         s = _LEADING_REPEAT_SCORE_RE.sub(r"\1", s)
     # Normalize `1.若甲` -> `1. 若甲` so numbering always breathes nicely
     s = re.sub(r"^(\d+)\.\s*", r"\1. ", s)
-    s = _TRAILING_ANSWER_BLANK_RE.sub("", s).strip()
+    s = _strip_trailing_answer_blanks(s)
     return s
 
 
@@ -1256,7 +1304,7 @@ def _infer_standard_subject_footer(title: str) -> str:
         if len(parts) >= 2 and re.search(r"^(?:Round\s*\d+|测试|验收|第\s*\d+\s*套)", parts[0], re.IGNORECASE):
             cleaned = " · ".join(parts[1:])
     cleaned = re.sub(
-        r"\s*(?:[·•—\-]\s*)?(?:期末模拟试卷|期中模拟试卷|全真模拟试卷|模拟训练试卷|模拟试卷|全真模拟卷|模拟训练卷|冲刺预测卷|模拟卷|预测卷|真题卷|空白答题卷|教师解析版|解析版).*$",
+        r"(?<!\s)\s*(?:[·•—\-]\s*)?(?:期末模拟试卷|期中模拟试卷|全真模拟试卷|模拟训练试卷|模拟试卷|全真模拟卷|模拟训练卷|冲刺预测卷|模拟卷|预测卷|真题卷|空白答题卷|教师解析版|解析版).*$",
         "",
         cleaned,
     ).strip()
@@ -1961,7 +2009,7 @@ def build_exam_typst_source(
                 if peek < n and _is_meta_subtitle_line(lines[peek].strip()):
                     meta_line = re.sub(r"\*\*", "", lines[peek].strip())
                     if mode == "student":
-                        meta_line = re.sub(r"\s*[｜|·]\s*教师解析版", " ｜ 空白答题卷", meta_line)
+                        meta_line = re.sub(r"(?<!\s)\s*[｜|·]\s*教师解析版", " ｜ 空白答题卷", meta_line)
                         meta_line = meta_line.replace("教师解析版", "空白答题卷")
                     subtitle_typst = f"[{_convert_inline_markdown_to_typst(meta_line)}]"
                     i = peek + 1
@@ -2360,7 +2408,7 @@ def build_exam_typst_source(
             para_lines.append(nxt)
             i += 1
 
-        raw_para = _TRAILING_ANSWER_BLANK_RE.sub("", " ".join(para_lines)).strip()
+        raw_para = _strip_trailing_answer_blanks(" ".join(para_lines))
         if raw_para:
             # Gaokao "注意事项：" bold heading activates notice-item formatting until first section heading
             if re.match(r"^(?:\*\*)?注意事项[：:]?(?:\*\*)?$", raw_para):

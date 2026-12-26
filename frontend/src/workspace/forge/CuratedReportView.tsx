@@ -147,12 +147,29 @@ export function CuratedReportView({
     setDifficulty(defaultDifficulty)
   }, [defaultDifficulty, notebookId])
 
+  const loadSeqRef = useRef(0)
+  const lastRefreshNonceRef = useRef(refreshNonce)
+  const activeNotebookIdRef = useRef(notebookId)
+  activeNotebookIdRef.current = notebookId
+
   const load = useCallback(async (opts?: { silent?: boolean; preferId?: string | null; forceCreate?: boolean }) => {
-    if (!opts?.silent && !reportsMemoryCache.has(notebookId)) setLoading(true)
+    const seq = ++loadSeqRef.current
+    const targetNb = notebookId
+    const cached = reportsMemoryCache.get(targetNb)
+    if (!opts?.silent) {
+      if (cached) {
+        setReports(cached)
+        setLoading(false)
+      } else {
+        setReports([])
+        setLoading(true)
+      }
+    }
     setError(null)
     try {
-      const list = await listReports(notebookId)
-      reportsMemoryCache.set(notebookId, list)
+      const list = await listReports(targetNb)
+      reportsMemoryCache.set(targetNb, list)
+      if (seq !== loadSeqRef.current || activeNotebookIdRef.current !== targetNb) return
       setReports(list)
       if (list.length > 0) {
         const targetId = opts?.preferId
@@ -171,9 +188,12 @@ export function CuratedReportView({
         setCreatingMode(true)
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current || activeNotebookIdRef.current !== targetNb) return
       setError(err instanceof Error ? err.message : "加载报告失败")
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current && activeNotebookIdRef.current === targetNb) {
+        setLoading(false)
+      }
     }
   }, [notebookId])
 
@@ -183,10 +203,14 @@ export function CuratedReportView({
       preferId: focusMode === "view" ? focusAssetId : null,
       forceCreate: focusMode === "create",
     })
+    return () => {
+      loadSeqRef.current += 1
+    }
   }, [load, notebookId])
 
   useEffect(() => {
-    if (refreshNonce > 0) {
+    if (refreshNonce > 0 && refreshNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = refreshNonce
       void load({ silent: true, preferId: focusMode === "view" ? focusAssetId : null })
     }
   }, [refreshNonce, focusMode, focusAssetId, load])
@@ -234,8 +258,16 @@ export function CuratedReportView({
         onClearLaunchIntent?.()
         setNotice("已提交至后台制作，可在右侧 Forge 进度栏查看实时进度，完成后自动弹窗提醒。")
       } else {
-        const created = await createReport(notebookId, payload)
-        setReports((prev) => [created, ...prev])
+        const targetNb = notebookId
+        const created = await createReport(targetNb, payload)
+        const cached = reportsMemoryCache.get(targetNb)
+        if (cached) reportsMemoryCache.set(targetNb, [created, ...cached.filter((r) => r.id !== created.id)])
+        if (activeNotebookIdRef.current !== targetNb) return
+        setReports((prev) => {
+          const next = [created, ...prev]
+          reportsMemoryCache.set(targetNb, next)
+          return next
+        })
         setActiveId(created.id)
         onClearLaunchIntent?.()
         setCreatingMode(false)
@@ -251,18 +283,28 @@ export function CuratedReportView({
 
   const handleRefine = async () => {
     if (!active || refining || !modelAvailable || !refineText.trim()) return
+    const targetNb = notebookId
+    const submittedText = refineText
     setRefining(true)
     setError(null)
     try {
-      const updated = await refineReport(notebookId, active.id, {
-        instruction: refineText.trim(),
+      const updated = await refineReport(targetNb, active.id, {
+        instruction: submittedText.trim(),
         base_revision: active.revision,
         ...modelSelection,
       })
-      setReports((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
-      setRefineText((draft) => (draft === refineText ? "" : draft))
+      const cached = reportsMemoryCache.get(targetNb)
+      if (cached) reportsMemoryCache.set(targetNb, cached.map((r) => (r.id === updated.id ? updated : r)))
+      if (activeNotebookIdRef.current !== targetNb) return
+      setReports((prev) => {
+        const next = prev.map((r) => (r.id === updated.id ? updated : r))
+        reportsMemoryCache.set(targetNb, next)
+        return next
+      })
+      setRefineText((draft) => (draft === submittedText ? "" : draft))
       onForgeDataChanged?.()
     } catch (err) {
+      if (activeNotebookIdRef.current !== targetNb) return
       setError(err instanceof Error ? err.message : "修订报告失败")
     } finally {
       setRefining(false)
@@ -270,10 +312,15 @@ export function CuratedReportView({
   }
 
   const handleDelete = async (id: string) => {
+    const targetNb = notebookId
     try {
-      await deleteReport(notebookId, id)
+      await deleteReport(targetNb, id)
+      const cached = reportsMemoryCache.get(targetNb)
+      if (cached) reportsMemoryCache.set(targetNb, cached.filter((r) => r.id !== id))
+      if (activeNotebookIdRef.current !== targetNb) return
       setReports((prev) => {
         const next = prev.filter((r) => r.id !== id)
+        reportsMemoryCache.set(targetNb, next)
         if (activeId === id) {
           setActiveId(next[0]?.id ?? null)
           if (next.length === 0) setCreatingMode(true)
@@ -282,6 +329,7 @@ export function CuratedReportView({
       })
       onForgeDataChanged?.()
     } catch (err) {
+      if (activeNotebookIdRef.current !== targetNb) return
       setError(err instanceof Error ? err.message : "删除失败")
     }
   }

@@ -870,14 +870,30 @@ export function PresentationView({
   const [refineText, setRefineText] = useState("")
 
   const stageRef = useRef<HTMLDivElement>(null)
+  const loadDecksSeqRef = useRef(0)
+  const lastRefreshNonceRef = useRef(refreshNonce)
+  const activeNotebookIdRef = useRef(notebookId)
+  activeNotebookIdRef.current = notebookId
 
   const loadDecks = useCallback(
     async (opts?: { silent?: boolean; preferId?: string | null; forceCreate?: boolean }) => {
-      if (!opts?.silent && !presCache.has(notebookId)) setLoading(true)
+      const seq = ++loadDecksSeqRef.current
+      const targetNb = notebookId
+      const cached = presCache.get(targetNb)
+      if (!opts?.silent) {
+        if (cached) {
+          setDecks(cached)
+          setLoading(false)
+        } else {
+          setDecks([])
+          setLoading(true)
+        }
+      }
       setError(null)
       try {
-        const list = await listPresentations(notebookId)
-        presCache.set(notebookId, list)
+        const list = await listPresentations(targetNb)
+        presCache.set(targetNb, list)
+        if (seq !== loadDecksSeqRef.current || activeNotebookIdRef.current !== targetNb) return
         setDecks(list)
         if (list.length > 0) {
           if (opts?.forceCreate) {
@@ -895,9 +911,12 @@ export function PresentationView({
           setCreatingMode(true)
         }
       } catch (err) {
+        if (seq !== loadDecksSeqRef.current || activeNotebookIdRef.current !== targetNb) return
         setError(err instanceof Error ? err.message : "加载教学 PPT 失败")
       } finally {
-        if (!opts?.silent) setLoading(false)
+        if (seq === loadDecksSeqRef.current && activeNotebookIdRef.current === targetNb) {
+          setLoading(false)
+        }
       }
     },
     [notebookId, focusMode],
@@ -905,10 +924,14 @@ export function PresentationView({
 
   useEffect(() => {
     void loadDecks({ preferId: focusAssetId, forceCreate: focusMode === "create" })
+    return () => {
+      loadDecksSeqRef.current += 1
+    }
   }, [loadDecks])
 
   useEffect(() => {
-    if (refreshNonce > 0) {
+    if (refreshNonce > 0 && refreshNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = refreshNonce
       void loadDecks({ silent: true, preferId: focusMode === "view" ? focusAssetId : null })
     }
   }, [refreshNonce, focusAssetId, focusMode, loadDecks])
@@ -979,16 +1002,53 @@ export function PresentationView({
   useEffect(() => {
     if (!paneActive || creatingMode || !activeDeck || isOutlineOnlyDeck) return
     const onKeyDown = (ev: KeyboardEvent) => {
-      const tag = (ev.target as HTMLElement | null)?.tagName
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return
+      if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return
+      if (ev.key === "Escape" && isFullscreen) {
+        ev.preventDefault()
+        setIsFullscreen(false)
+        return
+      }
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return
+      const targetEl = ev.target as HTMLElement | null
+      const tag = targetEl?.tagName
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        targetEl?.isContentEditable ||
+        targetEl?.closest(
+          'input, textarea, select, [contenteditable], [role="textbox"], [role="slider"], dialog, [role="dialog"]',
+        )
+      ) {
+        return
+      }
+      if (
+        document.querySelector('dialog[open], [role="dialog"]:not([hidden]):not([aria-hidden="true"])')
+      ) {
+        return
+      }
+      const rootEl = stageRef.current
+      if (
+        rootEl &&
+        targetEl &&
+        targetEl !== document.body &&
+        targetEl !== document.documentElement &&
+        !rootEl.contains(targetEl)
+      ) {
+        return
+      }
+      if (ev.key === " ") {
+        const interactiveTarget = targetEl?.closest("button, a, summary")
+        if (interactiveTarget || (window.getSelection()?.toString().trim().length ?? 0) > 0) {
+          return
+        }
+      }
       if (ev.key === "ArrowRight" || ev.key === "PageDown" || ev.key === " ") {
         ev.preventDefault()
         handleAdvance()
       } else if (ev.key === "ArrowLeft" || ev.key === "PageUp") {
         ev.preventDefault()
         handleRetreat()
-      } else if (ev.key === "Escape" && isFullscreen) {
-        setIsFullscreen(false)
       }
     }
     window.addEventListener("keydown", onKeyDown)

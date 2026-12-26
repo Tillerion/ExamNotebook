@@ -15,7 +15,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from ...common import WorkspaceError
+from ...common import WorkspaceError, sanitize_error_text
 from ...providers.adapters import run_hub_completion
 from ...providers.public_network import public_egress_enabled
 from ...providers.registry import resolve_slot_runtime
@@ -279,4 +279,8 @@ def extract_standalone_image_source(
     except WorkspaceError:
         raise
     except Exception as exc:
-        raise WorkspaceError(422, "index_parse_failed", f"图片解码或解析失败：{exc}") from exc
+        raise WorkspaceError(
+            422,
+            "index_parse_failed",
+            f"图片解码或解析失败：{sanitize_error_text(str(exc), max_len=240, collapse_whitespace=True)}",
+        ) from exc

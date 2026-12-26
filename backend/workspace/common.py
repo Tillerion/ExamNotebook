@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Iterator
 from datetime import datetime, timezone
@@ -40,6 +41,52 @@ _HTTP_STATUS_CODES = {
     422: "invalid_input",
     503: "service_unavailable",
 }
+
+
+_QUOTED_WIN_PATH_RE = re.compile(r"""(?i)(["'])[A-Z]:[\\/][^"'\r\n<>|]+\1""")
+_WIN_PATH_RE = re.compile(
+    r"""(?i)[A-Z]:(?:\\(?:[^\s:\\/\r\n"'<>|]+(?: +[^\s:\\/\r\n"'<>|]+)*\\)*[^\s"'<>|]+|/[^\s"'<>|]+)"""
+)
+_QUOTED_UNC_PATH_RE = re.compile(r"""(["'])(?:\\\\|/\\|\\/)[^"'\r\n<>|]+\1""")
+_UNC_PATH_RE = re.compile(
+    r"""\\\\(?:[^\s\\/\r\n"'<>|]+(?: +[^\s\\/\r\n"'<>|]+)*\\)*[^\s"'<>|]+"""
+)
+_MIXED_UNC_PATH_RE = re.compile(r"""(?:/\\|\\/)[^\\/\s"'<>|]+[\\/][^\s"'<>|]*""")
+_QUOTED_POSIX_PATH_RE = re.compile(
+    r"""(["'])/(?:Users|home|var|tmp|etc|opt|root|srv|mnt|private)/[^"'\r\n<>|]+\1"""
+)
+_POSIX_PATH_RE = re.compile(
+    r"""(?<!\w)/(?:Users|home|var|tmp|etc|opt|root|srv|mnt|private)/[^\s"'<>|]+"""
+)
+_SECRET_TOKEN_RE = re.compile(
+    r"(?i)(?:\bsk-[A-Za-z0-9_-]{8,}\b|Bearer\s+[A-Za-z0-9._~+/=-]+|"
+    r"\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|authorization)\s*[:=]\s*\S+)"
+)
+
+
+def sanitize_error_text(
+    raw: str | None,
+    *,
+    max_len: int | None = None,
+    collapse_whitespace: bool = False,
+) -> str:
+    """Strip local absolute paths (Windows/UNC/mixed-UNC/POSIX) and secret tokens in linear time."""
+    if not raw:
+        return ""
+    text = str(raw)
+    text = _SECRET_TOKEN_RE.sub("[已脱敏]", text)
+    text = _QUOTED_WIN_PATH_RE.sub(r"\1[路径已隐藏]\1", text)
+    text = _WIN_PATH_RE.sub("[路径已隐藏]", text)
+    text = _QUOTED_UNC_PATH_RE.sub(r"\1[路径已隐藏]\1", text)
+    text = _UNC_PATH_RE.sub("[路径已隐藏]", text)
+    text = _MIXED_UNC_PATH_RE.sub("[路径已隐藏]", text)
+    text = _QUOTED_POSIX_PATH_RE.sub(r"\1[路径已隐藏]\1", text)
+    text = _POSIX_PATH_RE.sub("[路径已隐藏]", text)
+    if collapse_whitespace:
+        text = re.sub(r"\s+", " ", text).strip()
+    if max_len is not None and len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
 
 
 class WorkspaceError(Exception):
@@ -141,9 +188,12 @@ def register_workspace_errors(app: FastAPI) -> None:
     async def handle_workspace_error(
         _request: Request, exc: WorkspaceError
     ) -> JSONResponse:
+        from ..cloud.policy import CLOUD
+
+        message = sanitize_error_text(exc.message) if CLOUD else exc.message
         return JSONResponse(
             status_code=exc.status,
-            content={"detail": {"code": exc.code, "message": exc.message}},
+            content={"detail": {"code": exc.code, "message": message}},
         )
 
     @app.exception_handler(RequestValidationError)
