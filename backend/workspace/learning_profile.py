@@ -10,10 +10,12 @@ import json
 import logging
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
-from typing import Any, Literal
+from typing import Any, Callable, Literal, NamedTuple
 from uuid import UUID, uuid4
+from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
@@ -59,7 +61,18 @@ _ABSOLUTIST_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _EXTRACT_LOCK_GUARD = threading.Lock()
-_EXTRACT_INFLIGHT: set[str] = set()
+# One worker per course. While busy, coalesce wakeups in the latest caller's login context.
+_EXTRACT_INFLIGHT: dict[str, Callable[[], None] | None] = {}
+
+
+class _Approval(NamedTuple):
+    token: str
+    recipient: str
+    content: str
+
+
+# One unused preview per course, or None while sending. No source text survives a request.
+_PREVIEWS: WeakKeyDictionary[WorkspaceStore, dict[str, _Approval | None]] = WeakKeyDictionary()
 
 FactKind = Literal["blind_spot", "misconception", "boundary_gap", "strength"]
 FactStatus = Literal["pinned", "active", "resolved"]
@@ -970,7 +983,7 @@ def _recipient_revision(conn: sqlite3.Connection, store: WorkspaceStore, noteboo
 
 
 def _changed() -> WorkspaceError:
-    return WorkspaceError(409, "memory_dispatch_changed", "学习记忆设置、登录或接收方已变化，请重新确认整理范围。")
+    return WorkspaceError(409, "memory_dispatch_changed", "整理确认已失效，请重新确认整理范围和接收方。")
 
 
 _EXTRACT_SCHEMA: dict[str, Any] = {
@@ -1301,12 +1314,34 @@ def _apply_extracted_facts(
     return extracted_count, merged_count, resolved_count
 
 
+def _extraction_input(
+    conn: sqlite3.Connection, notebook_id: str, pending: _PendingTurns | None,
+) -> tuple[dict[str, Any], dict[str, MemoryFactRef], str | None]:
+    turns, mistakes, refs, latest = _collect_extraction_batch(conn, notebook_id, pending=pending)
+    facts = [
+        {"id": f.id, "topic": f.topic, "fact_text": f.fact_text, "status": f.status}
+        for f in list_course_memory_facts(conn, notebook_id)
+        if f.status in ("pinned", "active") and (pending is None or f.created_at >= pending.start)
+    ][:20]
+    return {
+        "course_title": str(require_notebook(conn, notebook_id)["title"]),
+        "existing_active_facts": facts,
+        "recent_turns": turns,
+        "recent_mistakes": mistakes,
+    }, refs, latest
+
+
+def _content_revision(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 async def extract_course_memory_facts(
     store: WorkspaceStore,
     notebook_id: str,
     *,
     force: bool = False,
     revision: str = "",
+    approved_content: str | None = None,
 ) -> ExtractLearningProfileResponse:
     """Manual extraction includes history only after explicit confirmation."""
     def check(conn: sqlite3.Connection) -> ForgeRuntimeTarget:
@@ -1322,26 +1357,21 @@ async def extract_course_memory_facts(
 
     with store.transaction(write=False) as conn:
         target = check(conn)
-        nb_title = str(require_notebook(conn, notebook_id)["title"])
         pending = None if force else _pending(conn, notebook_id)
         if pending is not None and pending.revision != revision:
             raise _changed()
-        turns, mistakes, valid_refs, latest_ts = _collect_extraction_batch(
-            conn, notebook_id, pending=pending,
-        )
+        user_payload, valid_refs, latest_ts = _extraction_input(conn, notebook_id, pending)
+        if force and _content_revision(user_payload) != approved_content:
+            raise _changed()
+        turns = user_payload["recent_turns"]
         if not force and len(turns) < AUTO_EXTRACT_MIN_TURNS:
             return ExtractLearningProfileResponse(
                 extracted_count=0, merged_count=0, resolved_count=0,
                 skipped_reason=f"新增有效问答不足 {AUTO_EXTRACT_MIN_TURNS} 轮，暂不触发后台提炼。",
                 profile=get_course_learning_profile(conn, notebook_id),
             )
-        existing_active = [
-            {"id": f.id, "topic": f.topic, "fact_text": f.fact_text, "status": f.status}
-            for f in list_course_memory_facts(conn, notebook_id)
-            if f.status in ("pinned", "active") and (pending is None or f.created_at >= pending.start)
-        ][:20]
 
-    if not turns and not mistakes:
+    if not turns and not user_payload["recent_mistakes"]:
         with store.transaction(write=True) as wconn:
             check(wconn)
             rebuild_course_profile_summary(wconn, notebook_id)
@@ -1362,16 +1392,14 @@ async def extract_course_memory_facts(
         "5. 若新对话中明确显示某条已有 active 盲区已被学生独立答对并理清，可将其 id 放入 resolved_fact_ids（不要放入 pinned 条目）。\n"
         "6. 仅输出符合 JSON Schema 的纯 JSON。"
     )
-    user_payload = {
-        "course_title": nb_title,
-        "existing_active_facts": existing_active,
-        "recent_turns": turns,
-        "recent_mistakes": mistakes,
-    }
 
     def before_send() -> None:
         with store.transaction(write=False) as conn:
             check(conn)
+            # Re-read the same admitted IDs for auto, the entire preview window
+            # for manual. Never dispatch a buffered copy of a removed item.
+            if _extraction_input(conn, notebook_id, pending)[0] != user_payload:
+                raise _changed()
 
     # Recheck even after prompt assembly, catalog waits, DNS and retry backoff.
     token = model_dispatch_check.set(before_send)
@@ -1467,25 +1495,39 @@ def schedule_background_memory_extraction(
     except Exception:
         return False
 
-    with _EXTRACT_LOCK_GUARD:
-        if root_key in _EXTRACT_INFLIGHT:
-            return False
-        _EXTRACT_INFLIGHT.add(root_key)
-
-    def _runner() -> None:
+    def _run_once() -> None:
         try:
             with manager.lease() as leased_store:
                 if leased_store is not store:
                     return
                 asyncio.run(extract_course_memory_facts(leased_store, notebook_id, revision=revision))
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             logger.debug("Background V2-5 memory extraction skipped for %s: %s", notebook_id, exc)
-        finally:
+
+    context = copy_context()
+
+    def _admitted() -> None:
+        context.run(_run_once)
+
+    with _EXTRACT_LOCK_GUARD:
+        if root_key in _EXTRACT_INFLIGHT:
+            _EXTRACT_INFLIGHT[root_key] = _admitted
+            return False
+        _EXTRACT_INFLIGHT[root_key] = None
+
+    def _runner() -> None:
+        job = _admitted
+        while True:
+            job()
             with _EXTRACT_LOCK_GUARD:
-                _EXTRACT_INFLIGHT.discard(root_key)
+                followup = _EXTRACT_INFLIGHT.pop(root_key)
+                if followup is None:
+                    return
+                _EXTRACT_INFLIGHT[root_key] = None
+                job = followup
 
     threading.Thread(
-        target=copy_context().run, args=(_runner,),
+        target=_runner,
         name=f"v25-mem-{notebook_id[:8]}",
         daemon=True,
     ).start()
@@ -1843,9 +1885,15 @@ def preview_memory_extraction(
         target = resolve_memory_llm_target(conn)
         if target is None:
             raise WorkspaceError(409, "memory_target_unavailable", "学情模型不可用，请检查学情整理小模型或默认主模型。")
-        return MemoryExtractionPreview(
-            recipient=target.display_label, revision=_recipient_revision(conn, store, nb_id, target),
-        )
+        token = secrets.token_hex(32)
+        recipient = _recipient_revision(conn, store, nb_id, target)
+        content = _content_revision(_extraction_input(conn, nb_id, None)[0])
+        with _EXTRACT_LOCK_GUARD:
+            previews = _PREVIEWS.setdefault(store, {})
+            if nb_id in previews and previews[nb_id] is None:
+                raise WorkspaceError(409, "memory_extract_busy", "正在整理本课学情，请稍后再试。")
+            previews[nb_id] = _Approval(token, recipient, content)
+        return MemoryExtractionPreview(recipient=target.display_label, revision=token)
 
 
 @router.post(
@@ -1859,9 +1907,21 @@ async def extract_learning_profile_route(
     force: bool = Query(default=True),
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ExtractLearningProfileResponse:
-    return await extract_course_memory_facts(
-        store, str(notebook_id), force=force, revision=confirmation.revision,
-    )
+    nb_id = str(notebook_id)
+    # Claim before any I/O. A stale request cannot burn a newer preview.
+    with _EXTRACT_LOCK_GUARD:
+        previews = _PREVIEWS.get(store, {})
+        approval = previews.get(nb_id)
+        if not force or not approval or approval.token != confirmation.revision:
+            raise _changed()
+        previews[nb_id] = None
+    try:
+        return await extract_course_memory_facts(
+            store, nb_id, force=True, revision=approval.recipient, approved_content=approval.content,
+        )
+    finally:
+        with _EXTRACT_LOCK_GUARD:
+            del previews[nb_id]
 
 
 @router.put(

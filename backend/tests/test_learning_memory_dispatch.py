@@ -1,5 +1,6 @@
 """Learning extraction may only send to the chosen recipient within the current consent window."""
 
+import asyncio
 import json
 from pathlib import Path
 import threading
@@ -274,3 +275,139 @@ def test_subscription_catalog_wait_does_not_outlive_confirmation(lab, monkeypatc
         assert requests == ["GET"]
     finally:
         subscription.clear_model_catalog_cache()
+
+
+@pytest.mark.parametrize("change", ["new_turn", "new_fact", "edited_fact", "delete_before_send", "replay"])
+def test_manual_consent_is_single_use_and_bound_to_content(lab, deliveries, monkeypatch, change):
+    client, manager, nb, _ = lab
+    base = API + f"notebooks/{nb}/learning-profile"
+    path = base + "/extract"
+    add_pair(manager, nb, "authorized")
+    fact = client.post(base + "/facts", json={"topic": "极限", "fact_text": "删除前的盲区"}).json()
+    item = base + "/facts/" + fact["id"]
+    approval = client.post(path + "/preview").json()
+    if change == "new_turn":
+        add_pair(manager, nb, "new-after-preview")
+    elif change == "new_fact":
+        client.post(base + "/facts", json={"topic": "其他", "fact_text": "预览后新增"}).raise_for_status()
+    elif change == "edited_fact":
+        client.patch(item, json={"fact_text": "预览后修改"}).raise_for_status()
+    elif change == "delete_before_send":
+        bridge = lp.call_forge_llm_with_runtime
+
+        async def remove_then_send(*args, **kwargs):
+            with manager.lease() as store, store.transaction(write=True) as conn:
+                assert conn.execute("DELETE FROM course_memory_facts WHERE id=?", (fact["id"],)).rowcount == 1
+            return await bridge(*args, **kwargs)
+
+        monkeypatch.setattr(lp, "call_forge_llm_with_runtime", remove_then_send)
+    else:
+        assert client.post(path, json=approval).status_code == 200
+        assert len(deliveries) == 1
+        add_pair(manager, nb, "new-after-consent")
+    assert client.post(path, json=approval).status_code == 409
+    assert len(deliveries) == int(change == "replay")
+
+
+def test_failed_manual_send_needs_new_consent(lab, deliveries, monkeypatch):
+    client, manager, nb, _ = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract"
+    add_pair(manager, nb, "try-again")
+    approval = client.post(path + "/preview").json()
+
+    async def fail(*args, **kwargs):
+        raise lp.WorkspaceError(502, "fixture_failure", "合成上游失败")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lp, "call_forge_llm_with_runtime", fail)
+        assert client.post(path, json=approval).status_code == 502
+    assert client.post(path, json=approval).status_code == 409
+    assert not deliveries
+    fresh = client.post(path + "/preview").json()
+    assert client.post(path, json=fresh).status_code == 200
+    assert len(deliveries) == 1
+
+
+def test_one_manual_sender_for_concurrent_confirmations(lab, deliveries, monkeypatch):
+    client, manager, nb, _ = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract"
+    add_pair(manager, nb, "only-once")
+    superseded = client.post(path + "/preview").json()
+    approval = client.post(path + "/preview").json()
+    assert client.post(path, json=superseded).status_code == 409
+    entered, release = threading.Event(), threading.Event()
+    bridge = lp.call_forge_llm_with_runtime
+
+    async def hold_first(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert await asyncio.to_thread(release.wait, 5)
+        return await bridge(*args, **kwargs)
+
+    monkeypatch.setattr(lp, "call_forge_llm_with_runtime", hold_first)
+    first = []
+    worker = threading.Thread(target=lambda: first.append(client.post(path, json=approval).status_code))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert client.post(path, json=approval).status_code == 409
+        assert client.post(path + "/preview").status_code == 409
+        assert not deliveries
+    finally:
+        release.set()
+        worker.join(6)
+    assert first == [200]
+    assert client.post(path, json=approval).status_code == 409
+    assert len(deliveries) == 1
+    assert client.post(path + "/preview").status_code == 200
+
+
+@pytest.mark.parametrize("change", ["reopen", "switch", "stop_again"])
+def test_four_new_turns_are_rescheduled_when_old_worker_exits(lab, deliveries, monkeypatch, change):
+    client, manager, nb, slots = lab
+    root = Path(manager.settings()["path"])
+    account = dict(sub="alice", client_id="client", login_generation="one", access_token="fake")
+    monkeypatch.setattr(subscription, "grant", lambda: account)
+    entered, release = threading.Event(), threading.Event()
+    bridge = lp.call_forge_llm_with_runtime
+
+    async def hold_response(*args, **kwargs):
+        result = await bridge(*args, **kwargs)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    def batch(prefix):
+        for i in range(4):
+            with subscription.bind_request_login():
+                lp.schedule_background_memory_extraction(
+                    manager, notebook_id=nb, initial_root=root, assistant_id=add_pair(manager, nb, f"{prefix}-{i}"),
+                )
+
+    def enable(on):
+        client.put(API + "settings/learning", json={"memory_auto_extract_enabled": on}).raise_for_status()
+
+    monkeypatch.setattr(lp, "call_forge_llm_with_runtime", hold_response)
+    try:
+        batch("old")
+        assert entered.wait(5)
+        enable(False)
+        batch("disabled")
+        if change == "switch":
+            account.update(sub="bob", login_generation="two")
+        enable(True)
+        slots(memory="c")
+        batch("fresh")
+        if change == "stop_again":
+            enable(False)
+    finally:
+        release.set()
+        for worker in threading.enumerate():
+            if worker.name == f"v25-mem-{nb[:8]}":
+                worker.join(6)
+                assert not worker.is_alive()
+    assert [model for model, _ in deliveries] == (["a"] if change == "stop_again" else ["a", "c"])
+    if change != "stop_again":
+        assert [t["question"] for t in deliveries[1][1]["recent_turns"]] == [f"fresh-{i}" for i in range(4)]
+        with manager.lease() as store, store.transaction() as conn:
+            assert lp.count_pending_new_turns(conn, nb) == 0
