@@ -4,7 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 import threading
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 import httpx
@@ -411,3 +411,148 @@ def test_four_new_turns_are_rescheduled_when_old_worker_exits(lab, deliveries, m
         assert [t["question"] for t in deliveries[1][1]["recent_turns"]] == [f"fresh-{i}" for i in range(4)]
         with manager.lease() as store, store.transaction() as conn:
             assert lp.count_pending_new_turns(conn, nb) == 0
+
+
+def _admit(manager, nb, ids):
+    root = Path(manager.settings()["path"])
+    for mid in ids:
+        lp.schedule_background_memory_extraction(manager, notebook_id=nb, initial_root=root, assistant_id=mid)
+
+
+def _join_extraction(nb):
+    for worker in threading.enumerate():
+        if worker.name == f"v25-mem-{nb[:8]}":
+            worker.join(6)
+            assert not worker.is_alive()
+
+
+def _progress(manager, nb):
+    with manager.lease() as store, store.transaction() as conn:
+        row = conn.execute(
+            "SELECT last_extracted_turn_count FROM course_profile_summaries WHERE notebook_id=?", (nb,),
+        ).fetchone()
+        return (row[0] if row else 0, lp.count_pending_new_turns(conn, nb))
+
+
+@pytest.mark.parametrize("when", ["busy_preview", "busy_submit", "after_auto"])
+def test_auto_excludes_manual_for_same_batch_only(lab, deliveries, monkeypatch, when):
+    client, manager, nb, _ = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract"
+    ids = [add_pair(manager, nb, f"batch-{i}") for i in range(4)]
+    approval = client.post(path + "/preview").json()
+    entered, release = threading.Event(), threading.Event()
+    bridge = lp.call_forge_llm_with_runtime
+
+    async def hold_first(*args, **kwargs):
+        result = await bridge(*args, **kwargs)
+        if not entered.is_set():
+            entered.set()
+            assert await asyncio.to_thread(release.wait, 5)
+        return result
+
+    monkeypatch.setattr(lp, "call_forge_llm_with_runtime", hold_first)
+    try:
+        _admit(manager, nb, ids)
+        assert entered.wait(5)
+        if when == "busy_preview":
+            response = client.post(path + "/preview")
+            assert response.status_code == 409 and "memory_extract_busy" in response.text
+        elif when == "busy_submit":
+            assert client.post(path, json=approval).status_code == 409
+        other = client.post(API + "notebooks", json={"title": "物理"}).json()["id"]
+        add_pair(manager, other, "unrelated")
+        other_path = API + f"notebooks/{other}/learning-profile/extract"
+        assert client.post(other_path, json=client.post(other_path + "/preview").json()).status_code == 200
+        assert _progress(manager, other) == (1, 0)
+    finally:
+        release.set()
+        _join_extraction(nb)
+    # A model returning no facts leaves the visible payload unchanged.
+    assert client.post(path, json=approval).status_code == 409
+    assert _progress(manager, nb) == (4, 0)
+    assert len(deliveries) == 2
+    assert client.post(path, json=client.post(path + "/preview").json()).status_code == 200
+    assert len(deliveries) == 3
+
+
+@pytest.mark.parametrize("extra", [0, 4])
+def test_manual_first_drains_only_new_automatic_turns(lab, deliveries, monkeypatch, extra):
+    client, manager, nb, _ = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract"
+    ids = [add_pair(manager, nb, f"original-{i}") for i in range(4)]
+    _admit(manager, nb, ids[:3])
+    approval = client.post(path + "/preview").json()
+    entered, release = threading.Event(), threading.Event()
+    bridge = lp.call_forge_llm_with_runtime
+
+    async def hold_manual(*args, **kwargs):
+        result = await bridge(*args, **kwargs)
+        if not entered.is_set():
+            entered.set()
+            assert await asyncio.to_thread(release.wait, 5)
+        return result
+
+    monkeypatch.setattr(lp, "call_forge_llm_with_runtime", hold_manual)
+    status = []
+    worker = threading.Thread(target=lambda: status.append(client.post(path, json=approval).status_code))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        # The last answer is visible to manual extraction before the scheduler admits it.
+        _admit(manager, nb, ids[3:])
+        _admit(manager, nb, [add_pair(manager, nb, f"fresh-{i}") for i in range(extra)])
+        _join_extraction(nb)
+        assert len(deliveries) == 1
+        assert _progress(manager, nb) == (0, 4 + extra)
+    finally:
+        release.set()
+        worker.join(6)
+        _join_extraction(nb)
+    assert status == [200]
+    assert _progress(manager, nb) == (4 + extra, 0)
+    assert len(deliveries) == (2 if extra else 1)
+    if extra:
+        assert [t["question"] for t in deliveries[-1][1]["recent_turns"]] == [f"fresh-{i}" for i in range(4)]
+
+
+@pytest.mark.parametrize("mode", ["manual_cancel", "auto_cancel", "auto_error"])
+def test_failed_or_cancelled_extraction_releases_course(lab, deliveries, monkeypatch, mode):
+    client, manager, nb, _ = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract"
+    ids = [add_pair(manager, nb, f"initial-{i}") for i in range(4)]
+    entered = asyncio.Event()
+    bridge = lp.call_forge_llm_with_runtime
+
+    async def interrupted(*args, **kwargs):
+        if mode == "auto_error":
+            raise lp.WorkspaceError(502, "fixture_failure", "合成上游失败")
+        if mode == "auto_cancel":
+            raise asyncio.CancelledError()
+        if not entered.is_set():
+            entered.set()
+            await asyncio.Future()
+        return await bridge(*args, **kwargs)
+
+    async def cancel_manual(store, token):
+        task = asyncio.create_task(lp.extract_learning_profile_route(
+            UUID(nb), lp.MemoryExtractionConfirmation(revision=token), force=True, store=store,
+        ))
+        await asyncio.wait_for(entered.wait(), 5)
+        _admit(manager, nb, ids)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lp, "call_forge_llm_with_runtime", interrupted)
+        if mode == "manual_cancel":
+            token = client.post(path + "/preview").json()["revision"]
+            with manager.lease() as store:
+                asyncio.run(cancel_manual(store, token))
+        else:
+            _admit(manager, nb, ids)
+        _join_extraction(nb)
+    assert _progress(manager, nb) == ((4, 0) if mode == "manual_cancel" else (0, 4))
+    assert len(deliveries) == int(mode == "manual_cancel")
+    assert client.post(path, json=client.post(path + "/preview").json()).status_code == 200
+    assert _progress(manager, nb)[1] == 0

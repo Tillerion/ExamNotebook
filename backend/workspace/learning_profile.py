@@ -61,8 +61,10 @@ _ABSOLUTIST_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _EXTRACT_LOCK_GUARD = threading.Lock()
-# One worker per course. While busy, coalesce wakeups in the latest caller's login context.
-_EXTRACT_INFLIGHT: dict[str, Callable[[], None] | None] = {}
+# Both manual and automatic extractions reserve the course until the result is committed.
+# The value is the latest automatic wakeup received while the course was busy.
+_CourseKey = tuple[Path, str]
+_EXTRACT_INFLIGHT: dict[_CourseKey, Callable[[], None] | None] = {}
 
 
 class _Approval(NamedTuple):
@@ -71,8 +73,8 @@ class _Approval(NamedTuple):
     content: str
 
 
-# One unused preview per course, or None while sending. No source text survives a request.
-_PREVIEWS: WeakKeyDictionary[WorkspaceStore, dict[str, _Approval | None]] = WeakKeyDictionary()
+# One unused preview per course. No source text survives a request.
+_PREVIEWS: WeakKeyDictionary[WorkspaceStore, dict[str, _Approval]] = WeakKeyDictionary()
 
 FactKind = Literal["blind_spot", "misconception", "boundary_gap", "strength"]
 FactStatus = Literal["pinned", "active", "resolved"]
@@ -1456,6 +1458,32 @@ async def extract_course_memory_facts(
     )
 
 
+def _next_extraction(key: _CourseKey) -> Callable[[], None] | None:
+    """Release a course or hand it directly to the queued automatic check."""
+    with _EXTRACT_LOCK_GUARD:
+        followup = _EXTRACT_INFLIGHT.pop(key)
+        if followup is not None:
+            _EXTRACT_INFLIGHT[key] = None
+        return followup
+
+
+def _start_extraction_worker(key: _CourseKey, first: Callable[[], None]) -> bool:
+    def _runner() -> None:
+        job: Callable[[], None] | None = first
+        while job is not None:
+            job()
+            job = _next_extraction(key)
+
+    try:
+        threading.Thread(target=_runner, name=f"v25-mem-{key[1][:8]}", daemon=True).start()
+        return True
+    except RuntimeError:
+        with _EXTRACT_LOCK_GUARD:
+            _EXTRACT_INFLIGHT.pop(key, None)
+        logger.exception("Cannot start course memory worker")
+        return False
+
+
 def schedule_background_memory_extraction(
     manager: WorkspaceManager,
     *,
@@ -1468,7 +1496,7 @@ def schedule_background_memory_extraction(
         with manager.lease() as store:
             if store.root != initial_root:
                 return False
-            root_key = f"{store.root}:{notebook_id}"
+            root_key = (store.root, notebook_id)
             with store.transaction(write=True) as conn:
                 nb = require_notebook(conn, notebook_id)
                 if not check_auto_extract_eligibility(conn, notebook_id, str(nb["title"]))[0]:
@@ -1513,25 +1541,11 @@ def schedule_background_memory_extraction(
         if root_key in _EXTRACT_INFLIGHT:
             _EXTRACT_INFLIGHT[root_key] = _admitted
             return False
+        # Even an empty model response can leave all previewed text unchanged.
+        _PREVIEWS.get(store, {}).pop(notebook_id, None)
         _EXTRACT_INFLIGHT[root_key] = None
 
-    def _runner() -> None:
-        job = _admitted
-        while True:
-            job()
-            with _EXTRACT_LOCK_GUARD:
-                followup = _EXTRACT_INFLIGHT.pop(root_key)
-                if followup is None:
-                    return
-                _EXTRACT_INFLIGHT[root_key] = None
-                job = followup
-
-    threading.Thread(
-        target=_runner,
-        name=f"v25-mem-{notebook_id[:8]}",
-        daemon=True,
-    ).start()
-    return True
+    return _start_extraction_worker(root_key, _admitted)
 
 
 def build_course_memory_prompt_context(
@@ -1870,6 +1884,11 @@ class MemoryExtractionConfirmation(BaseModel):
     revision: StrictStr = Field(min_length=64, max_length=64)
 
 
+def _require_idle(key: _CourseKey) -> None:
+    if key in _EXTRACT_INFLIGHT:
+        raise WorkspaceError(409, "memory_extract_busy", "正在整理本课学情，请稍后重新预览。")
+
+
 @router.post(
     "/notebooks/{notebook_id}/learning-profile/extract/preview",
     dependencies=[Depends(verify_workspace_action)],
@@ -1878,22 +1897,35 @@ def preview_memory_extraction(
     notebook_id: UUID, store: WorkspaceStore = Depends(get_workspace),
 ) -> MemoryExtractionPreview:
     nb_id = str(notebook_id)
-    with store.transaction(write=False) as conn:
-        require_notebook(conn, nb_id)
-        if not resolve_effective_learning_profile(conn, nb_id).memory_enabled:
-            raise WorkspaceError(409, "memory_disabled", "本课学习记忆已关闭，请先在学习偏好或课程规则中开启。")
-        target = resolve_memory_llm_target(conn)
-        if target is None:
-            raise WorkspaceError(409, "memory_target_unavailable", "学情模型不可用，请检查学情整理小模型或默认主模型。")
-        token = secrets.token_hex(32)
-        recipient = _recipient_revision(conn, store, nb_id, target)
-        content = _content_revision(_extraction_input(conn, nb_id, None)[0])
+    key = (store.root, nb_id)
+    # Mark the start of the read: another preview or an automatic batch may
+    # supersede it even if that batch finishes before the snapshot is ready.
+    with _EXTRACT_LOCK_GUARD:
+        _require_idle(key)
+        previews = _PREVIEWS.setdefault(store, {})
+        marker = _Approval(secrets.token_hex(32), "", "")
+        previews[nb_id] = marker
+    try:
+        with store.transaction(write=False) as conn:
+            require_notebook(conn, nb_id)
+            if not resolve_effective_learning_profile(conn, nb_id).memory_enabled:
+                raise WorkspaceError(409, "memory_disabled", "本课学习记忆已关闭，请先在学习偏好或课程规则中开启。")
+            target = resolve_memory_llm_target(conn)
+            if target is None:
+                raise WorkspaceError(409, "memory_target_unavailable", "学情模型不可用，请检查学情整理小模型或默认主模型。")
+            recipient = _recipient_revision(conn, store, nb_id, target)
+            content = _content_revision(_extraction_input(conn, nb_id, None)[0])
+    except Exception:
         with _EXTRACT_LOCK_GUARD:
-            previews = _PREVIEWS.setdefault(store, {})
-            if nb_id in previews and previews[nb_id] is None:
-                raise WorkspaceError(409, "memory_extract_busy", "正在整理本课学情，请稍后再试。")
-            previews[nb_id] = _Approval(token, recipient, content)
-        return MemoryExtractionPreview(recipient=target.display_label, revision=token)
+            if previews.get(nb_id) is marker:
+                del previews[nb_id]
+        raise
+    with _EXTRACT_LOCK_GUARD:
+        _require_idle(key)
+        if previews.get(nb_id) is not marker:
+            raise _changed()
+        previews[nb_id] = _Approval(marker.token, recipient, content)
+    return MemoryExtractionPreview(recipient=target.display_label, revision=marker.token)
 
 
 @router.post(
@@ -1908,20 +1940,24 @@ async def extract_learning_profile_route(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ExtractLearningProfileResponse:
     nb_id = str(notebook_id)
+    key = (store.root, nb_id)
     # Claim before any I/O. A stale request cannot burn a newer preview.
     with _EXTRACT_LOCK_GUARD:
+        _require_idle(key)
         previews = _PREVIEWS.get(store, {})
         approval = previews.get(nb_id)
         if not force or not approval or approval.token != confirmation.revision:
             raise _changed()
-        previews[nb_id] = None
+        del previews[nb_id]
+        _EXTRACT_INFLIGHT[key] = None
     try:
         return await extract_course_memory_facts(
             store, nb_id, force=True, revision=approval.recipient, approved_content=approval.content,
         )
     finally:
-        with _EXTRACT_LOCK_GUARD:
-            del previews[nb_id]
+        followup = _next_extraction(key)
+        if followup is not None:
+            _start_extraction_worker(key, followup)
 
 
 @router.put(
