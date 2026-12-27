@@ -68,6 +68,36 @@ export const subscribe = (notify: () => void) => {
 function checkActive() {
   if (lifetime.signal.aborted) throw new DOMException("会话已结束", "AbortError")
 }
+// A reload can lose the previous /auth/me response. Only a scoped v2 key
+// with an explicit generation can establish a change across that gap.
+function reconcileReviewGeneration(next:Identity, changed=false) {
+  if (next.profile!=="personal" || next.account_id!==next.name ||
+      typeof next.account_generation!=="string" || !next.account_generation ||
+      (!changed && !/^[a-f0-9]{64}$/.test(next.workspace_id ?? ""))) return
+  try {
+    const store=window.sessionStorage
+    const prefix=storageKey("edit:fsrs:")
+    const v2=prefix+"v2:"
+    const discard:string[]=[]
+    for (const key of Object.keys(store)) {
+      if (!key.startsWith(prefix)) continue
+      if (key.startsWith(v2)) {
+        try {
+          const scope=JSON.parse(key.slice(v2.length))
+          if (Array.isArray(scope) && scope.length===4 && scope[0]===next.account_id &&
+              typeof scope[1]==="string" && scope[1] && /^[a-f0-9]{64}$/.test(scope[2]) &&
+              typeof scope[3]==="string" && scope[3]) {
+            if (scope[1]===next.account_generation) continue
+            changed=true
+          }
+        } catch { /* Unrecognized keys cannot establish a generation change. */ }
+      }
+      discard.push(key)
+    }
+    // Keep legacy items parked unless a generation change is confirmed.
+    if (changed) for (const key of discard) store.removeItem(key)
+  } catch { /* Session storage unavailable. */ }
+}
 function clearOfflineStudy(keepReviewQueues=false) {
   lockOffline()
   try { parkPack() } catch { /* Storage unavailable */ }
@@ -313,15 +343,18 @@ export async function syncAccount(before=epoch()) {
     // Retire this document in both directions. Parking never authorizes a send:
     // the new document must independently match the queue's original owner.
     const accountChanged = identity?.account_id && next.account_id && identity.account_id !== next.account_id
-    const generationChanged = identity?.account_generation && next.account_generation &&
-      identity.account_generation !== next.account_generation
-    const parkReviews = !accessChanged && next.profile === "personal" && !accountChanged && !generationChanged
-    end(parkReviews ? "工作区信息有变化，请核对待同步评分。" : "账号已变化，请重新登录。", parkReviews)
+    const generationChanged = next.account_id===next.name && !!identity?.account_generation &&
+      !!next.account_generation && identity.account_generation !== next.account_generation
+    const parkReviews = !accessChanged && next.profile === "personal" && !accountChanged
+    if (parkReviews) reconcileReviewGeneration(next,generationChanged)
+    end(parkReviews && !generationChanged ? "工作区信息有变化，请核对待同步评分。" : "账号已变化，请重新登录。", parkReviews)
     throw Error("账号不匹配")
   }
   if(gateway) await bindReader(next,before,!identity)
   checkActive()
+  const initial = !identity
   identity = next
+  if (initial) reconcileReviewGeneration(next)
   try {
     if (localStorage.getItem(ownerKey)) {
       const signal=offlineSignal("pack")

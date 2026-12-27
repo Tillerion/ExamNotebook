@@ -3561,10 +3561,13 @@ async function loseOneReceipt(page:Page, suffix:string) {
   },suffix)
 }
 
-for (const mode of ["未发送","丢回执","恢复焦点","一次缺工作区","一次缺三字段","持续缺三字段"]) {
+for (const mode of ["未发送","丢回执","恢复焦点","一次缺工作区","一次缺三字段","持续缺三字段","一次缺失后换代","持续缺失后换代"]) {
   test("临时评分队列同账号换库隔离（"+mode+"），回原库只提交该库评分",async({page,request,baseURL,context})=>{
     const sent=mode==="丢回执"
     const incomplete=mode.includes("缺")
+    const changed=mode.endsWith("换代")
+    const persistent=mode.startsWith("持续")
+    let generation="one"
     let missing=0
     const title="切库评分"+mode
     const {headers,path}=await createCourse(request,baseURL!,title)
@@ -3587,7 +3590,7 @@ for (const mode of ["未发送","丢回执","恢复焦点","一次缺工作区",
     await page.route("**/api/v1/auth/refresh",route=>route.fulfill({json:{access_token:"synthetic",expires_in:3600}}))
     await page.route("**/auth/me",route=>{
       const user={name:"alice",profile:"personal",allow_web_search:0,capabilities:["learning","forge","models"]}
-      const account={account_id:"alice",account_generation:incomplete?"one":undefined}
+      const account={account_id:"alice",account_generation:incomplete?generation:undefined}
       if(missing>0){
         missing--
         return route.fulfill({json:mode==="一次缺工作区"?{...user,...account}:user})
@@ -3640,17 +3643,18 @@ for (const mode of ["未发送","丢回执","恢复焦点","一次缺工作区",
     const before=await queues()
     expect(before).toHaveLength(1)
     const [key,value]=before[0]
-    if(mode==="持续缺三字段"){
+    if(persistent){
       const legacyKey=key.split("edit:fsrs:")[0]+"edit:fsrs:"+path.split("/").pop()
       const legacy=JSON.stringify([{id:randomUUID(),rating:3,version:"old"}])
       await page.evaluate(([k,v])=>sessionStorage.setItem(k,v),[legacyKey,legacy])
     }
     const saved=await queues()
-    if(incomplete) missing=mode==="持续缺三字段"?Infinity:1
+    if(changed) generation="two"
+    if(incomplete) missing=persistent?Infinity:1
     else workspace=b
     if(incomplete || mode==="恢复焦点") await focus()
     else await open()
-    expect(new Map(await queues())).toEqual(new Map(saved))
+    if(!changed || persistent) expect(new Map(await queues())).toEqual(new Map(saved))
     if(!incomplete || missing){
       await expect(sync).toHaveCount(0)
       await expect(page.getByText(/待同步 1 张/)).toHaveCount(0)
@@ -3658,9 +3662,21 @@ for (const mode of ["未发送","丢回执","恢复焦点","一次缺工作区",
     expect(writes).toHaveLength(Number(sent))
     workspace=a
     if(missing){
+      await open()
+      expect(new Map(await queues())).toEqual(new Map(saved))
+      await expect(sync).toHaveCount(0)
       missing=0
       await focus()
     }else if(!incomplete) await open()
+    if(changed){
+      expect(await queues()).toEqual([])
+      await open()
+      await expect(sync).toHaveCount(0)
+      expect(await queues()).toEqual([])
+      expect(writes).toEqual([])
+      await page.unrouteAll({behavior:"wait"})
+      return
+    }
     await expect(page.getByText(/待同步 1 张/)).toBeVisible()
     if(mode==="持续缺三字段") await expect(page.getByText(/旧版评分无法确认所属工作区/)).toBeVisible()
     await sync.click()
