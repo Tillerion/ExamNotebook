@@ -429,10 +429,11 @@ export function getNote(
   notebookId: string,
   noteId: string,
   signal?: AbortSignal,
+  workspace?: string,
 ): Promise<Note> {
   return requestJson<Note>(
     `/notebooks/${encodeSegment(notebookId)}/notes/${encodeSegment(noteId)}`,
-    { method: "GET", signal },
+    { method: "GET", signal, workspace },
   )
 }
 

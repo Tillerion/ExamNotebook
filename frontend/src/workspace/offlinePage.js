@@ -71,7 +71,7 @@ if (packOwner && !(packOwner.startsWith("locked:") && packOwner.includes("/v2-")
               button.style.color = ["#b42318","#895400","#147443"][i]
               button.onclick = () => {
                 if (card.rating) return
-                commit(()=>{card.rating=i+1})
+                commit(()=>{card.rating=i+1; card.request_id=crypto.randomUUID()})
               }
               controls.append(button)
             })
@@ -89,7 +89,12 @@ if (packOwner && !(packOwner.startsWith("locked:") && packOwner.includes("/v2-")
             editor.toggleAttribute("data-unsaved", editor.value !== note.markdown)
             for (const b of root.querySelectorAll("button")) b.disabled = b !== store
           }
-          store.onclick = () => commit(()=>{note.markdown=editor.value; note.dirty=true})
+          store.onclick = () => commit(()=>{
+            // Leave an older, unconfirmed edit unnumbered for the version check.
+            if (!note.dirty) note.request_id=crypto.randomUUID()
+            note.markdown=editor.value
+            note.dirty=true
+          })
         }
       }
       render()

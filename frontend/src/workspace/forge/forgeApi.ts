@@ -1185,9 +1185,11 @@ export function restoreMistake(notebookId: string, mistakeId: string, removedAt:
   )
 }
 
-export function fetchFlashcardDeck(notebookId: string): Promise<FlashcardDeck> {
+export function fetchFlashcardDeck(notebookId: string, offline?: {signal:AbortSignal; workspace?:string}): Promise<FlashcardDeck> {
   return requestJson<FlashcardDeck>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/flashcards`,
+    offline && { signal:offline.signal, cache:"no-store",
+      headers:offline.workspace ? {"x-exam-reader":offline.workspace} : undefined },
   )
 }
 

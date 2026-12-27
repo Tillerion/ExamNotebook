@@ -4,14 +4,15 @@ import { createRoot } from "react-dom/client"
 import { afterEach, expect, it, vi } from "vitest"
 import { matchesSavedMarkdown } from "./offlineNoteReceipt"
 import { OfflinePack } from "./OfflinePack"
-import { updateNote } from "./journal/api"
+import { getNote, updateNote } from "./journal/api"
+import { fetchFlashcardDeck, syncQueuedReview } from "./forge/forgeApi"
 import { unlockPack } from "./vault.js"
 
 vi.mock("./ReaderBar", () => ({ useTouchWorkspace: () => false }))
 vi.mock("./readerSession", () => ({ readerSession: () => null }))
 vi.mock("./journal/ChatSheet", () => ({ ChatSheet: vi.fn() }))
-vi.mock("./journal/api", () => ({ updateNote: vi.fn() }))
-vi.mock("./forge/forgeApi", () => ({ syncQueuedReview: vi.fn() }))
+vi.mock("./journal/api", () => ({ getNote: vi.fn(), updateNote: vi.fn() }))
+vi.mock("./forge/forgeApi", () => ({ fetchFlashcardDeck: vi.fn(), syncQueuedReview: vi.fn() }))
 vi.mock("../cloud/client", () => ({ remote: false, packScope: () => "owner" }))
 vi.mock("./offlineKeys", () => ({
   offlineSignal: () => new AbortController().signal, remember: vi.fn(), recall: vi.fn(),
@@ -34,19 +35,98 @@ const receipt = {
 }
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.clearAllMocks()
   localStorage.clear()
 })
 
-async function sync(overrides: Record<string, unknown> = {}, failure?: "save" | "changed") {
+function browser(active: unknown = compatible, controller: unknown = null) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   vi.stubGlobal("isSecureContext", true)
+  vi.stubGlobal("MessageChannel", class {
+    port1 = { close() {}, onmessage: (_: unknown) => {} }
+    port2 = { close() {}, postMessage: (data: string) => this.port1.onmessage({ data }) }
+  })
+  const request = vi.fn((_: string, opts: unknown, fn: () => Promise<void>) => fn())
   vi.stubGlobal("navigator", {
-    locks: { request: (_: string, opts: unknown, fn: () => Promise<void>) => fn() },
-    serviceWorker: { getRegistration: async () => ({ active: true }) },
+    locks: { request },
+    serviceWorker: { controller, getRegistration: async () => ({ active, waiting: compatible }) },
   })
   localStorage.setItem("pack", "ciphertext")
+  return request
+}
+const compatible = {
+  postMessage: (query: string, [port]: MessagePort[]) => {
+    if (query === "exam:offline-editor") port.postMessage("copy-unsaved-v1")
+  },
+}
+
+const old = { postMessage() {} }
+it.each([
+  { action: "同步回电脑", active: old, controller: old },
+  { action: "保存这篇笔记", active: old, controller: old },
+  { action: "解锁暂存包", active: old, controller: old },
+  { action: "清除本机暂存包并重设", active: old, controller: old },
+  { action: "同步回电脑", active: compatible, controller: old },
+  { action: "同步回电脑", active: null, controller: null },
+  { action: "同步回电脑", active: { postMessage: (_: string, [port]: MessagePort[]) => port.postMessage("unknown") }, controller: null },
+])(
+  "blocks $action before taking the lock without a verified active editor %#", async ({action,active,controller}) => {
+    vi.useFakeTimers()
+    const request = browser(active, controller)
+    const container = document.createElement("div")
+    const root = createRoot(container)
+    try {
+      await act(async () => root.render(<OfflinePack course={course} note={receipt} embedded />))
+      await act(async () => {
+        Array.from(container.querySelectorAll("button")).find(b => b.textContent === action)!.click()
+        await vi.advanceTimersByTimeAsync(5000)
+      })
+      expect(request).not.toHaveBeenCalled()
+      expect(container.textContent).toMatch(/请先复制.*关闭.*重新打开/)
+      expect(localStorage.getItem("pack")).toBe("ciphertext")
+    } finally {
+      act(() => root.unmount())
+    }
+  },
+)
+
+it("keeps unnumbered operations with changed versions without sending them, and syncs an independent rating", async () => {
+  browser()
+  const card = { id: "first", front: "", back: "", updated_at: "v1", rating: 2 as const }
+  const other = { ...card, id: "second" }
+  const data = { course, cards: [card, other], note: { ...original, request_id: undefined } }
+  const save = vi.fn(async () => {})
+  vi.mocked(unlockPack).mockResolvedValue({ data, key: {} as CryptoKey, save, check() {} })
+  vi.mocked(getNote).mockResolvedValue(receipt)
+  const current = {
+    ...card, notebook_id: course, card_type: "qa" as const, source_citation: "", source_id: null, tags: [],
+    difficulty: "L1" as const, due_at: "", reps: 1, lapses: 0, state: 1, is_due: false, next_intervals: {}, created_at: "",
+  }
+  vi.mocked(fetchFlashcardDeck).mockResolvedValue({
+    due_queue: [], daily_new_limit: 0, reviewed_today: 0, due_count: 0, new_count: 0,
+    cards: [{ ...current, updated_at: "v2" }, { ...current, id: other.id }],
+  })
+  const container = document.createElement("div")
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<OfflinePack course={course} note={receipt} embedded />))
+    await act(async () => Array.from(container.querySelectorAll("button")).find(b => b.textContent === "同步回电脑")!.click())
+    expect(syncQueuedReview).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(syncQueuedReview).mock.calls[0][1]).toBe("second")
+    expect(updateNote).not.toHaveBeenCalled()
+    expect(data.cards).toEqual([card])
+    expect(card).not.toHaveProperty("request_id")
+    expect(data.note).toEqual({ ...original, request_id: undefined })
+    expect(container.textContent).toMatch(/已同步 1 项.*2 项.*核对/)
+  } finally {
+    act(() => root.unmount())
+  }
+})
+
+async function sync(overrides: Record<string, unknown> = {}, failure?: "save" | "changed") {
+  browser()
   const data = { course, cards: [], note: { ...original } }
   let stored = { ...original }
   const save = vi.fn(async () => {

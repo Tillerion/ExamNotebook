@@ -1,5 +1,10 @@
 // Never intercept authenticated fetches, API routes, media or streams.
 // Existing tabs keep the current worker until closed. No forced reload.
+// Advertise the embedded editor's handling of draft text on pack changes.
+self.addEventListener("message", event => {
+  if (event.data === "exam:offline-editor") event.ports[0]?.postMessage("copy-unsaved-v1")
+})
+
 // Keep the public recovery document in the worker itself. This also works
 // when Cache Storage is unavailable or evicted by the mobile browser.
 self.addEventListener("fetch", event => {
