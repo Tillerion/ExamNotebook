@@ -3561,9 +3561,11 @@ async function loseOneReceipt(page:Page, suffix:string) {
   },suffix)
 }
 
-for (const mode of ["未发送","丢回执","恢复焦点"]) {
+for (const mode of ["未发送","丢回执","恢复焦点","一次缺工作区","一次缺三字段","持续缺三字段"]) {
   test("临时评分队列同账号换库隔离（"+mode+"），回原库只提交该库评分",async({page,request,baseURL,context})=>{
     const sent=mode==="丢回执"
+    const incomplete=mode.includes("缺")
+    let missing=0
     const title="切库评分"+mode
     const {headers,path}=await createCourse(request,baseURL!,title)
     const cards=path+"/forge/flashcards"
@@ -3583,10 +3585,15 @@ for (const mode of ["未发送","丢回执","恢复焦点"]) {
       observer.observe(document,{childList:true,subtree:true})
     })
     await page.route("**/api/v1/auth/refresh",route=>route.fulfill({json:{access_token:"synthetic",expires_in:3600}}))
-    await page.route("**/auth/me",route=>route.fulfill({json:{
-      name:"alice",account_id:"alice",profile:"personal",workspace_id:workspace,
-      allow_web_search:0,capabilities:["learning","forge","models"],
-    }}))
+    await page.route("**/auth/me",route=>{
+      const user={name:"alice",profile:"personal",allow_web_search:0,capabilities:["learning","forge","models"]}
+      const account={account_id:"alice",account_generation:incomplete?"one":undefined}
+      if(missing>0){
+        missing--
+        return route.fulfill({json:mode==="一次缺工作区"?{...user,...account}:user})
+      }
+      return route.fulfill({json:{...user,...account,workspace_id:workspace}})
+    })
     // Both workspaces expose the same card ID and revision. Observe the actual
     // queue requests without forwarding a simulated gateway to a local account.
     await page.route("**"+path+"/**",async route=>{
@@ -3623,23 +3630,45 @@ for (const mode of ["未发送","丢回执","恢复焦点"]) {
       await sync.click()
       await expect(page.getByText(/已停止同步/)).toBeVisible()
     }
-    workspace=b
-    if(mode==="恢复焦点"){
+    const focus=async()=>{
       const reloaded=page.waitForEvent("framenavigated",frame=>frame===page.mainFrame())
       await page.evaluate(()=>window.dispatchEvent(new Event("focus")))
       await reloaded
       await open(false)
-    }else await open()
-    await expect(sync).toHaveCount(0)
-    await expect(page.getByText(/待同步 1 张/)).toHaveCount(0)
+    }
+    const queues=()=>page.evaluate(()=>Object.entries(sessionStorage).filter(([key])=>key.includes("edit:fsrs:")))
+    const before=await queues()
+    expect(before).toHaveLength(1)
+    const [key,value]=before[0]
+    if(mode==="持续缺三字段"){
+      const legacyKey=key.split("edit:fsrs:")[0]+"edit:fsrs:"+path.split("/").pop()
+      const legacy=JSON.stringify([{id:randomUUID(),rating:3,version:"old"}])
+      await page.evaluate(([k,v])=>sessionStorage.setItem(k,v),[legacyKey,legacy])
+    }
+    const saved=await queues()
+    if(incomplete) missing=mode==="持续缺三字段"?Infinity:1
+    else workspace=b
+    if(incomplete || mode==="恢复焦点") await focus()
+    else await open()
+    expect(new Map(await queues())).toEqual(new Map(saved))
+    if(!incomplete || missing){
+      await expect(sync).toHaveCount(0)
+      await expect(page.getByText(/待同步 1 张/)).toHaveCount(0)
+    }
     expect(writes).toHaveLength(Number(sent))
     workspace=a
-    await open()
+    if(missing){
+      missing=0
+      await focus()
+    }else if(!incomplete) await open()
     await expect(page.getByText(/待同步 1 张/)).toBeVisible()
+    if(mode==="持续缺三字段") await expect(page.getByText(/旧版评分无法确认所属工作区/)).toBeVisible()
     await sync.click()
     await expect(sync).toHaveCount(0)
     expect(writes).toHaveLength(Number(sent)+1)
     expect(writes[0].owner).toBe(a)
+    expect(writes[0].payload).toMatchObject({request_id:JSON.parse(value)[0].request_id})
+    expect(await queues()).toEqual(saved.filter(([k])=>k!==key))
     if(sent) expect(writes[1]).toEqual(writes[0])
     await page.unrouteAll({behavior:"wait"})
   })

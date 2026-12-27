@@ -304,16 +304,19 @@ export async function syncAccount(before=epoch()) {
   if (!res.ok) throw Error("无法确认账号状态")
   const next: Identity = await res.json()
   checkActive()
-  if (!/^[a-z][a-z0-9_-]{0,31}$/.test(next.name) || (identity && (identity.name !== next.name || identity.account_id !== next.account_id || identity.account_generation !== next.account_generation || identity.workspace_id !== next.workspace_id || identity.profile !== next.profile || JSON.stringify(identity.capabilities) !== JSON.stringify(next.capabilities)))) {
-    // A focus/periodic check can discover the same workspace switch as a
-    // reload. Retire the document as usual, but leave the tab's queues parked.
-    const switchedWorkspace = identity?.profile==="personal" && next.profile==="personal" &&
-      identity.name===next.name && !!identity.account_id && identity.account_id===next.account_id &&
-      identity.account_generation===next.account_generation &&
-      JSON.stringify(identity.capabilities)===JSON.stringify(next.capabilities) &&
-      /^[a-f0-9]{64}$/.test(identity.workspace_id ?? "") && /^[a-f0-9]{64}$/.test(next.workspace_id ?? "") &&
-      identity.workspace_id!==next.workspace_id
-    end("账号已变化，请重新登录。", switchedWorkspace)
+  const accessChanged = !/^[a-z][a-z0-9_-]{0,31}$/.test(next.name) || (identity && (
+    identity.name !== next.name || identity.profile !== next.profile ||
+    JSON.stringify(identity.capabilities) !== JSON.stringify(next.capabilities)))
+  if (accessChanged || (identity && (identity.account_id !== next.account_id ||
+      identity.account_generation !== next.account_generation || identity.workspace_id !== next.workspace_id))) {
+    // The gateway can omit ownership fields while the workspace is unavailable.
+    // Retire this document in both directions. Parking never authorizes a send:
+    // the new document must independently match the queue's original owner.
+    const accountChanged = identity?.account_id && next.account_id && identity.account_id !== next.account_id
+    const generationChanged = identity?.account_generation && next.account_generation &&
+      identity.account_generation !== next.account_generation
+    const parkReviews = !accessChanged && next.profile === "personal" && !accountChanged && !generationChanged
+    end(parkReviews ? "工作区信息有变化，请核对待同步评分。" : "账号已变化，请重新登录。", parkReviews)
     throw Error("账号不匹配")
   }
   if(gateway) await bindReader(next,before,!identity)
