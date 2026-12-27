@@ -985,7 +985,10 @@ async def _create_quiz_session(
             else:
                 questions = [QuizQuestion(**q) for q in saved["questions"]]
                 required_checks = {(number, kind) for number, kind in saved["required_checks"]}
-                failed_calculations = {(n, k): digest for n, k, digest in saved.get("failed_calculations", [])}
+                # Older checkpoints could silently drop later contradictions.
+                # Preserve their obligations but never trust a first-only digest.
+                if saved.get("calculation_history_version") == 1:
+                    failed_calculations = {(n, k): digest for n, k, digest in saved.get("failed_calculations", [])}
             if questions:
                 parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题")
 
@@ -993,7 +996,8 @@ async def _create_quiz_session(
         rows = [q.model_dump() for q in questions]
         payload = rows if req.quality_mode == "fast" else {
             "questions": rows, "required_checks": sorted(required_checks),
-            "failed_calculations": [[n, k, digest] for (n, k), digest in failed_calculations.items()],
+            "calculation_history_version": 1,
+            "failed_calculations": [[n, k, digest] for (n, k), digest in sorted(failed_calculations.items())],
         }
         with store.transaction(write=True) as conn:
             conn.execute(
@@ -1006,10 +1010,9 @@ async def _create_quiz_session(
     def remember_conflicts(checks: set[tuple[int, str]]) -> None:
         # Keep the original batch until the verified result is committed. A
         # cancelled or failed repair must not remove any review obligations.
-        # The original calculation (or its absence) is fixed on first rejection.
-        if not checks <= required_checks:
-            required_checks.update(checks)
-            save_checkpoint()
+        # A new failure can invalidate a digest without adding a check.
+        required_checks.update(checks)
+        save_checkpoint()
 
     if is_auto_count:
         auto_batch_size = 12 if runtime_cap.recommended_batch_scale <= 0.6 else _QUIZ_BATCH_SIZE

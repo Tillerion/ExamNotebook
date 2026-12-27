@@ -321,6 +321,116 @@ def test_missing_calculation_cannot_be_supplied_by_a_later_retry(responses, sour
         assert not responses
 
 
+def _calculation_cases(kind):
+    if kind == "sql":
+        question = dict(OUTPUT, stem="SQL 计算题，SELECT 22 / 2 FROM (SELECT 1) 的唯一值是多少？")
+
+        def query(expr, value):
+            return {"checks": [dict(kind=kind, question_number=1, code=f"SELECT {expr} FROM (SELECT 1);",
+                                    expected_rows_json=json.dumps([[value]]))]}
+
+        return question, query("20 / 2", 11), query("22 / 2", 10), query("20 / 2", 10), query("22/2", 11)
+    question = OUTPUT if kind == "python" else dict(OUTPUT, stem="计算题，求 19 减去 8 的差。")
+    other, original = ("6+4", "8+3") if kind == "python" else ("20-10", "19-8")
+    return (question, _check(f"assert {other} == 11", kind=kind),
+            _check(f"total={original}\nassert total == 10", kind=kind),
+            _computed(other, question["stem"], kind=kind), _computed(original, question["stem"], kind=kind))
+
+
+@pytest.mark.parametrize("kind", ["python", "math", "sql"])
+@pytest.mark.parametrize("grouped,reverse", [(False, False), (False, True), (True, False), (True, True)])
+def test_distinct_failures_stay_ambiguous_across_rounds_and_restarts(responses, kind, grouped, reverse):
+    question, neighbor, original, old_value, correct = _calculation_cases(kind)
+    first, second = (original, neighbor) if reverse else (neighbor, original)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        initial = {"checks": first["checks"] + second["checks"]} if grouped else first
+        responses.extend([{"questions": [question]}, initial, {"repaired": []}])
+        _reject(client, path, payload)
+        if not grouped:
+            responses.extend([second, {"repaired": []}])
+            _reject(client, path, payload)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        responses.append(old_value)
+        _reject(client, path, payload)
+        # Neither the last failure nor a later duplicate can restore a unique basis.
+        responses.extend([original, FIX_OUTPUT, correct])
+        _reject(client, path, payload)
+        responses.append(old_value)
+        _reject(client, path, payload)
+        assert not responses
+
+
+@pytest.mark.parametrize("kind", ["python", "math", "sql"])
+def test_verified_result_contradicting_the_key_cannot_be_forgotten(responses, kind):
+    question, neighbor, _, old_value, correct = _calculation_cases(kind)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [question]}, neighbor, {"repaired": []}])
+        _reject(client, path, payload)
+        # The computation ran successfully but its value contradicts the key.
+        responses.append(correct)
+        _reject(client, path, payload)
+        responses.append(old_value)
+        _reject(client, path, payload)
+        assert not responses
+
+
+@pytest.mark.parametrize("kind", ["python", "math", "sql"])
+def test_duplicate_failure_is_one_basis_and_allows_verified_correction(responses, kind):
+    question, _, original, _, correct = _calculation_cases(kind)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [question]}, {"checks": original["checks"] * 2}, {"repaired": []}])
+        _reject(client, path, payload)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        responses.extend([original, FIX_OUTPUT, correct])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert result.json()["questions"][0]["answer"] == "B"
+        assert not responses
+
+
+def test_second_failure_persists_before_repair_is_interrupted(responses):
+    question, neighbor, original, old_value, _ = _calculation_cases("python")
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [question]}, neighbor, {"repaired": []}])
+        _reject(client, path, payload)
+        responses.extend([original, WorkspaceError(502, "interrupted", "中断")])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.json()["detail"]["code"] == "interrupted"
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        responses.append(old_value)
+        _reject(client, path, payload)
+        assert not responses
+
+
+def test_legacy_first_only_digest_is_not_a_complete_history(responses):
+    question, neighbor, _, old_value, correct = _calculation_cases("python")
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [question]}, neighbor, {"repaired": []}])
+        _reject(client, path, payload)
+        with app.state.workspace.lease() as store, store.transaction(write=True) as conn:
+            saved = json.loads(conn.execute("SELECT questions_json FROM forge_quiz_checkpoints").fetchone()[0])
+            legacy = {k: saved[k] for k in ("questions", "required_checks", "failed_calculations")}
+            assert legacy["failed_calculations"]
+            conn.execute("UPDATE forge_quiz_checkpoints SET questions_json = ?", (json.dumps(legacy),))
+        responses.append(old_value)
+        _reject(client, path, payload)
+        # A fresh generation must not inherit the old question's obligations.
+        responses.extend([{"questions": [dict(question, answer="B")]}, correct])
+        result = client.post(path, headers=WRITE, json=dict(payload, title="全新测验"))
+        assert result.status_code == 200, result.text
+        assert not responses
+
+
 def test_unmarked_legacy_complete_checkpoint_is_regenerated(responses):
     with TestClient(app, base_url=WRITE["Origin"]) as client:
         path, payload = _request(client)

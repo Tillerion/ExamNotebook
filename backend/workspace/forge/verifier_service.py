@@ -631,15 +631,19 @@ async def _run_l2_sandbox_verification(
 
     def record_conflict(number: int, method: str, digest: str | None) -> None:
         key = (number, method)
-        if isinstance(quiz, list) and key not in outcome._required_checks:
-            # Only an unambiguous initial rejection can identify the calculation.
-            # Never let a later failure fill a missing or legacy digest.
-            outcome._required_checks.add(key)
-            if digest and sum(
-                1 for row in checks if isinstance(row, dict)
-                and (row.get("question_number"), row.get("kind")) == key
-            ) == 1:
-                outcome._failed_calculations[key] = digest
+        if isinstance(quiz, list):
+            # Merge each failure, whether in one batch, a repair or a later retry.
+            # A required check without a digest is permanently ambiguous for
+            # this candidate. Repetition cannot turn it back into a unique one.
+            outcome._checked.discard(key)
+            if key not in outcome._required_checks:
+                outcome._required_checks.add(key)
+                if digest:
+                    outcome._failed_calculations[key] = digest
+            elif key in outcome._failed_calculations and outcome._failed_calculations[key] != digest:
+                del outcome._failed_calculations[key]
+            else:
+                return
         if outcome._on_conflicts:
             outcome._on_conflicts({key})
 
@@ -699,14 +703,12 @@ async def _run_l2_sandbox_verification(
             if isinstance(quiz, list) and (qnum, kind) in outcome._required_checks:
                 # Matching the model's expected rows is insufficient if it
                 # switched queries or the current answer still says otherwise.
-                # Legacy checkpoints stored the exact query digest.
-                if outcome._failed_calculations.get((qnum, kind)) not in (
-                    sql_digest, hashlib.sha256(query.encode()).hexdigest()
-                ):
-                    continue
                 value = (rows[0][0] if len(rows) == 1 and len(rows[0]) == 1
                          else json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
                 if not _quiz_result_matches(quiz[qnum - 1], value):
+                    record_conflict(qnum, kind, sql_digest)
+                    continue
+                if outcome._failed_calculations.get((qnum, kind)) != sql_digest:
                     continue
         if not run_res.ok and run_res.exception_type != "AssertionError":
             continue
@@ -716,7 +718,7 @@ async def _run_l2_sandbox_verification(
             question = quiz[qnum - 1]
             digest = outcome._failed_calculations.get((qnum, kind))
             comparison = _quiz_calculation(code)
-            if not digest or not comparison or comparison[0] != digest:
+            if not digest or not comparison:
                 continue
             if run_res.payload.get("stem") == question["stem"] and "computed" in run_res.payload:
                 actual = run_res.payload["computed"]
@@ -727,15 +729,22 @@ async def _run_l2_sandbox_verification(
                 # A matching equality assertion actually ran in the sandbox.
                 actual = comparison[1]
                 if not _quiz_result_matches(question, actual):
+                    record_conflict(qnum, kind, comparison[0])
                     continue
             else:
+                continue
+            if comparison[0] != digest:
+                # A different calculation cannot validate or repair this
+                # answer, but a contradictory result makes the basis ambiguous.
+                if mismatch:
+                    record_conflict(qnum, kind, comparison[0])
                 continue
         if run_res.ok and not stdout_fail and not mismatch:
             outcome._checked.add((qnum, kind))
         else:
             outcome.l2_failures += 1
             comparison = (_quiz_calculation(code) if isinstance(quiz, list)
-                          and run_res.exception_type == "AssertionError" else None)
+                          and (mismatch or run_res.exception_type == "AssertionError") else None)
             record_conflict(qnum, kind, comparison[0] if comparison else None)
             ev_parts = []
             if mismatch:
