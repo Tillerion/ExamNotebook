@@ -653,8 +653,10 @@ def test_book_unavailable_target_requires_explicit_reselection(
         assert calls == [(default.cfg.id, "mock-book-llm", True)] * 2
 
 
-@pytest.mark.parametrize("action", ["compile", "rewrite", "job", "batch", "other_style", "cancel", "failure"])
-def test_manuscript_saved_during_generation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str) -> None:
+@pytest.mark.parametrize("action", [
+    "compile", "rewrite", "job", "batch", "other_style", "cancel", "failure", "failure_after_save",
+])
+def test_manuscript_saved_around_generation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str) -> None:
     import asyncio
     import time
 
@@ -662,6 +664,14 @@ def test_manuscript_saved_during_generation(monkeypatch: pytest.MonkeyPatch, tmp
     monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("EXAMNOTEBOOK_DISABLE_EMBEDDINGS", "1")
     calls = []
+
+    def save_manuscript():
+        for text in ("手稿一", "手稿二"):
+            with ws.lease() as store, store.transaction(write=True) as conn:
+                book_service.update_book_block_manual(
+                    conn, nb, bid, cid, block["id"],
+                    book_service.BookBlockManualUpdateRequest(title=text, content={"markdown": text}),
+                )
 
     async def fake_llm(target, *, schema_name, **kwargs):
         if schema_name == "forge_book_outline":
@@ -675,16 +685,11 @@ def test_manuscript_saved_during_generation(monkeypatch: pytest.MonkeyPatch, tmp
             if schema_name == "forge_book_block_rewrite":
                 payload = payload["blocks"][1]
             if len(calls) == 2:
-                # The provider is still in flight. Commit two edits on a separate connection.
-                for text in ("手稿一", "手稿二"):
-                    with ws.lease() as store, store.transaction(write=True) as conn:
-                        book_service.update_book_block_manual(
-                            conn, nb, bid, cid, block["id"],
-                            book_service.BookBlockManualUpdateRequest(title=text, content={"markdown": text}),
-                        )
+                if action != "failure_after_save":
+                    save_manuscript()
                 if action == "cancel":
                     raise asyncio.CancelledError
-                if action == "failure":
+                if action in ("failure", "failure_after_save"):
                     raise book_service.WorkspaceError(502, "test_upstream_error", "模拟重编失败")
         return ForgeLLMResult(text=json.dumps(payload), generation_mode="llm", provider_name="Mock", model=target.model_id)
 
@@ -701,6 +706,8 @@ def test_manuscript_saved_during_generation(monkeypatch: pytest.MonkeyPatch, tmp
         first = client.post(f"{path}/confirm", json={}, headers=WRITE).json()["chapters"][0]
         cid, block = first["id"], first["blocks"][1]
         chapter_path = f"{path}/chapters/{cid}"
+        if action == "failure_after_save":
+            save_manuscript()
         if action in ("job", "batch", "cancel"):
             job = (
                 {"kind": "study_book_compile_all", "payload": {"book_id": bid, "chapter_ids": [cid], "force_compiled": True}}
@@ -727,7 +734,8 @@ def test_manuscript_saved_during_generation(monkeypatch: pytest.MonkeyPatch, tmp
             if action == "other_style":
                 req["writing_style"] = "beginner_vivid"
             res = client.post(f"{chapter_path}/compile", json=req, headers=WRITE)
-            assert res.status_code == {"other_style": 200, "failure": 502}.get(action, 409), res.text
+            expected = {"other_style": 200, "failure": 502, "failure_after_save": 502}
+            assert res.status_code == expected.get(action, 409), res.text
 
         assert len(calls) == 2
         after = client.get(path).json()["chapters"][0]
@@ -740,6 +748,16 @@ def test_manuscript_saved_during_generation(monkeypatch: pytest.MonkeyPatch, tmp
             assert after["revision"] == first["revision"]
             assert after["blocks"][1]["id"] == block["id"]
             assert after["blocks"][1]["content"]["markdown"] == "手稿二"
+
+    if action in ("failure", "failure_after_save"):
+        with TestClient(app, base_url="http://127.0.0.1:8146") as reopened:
+            assert Path(app.state.workspace.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
+            result = reopened.post(f"{path}/compile-all", json={}, headers=WRITE)
+            assert result.status_code == 200, result.text
+            chapters = result.json()["chapters"]
+            assert [ch["status"] for ch in chapters] == ["ready"] * 3
+            assert chapters[0]["blocks"] == after["blocks"]
+            assert len(calls) == 4  # Only the two pending chapters were compiled after reopening.
 
 
 def test_book_job_reports_partial_failure_and_retries_only_failed_chapters(
