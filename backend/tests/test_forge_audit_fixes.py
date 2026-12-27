@@ -494,6 +494,32 @@ def _pages(first, last):
     return [{"index": i, "title": f"测试第{i}页", "layout": "content_bullets"} for i in range(first, last + 1)]
 
 
+@pytest.mark.parametrize("case", ["legacy", "missing_stamp", "missing_revision", "edited", "same_revision"])
+def test_ppt_delete_requires_confirmed_version(presentation_case, case):
+    client, url, req, _, _ = presentation_case
+    deck = client.post(url, json=req, headers=WRITE).json()
+    path = f"{url}/{deck['id']}"
+    params = {"base_revision": deck["revision"], "base_updated_at": deck["updated_at"]}
+    if case == "legacy":
+        params.clear()
+    elif case == "missing_stamp":
+        del params["base_updated_at"]
+    elif case == "missing_revision":
+        del params["base_revision"]
+    elif case == "edited":
+        assert client.patch(path + "/outline", json={"title": "新版"}, headers=WRITE).status_code == 200
+    else:
+        assert client.patch(path + "/theme", json={"theme": "dark_tech"}, headers=WRITE).status_code == 200
+    before = client.get(path).json()
+    rejected = client.delete(path, params=params, headers=WRITE)
+    assert rejected.status_code == 409
+    assert "刷新" in rejected.json()["detail"]["message"]
+    assert client.get(path).json() == before
+    confirmed = {"base_revision": before["revision"], "base_updated_at": before["updated_at"]}
+    assert client.delete(path, params=confirmed, headers=WRITE).status_code == 200
+    assert client.get(path).status_code == 404
+
+
 @pytest.fixture()
 def blocked_svg(presentation_case):
     client, url, req, replies, _ = presentation_case

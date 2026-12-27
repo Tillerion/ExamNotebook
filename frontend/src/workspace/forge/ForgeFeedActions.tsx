@@ -24,7 +24,6 @@ const removers = {
   mindmap: deleteMindMap,
   quiz: deleteQuizSession,
   interactive_html: deleteInteractiveHtmlArtifact,
-  presentation: deletePresentation,
   audio_overview: deleteAudioOverview,
   study_book: deleteStudyBook,
 }
@@ -92,7 +91,10 @@ export function ForgeFeedActions({
   }
 
   const selection = sourceSelection(entry)
-  const remove = entry.kind === "flashcards" ? undefined : removers[entry.kind]
+  // The menu owns the entry selected by the user, even if the feed refreshes underneath it.
+  const remove = entry.kind === "flashcards" ? undefined
+    : entry.kind === "presentation" ? () => deletePresentation(notebookId, entry)
+    : removers[entry.kind]
 
   useLayoutEffect(() => {
     if (action || !menu.current) return
@@ -199,7 +201,7 @@ export function ForgeFeedActions({
   if (action) {
     return (
       <ForgeActionDialog title={action === "sources" ? "已发布来源" : action === "delete" ? "删除成果" : "成果属性"} onClose={dismiss}>
-        <p>{entry.title}</p>
+        <p>{entry.title}{action === "delete" && entry.kind === "presentation" && entry.revision ? ` · v${entry.revision}` : ""}</p>
         {action === "delete" ? (
           <>
             <p>确定删除这份 Forge 成果？已发布的来源可在来源栏中管理。</p>

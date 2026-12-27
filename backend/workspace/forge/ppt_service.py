@@ -1030,13 +1030,22 @@ def update_presentation_theme(
     return get_presentation(conn, notebook_id, pres_id)
 
 
-def delete_presentation(conn: sqlite3.Connection, notebook_id: str, pres_id: str) -> None:
+def delete_presentation(
+    conn: sqlite3.Connection, notebook_id: str, pres_id: str,
+    *, base_revision: int | None, base_updated_at: str | None,
+) -> None:
+    # Optional images, theme changes and renames also change the confirmed snapshot.
+    if not base_revision or not base_updated_at:
+        raise WorkspaceError(409, "forge_revision_conflict", "无法确认要删除的版本，请刷新后重新确认。")
     changed = conn.execute(
-        "DELETE FROM forge_presentations WHERE id = ? AND notebook_id = ?",
-        (pres_id, notebook_id),
+        "DELETE FROM forge_presentations WHERE id = ? AND notebook_id = ? AND revision = ? AND updated_at = ?",
+        (pres_id, notebook_id, base_revision, base_updated_at),
     ).rowcount
     if not changed:
-        raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的演示 PPT。")
+        if not conn.execute("SELECT 1 FROM forge_presentations WHERE id = ? AND notebook_id = ?",
+                            (pres_id, notebook_id)).fetchone():
+            raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的演示 PPT，请刷新后重新确认。")
+        raise WorkspaceError(409, "forge_revision_conflict", "演示文稿已更新，未删除。请刷新后重新确认。")
 
 
 def _resolve_slide_range(req: PresentationCreateRequest) -> tuple[int, int, str]:

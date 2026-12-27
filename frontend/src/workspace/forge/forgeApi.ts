@@ -2019,9 +2019,17 @@ export function generatePresentationSlideVisual(
   )
 }
 
-export function deletePresentation(notebookId: string, presId: string): Promise<{ deleted: boolean }> {
+export async function deletePresentation(
+  notebookId: string,
+  confirmed: Pick<ForgeFeedItem, "id" | "revision" | "updated_at">,
+): Promise<{ deleted: boolean }> {
+  if (!confirmed.revision || !confirmed.updated_at) throw new Error("无法确认要删除的版本，请刷新后重新确认。")
+  const query = new URLSearchParams({
+    base_revision: String(confirmed.revision),
+    base_updated_at: confirmed.updated_at,
+  })
   return requestJson<{ deleted: boolean }>(
-    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/presentations/${encodeURIComponent(presId)}`,
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/presentations/${encodeURIComponent(confirmed.id)}?${query}`,
     { method: "DELETE" },
   )
 }

@@ -1868,11 +1868,13 @@ def api_export_presentation(
 def api_delete_presentation(
     notebook_id: str,
     pres_id: str,
+    base_revision: int | None = Query(default=None, ge=1),
+    base_updated_at: str | None = Query(default=None, max_length=64),
     store: WorkspaceStore = Depends(get_workspace),
 ) -> dict[str, bool]:
     with store.transaction(write=True) as conn:
         _ensure_notebook_exists(conn, notebook_id)
-        delete_presentation(conn, notebook_id, pres_id)
+        delete_presentation(conn, notebook_id, pres_id, base_revision=base_revision, base_updated_at=base_updated_at)
     return {"deleted": True}
 
 

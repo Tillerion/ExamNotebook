@@ -2,7 +2,7 @@ import { documentPinch } from "../documentPinch"
 import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate, Settings2 } from "lucide-react"
-import {ReaderDelete, ReaderSlot, ReaderSubpage, useTouchWorkspace} from "../ReaderBar"
+import {ReaderSlot, ReaderSubpage, useTouchWorkspace} from "../ReaderBar"
 import { hasActiveTextSelection, useSwipePager } from "../useSwipePager"
 import { useTabWork } from "../tabs/tabProtection"
 import { usePaneActive } from "./paneActive"
@@ -838,6 +838,7 @@ export function PresentationView({
   const [savingOutline, setSavingOutline] = useState(false)
   const [convertingDeck, setConvertingDeck] = useState(false)
   const [convertDialogOpen, setConvertDialogOpen] = useState(false)
+  const [deleteTarget, setDeleteTarget] = useState<PresentationItem | null>(null)
   const [convertTheme, setConvertTheme] = useState<PptTheme>("academic_blue")
 
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
@@ -1273,9 +1274,14 @@ export function PresentationView({
     }
   }
 
-  const handleDelete = async (presId: string) => {
+  const handleDelete = async (confirmed: PresentationItem) => {
+    setDeleteTarget(null)
+    const presId = confirmed.id
     try {
-      await deletePresentation(notebookId, presId)
+      if (confirmed.notebook_id !== notebookId || confirmed.id !== activeDeck?.id) {
+        throw new Error("当前文稿已切换，请刷新后重新确认。")
+      }
+      await deletePresentation(notebookId, confirmed)
       setDecks((prev) => {
         const next = prev.filter((d) => d.id !== presId)
         presCache.set(notebookId, next)
@@ -1867,16 +1873,15 @@ export function PresentationView({
                 <span>{convertingDeck ? "转换中…" : "转为完整 PPT"}</span>
               </Button>
 
-              <ReaderSlot group="manage"><ReaderDelete key={activeDeck.id} title={activeDeck.title} remove={() => void handleDelete(activeDeck.id)}>{request=>(
-<button
+              <ReaderSlot group="manage"><button
                 type="button"
                 aria-label="删除大纲"
                 className="sn-forge-icon-btn is-danger"
-                onClick={request}
+                onClick={() => setDeleteTarget(activeDeck)}
               >
                 <Trash2 size={14} />
               </button>
-)}</ReaderDelete></ReaderSlot>
+              </ReaderSlot>
             </div>
           </div></ReaderSlot>
 
@@ -2043,16 +2048,15 @@ export function PresentationView({
                   },
                 ]}
               /></ReaderSlot>
-              <ReaderSlot group="manage"><ReaderDelete key={activeDeck.id} title={activeDeck.title} remove={() => void handleDelete(activeDeck.id)}>{request=>(
-<button
+              <ReaderSlot group="manage"><button
                 type="button"
                 aria-label="删除 PPT"
                 className="sn-forge-icon-btn is-danger"
-                onClick={request}
+                onClick={() => setDeleteTarget(activeDeck)}
               >
                 <Trash2 size={14} />
               </button>
-)}</ReaderDelete></ReaderSlot>
+              </ReaderSlot>
             </div>
           </div></ReaderSlot>
 
@@ -2259,6 +2263,15 @@ export function PresentationView({
             </div></ReaderSlot>
           )}
         </div>
+      )}
+      {deleteTarget && (
+        <ForgeActionDialog title="删除成果" onClose={() => setDeleteTarget(null)}>
+          <p>确定删除《{deleteTarget.title}》v{deleteTarget.revision}？删除后无法撤销。</p>
+          <div className="sn-forge-action-buttons">
+            <Button type="button" variant="outline" onClick={() => setDeleteTarget(null)}>取消</Button>
+            <Button type="button" variant="destructive" onClick={() => void handleDelete(deleteTarget)}>确认删除</Button>
+          </div>
+        </ForgeActionDialog>
       )}
       {convertDialogOpen && activeDeck && (
         <ForgeActionDialog

@@ -859,7 +859,11 @@ def test_v2_6d_http_routes_ppt_audio_tts_cache_minimax_and_isolation(
         assert client.get(f"/api/v1/notebooks/{nb2['id']}/forge/audio-overviews/{aud['id']}").status_code == 404
         assert client.delete(f"/api/v1/notebooks/{nb1['id']}/forge/audio-overviews/{aud['id']}", headers=WRITE).status_code == 200
         assert client.get(aud["audio_url"]).status_code == 404
-        assert client.delete(f"/api/v1/notebooks/{nb1['id']}/forge/presentations/{ppt['id']}", headers=WRITE).status_code == 200
+        assert client.delete(
+            f"/api/v1/notebooks/{nb1['id']}/forge/presentations/{ppt['id']}",
+            params={"base_revision": refined.json()["revision"], "base_updated_at": refined.json()["updated_at"]},
+            headers=WRITE,
+        ).status_code == 200
 
 
 def test_v2_6d_pptx_strict_ooxml_office_compatibility_and_anti_void_layouts() -> None:
