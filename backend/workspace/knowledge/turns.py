@@ -2895,9 +2895,12 @@ class TurnService:
                             ),
                             name=f"chat-gap-tag-{run.run_id[:8]}",
                         )
-                        schedule_background_memory_extraction(
-                            manager, notebook_id=run.notebook_id
-                        )
+                        # Regenerating an old answer does not opt its question into a new batch.
+                        if run.target_assistant_message_id is None:
+                            schedule_background_memory_extraction(
+                                manager, notebook_id=run.notebook_id, initial_root=run.initial_root,
+                                assistant_id=messages[1].id,
+                            )
         except asyncio.CancelledError:
             self._finalize_abort(run, run.abort_reason or "cancelled")
         except TurnCancelledError:

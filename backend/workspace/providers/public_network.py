@@ -5,12 +5,24 @@ import ipaddress
 import os
 import re
 import socket
+from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 from urllib import request as system
 
 import httpx
 
 from ..common import WorkspaceError
+
+# Opt-in, request-local check for deferred model work. Never retain it on a shared transport.
+model_dispatch_check: ContextVar[Callable[[], None] | None] = ContextVar("model_dispatch_check", default=None)
+
+
+def check_model_dispatch() -> None:
+    check = model_dispatch_check.get()
+    if check is not None:
+        check()
+
 
 _TCP_KEEPALIVE_IDLE_MS = 30_000
 _TCP_KEEPALIVE_INTERVAL_MS = 10_000

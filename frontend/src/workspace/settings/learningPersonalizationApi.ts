@@ -223,11 +223,13 @@ export async function fetchGlobalLearningSettings(
 
 export async function updateGlobalLearningSettings(
   payload: GlobalLearningSettings,
+  memoryChanges: Partial<Pick<GlobalLearningSettings, "memory_enabled" | "memory_auto_extract_enabled">> = {},
 ): Promise<GlobalLearningSettings> {
   const res = await fetch("/api/v1/settings/learning", {
     method: "PUT",
     headers: WRITE_HEADERS,
-    body: JSON.stringify(payload),
+    // Style, composer and model saves must not restore stale consent from another tab.
+    body: JSON.stringify({ ...payload, memory_enabled: undefined, memory_auto_extract_enabled: undefined, ...memoryChanges }),
   })
   const saved = await parseJsonOrThrow<GlobalLearningSettings>(res)
   notifyLearningSettingsChanged(null)
@@ -279,13 +281,14 @@ export async function updateCourseSharing(
 export async function updateNotebookLearningSettings(
   notebookId: string,
   payload: NotebookLearningOverride,
+  memoryChange?: boolean | null,
 ): Promise<NotebookLearningSettingsResponse> {
   const res = await fetch(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/learning-settings`,
     {
       method: "PUT",
       headers: WRITE_HEADERS,
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, memory_enabled: memoryChange }),
     },
   )
   const saved = await parseJsonOrThrow<NotebookLearningSettingsResponse>(res)

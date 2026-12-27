@@ -1,0 +1,276 @@
+"""Learning extraction may only send to the chosen recipient within the current consent window."""
+
+import json
+from pathlib import Path
+import threading
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+
+from backend import subscription
+from backend.app import app
+from backend.cloud.routes import permitted
+from backend.workspace import learning_profile as lp
+from backend.workspace.common import utc_now
+from backend.workspace.providers import adapters
+from backend.workspace.providers.registry import SlotUpdateItem, save_capability_slots
+
+API = "/api/v1/"
+
+
+@pytest.fixture()
+def lab(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("EXAMNOTEBOOK_TEST_MODE", "1")
+    with TestClient(app, base_url="http://127.0.0.1", headers={
+        "Origin": "http://127.0.0.1", "X-ExamNotebook-Action": "workspace",
+    }) as client:
+        manager = app.state.workspace
+        assert Path(manager.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
+        nb = client.post(API + "notebooks", json={"title": "微积分"}).json()["id"]
+        provider = client.post(API + "providers", json={
+            "preset_id": "custom_openai", "name": "Local",
+            "base_url": "http://127.0.0.1:1/v1", "api_key": "local-test-only",
+            "models": [{"id": m, "display_name": m, "slots": ["chat", "reasoning"],
+                        "enabled": m != "off"} for m in ("a", "b", "c", "off")],
+        }).json()["id"]
+
+        def slots(**targets):
+            result = client.put(API + "providers/slots", json={"slots": [
+                {"slot": key, "provider_id": provider if model else None, "model_id": model}
+                for key, model in targets.items()
+            ]})
+            assert result.is_success, result.text
+
+        slots(chat="a", reasoning="b", memory="")
+        yield client, manager, nb, slots
+
+
+def add_pair(manager, nb, tag):
+    with manager.lease() as store, store.transaction(write=True) as conn:
+        now, conv, answer = utc_now(), str(uuid4()), str(uuid4())
+        conn.execute("INSERT INTO conversations(id, notebook_id, title, created_at, updated_at) "
+                     "VALUES(?,?,?,?,?)", (conv, nb, tag, now, now))
+        conn.executemany(
+            "INSERT INTO messages(id,conversation_id,position,role,content_json,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            [(str(uuid4()), conv, 1, "user", json.dumps({"text": tag}), now),
+             (answer, conv, 2, "assistant", json.dumps({"text": tag + "-answer"}), now)],
+        )
+    return answer
+
+
+def test_memory_follows_only_chat_and_never_bypasses_a_broken_selection(lab):
+    client, manager, _, slots = lab
+
+    def selected():
+        with manager.lease() as store, store.transaction() as conn:
+            target = lp.resolve_memory_llm_target(conn)
+            return target.model_id if target else None
+
+    assert selected() == "a"
+    slots(chat="b", reasoning="a")
+    assert selected() == "b"
+    slots(memory="c")
+    assert selected() == "c"
+    for model in ("off", "unknown"):
+        slots(memory=model)
+        assert selected() is None
+    slots(memory="", chat="off")
+    assert selected() is None
+    slots(chat="")
+    assert selected() is None
+
+
+@pytest.mark.parametrize("model", ["", "deleted"])
+def test_deleted_explicit_provider_does_not_redirect_memory(lab, model):
+    client, _, nb, slots = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract/preview"
+    pid = client.post(API + "providers", json={
+        "preset_id": "custom_openai", "name": "Second", "api_key": "local-only",
+        "base_url": "http://127.0.0.1:2/v1", "models": [{"id": "deleted", "display_name": "deleted"}],
+    }).json()["id"]
+    client.put(API + "providers/slots", json={"slots": [
+        {"slot": "memory", "provider_id": pid, "model_id": model},
+    ]}).raise_for_status()
+    assert client.post(path).json()["recipient"] == "Second · deleted"
+    client.delete(API + "providers/" + pid).raise_for_status()
+    assert client.post(path).status_code == 409
+    slots(memory="")
+    assert client.post(path).json()["recipient"] == "Local · a"
+
+
+@pytest.mark.parametrize("scope", ["auto", "course", "global"])
+def test_reopening_preserves_history_without_recollecting_it(lab, scope):
+    client, manager, nb, _ = lab
+    path = API + f"notebooks/{nb}/"
+    for on in (False, True):
+        if scope == "course":
+            r = client.put(path + "learning-settings", json={"enabled": True, "memory_enabled": on})
+        else:
+            field = "memory_enabled" if scope == "global" else "memory_auto_extract_enabled"
+            r = client.put(API + "settings/learning", json={field: on})
+        assert r.is_success
+        if not on:
+            for i in range(4):
+                add_pair(manager, nb, f"old-{i}")
+    with manager.lease() as store, store.transaction() as conn:
+        assert lp.count_pending_new_turns(conn, nb) == 0
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 8
+
+
+@pytest.fixture
+def deliveries(monkeypatch):
+    received = []
+
+    async def capture(request):
+        body = json.loads(request.content)
+        received.append((body["model"], json.loads(body["messages"][-1]["content"])))
+        answer = '{"facts":[],"resolved_fact_ids":[]}'
+        if body.get("stream"):
+            frame = {"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  text=f"data: {json.dumps(frame)}\n\ndata: [DONE]\n\n")
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
+
+    monkeypatch.setattr(adapters, "DEFAULT_HUB_TRANSPORT", httpx.MockTransport(capture))
+    return received
+
+
+def test_manual_history_requires_current_preview_even_when_auto_is_off(lab, deliveries):
+    client, manager, nb, slots = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract"
+    assert permitted("POST", path + "/preview", True)
+    assert not permitted("POST", path + "/preview", False)
+    client.put(API + "settings/learning", json={"memory_auto_extract_enabled": False}).raise_for_status()
+    # An unrelated style save must not restore automatic collection.
+    saved = client.put(API + "settings/learning", json={"custom_instruction": "省略寒暄"})
+    assert saved.json()["memory_auto_extract_enabled"] is False
+    other = client.post(API + "notebooks", json={"title": "物理"}).json()["id"]
+    add_pair(manager, other, "other-course")
+    for i in range(22):
+        add_pair(manager, nb, f"old-{i}")
+    assert client.post(path + "?force=true").status_code == 422
+    preview = client.post(path + "/preview").json()
+    assert preview["recipient"] == "Local · a"
+    slots(memory="c")
+    assert client.post(path, json={"revision": preview["revision"]}).status_code == 409
+    assert not deliveries
+    revision = client.post(path + "/preview").json()["revision"]
+    assert client.post(path, json={"revision": revision}).json()["used_model"] == "c"
+    (target, payload), = deliveries
+    assert target == "c"
+    assert [t["question"] for t in payload["recent_turns"]] == [f"old-{i}" for i in range(6, 22)]
+    client.put(API + "settings/learning", json={"memory_enabled": False}).raise_for_status()
+    assert client.post(path + "/preview").status_code == 409
+    assert client.post(path, json={"revision": revision}).status_code == 409
+    assert len(deliveries) == 1
+
+
+@pytest.mark.parametrize("change", ["relogin", "switch", "logout", "rotate", "retarget", "reopen", "disable"])
+def test_queued_turns_revalidated_before_wire_and_not_reused(lab, deliveries, monkeypatch, change):
+    client, manager, nb, slots = lab
+    account = dict(sub="alice", client_id="client", login_generation="one", access_token="fake")
+    monkeypatch.setattr(subscription, "grant", lambda: account or None)
+    entered, release = threading.Event(), threading.Event()
+    bridge = lp.call_forge_llm_with_runtime
+    original = lp.extract_course_memory_facts
+
+    async def pause(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return await delegate(*args, **kwargs)
+
+    if change in ("switch", "rotate", "logout"):
+        delegate = original
+        monkeypatch.setattr(lp, "extract_course_memory_facts", pause)
+    else:
+        delegate = bridge
+        monkeypatch.setattr(lp, "call_forge_llm_with_runtime", pause)
+
+    root = Path(manager.settings()["path"])
+
+    def enqueue(i):
+        with subscription.bind_request_login():
+            return lp.schedule_background_memory_extraction(
+                manager, notebook_id=nb, initial_root=root, assistant_id=add_pair(manager, nb, f"tag-{i}"),
+            )
+
+    def finish():
+        workers = [t for t in threading.enumerate() if t.name == f"v25-mem-{nb[:8]}"]
+        for t in workers:
+            t.join(6)
+            assert not t.is_alive()
+
+    try:
+        assert [enqueue(i) for i in range(4)] == [False, False, False, True]
+        assert entered.wait(5)
+        if change == "switch":
+            account.update(sub="bob", login_generation="two")
+        if change == "relogin":
+            account.update(login_generation="two")
+        if change == "logout":
+            account.clear()
+        if change == "rotate":
+            account.update(access_token="renewed")
+        if change == "retarget":
+            slots(memory="c")
+        if change in ("reopen", "disable"):
+            for on in ([False, True] if change == "reopen" else [False]):
+                client.put(API + "settings/learning", json={"memory_auto_extract_enabled": on}).raise_for_status()
+    finally:
+        release.set()
+        finish()
+    if change == "rotate":
+        assert len(deliveries) == 1
+    else:
+        assert not deliveries
+    if change == "disable":
+        client.put(API + "settings/learning", json={"memory_auto_extract_enabled": True}).raise_for_status()
+    assert [enqueue(i) for i in range(4, 8)] == [False, False, False, True]
+    finish()
+    assert len(deliveries) == (2 if change == "rotate" else 1)
+    target, payload = deliveries[-1]
+    assert target == ("c" if change == "retarget" else "a")
+    assert [t["question"] for t in payload["recent_turns"]] == [f"tag-{i}" for i in range(4, 8)]
+
+
+def test_subscription_catalog_wait_does_not_outlive_confirmation(lab, monkeypatch):
+    client, manager, nb, _ = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract"
+    add_pair(manager, nb, "history")
+    account = dict(sub="alice", client_id="local", login_generation="first",
+                   access_token="synthetic", expires_at=9999999999)
+    monkeypatch.setattr(subscription, "grant", lambda: account)
+    monkeypatch.setenv("EXAMNOTEBOOK_WORKSPACE_RESPONSES", "1")
+    client.put(API + "providers/slots", json={"slots": [
+        {"slot": "memory", "provider_kind": "codex_siwc", "model_id": "fixture"},
+    ]}).raise_for_status()
+    revision = client.post(path + "/preview").json()["revision"]
+    requests = []
+
+    async def catalog(request):
+        requests.append(request.method)
+        assert request.url.path.endswith("/models")
+        with manager.lease() as store, store.transaction(write=True) as conn:
+            pid = conn.execute("SELECT provider_id FROM capability_slots WHERE slot='chat'").fetchone()[0]
+            save_capability_slots(conn, [SlotUpdateItem(slot="memory", provider_id=pid, model_id="c")])
+        return httpx.Response(200, json={"models": [
+            {"slug": "fixture", "visibility": "list", "supports_structured_outputs": True},
+        ]})
+
+    subscription.clear_model_catalog_cache()
+    monkeypatch.setattr(subscription, "_subscription_egress_options", lambda **kw: {
+        "transport": httpx.MockTransport(catalog), "trust_env": False,
+    })
+    try:
+        result = client.post(path, json={"revision": revision})
+        assert result.status_code == 409, result.text
+        assert client.post(path + "/preview").json()["recipient"] == "Local · c"
+        assert requests == ["GET"]
+    finally:
+        subscription.clear_model_catalog_cache()

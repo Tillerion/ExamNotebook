@@ -367,6 +367,15 @@ def bind_request_login(*, desktop_reader=False):
         _desktop_reader.reset(reader)
 
 
+def current_request_login():
+    """Return only the login identity and reject a changed request context."""
+    current = login_key(grant())
+    bound = _request_login.get()
+    if bound is not _UNBOUND and bound != current:
+        raise AuthorizationRequired(STALE_MESSAGE)
+    return current
+
+
 def _require_login(account, expected):
     bound = _request_login.get()
     if not account or login_key(account) != expected or (bound is not _UNBOUND and bound != expected):
@@ -548,16 +557,23 @@ _DEFAULT_CHECK_CURRENT = _check_current
 
 
 def _guard_dispatch(options, account):
+    from .workspace.providers.public_network import check_model_dispatch
+
+    def verify():
+        _check_current(account)
+        check_model_dispatch()
+
     # Public egress may queue DNS on the default executor. Recheck after
     # that wait and immediately before HTTP Core sends the request headers.
     if "transport" in options:
-        options["transport"].before_send = lambda: _check_current(account)
+        options["transport"].before_send = verify
 
     async def trace(event, _info):
         if event.endswith(".send_request_headers.started"):
-            _check_current(account)
+            verify()
 
     async def attach(request):
+        check_model_dispatch()
         request.extensions["trace"] = trace
 
     options["event_hooks"] = {"request": [attach]}

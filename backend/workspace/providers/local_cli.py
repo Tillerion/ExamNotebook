@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import WorkspaceError
 from ..knowledge.contracts import ProviderVisualAttachment
-from .public_network import public_egress_enabled
+from .public_network import check_model_dispatch, public_egress_enabled
 from .registry import ProviderModelEntry, ProviderRuntimeConfig, infer_model_vendor
 
 DEFAULT_CLI_TIMEOUT_SECONDS = 120.0
@@ -1239,6 +1239,7 @@ async def _run_agy_cli_completion(
 
         async def send() -> None:
             try:
+                check_model_dispatch()
                 proc.stdin.write(ndjson_payload)
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):
@@ -1420,6 +1421,7 @@ async def _run_claude_cli_completion(
 
         async def send() -> None:
             try:
+                check_model_dispatch()
                 proc.stdin.write(prompt)
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):

@@ -200,6 +200,7 @@ POST /notebooks/:id/forge/sources
 GET /notebooks/:id/forge/summary
 GET /notebooks/:id/learning-profile
 POST /notebooks/:id/learning-profile/extract
+POST /notebooks/:id/learning-profile/extract/preview
 POST /notebooks/:id/learning-profile/facts
 DELETE,PATCH /notebooks/:id/learning-profile/facts/:id
 PUT /notebooks/:id/learning-profile/summary

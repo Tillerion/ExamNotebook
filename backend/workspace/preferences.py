@@ -544,10 +544,29 @@ def load_global_learning_settings(
         return GlobalLearningSettings()
 
 
+def _mark_memory_change(connection: sqlite3.Connection, course: str = "") -> None:
+    # A close followed by a reopen must still invalidate jobs already in flight.
+    connection.execute(
+        "INSERT OR REPLACE INTO workspace_settings(key, value_json, updated_at) VALUES (?, '{}', ?)",
+        ("memory_change:" + course, utc_now()),
+    )
+
+
+def memory_window_start(connection: sqlite3.Connection, course: str) -> str:
+    return connection.execute(
+        "SELECT MAX(updated_at) FROM workspace_settings WHERE key IN ('memory_change:', ?)",
+        ("memory_change:" + course,),
+    ).fetchone()[0] or ""
+
+
 def save_global_learning_settings(
     connection: sqlite3.Connection,
     settings: GlobalLearningSettings,
 ) -> GlobalLearningSettings:
+    old = load_global_learning_settings(connection)
+    if (old.memory_enabled != settings.memory_enabled
+            or old.memory_auto_extract_enabled != settings.memory_auto_extract_enabled):
+        _mark_memory_change(connection)
     now = utc_now()
     connection.execute(
         "INSERT INTO workspace_settings (key, value_json, updated_at) "
@@ -586,6 +605,9 @@ def save_notebook_learning_override(
     notebook_id: str,
     override: NotebookLearningOverride,
 ) -> NotebookLearningOverride:
+    old = load_notebook_learning_override(connection, notebook_id)
+    if (old.memory_enabled if old.enabled else None) != (override.memory_enabled if override.enabled else None):
+        _mark_memory_change(connection, notebook_id)
     now = utc_now()
     connection.execute(
         "INSERT INTO notebook_learning_overrides (notebook_id, override_json, updated_at) "
@@ -733,6 +755,11 @@ def put_global_learning_settings_route(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> GlobalLearningSettings:
     with store.transaction(write=True) as conn:
+        old = load_global_learning_settings(conn)
+        payload = payload.model_copy(update={
+            k: getattr(old, k) for k in ("memory_enabled", "memory_auto_extract_enabled")
+            if k not in payload.model_fields_set
+        })
         return save_global_learning_settings(conn, payload)
 
 
@@ -797,8 +824,10 @@ def put_notebook_learning_settings_route(
     with store.transaction(write=True) as conn:
         require_notebook(conn, nb_id)
         # Old clients and delayed style saves must not change the sharing policy.
-        saved_policy = load_notebook_learning_override(conn, nb_id).share_across_providers
-        payload = payload.model_copy(update={"share_across_providers": saved_policy})
+        saved = load_notebook_learning_override(conn, nb_id)
+        if "memory_enabled" not in payload.model_fields_set:
+            payload = payload.model_copy(update={"memory_enabled": saved.memory_enabled})
+        payload = payload.model_copy(update={"share_across_providers": saved.share_across_providers})
         save_notebook_learning_override(conn, nb_id, payload)
         global_cfg = load_global_learning_settings(conn)
         effective = resolve_effective_learning_profile(conn, nb_id)
@@ -826,6 +855,9 @@ def delete_notebook_learning_settings_route(
             share_across_providers=load_notebook_learning_override(conn, nb_id).share_across_providers
         )
         if override.share_across_providers:
+            old = load_notebook_learning_override(conn, nb_id)
+            if old.enabled and old.memory_enabled is not None:
+                _mark_memory_change(conn, nb_id)
             conn.execute("DELETE FROM notebook_learning_overrides WHERE notebook_id = ?", (nb_id,))
         else:
             save_notebook_learning_override(conn, nb_id, override)

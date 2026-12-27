@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from contextvars import copy_context
 from datetime import datetime, timezone
 import json
 import logging
@@ -16,20 +18,23 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
+from .. import subscription
 from .common import WorkspaceError, get_workspace, require_notebook, utc_now, verify_workspace_action
 from .db import WorkspaceManager, WorkspaceStore
 from .forge.llm_bridge import (
     ForgeRuntimeTarget,
+    _select_chat_model,
     call_forge_llm_with_runtime,
-    resolve_forge_provider_runtime,
     try_parse_json_object,
 )
 from .knowledge.retrieval import extract_char_ngrams
 from .preferences import (
     load_global_learning_settings,
+    memory_window_start,
     resolve_effective_learning_profile,
 )
-from .providers.registry import get_codex_slot_model, resolve_slot_runtime
+from .providers.public_network import model_dispatch_check
+from .providers.registry import PRESET_BY_ID, get_codex_slot_model, resolve_slot_runtime
 from .skills import auto_match_notebook_discipline
 
 logger = logging.getLogger(__name__)
@@ -638,31 +643,33 @@ def check_auto_extract_eligibility(
     return True, ""
 
 
+class _PendingTurns(BaseModel):
+    revision: str = ""
+    start: str = ""
+    ids: list[str] = Field(default_factory=list, max_length=16)
+
+
+def _pending(conn: sqlite3.Connection, notebook_id: str) -> _PendingTurns:
+    row = conn.execute(
+        "SELECT value_json FROM workspace_settings WHERE key = ?", ("memory_pending:" + notebook_id,)
+    ).fetchone()
+    if row:
+        pending = _PendingTurns.model_validate_json(row[0])
+        if pending.start > memory_window_start(conn, notebook_id):
+            return pending
+    return _PendingTurns()
+
+
+def _save_pending(conn: sqlite3.Connection, notebook_id: str, pending: _PendingTurns) -> None:
+    # Only opaque IDs and a recipient revision. No question, credential or account data.
+    conn.execute(
+        "INSERT OR REPLACE INTO workspace_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+        ("memory_pending:" + notebook_id, pending.model_dump_json(), utc_now()),
+    )
+
+
 def count_pending_new_turns(conn: sqlite3.Connection, notebook_id: str) -> int:
-    """Count completed assistant messages since the last L2 extraction checkpoint."""
-    try:
-        row = conn.execute(
-            "SELECT last_extracted_message_created_at FROM course_profile_summaries WHERE notebook_id = ?",
-            (notebook_id,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return 0
-    since_ts = str(row["last_extracted_message_created_at"] or "") if row is not None else ""
-    if since_ts:
-        cnt = conn.execute(
-            "SELECT COUNT(*) FROM messages AS m "
-            "JOIN conversations AS c ON c.id = m.conversation_id "
-            "WHERE c.notebook_id = ? AND m.role = 'assistant' AND m.status = 'complete' AND m.created_at > ?",
-            (notebook_id, since_ts),
-        ).fetchone()
-    else:
-        cnt = conn.execute(
-            "SELECT COUNT(*) FROM messages AS m "
-            "JOIN conversations AS c ON c.id = m.conversation_id "
-            "WHERE c.notebook_id = ? AND m.role = 'assistant' AND m.status = 'complete'",
-            (notebook_id,),
-        ).fetchone()
-    return int(cnt[0]) if cnt else 0
+    return len(_pending(conn, notebook_id).ids)
 
 
 def _row_to_fact(row: sqlite3.Row, *, now: datetime | None = None) -> CourseMemoryFactResponse:
@@ -904,32 +911,66 @@ def get_course_learning_profile(
     )
 
 
+def _memory_slot(conn: sqlite3.Connection) -> str:
+    # ON DELETE SET NULL preserves model_id. A broken binding is not an empty slot.
+    row = conn.execute(
+        "SELECT provider_id, model_id, config_json FROM capability_slots WHERE slot='memory'"
+    ).fetchone()
+    if row is None or (not row["provider_id"] and not row["model_id"] and row["config_json"] == "{}"):
+        return "chat"
+    return "memory"
+
+
 def resolve_memory_llm_target(conn: sqlite3.Connection) -> ForgeRuntimeTarget | None:
-    """Resolve the optional low-cost `memory` slot first, falling back to `chat` slot / Codex / first hub."""
-    mem_resolved = resolve_slot_runtime(conn, "memory")
-    if mem_resolved is not None:
-        cfg, model_id, _ = mem_resolved
+    """Only an intentionally empty memory slot follows the configured daily chat slot."""
+    from .knowledge.provider import is_responses_available
+
+    slot = _memory_slot(conn)
+    codex = get_codex_slot_model(conn, slot)
+    if codex is not None:
+        if not is_responses_available():
+            return None
         return ForgeRuntimeTarget(
-            kind="hub",
-            cfg=cfg,
-            model_id=model_id,
-            reasoning_effort="low",
-            display_label=f"{cfg.name} · {model_id}",
+            kind="codex_siwc", model_id=codex, reasoning_effort=None,
+            display_label=f"Codex · {codex or '订阅默认模型'}",
         )
-    codex_mem = get_codex_slot_model(conn, "memory")
-    if codex_mem is not None:
-        return ForgeRuntimeTarget(
-            kind="codex_siwc",
-            cfg=None,
-            model_id=codex_mem,
-            reasoning_effort="low",
-            display_label=f"Codex · {codex_mem or '默认模型'}",
-        )
-    try:
-        target = resolve_forge_provider_runtime(conn, reasoning_effort="low")
-        return target
-    except WorkspaceError:
+    resolved = resolve_slot_runtime(conn, slot)
+    if resolved is None:
         return None
+    cfg, model_id, _ = resolved
+    preset = PRESET_BY_ID.get(cfg.preset_id)
+    if not cfg.api_key and (preset is None or preset.requires_api_key):
+        return None
+    if not _select_chat_model(cfg, model_id):
+        return None
+    return ForgeRuntimeTarget(
+        kind="hub", cfg=cfg, model_id=model_id, reasoning_effort="low",
+        display_label=f"{cfg.name} · {model_id}",
+    )
+
+
+def _recipient_revision(conn: sqlite3.Connection, store: WorkspaceStore, notebook_id: str,
+                        target: ForgeRuntimeTarget) -> str:
+    slot = _memory_slot(conn)
+    rows = conn.execute(
+        "SELECT s.slot, s.updated_at, p.updated_at FROM capability_slots s "
+        "LEFT JOIN provider_configs p ON p.id = s.provider_id "
+        "WHERE s.slot IN ('memory', ?) ORDER BY s.slot", (slot,),
+    )
+    try:
+        login = subscription.current_request_login()
+    except subscription.AuthorizationRequired as exc:
+        raise _changed() from exc
+    identity = (
+        str(store.root), notebook_id, memory_window_start(conn, notebook_id),
+        login, target.kind, target.model_id,
+        target.cfg.recipient_revision if target.cfg else None, [tuple(r) for r in rows],
+    )
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _changed() -> WorkspaceError:
+    return WorkspaceError(409, "memory_dispatch_changed", "学习记忆设置、登录或接收方已变化，请重新确认整理范围。")
 
 
 _EXTRACT_SCHEMA: dict[str, Any] = {
@@ -967,18 +1008,21 @@ def _collect_extraction_batch(
     conn: sqlite3.Connection,
     notebook_id: str,
     *,
-    since_ts: str | None,
+    pending: _PendingTurns | None,
     max_turns: int = 16,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, MemoryFactRef], str | None]:
-    """Read new Q&A turns and active mistakes since checkpoint, returning verified ref lookup table."""
-    if since_ts:
+    """Read admitted turns, or a bounded history for an explicitly confirmed manual request."""
+    if pending is not None:
+        # Only live turns admitted under this login, target and consent window.
         msg_rows = conn.execute(
             "SELECT m.id, m.conversation_id, m.role, m.content_json, m.created_at "
-            "FROM messages AS m "
-            "JOIN conversations AS c ON c.id = m.conversation_id "
-            "WHERE c.notebook_id = ? AND m.status = 'complete' AND m.created_at > ? "
-            "ORDER BY m.conversation_id ASC, m.position ASC, m.id ASC",
-            (notebook_id, since_ts),
+            "FROM messages AS a JOIN conversations AS c ON c.id = a.conversation_id "
+            "JOIN messages AS m ON m.conversation_id = a.conversation_id "
+            "AND m.position IN (a.position - 1, a.position) "
+            "WHERE c.notebook_id = ? AND a.role = 'assistant' AND a.status = 'complete' "
+            "AND a.id IN (SELECT value FROM json_each(?)) AND m.status = 'complete' "
+            "AND m.created_at >= ? ORDER BY a.created_at, a.id, m.position",
+            (notebook_id, json.dumps(pending.ids), pending.start),
         ).fetchall()
     else:
         msg_rows = conn.execute(
@@ -993,7 +1037,7 @@ def _collect_extraction_batch(
 
     valid_refs: dict[str, MemoryFactRef] = {}
     turns: list[dict[str, Any]] = []
-    latest_assistant_ts: str | None = since_ts
+    latest_assistant_ts: str | None = None
 
     def _extract_msg_text(raw: str) -> str:
         text = raw
@@ -1066,9 +1110,9 @@ def _collect_extraction_batch(
         mistake_rows = conn.execute(
             "SELECT id, knowledge_point, stem, reasons_json, user_note, wrong_count, wrong_count_offset "
             "FROM forge_mistakes "
-            "WHERE notebook_id = ? AND is_removed = 0 "
+            "WHERE notebook_id = ? AND is_removed = 0 AND created_at >= ? "
             "ORDER BY updated_at DESC LIMIT 10",
-            (notebook_id,),
+            (notebook_id, pending.start if pending else ""),
         ).fetchall()
     except sqlite3.OperationalError:
         mistake_rows = []
@@ -1262,75 +1306,49 @@ async def extract_course_memory_facts(
     notebook_id: str,
     *,
     force: bool = False,
+    revision: str = "",
 ) -> ExtractLearningProfileResponse:
-    """Run incremental L2 blind-spot extraction (via memory/chat slot) and rebuild L3 brief."""
-    need_empty_summary_refresh = False
-    with store.transaction(write=False) as conn:
+    """Manual extraction includes history only after explicit confirmation."""
+    def check(conn: sqlite3.Connection) -> ForgeRuntimeTarget:
         nb = require_notebook(conn, notebook_id)
-        nb_title = str(nb["title"])
-        if not force:
-            eligible, skip_reason = check_auto_extract_eligibility(conn, notebook_id, nb_title)
-            if not eligible:
-                return ExtractLearningProfileResponse(
-                    extracted_count=0,
-                    merged_count=0,
-                    resolved_count=0,
-                    skipped_reason=skip_reason,
-                    profile=get_course_learning_profile(conn, notebook_id),
-                )
-        summary_row = conn.execute(
-            "SELECT last_extracted_message_created_at FROM course_profile_summaries WHERE notebook_id = ?",
-            (notebook_id,),
-        ).fetchone()
-        since_ts = (
-            str(summary_row["last_extracted_message_created_at"] or "")
-            if summary_row is not None and not force
-            else None
-        )
+        if not resolve_effective_learning_profile(conn, notebook_id).memory_enabled:
+            raise WorkspaceError(409, "memory_disabled", "本课学习记忆已关闭，未整理历史。")
+        if not force and not check_auto_extract_eligibility(conn, notebook_id, str(nb["title"]))[0]:
+            raise _changed()
+        target = resolve_memory_llm_target(conn)
+        if target is None or _recipient_revision(conn, store, notebook_id, target) != revision:
+            raise _changed()
+        return target
+
+    with store.transaction(write=False) as conn:
+        target = check(conn)
+        nb_title = str(require_notebook(conn, notebook_id)["title"])
+        pending = None if force else _pending(conn, notebook_id)
+        if pending is not None and pending.revision != revision:
+            raise _changed()
         turns, mistakes, valid_refs, latest_ts = _collect_extraction_batch(
-            conn, notebook_id, since_ts=since_ts
+            conn, notebook_id, pending=pending,
         )
-        if not force and len(turns) < AUTO_EXTRACT_MIN_TURNS and not mistakes:
+        if not force and len(turns) < AUTO_EXTRACT_MIN_TURNS:
             return ExtractLearningProfileResponse(
-                extracted_count=0,
-                merged_count=0,
-                resolved_count=0,
+                extracted_count=0, merged_count=0, resolved_count=0,
                 skipped_reason=f"新增有效问答不足 {AUTO_EXTRACT_MIN_TURNS} 轮，暂不触发后台提炼。",
                 profile=get_course_learning_profile(conn, notebook_id),
             )
-        if not turns and not mistakes:
-            need_empty_summary_refresh = True
-            existing_active = []
-            target = None
-        else:
-            existing_active = [
-                {"id": f.id, "topic": f.topic, "fact_text": f.fact_text, "status": f.status}
-                for f in list_course_memory_facts(conn, notebook_id)
-                if f.status in ("pinned", "active")
-            ][:20]
-            target = resolve_memory_llm_target(conn)
+        existing_active = [
+            {"id": f.id, "topic": f.topic, "fact_text": f.fact_text, "status": f.status}
+            for f in list_course_memory_facts(conn, notebook_id)
+            if f.status in ("pinned", "active") and (pending is None or f.created_at >= pending.start)
+        ][:20]
 
-    if need_empty_summary_refresh:
+    if not turns and not mistakes:
         with store.transaction(write=True) as wconn:
+            check(wconn)
             rebuild_course_profile_summary(wconn, notebook_id)
             profile = get_course_learning_profile(wconn, notebook_id)
         return ExtractLearningProfileResponse(
-            extracted_count=0,
-            merged_count=0,
-            resolved_count=0,
+            extracted_count=0, merged_count=0, resolved_count=0,
             skipped_reason="当前暂无新增对话或活跃错题，已按规则刷新学情简报。",
-            profile=profile,
-        )
-
-    if target is None:
-        with store.transaction(write=True) as wconn:
-            rebuild_course_profile_summary(wconn, notebook_id)
-            profile = get_course_learning_profile(wconn, notebook_id)
-        return ExtractLearningProfileResponse(
-            extracted_count=0,
-            merged_count=0,
-            resolved_count=0,
-            skipped_reason="尚未配置可用 AI 模型，已仅按规则刷新掌握度与简报。",
             profile=profile,
         )
 
@@ -1350,14 +1368,29 @@ async def extract_course_memory_facts(
         "recent_turns": turns,
         "recent_mistakes": mistakes,
     }
-    res = await call_forge_llm_with_runtime(
-        target,
-        system_instructions=system_prompt,
-        user_prompt=json.dumps(user_payload, ensure_ascii=False),
-        json_schema=_EXTRACT_SCHEMA,
-        schema_name="course_memory_fact_extraction",
-        timeout_seconds=90.0,
-    )
+
+    def before_send() -> None:
+        with store.transaction(write=False) as conn:
+            check(conn)
+
+    # Recheck even after prompt assembly, catalog waits, DNS and retry backoff.
+    token = model_dispatch_check.set(before_send)
+    try:
+        before_send()
+        res = await call_forge_llm_with_runtime(
+            target,
+            system_instructions=system_prompt,
+            user_prompt=json.dumps(user_payload, ensure_ascii=False),
+            json_schema=_EXTRACT_SCHEMA,
+            schema_name="course_memory_fact_extraction",
+            timeout_seconds=90.0,
+        )
+    except WorkspaceError:
+        # A transport can wrap the dispatch refusal as a generic provider failure.
+        before_send()
+        raise
+    finally:
+        model_dispatch_check.reset(token)
     parsed = try_parse_json_object(res.text)
     if parsed is None:
         raise WorkspaceError(
@@ -1369,6 +1402,12 @@ async def extract_course_memory_facts(
     resolved_ids = parsed.get("resolved_fact_ids") if isinstance(parsed.get("resolved_fact_ids"), list) else []
 
     with store.transaction(write=True) as wconn:
+        check(wconn)
+        current = _pending(wconn, notebook_id)
+        if current.revision == revision:
+            processed = {t["ref_id"] for t in turns}
+            current.ids = [mid for mid in current.ids if f"msg:{mid}" not in processed]
+            _save_pending(wconn, notebook_id, current)
         ext_cnt, mrg_cnt, res_cnt = _apply_extracted_facts(
             wconn,
             notebook_id,
@@ -1393,24 +1432,37 @@ def schedule_background_memory_extraction(
     manager: WorkspaceManager,
     *,
     notebook_id: str,
+    initial_root: Path,
+    assistant_id: str,
 ) -> bool:
-    """Fire-and-forget incremental L2 extraction when >= AUTO_EXTRACT_MIN_TURNS new turns accumulate."""
+    """Admit this completed turn only. Never infer consent from unprocessed history."""
     try:
         with manager.lease() as store:
+            if store.root != initial_root:
+                return False
             root_key = f"{store.root}:{notebook_id}"
-            with store.transaction(write=False) as conn:
-                nb = conn.execute(
-                    "SELECT title FROM notebooks WHERE id = ? AND archived = 0",
-                    (notebook_id,),
+            with store.transaction(write=True) as conn:
+                nb = require_notebook(conn, notebook_id)
+                if not check_auto_extract_eligibility(conn, notebook_id, str(nb["title"]))[0]:
+                    return False
+                row = conn.execute(
+                    "SELECT m.created_at FROM messages m JOIN conversations c ON c.id=m.conversation_id "
+                    "WHERE c.notebook_id=? AND m.id=? AND m.role='assistant' AND m.status='complete'",
+                    (notebook_id, assistant_id),
                 ).fetchone()
-                if nb is None:
+                if row is None or row[0] <= memory_window_start(conn, notebook_id):
                     return False
-                eligible, _ = check_auto_extract_eligibility(conn, notebook_id, str(nb["title"]))
-                if not eligible:
+                target = resolve_memory_llm_target(conn)
+                if target is None:
                     return False
-                if count_pending_new_turns(conn, notebook_id) < AUTO_EXTRACT_MIN_TURNS:
-                    return False
-                if resolve_memory_llm_target(conn) is None:
+                revision = _recipient_revision(conn, store, notebook_id, target)
+                pending = _pending(conn, notebook_id)
+                if pending.revision != revision:
+                    pending = _PendingTurns(revision=revision, start=row[0])
+                if assistant_id not in pending.ids and row[0] >= pending.start:
+                    pending.ids = [*pending.ids, assistant_id][-16:]
+                    _save_pending(conn, notebook_id, pending)
+                if len(pending.ids) < AUTO_EXTRACT_MIN_TURNS:
                     return False
     except Exception:
         return False
@@ -1423,7 +1475,9 @@ def schedule_background_memory_extraction(
     def _runner() -> None:
         try:
             with manager.lease() as leased_store:
-                asyncio.run(extract_course_memory_facts(leased_store, notebook_id, force=False))
+                if leased_store is not store:
+                    return
+                asyncio.run(extract_course_memory_facts(leased_store, notebook_id, revision=revision))
         except Exception as exc:
             logger.debug("Background V2-5 memory extraction skipped for %s: %s", notebook_id, exc)
         finally:
@@ -1431,7 +1485,7 @@ def schedule_background_memory_extraction(
                 _EXTRACT_INFLIGHT.discard(root_key)
 
     threading.Thread(
-        target=_runner,
+        target=copy_context().run, args=(_runner,),
         name=f"v25-mem-{notebook_id[:8]}",
         daemon=True,
     ).start()
@@ -1765,6 +1819,35 @@ def get_learning_profile_route(
         return get_course_learning_profile(conn, str(notebook_id))
 
 
+class MemoryExtractionPreview(BaseModel):
+    recipient: str
+    revision: str
+
+
+class MemoryExtractionConfirmation(BaseModel):
+    revision: StrictStr = Field(min_length=64, max_length=64)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/learning-profile/extract/preview",
+    dependencies=[Depends(verify_workspace_action)],
+)
+def preview_memory_extraction(
+    notebook_id: UUID, store: WorkspaceStore = Depends(get_workspace),
+) -> MemoryExtractionPreview:
+    nb_id = str(notebook_id)
+    with store.transaction(write=False) as conn:
+        require_notebook(conn, nb_id)
+        if not resolve_effective_learning_profile(conn, nb_id).memory_enabled:
+            raise WorkspaceError(409, "memory_disabled", "本课学习记忆已关闭，请先在学习偏好或课程规则中开启。")
+        target = resolve_memory_llm_target(conn)
+        if target is None:
+            raise WorkspaceError(409, "memory_target_unavailable", "学情模型不可用，请检查学情整理小模型或默认主模型。")
+        return MemoryExtractionPreview(
+            recipient=target.display_label, revision=_recipient_revision(conn, store, nb_id, target),
+        )
+
+
 @router.post(
     "/notebooks/{notebook_id}/learning-profile/extract",
     response_model=ExtractLearningProfileResponse,
@@ -1772,10 +1855,13 @@ def get_learning_profile_route(
 )
 async def extract_learning_profile_route(
     notebook_id: UUID,
+    confirmation: MemoryExtractionConfirmation,
     force: bool = Query(default=True),
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ExtractLearningProfileResponse:
-    return await extract_course_memory_facts(store, str(notebook_id), force=force)
+    return await extract_course_memory_facts(
+        store, str(notebook_id), force=force, revision=confirmation.revision,
+    )
 
 
 @router.put(

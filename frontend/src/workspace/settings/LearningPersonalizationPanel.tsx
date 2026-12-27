@@ -31,11 +31,14 @@ const quizTypes = ["single_choice","multiple_choice","true_false","fill_blank"] 
 export function LearningPersonalizationPanel({ initialCourse, activeNotebookId:id, activeNotebookTitle, onQuizDefaultsSaved }: LearningPersonalizationPanelProps) {
  const [g,setG]=useState<GlobalLearningSettings>()
  const [course,setCourse]=useState<NotebookLearningOverride>()
+ const [memoryChanges,setMemoryChanges]=useState<Partial<Pick<GlobalLearningSettings,"memory_enabled"|"memory_auto_extract_enabled">>>({})
+ const [courseMemory,setCourseMemory]=useState<boolean|null>()
  const [busy,setBusy]=useState(false)
  const [status,note]=useState("")
  useEffect(()=>{
    const c=new AbortController()
    setG(undefined); setCourse(undefined)
+   setMemoryChanges({}); setCourseMemory(undefined)
    const request=initialCourse && id ? fetchNotebookLearningSettings(id,c.signal).then(r=>{
      if(!c.signal.aborted){setG(r.global_settings);setCourse(r.override)}
    }) : fetchGlobalLearningSettings(c.signal).then(r=>{if(!c.signal.aborted)setG(r)})
@@ -50,10 +53,12 @@ export function LearningPersonalizationPanel({ initialCourse, activeNotebookId:i
    setBusy(true)
    try{
      if(course&&id){
-       const result=await updateNotebookLearningSettings(id,{...course,enabled:true})
+       const result=await updateNotebookLearningSettings(id,{...course,enabled:true},courseMemory)
        setCourse(result.override)
+       setCourseMemory(undefined)
      }else{
-       const saved=await updateGlobalLearningSettings(g)
+       const saved=await updateGlobalLearningSettings(g,memoryChanges)
+       setMemoryChanges({})
        setG(saved);onQuizDefaultsSaved?.(saved.forge_quiz_defaults)
      }
      note("已保存")
@@ -63,6 +68,11 @@ export function LearningPersonalizationPanel({ initialCourse, activeNotebookId:i
  <fieldset disabled={busy}>
  {course?<>
    <strong>{activeNotebookTitle}</strong>
+   <label>本课学习记忆<Choice aria-label="本课学习记忆" value={String(course.memory_enabled??"")} onChange={e=>{
+     const value=e.target.value===""?null:e.target.value==="true"
+     setCourseMemory(value);setCourse({...course,memory_enabled:value})
+   }}><option value="">跟随全局（{g.memory_enabled?"开":"关"}）</option><option value="true">开启</option><option value="false">关闭</option></Choice></label>
+   <small>关闭后停止本课学习记忆召回及自动、手动学情整理，保留已有记录。重新开启只自动整理新记录。</small>
    <label>本课讲解风格<Choice value={course.explanation_style??""} onChange={e=>setCourse({...course,explanation_style:e.target.value as Explanation||null})}><option value="">跟随全局</option>{options}</Choice></label>
    <label>教材与考试口径<AutoGrowTextarea minRows={1} maxRows={3} allowNewlines={false} maxLength={200} placeholder="如按同济第七版符号与期末评分标准" value={course.exam_standard??""} onChange={e=>setCourse({...course,exam_standard:e.target.value})}/></label>
    <label>本课补充指令<textarea rows={6} maxLength={1000} placeholder="与全局自定义指令一起生效" value={course.course_instruction} onChange={e=>setCourse({...course,course_instruction:e.target.value})}/></label>
@@ -73,6 +83,16 @@ export function LearningPersonalizationPanel({ initialCourse, activeNotebookId:i
      return <label key={k}>{title}<span className="sn-three"><input type="range" aria-label={title} aria-valuetext={[l,"默认",r][i]} min={0} max={2} step={1} value={i} onChange={e=>setG({...g,[k]:levels[e.target.valueAsNumber]})}/><small>{l}</small><small>默认</small><small>{r}</small></span></label>
    })}</section>
    <label>自定义指令<textarea rows={4} maxLength={1000} placeholder="希望怎样讲解？这里的要求在个人偏好中优先级最高。" value={g.custom_instruction} onChange={e=>setG({...g,custom_instruction:e.target.value})}/></label>
+   <section>
+     <label>默认开启学习记忆<input type="checkbox" checked={g.memory_enabled} onChange={e=>{
+       setG({...g,memory_enabled:e.target.checked});setMemoryChanges({...memoryChanges,memory_enabled:e.target.checked})
+     }}/></label>
+     <small>控制学习记忆召回与学情整理。课程规则可单独覆盖，关闭不会删除历史。</small>
+     <label>后台自动提炼学情<input type="checkbox" checked={g.memory_auto_extract_enabled??true} onChange={e=>{
+       setG({...g,memory_auto_extract_enabled:e.target.checked});setMemoryChanges({...memoryChanges,memory_auto_extract_enabled:e.target.checked})
+     }}/></label>
+     <small>对开启学习记忆的课程，每满 4 轮新问答，自动将本课问答片段、错题和盲区发给学情整理模型，留空跟随默认主模型。重开后只自动整理新记录。关闭自动仍可召回，手动整理历史需另行确认。</small>
+   </section>
    <section><strong>刷题默认题量</strong>
    <table className="sn-counts"><thead><tr><th scope="col">题型</th>
      {quizTypes.map(k=><th key={k} scope="col">{QUIZ_QUESTION_TYPE_LABELS[k]}</th>)}
@@ -106,7 +126,7 @@ export function SharingControl({id}:{id:string}){
     catch{note("未能更新，请重试")}
     finally{wait(false)}
   }}/> 允许当前课程跨模型平台使用学习记忆</label>
-  <p>关闭后按模型平台隔离后续召回，不会撤回已发送的内容。</p>
+  <p>关闭后按模型平台隔离后续召回，不会撤回已发送的内容。学情整理仍可汇集本课不同平台的记录，后台自动提炼可在学习偏好中关闭。</p>
   {error&&<p role="alert">{error}</p>}
  </section>
 }

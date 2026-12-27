@@ -269,13 +269,21 @@ export function fetchCourseLearningProfile(
   )
 }
 
+export function previewMemoryExtraction(notebookId: string): Promise<{ recipient: string; revision: string }> {
+  return requestJson(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/learning-profile/extract/preview`,
+    { method: "POST" },
+    "读取学情整理接收方失败",
+  )
+}
+
 export function extractCourseLearningProfile(
   notebookId: string,
-  force = true,
+  revision: string,
 ): Promise<ExtractLearningProfileResponse> {
   return requestJson(
-    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/learning-profile/extract?force=${force ? "true" : "false"}`,
-    { method: "POST" },
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/learning-profile/extract?force=true`,
+    { method: "POST", body: JSON.stringify({ revision }) },
     "整理本课学情失败",
   )
 }
