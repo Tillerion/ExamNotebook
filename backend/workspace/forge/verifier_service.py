@@ -452,21 +452,49 @@ def _quiz_calculation(code: str) -> tuple[str, Any] | None:
     try:
         body = ast.parse(code).body
         match body:
-            case [ast.Assert(test=ast.Compare(left=expr, ops=[ast.Eq()], comparators=[ast.Constant(value=claim)]))]:
+            case [*setup, ast.Assert(test=ast.Compare(
+                left=expr, ops=[ast.Eq()], comparators=[ast.Constant(value=claim)]
+            ))]:
                 pass
-            case [*_, ast.Assign(targets=[ast.Subscript(
+            case [*setup, ast.Assign(targets=[ast.Subscript(
                 value=ast.Name(id="__VERIFY_RESULT__"), slice=ast.Constant(value="computed")
             )], value=expr)]:
-                if isinstance(expr, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set)):
-                    return None
                 claim = None
+                # The copied stem is metadata, never evidence of the calculation.
+                for i, stmt in enumerate(setup):
+                    match stmt:
+                        case ast.Assign(targets=[ast.Subscript(
+                            value=ast.Name(id="__VERIFY_RESULT__"), slice=ast.Constant(value="stem")
+                        )], value=ast.Constant()):
+                            setup.pop(i)
+                            break
             case _:
                 return None
-        if claim is not None and not isinstance(expr, ast.BinOp):
+        # Accept one unambiguous temporary. Hash its defining expression,
+        # never the name, which a neighboring question could reuse.
+        if setup:
+            match setup, expr:
+                case [ast.Assign(targets=[ast.Name(id=name)], value=value)], ast.Name(id=ref) if ref == name:
+                    expr = value
+                case _:
+                    return None
+        if not isinstance(expr, ast.BinOp) or any(
+            not isinstance(node, (ast.BinOp, ast.operator, ast.UnaryOp, ast.unaryop, ast.Constant))
+            for node in ast.walk(expr)
+        ):
             return None
         return hashlib.sha256(ast.dump(expr).encode()).hexdigest(), claim
     except (SyntaxError, ValueError, RecursionError):
         return None
+
+
+def _quiz_sql_digest(query: str) -> str:
+    # Normalize only simple arithmetic SELECTs. Preserve quoted text,
+    # comments, identifiers and multi-statement scripts byte-for-byte.
+    if (re.fullmatch(r"select\b(?:\b(?:select|from)\b|[0-9+*/(),\s-])+", query, re.I | re.ASCII)
+            and "--" not in query and "/*" not in query):
+        query = " ".join(re.findall(r"\w+|\S", query.lower()))
+    return hashlib.sha256(query.encode()).hexdigest()
 
 
 def _quiz_result_matches(question: dict[str, Any], actual: Any) -> bool:
@@ -600,6 +628,21 @@ async def _run_l2_sandbox_verification(
         body, _ = split_exam_body_and_answers(content_for_check)
         numbers = set(_extract_numbered_blocks_outside_fences(body)) or {1}
     selected_checks = checks[:max_checks]
+
+    def record_conflict(number: int, method: str, digest: str | None) -> None:
+        key = (number, method)
+        if isinstance(quiz, list) and key not in outcome._required_checks:
+            # Only an unambiguous initial rejection can identify the calculation.
+            # Never let a later failure fill a missing or legacy digest.
+            outcome._required_checks.add(key)
+            if digest and sum(
+                1 for row in checks if isinstance(row, dict)
+                and (row.get("question_number"), row.get("kind")) == key
+            ) == 1:
+                outcome._failed_calculations[key] = digest
+        if outcome._on_conflicts:
+            outcome._on_conflicts({key})
+
     for item in selected_checks:
         if not isinstance(item, dict):
             continue
@@ -642,14 +685,12 @@ async def _run_l2_sandbox_verification(
             if (not isinstance(expected, list) or not all(isinstance(row, list) for row in expected)
                     or not run_res.payload.get("columns") or not isinstance(rows, list) or len(rows) >= 100):
                 continue
-            sql_digest = hashlib.sha256(code.rstrip(";").strip().encode()).hexdigest()
+            query = code.rstrip(";").strip()
+            sql_digest = _quiz_sql_digest(query)
             if rows != expected:
                 completed += 1
                 outcome.l2_failures += 1
-                if isinstance(quiz, list):
-                    outcome._failed_calculations.setdefault((qnum, kind), sql_digest)
-                if outcome._on_conflicts:
-                    outcome._on_conflicts({(qnum, kind)})
+                record_conflict(qnum, kind, sql_digest)
                 issues.append(VerificationIssue(
                     qnum, "L2_sandbox", "SQL 查询结果与原答案不一致。",
                     f"声称 {str(expected)[:180]}，实际 {str(rows)[:180]}", "sql",
@@ -658,7 +699,10 @@ async def _run_l2_sandbox_verification(
             if isinstance(quiz, list) and (qnum, kind) in outcome._required_checks:
                 # Matching the model's expected rows is insufficient if it
                 # switched queries or the current answer still says otherwise.
-                if outcome._failed_calculations.get((qnum, kind)) != sql_digest:
+                # Legacy checkpoints stored the exact query digest.
+                if outcome._failed_calculations.get((qnum, kind)) not in (
+                    sql_digest, hashlib.sha256(query.encode()).hexdigest()
+                ):
                     continue
                 value = (rows[0][0] if len(rows) == 1 and len(rows[0]) == 1
                          else json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
@@ -672,15 +716,15 @@ async def _run_l2_sandbox_verification(
             question = quiz[qnum - 1]
             digest = outcome._failed_calculations.get((qnum, kind))
             comparison = _quiz_calculation(code)
-            if not comparison or (digest and comparison[0] != digest):
+            if not digest or not comparison or comparison[0] != digest:
                 continue
             if run_res.payload.get("stem") == question["stem"] and "computed" in run_res.payload:
                 actual = run_res.payload["computed"]
                 if not _valid_blind_answer(actual) and type(actual) not in (int, float):
                     continue
                 mismatch = not _quiz_result_matches(question, actual)
-            elif digest and not run_res.payload:
-                # A matching one-statement assertion actually ran in the sandbox.
+            elif not run_res.payload:
+                # A matching equality assertion actually ran in the sandbox.
                 actual = comparison[1]
                 if not _quiz_result_matches(question, actual):
                     continue
@@ -690,12 +734,9 @@ async def _run_l2_sandbox_verification(
             outcome._checked.add((qnum, kind))
         else:
             outcome.l2_failures += 1
-            if isinstance(quiz, list) and run_res.exception_type == "AssertionError":
-                comparison = _quiz_calculation(code)
-                if comparison:
-                    outcome._failed_calculations.setdefault((qnum, kind), comparison[0])
-            if outcome._on_conflicts:
-                outcome._on_conflicts({(qnum, kind)})
+            comparison = (_quiz_calculation(code) if isinstance(quiz, list)
+                          and run_res.exception_type == "AssertionError" else None)
+            record_conflict(qnum, kind, comparison[0] if comparison else None)
             ev_parts = []
             if mismatch:
                 ev_parts.append(f"独立复算结果：{str(actual)[:180]}，与当前答案不一致。")

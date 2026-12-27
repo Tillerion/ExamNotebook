@@ -1006,9 +1006,8 @@ async def _create_quiz_session(
     def remember_conflicts(checks: set[tuple[int, str]]) -> None:
         # Keep the original batch until the verified result is committed. A
         # cancelled or failed repair must not remove any review obligations.
-        # A previously unmarked calculation may now have a concrete failing
-        # expression even if the question and check type were already known.
-        if not checks <= required_checks or checks.intersection(failed_calculations):
+        # The original calculation (or its absence) is fixed on first rejection.
+        if not checks <= required_checks:
             required_checks.update(checks)
             save_checkpoint()
 

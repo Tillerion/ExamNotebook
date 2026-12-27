@@ -30,8 +30,9 @@ def _check(code, number=1, kind="python"):
     return {"checks": [dict(kind=kind, question_number=number, code=code, claim_summary="输出为 10")]}
 
 
-def _computed(expr, stem=OUTPUT["stem"]):
-    return _check(f"__VERIFY_RESULT__['stem'] = {stem!r}\n__VERIFY_RESULT__['computed'] = {expr}")
+def _computed(expr, stem=OUTPUT["stem"], *, kind="python", setup=""):
+    return _check(f"{setup}__VERIFY_RESULT__['stem'] = {stem!r}\n__VERIFY_RESULT__['computed'] = {expr}",
+                  kind=kind)
 
 
 @pytest.fixture()
@@ -159,7 +160,8 @@ def test_retry_must_recheck_the_rejected_item_not_its_neighbor(responses):
         assert not responses
 
 
-def test_sql_conflict_survives_missing_check_despite_blind_agreement(responses):
+@pytest.mark.parametrize("retry_sql", ["SELECT 3+2;", "select 3 + 2;"])
+def test_sql_conflict_survives_missing_check_despite_blind_agreement(responses, retry_sql):
     with TestClient(app, base_url=WRITE["Origin"]) as client:
         path, payload = _request(client)
         question = dict(QUESTION, stem="SQL 中 SELECT 3+2 FROM t 对每一行返回几？")
@@ -175,10 +177,24 @@ def test_sql_conflict_survives_missing_check_despite_blind_agreement(responses):
             responses.extend([{"checks": [replacement]}, agree])
             _reject(client, path, payload)
         responses.extend([{"checks": [check]}, SOLVED, REPAIR,
-                          {"checks": [dict(check, expected_rows_json="[[5]]")]}, SOLVED])
+                          {"checks": [dict(check, code=retry_sql, expected_rows_json="[[5]]")]}, SOLVED])
         result = client.post(path, headers=WRITE, json=payload)
         assert result.status_code == 200, result.text
         assert result.json()["questions"][0]["answer"] == "C"
+        assert not responses
+
+
+def test_sql_recheck_must_preserve_spaces_in_string_literals(responses):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        question = dict(OUTPUT, stem="SQL 计算题，SELECT length('abc  defghi') FROM (SELECT 1) 的结果是多少？")
+        check = dict(kind="sql", question_number=1, code="SELECT length('abc  defghi') FROM (SELECT 1);",
+                     expected_rows_json="[[10]]")
+        responses.extend([{"questions": [question]}, {"checks": [check]}, {"repaired": []}])
+        _reject(client, path, payload)
+        responses.append({"checks": [dict(check, code="SELECT length('abc defghi') FROM (SELECT 1);")]})
+        _reject(client, path, payload)
         assert not responses
 
 
@@ -257,19 +273,51 @@ def test_normal_python_quiz_still_publishes_without_prior_conflict(responses):
         assert not responses
 
 
-def test_complex_failure_needs_explicit_recalculation_even_without_expression_digest(responses):
+@pytest.mark.parametrize("kind", ["python", "math"])
+def test_variable_assertion_cannot_be_cleared_by_neighbor_calculation(responses, kind):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload.update(quality_mode="standard", counts={"single_choice": 2})
+        other = dict(OUTPUT, stem="Python 计算题，执行 print(6 + 4) 时会输出哪个整数？")
+        failed = _check("total = 8+3\nassert total == 10", kind=kind)
+        responses.extend([{"questions": [OUTPUT, other]}, failed, {"repaired": []}])
+        _reject(client, path, payload)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        for invalid in (_computed("6+4", kind=kind), _computed("total", setup="total=6+4\n", kind=kind),
+                        _check("assert 6+4 == 10", kind=kind), _computed("10", kind=kind),
+                        _check("print(8+3)", kind=kind), _computed("sum([8, 3])", kind=kind)):
+            responses.append(invalid)
+            _reject(client, path, payload)
+        responses.extend([_computed("8+3", kind=kind), FIX_OUTPUT,
+                          _computed("answer", setup="answer = (8 + 3)\n", kind=kind)])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert [q["answer"] for q in result.json()["questions"]] == ["B", "A"]
+        assert not responses
+
+
+@pytest.mark.parametrize("source", ["complex", "legacy", "ambiguous"])
+def test_missing_calculation_cannot_be_supplied_by_a_later_retry(responses, source):
     with TestClient(app, base_url=WRITE["Origin"]) as client:
         path, payload = _request(client)
         payload["quality_mode"] = "standard"
-        responses.extend([{"questions": [OUTPUT]}, _check("x = 8+3\nassert x == 10"), {"repaired": []}])
+        checks = _check("x=8+3\ny=x\nassert y == 10" if source == "complex" else "assert 8+3 == 10")
+        if source == "ambiguous":
+            checks["checks"] = _check("assert 6+4 == 11")["checks"] + checks["checks"]
+        responses.extend([{"questions": [OUTPUT]}, checks, {"repaired": []}])
         _reject(client, path, payload)
-        for invalid in (_check("assert 6+4 == 10"), _computed("10"), _check("print(8+3)")):
-            responses.append(invalid)
-            _reject(client, path, payload)
-        responses.extend([_computed("sum([8, 3])"), FIX_OUTPUT, _computed("sum([8, 3])")])
-        result = client.post(path, headers=WRITE, json=payload)
-        assert result.status_code == 200, result.text
-        assert result.json()["questions"][0]["answer"] == "B"
+        if source == "legacy":
+            with app.state.workspace.lease() as store, store.transaction(write=True) as conn:
+                saved = json.loads(conn.execute("SELECT questions_json FROM forge_quiz_checkpoints").fetchone()[0])
+                del saved["failed_calculations"]
+                conn.execute("UPDATE forge_quiz_checkpoints SET questions_json = ?", (json.dumps(saved),))
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        responses.append(_computed("6+4"))
+        _reject(client, path, payload)
+        responses.extend([_check("assert 6+4 == 11"), {"repaired": []}])
+        _reject(client, path, payload)
+        responses.append(_computed("6+4"))
+        _reject(client, path, payload)
         assert not responses
 
 
