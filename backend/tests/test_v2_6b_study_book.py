@@ -475,6 +475,7 @@ def test_v2_6b_study_book_full_lifecycle_manual_mistake_looseleaf_and_isolation(
             f"/api/v1/notebooks/{nb1_id}/forge/books/{book_id}/chapters/{ch1_id}/blocks/{concept_block['id']}",
             json={
                 "title": "ACID 性质（手改定稿）",
+                "base_revision": rw_blk["revision"],
                 "content": {"markdown": "手动补充：MySQL InnoDB 默认可重复读。", "key_takeaway": "手改要点"},
             },
             headers=WRITE,
@@ -653,6 +654,80 @@ def test_book_unavailable_target_requires_explicit_reselection(
         assert calls == [(default.cfg.id, "mock-book-llm", True)] * 2
 
 
+@pytest.mark.parametrize("case", ["stale", "legacy", "widget", "title"])
+def test_manuscript_manual_patch_conflicts_and_widgets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("EXAMNOTEBOOK_DISABLE_EMBEDDINGS", "1")
+
+    async def fake_llm(target, *, schema_name, **kwargs):
+        if schema_name == "forge_book_outline":
+            payload = {"title": "事务", "chapters": [
+                {"title": t, "goal": "掌握事务", "estimated_minutes": 10} for t in ("事务", "并发", "恢复")
+            ]}
+        else:
+            assert schema_name == "forge_book_chapter_compile"
+            payload = _mock_chapter_payload("并发")
+            payload["blocks"][1]["widget_placeholders"] = [
+                {"widget_id": "demo", "title": "并发实验", "goal": "观察事务顺序"}
+            ]
+        return ForgeLLMResult(text=json.dumps(payload), generation_mode="llm", provider_name="Mock", model=target.model_id)
+
+    async def fake_widget(*args, **kwargs):
+        return "<div>并发实验</div>", "mock"
+
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", fake_llm)
+    monkeypatch.setattr(book_service, "_generate_sanitized_widget_html", fake_widget)
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        ws = app.state.workspace
+        assert Path(ws.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
+        nb = client.post("/api/v1/notebooks", json={"title": "事务"}, headers=WRITE).json()["id"]
+        _configure_mock_provider(ws)
+        sid = _seed_source(ws, nb, "事务.md", "# 事务\n合成并发实验。")
+        books = f"/api/v1/notebooks/{nb}/forge/books"
+        bid = client.post(f"{books}/outline", json={"source_ids": [sid]}, headers=WRITE).json()["id"]
+        chapter = client.post(f"{books}/{bid}/confirm", json={}, headers=WRITE).json()["chapters"][0]
+        block = chapter["blocks"][1]
+        path = f"{books}/{bid}/chapters/{chapter['id']}/blocks/{block['id']}"
+
+        def edit(base, text):
+            return {"title": base["title"], "content": {"markdown": text}, "base_revision": base["revision"],
+                    "base_title": base["title"], "base_markdown": base["content"]["markdown"]}
+
+        # A legacy page can still make the initial edit. It cannot replay an old
+        # full block over a newer revision without identifying its starting point.
+        first = {"content": {"markdown": "手稿一"}} if case != "title" else {"title": "新标题", "content": {}}
+        saved = client.patch(path, json=first, headers=WRITE)
+        assert saved.status_code == 200
+        latest = saved.json()["chapters"][0]["blocks"][1]
+        if case == "widget":
+            ready = client.post(f"{path}/widgets/demo/generate", json={}, headers=WRITE)
+            assert ready.status_code == 200, ready.text
+            widget = ready.json()["chapters"][0]["blocks"][1]["content"]["widgets"][0]
+            assert widget["status"] == "ready" and widget["html"]
+            patch = edit(latest, "手稿二")
+            patch["content"]["widgets"] = latest["content"]["widgets"]
+            updated = client.patch(path, json=patch, headers=WRITE)
+            assert updated.status_code == 200, updated.text
+            latest = updated.json()["chapters"][0]["blocks"][1]
+            assert latest["content"]["widgets"] == [widget]
+            assert latest["content"]["markdown"] == "手稿二"
+        else:
+            stale = {"content": block["content"]} if case == "legacy" else edit(block, "旧窗口输入")
+            rejected = client.patch(path, json=stale, headers=WRITE)
+            assert rejected.status_code == 409
+            assert client.get(f"{books}/{bid}").json()["chapters"][0]["blocks"][1] == latest
+        with ws.lease() as store, store.transaction(write=False) as conn:
+            meta = json.loads(conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (bid,)).fetchone()[0])
+        snap = meta["chapter_style_variants"][chapter["id"]]["follow_personalization"]["blocks"][1]
+        assert snap["content"] == latest["content"] and snap["revision"] == latest["revision"]
+        again = client.patch(path, json=edit(latest, "连续保存"), headers=WRITE)
+        assert again.status_code == 200
+        assert again.json()["chapters"][0]["blocks"][1]["revision"] == latest["revision"] + 1
+
+
 @pytest.mark.parametrize("action", [
     "compile", "rewrite", "job", "batch", "other_style", "cancel", "failure", "failure_after_save",
 ])
@@ -666,11 +741,13 @@ def test_manuscript_saved_around_generation(monkeypatch: pytest.MonkeyPatch, tmp
     calls = []
 
     def save_manuscript():
-        for text in ("手稿一", "手稿二"):
+        for revision, text in enumerate(("手稿一", "手稿二"), start=block["revision"]):
             with ws.lease() as store, store.transaction(write=True) as conn:
                 book_service.update_book_block_manual(
                     conn, nb, bid, cid, block["id"],
-                    book_service.BookBlockManualUpdateRequest(title=text, content={"markdown": text}),
+                    book_service.BookBlockManualUpdateRequest(
+                        title=text, content={"markdown": text}, base_revision=revision,
+                    ),
                 )
 
     async def fake_llm(target, *, schema_name, **kwargs):

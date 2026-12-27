@@ -410,6 +410,9 @@ class BookCompanionAskResponse(BaseModel):
 class BookBlockManualUpdateRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     content: dict[str, Any]
+    base_revision: int | None = Field(default=None, ge=1, strict=True)
+    base_title: str | None = None
+    base_markdown: str | None = None
 
 
 class BookLooseleafAddRequest(BaseModel):
@@ -3097,23 +3100,50 @@ def update_book_block_manual(
     req: BookBlockManualUpdateRequest,
 ) -> BookDetailResponse:
     row = conn.execute(
-        "SELECT title, content_json FROM forge_book_blocks WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?",
+        """SELECT title, block_type, content_json, revision FROM forge_book_blocks
+           WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?""",
         (block_id, chapter_id, book_id, notebook_id),
     ).fetchone()
     if row is None:
         raise WorkspaceError(404, "forge_block_not_found", "未找到对应的教材学习块。")
     merged = json.loads(row["content_json"] or "{}")
-    merged.update(req.content or {})
+    # A legacy page sends the whole block, including stale, server-managed widgets.
+    patch = {key: value for key, value in req.content.items() if key != "widgets"}
+    revision = int(row["revision"])
+    if req.base_revision is None and revision != 1:
+        raise WorkspaceError(
+            409, "forge_block_revision_required",
+            "当前页面缺少版本信息，本次未保存。请先复制你的修改，刷新页面后再编辑。",
+        )
+    if req.base_revision is not None and req.base_revision != revision:
+        # Widgets share the block revision. Rebase a text-only edit only when
+        # both editable fields still match what the user opened.
+        field = "problem_markdown" if row["block_type"] == "worked_example" else "markdown"
+        if not (
+            req.base_revision < revision
+            and row["block_type"] in ("concept", "worked_example")
+            and patch.keys() <= {field}
+            and req.base_title == row["title"]
+            and req.base_markdown is not None
+            and req.base_markdown == merged.get(field)
+        ):
+            raise WorkspaceError(
+                409, "forge_block_edit_conflict",
+                "本节已有新版本，本次未保存。请先复制你的修改，再取消编辑，核对最新内容后重新编辑。",
+            )
+    merged.update(patch)
     next_title = req.title.strip()[:120] if (req.title and req.title.strip()) else str(row["title"])
     now = utc_now()
-    conn.execute(
+    changed = conn.execute(
         """
         UPDATE forge_book_blocks
         SET title = ?, content_json = ?, revision = revision + 1, updated_at = ?
-        WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?
+        WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ? AND revision = ?
         """,
-        (next_title, json.dumps(merged, ensure_ascii=False), now, block_id, chapter_id, book_id, notebook_id),
-    )
+        (next_title, json.dumps(merged, ensure_ascii=False), now, block_id, chapter_id, book_id, notebook_id, revision),
+    ).rowcount
+    if not changed:
+        raise WorkspaceError(409, "forge_block_edit_conflict", "本节已有新版本，本次未保存。请先复制你的修改，再重新编辑。")
     conn.execute("UPDATE forge_books SET updated_at = ? WHERE id = ?", (now, book_id))
     _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now)
     return get_book_detail(conn, notebook_id, book_id)
