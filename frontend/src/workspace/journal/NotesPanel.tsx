@@ -31,6 +31,7 @@ import "./journal.css"
 const MarkdownEditor = lazy(() => import("../markdown/MarkdownEditor"))
 
 type Draft=Pick<NotesState,"draftBase"|"draftTitle"|"draftMarkdown"|"conflict"|"saveError"|"editorView">
+type NoteSnapshot = Pick<NotesState, "mode" | "selectedNoteId" | "parked" | "editorView"> & Partial<Draft>
 interface NotesState {
   parked:Record<string,Draft>
   notebookId: string
@@ -47,6 +48,22 @@ interface NotesState {
   draftBase: Note | null
   saveError: string | null
   saveNotice: string | null
+}
+
+// If other edits still exceed quota, shrink the last good snapshot in place.
+// Only a successful save may retire this entry. Keep all sibling revisions.
+function retireSavedDraft(key: string, savedId: string, selectedId: string | null) {
+  let previous = recovered<NoteSnapshot>(key)
+  if (!previous) return
+  const { mode, selectedNoteId, parked, editorView } = previous
+  if ((mode === "create" ? "new" : selectedNoteId) === savedId) {
+    previous = { mode: "view", selectedNoteId: selectedId, parked, editorView }
+  } else if (parked?.[savedId]) {
+    delete parked[savedId]
+  } else return
+  try {
+    storage("sessionStorage").setItem("edit:" + key, JSON.stringify(previous))
+  } catch { /* The failed recovery warning stays active. */ }
 }
 
 function createInitialNotesState(notebookId: string): NotesState {
@@ -100,7 +117,7 @@ export function NotesPanel({
   const [state, setState] = useState<NotesState>(() => ({
     ...createInitialNotesState(notebookId),
     selectedNoteId:recovered<string>("selection:"+draftKey),
-    ...recovered<Draft & Pick<NotesState,"mode"|"selectedNoteId"|"parked">>(draftKey),
+    ...recovered<NoteSnapshot>(draftKey),
   }))
   const [loadAttempt, setLoadAttempt] = useState(0)
 
@@ -125,6 +142,7 @@ export function NotesPanel({
 
   const { createNote, resetCreation } = useNoteCreation()
   const mutationAbortRef = useRef<AbortController | null>(null)
+  const savedDraft = useRef<string | null>(null)
   const titleInputId = useId()
 
   useEffect(() => {
@@ -271,18 +289,26 @@ export function NotesPanel({
 
   const latest = effective.notes.find(item => item.id === effective.selectedNoteId)
   const pending=isDirty||Object.keys(effective.parked).length>0
-  const snapshot={
-    parked:effective.parked,conflict:effective.conflict,saveError:effective.saveError,editorView:effective.editorView,
+  // A clean selection needs only its id. Reload its body and revision together
+  // from the server instead of duplicating them while other drafts are parked.
+  const snapshot: NoteSnapshot = {
+    parked:effective.parked,editorView:effective.editorView,
     mode: effective.mode, selectedNoteId: effective.selectedNoteId,
-    draftBase: selectedNote, draftTitle: effective.draftTitle, draftMarkdown: effective.draftMarkdown,
+    ...(isDirty && {
+      conflict: effective.conflict, saveError: effective.saveError,
+      draftBase: selectedNote, draftTitle: effective.draftTitle, draftMarkdown: effective.draftMarkdown,
+    }),
   }
   const ready=!effective.loading&&!effective.loadError
   const [draftBlocked, setDraftBlocked] = useState(false)
   // A list refresh must not unregister edits while the editor is still live.
   useRecovery(draftKey,pending,snapshot,ready || pending)
   useEffect(()=>{
-    setDraftBlocked(pending && !ensureNoteDraft(notebookId))
-  },[notebookId,pending,snapshot])
+    const blocked = pending && !ensureNoteDraft(notebookId)
+    if (blocked && savedDraft.current) retireSavedDraft(draftKey, savedDraft.current, effective.selectedNoteId)
+    savedDraft.current = null
+    setDraftBlocked(blocked)
+  },[draftKey,notebookId,pending,snapshot,effective.selectedNoteId])
   useEffect(()=>{
     if(!ready)return
     try{
@@ -373,6 +399,14 @@ export function NotesPanel({
     }
 
     const targetNotebookId = notebookId
+    const submittedId = effective.mode === "create" ? "new" : effective.selectedNoteId
+    // A delayed response acknowledges only the submitted text.
+    const savedFields = (prev: NotesState, note: Note) => ({
+      draftTitle: prev.draftTitle === effective.draftTitle ? note.title : prev.draftTitle,
+      draftMarkdown: prev.draftMarkdown === effective.draftMarkdown ? note.markdown : prev.draftMarkdown,
+      saveNotice: prev.draftTitle === effective.draftTitle && prev.draftMarkdown === effective.draftMarkdown
+        ? "已保存并同步至来源「笔记」文件夹" : null,
+    })
 
     if (effective.mode === "create" || asCopy) {
       mutationAbortRef.current?.abort()
@@ -404,6 +438,7 @@ export function NotesPanel({
           return
         }
 
+        savedDraft.current = submittedId
         setState((prev) => {
           if (
             prev.notebookId !== targetNotebookId ||
@@ -422,11 +457,9 @@ export function NotesPanel({
             selectedNoteId: created.id,
             conflict: false,
             draftBase: null,
-            draftTitle: created.title,
-            draftMarkdown: created.markdown,
+            ...savedFields(prev, created),
             saving: false,
             saveError: null,
-            saveNotice: "已保存并同步至来源「笔记」文件夹",
           }
         })
         if (asCopy) setLoadAttempt((count) => count + 1)
@@ -495,11 +528,12 @@ export function NotesPanel({
       if (
         controller.signal.aborted ||
         activeNotebookRef.current !== targetNotebookId ||
-        updated.notebook_id !== targetNotebookId
+        updated.notebook_id !== targetNotebookId || updated.id !== targetNoteId
       ) {
         return
       }
 
+      savedDraft.current = submittedId
       setState((prev) => {
         if (
           prev.notebookId !== targetNotebookId ||
@@ -517,15 +551,9 @@ export function NotesPanel({
           notes: nextNotes,
           conflict: false,
           draftBase: null,
-          draftTitle: stillEditingUpdated ? updated.title : prev.draftTitle,
-          draftMarkdown: stillEditingUpdated
-            ? updated.markdown
-            : prev.draftMarkdown,
+          ...(stillEditingUpdated && savedFields(prev, updated)),
           saving: false,
           saveError: null,
-          saveNotice: stillEditingUpdated
-            ? "已保存并同步至来源「笔记」文件夹"
-            : prev.saveNotice,
         }
       })
       onNoteSavedRef.current?.()
@@ -748,6 +776,11 @@ export function NotesPanel({
             </div>}
             <div className="sn-journal-editor" onKeyDown={handleEditorKeyDown}
               onFocusCapture={()=>{if(!editing)onEditing?.(true)}}>
+              {isDirty && !effective.conflict && selectedNote && latest && selectedNote.updated_at !== latest.updated_at && (
+                <div className="sn-journal-alert" role="alert">
+                  当前草稿基于旧版本，已保存的笔记有更新。请先核对内容。
+                </div>
+              )}
               {pending && draftBlocked && (
                 <div className="sn-journal-alert" role="alert">
                   本课最新笔记改动未能暂存。请在离开前逐篇保存草稿。
