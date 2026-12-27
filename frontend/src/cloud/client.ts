@@ -68,9 +68,10 @@ export const subscribe = (notify: () => void) => {
 function checkActive() {
   if (lifetime.signal.aborted) throw new DOMException("会话已结束", "AbortError")
 }
-function clearOfflineStudy() {
+function clearOfflineStudy(keepReviewQueues=false) {
   lockOffline()
   try { parkPack() } catch { /* Storage unavailable */ }
+  if (keepReviewQueues) return
   try {
     const store = storage("sessionStorage")
     for (let i=store.length-1; i>=0; i--) {
@@ -79,11 +80,11 @@ function clearOfflineStudy() {
     }
   } catch { /* No active account or session storage. */ }
 }
-function end(message = "") {
+function end(message = "", keepReviewQueues=false) {
   if (lifetime.signal.aborted) return
   window.addEventListener("beforeunload", e => e.stopImmediatePropagation(), {capture:true})
   const cleanup = gateway ? revokeReader() : undefined
-  clearOfflineStudy()
+  clearOfflineStudy(keepReviewQueues)
   workspace.abort()
   lifetime.abort()
   tokens = undefined
@@ -304,7 +305,15 @@ export async function syncAccount(before=epoch()) {
   const next: Identity = await res.json()
   checkActive()
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(next.name) || (identity && (identity.name !== next.name || identity.account_id !== next.account_id || identity.account_generation !== next.account_generation || identity.workspace_id !== next.workspace_id || identity.profile !== next.profile || JSON.stringify(identity.capabilities) !== JSON.stringify(next.capabilities)))) {
-    end("账号已变化，请重新登录。")
+    // A focus/periodic check can discover the same workspace switch as a
+    // reload. Retire the document as usual, but leave the tab's queues parked.
+    const switchedWorkspace = identity?.profile==="personal" && next.profile==="personal" &&
+      identity.name===next.name && !!identity.account_id && identity.account_id===next.account_id &&
+      identity.account_generation===next.account_generation &&
+      JSON.stringify(identity.capabilities)===JSON.stringify(next.capabilities) &&
+      /^[a-f0-9]{64}$/.test(identity.workspace_id ?? "") && /^[a-f0-9]{64}$/.test(next.workspace_id ?? "") &&
+      identity.workspace_id!==next.workspace_id
+    end("账号已变化，请重新登录。", switchedWorkspace)
     throw Error("账号不匹配")
   }
   if(gateway) await bindReader(next,before,!identity)

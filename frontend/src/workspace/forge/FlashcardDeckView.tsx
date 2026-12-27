@@ -13,7 +13,7 @@ import {
 } from "../useSwipePager"
 import { OfflinePack } from "../OfflinePack"
 import { useConnection } from "../useConnection"
-import { storage } from "../../cloud/client"
+import { account, gateway, remote, storage } from "../../cloud/client"
 import { readerSession } from "../readerSession"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
@@ -158,6 +158,18 @@ const RATINGS = [
 
 type ReviewRound = { practice: boolean; ids: string[]; ratings: Record<string, number> }
 
+// storage() already scopes remote keys by server and username. A restored
+// snapshot can have the very same course, card and revision under that name.
+// Use the stable workspace ID, never the transient reader unlock token.
+function reviewQueueKey(course:string) {
+  const prefix="edit:fsrs:v2:"
+  if (!remote) return prefix+JSON.stringify(["local",location.origin,course])
+  const user=account()
+  if (user?.profile!=="personal" || !user.account_id || !user.workspace_id || !/^[a-f0-9]{64}$/.test(user.workspace_id) ||
+      (gateway && readerSession()?.workspace!==user.workspace_id)) return null
+  return prefix+JSON.stringify([user.account_id,user.account_generation,user.workspace_id,course])
+}
+
 export function FlashcardDeckView({
   notebookId,
   notebookTitle,
@@ -174,20 +186,32 @@ export function FlashcardDeckView({
   onBackToPath,
 }: FlashcardDeckViewProps) {
   const online = useConnection()
-  type Pending = {id:string; rating:1|2|3; version:string; request_id?:string}
-  const pendingKey="edit:fsrs:"+notebookId
+  type Pending = {id:string; rating:1|2|3; version:string; request_id:string}
+  const pendingKey=reviewQueueKey(notebookId)
+  function currentQueue() {
+    if (!pendingKey || pendingKey!==reviewQueueKey(notebookId)) throw Error("无法核对评分所属工作区，请回原工作区重试。")
+    return pendingKey
+  }
   function readPending():Pending[] {
     try {
-      const value=JSON.parse(storage("sessionStorage").getItem(pendingKey)??"[]")
-      return Array.isArray(value) ? value.filter(p=>p && typeof p.id==="string" && typeof p.version==="string" && p.version && [1,2,3].includes(p.rating)) : []
+      const value=JSON.parse(storage("sessionStorage").getItem(currentQueue())??"[]")
+      return Array.isArray(value) ? value.filter(p=>p && typeof p.id==="string" && typeof p.version==="string" && p.version &&
+        typeof p.request_id==="string" && p.request_id && [1,2,3].includes(p.rating)) : []
     } catch { return [] }
   }
+  // The pre-v2 key has no evidence of ownership, even when it has a request ID.
+  // Leave its bytes untouched and keep it out of both sync and discard actions.
+  const hasLegacy=useMemo(()=>{
+    try { return !!storage("sessionStorage").getItem("edit:fsrs:"+notebookId) }
+    catch { return false }
+  },[notebookId])
   const [pending,setPending]=useState(readPending)
-  useEffect(()=>{setPending(readPending())},[notebookId])
+  useEffect(()=>{setPending(readPending())},[pendingKey])
   function storePending(items:Pending[]) {
     const store=storage("sessionStorage")
-    if (items.length) store.setItem(pendingKey,JSON.stringify(items))
-    else store.removeItem(pendingKey)
+    const key=currentQueue()
+    if (items.length) store.setItem(key,JSON.stringify(items))
+    else store.removeItem(key)
     setPending(items)
   }
   const initialCached = flashcardDeckMemoryCache.get(notebookId) ?? null
@@ -527,13 +551,17 @@ export function FlashcardDeckView({
     setError(null)
     try {
       const session=readerSession()
-      const queue=readPending().map(item=>({...item,request_id:item.request_id || crypto.randomUUID()}))
-      storePending(queue)
+      currentQueue()
+      const workspace=remote ? account()?.workspace_id : undefined
+      const signal=session?.controller.signal ?? new AbortController().signal
+      const queue=readPending()
       const failures:string[]=[]
       for(const item of queue){
+        currentQueue()
         if(session!==readerSession() || !readPending().some(p=>p.request_id===item.request_id)) return
         const failure=await syncQueuedReview(notebookId,item.id,item.rating,item.version,item.request_id,
-          session && {signal:session.controller.signal,workspace:session.workspace})
+          {signal,workspace})
+        currentQueue()
         if(session!==readerSession()) return
         if(failure) failures.push(failure)
         else storePending(readPending().filter(p=>p.request_id!==item.request_id))
@@ -558,7 +586,7 @@ export function FlashcardDeckView({
       if (waiting.some(p=>p.id===currentCard.id)) throw Error("这张卡已有待同步评分")
       if (!online) {
         if (!currentCard.updated_at) throw Error("无法确认卡片版本，请联网后再试")
-        storePending([...waiting,{id:currentCard.id,rating,version:currentCard.updated_at}])
+        storePending([...waiting,{id:currentCard.id,rating,version:currentCard.updated_at,request_id:crypto.randomUUID()}])
       } else await reviewFlashcard(notebookId, currentCard.id, { rating, base_updated_at: currentCard.updated_at })
       const ratings = { ...round?.ratings, [currentCard.id]: rating }
       const ids = queue.map(card => card.id)
@@ -723,12 +751,16 @@ export function FlashcardDeckView({
       ) : tab === "review" ? (
         <div className="sn-forge-body sn-study-body" ref={reviewPane} tabIndex={-1}>
           {online && !pending.length && <ReaderSlot group="manage"><OfflinePack key={notebookId} course={notebookId} cards={queue.filter(c=>!round?.ratings[c.id])} refresh={()=>void loadDeck(true)} /></ReaderSlot>}
+          {hasLegacy && <p role="status">旧版评分无法确认所属工作区，已保留在本标签页，不会自动提交。请在原工作区核对。</p>}
           {(!online || pending.length>0) && <section role="status">
             {!online && "离线复习 · 请保持本页打开。"}待同步 {pending.length} 张
             {!!pending.length && <>
               <button className="sn-btn" disabled={!online || busy} onClick={()=>void syncPending()}>同步评分</button>
               <button className="sn-btn" disabled={busy} onClick={()=>{
-                if(window.confirm("清除本课程尚未同步的评分？")) {storePending([]);startRound()}
+                if(window.confirm("清除本课程尚未同步的评分？")) {
+                  try { storePending([]);startRound() }
+                  catch { setError("无法清除评分，请核对工作区和存储权限。") }
+                }
               }}>放弃待同步评分</button>
             </>}
           </section>}

@@ -243,6 +243,33 @@ it("revoking search clears only current account consents",async()=>{
   expect(data[other]).toBe("yes")
 })
 
+it.each(["workspace","generation","account","logout","invalid","capabilities"])("parks review queues only for a same-account workspace switch: %s",async(change)=>{
+  const me={name:"alice",account_id:"alice",account_generation:"one",profile:"personal",
+    workspace_id:"a".repeat(64),capabilities:["forge"],allow_web_search:0}
+  const client=await setup(()=>new Response(null,{status:204}),()=>me)
+  const raw:Record<string,unknown>={}
+  Object.assign(window,{sessionStorage:Object.assign(raw,{
+    setItem:(key:string,value:string)=>{raw[key]=value},
+    removeItem:(key:string)=>{delete raw[key]},
+  })})
+  const key=client.storageKey("edit:fsrs:v2:original")
+  const old=client.storageKey("edit:fsrs:legacy")
+  raw[key]="pending"
+  raw[old]="unknown"
+  if(change==="logout") await client.logoutAll()
+  else {
+    me.workspace_id="b".repeat(64)
+    if(change==="generation") me.account_generation="two"
+    if(change==="account") me.name=me.account_id="bob"
+    if(change==="invalid") me.workspace_id="unknown"
+    if(change==="capabilities") me.capabilities=[]
+    await expect(client.syncAccount()).rejects.toThrow("账号不匹配")
+  }
+  expect(client.reload).toHaveBeenCalledOnce()
+  expect(raw[key]).toBe(change==="workspace"?"pending":undefined)
+  expect(raw[old]).toBe(change==="workspace"?"unknown":undefined)
+})
+
 it("logout and account change lock an unverified legacy pack without destroying it",async()=>{
   const map = new Map<string,string>()
   vi.stubGlobal("localStorage",{

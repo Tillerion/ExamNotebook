@@ -3561,6 +3561,116 @@ async function loseOneReceipt(page:Page, suffix:string) {
   },suffix)
 }
 
+for (const mode of ["未发送","丢回执","恢复焦点"]) {
+  test("临时评分队列同账号换库隔离（"+mode+"），回原库只提交该库评分",async({page,request,baseURL,context})=>{
+    const sent=mode==="丢回执"
+    const title="切库评分"+mode
+    const {headers,path}=await createCourse(request,baseURL!,title)
+    const cards=path+"/forge/flashcards"
+    const card=await (await request.post(cards,{headers,data:{front:"问题",back:"答案"}})).json()
+    const snapshot=await (await request.get(cards)).json()
+    const a="a".repeat(64), b="b".repeat(64)
+    let workspace=a
+    const writes:{owner:string;payload:unknown}[]=[]
+    await page.addInitScript(()=>{
+      const observer=new MutationObserver(()=>{
+        if(!document.head)return
+        observer.disconnect()
+        const meta=document.createElement("meta")
+        meta.name="exam-cloud"
+        document.head.append(meta)
+      })
+      observer.observe(document,{childList:true,subtree:true})
+    })
+    await page.route("**/api/v1/auth/refresh",route=>route.fulfill({json:{access_token:"synthetic",expires_in:3600}}))
+    await page.route("**/auth/me",route=>route.fulfill({json:{
+      name:"alice",account_id:"alice",profile:"personal",workspace_id:workspace,
+      allow_web_search:0,capabilities:["learning","forge","models"],
+    }}))
+    // Both workspaces expose the same card ID and revision. Observe the actual
+    // queue requests without forwarding a simulated gateway to a local account.
+    await page.route("**"+path+"/**",async route=>{
+      const req=route.request()
+      if(req.method()!=="GET" || !req.headers()["x-exam-reader"]) return route.continue()
+      if(req.headers()["x-exam-reader"]!==workspace) return route.fulfill({status:403})
+      const url=new URL(req.url())
+      if(url.pathname===cards) return route.fulfill({json:snapshot})
+      // The test server has no gateway reader ID. Serve other read-only
+      // resources from the same synthetic course through the mock gateway.
+      return route.fulfill({response:await request.get(url.pathname+url.search)})
+    })
+    await page.route("**"+cards+"/*/review",async route=>{
+      const req=route.request()
+      writes.push({owner:req.headers()["x-exam-reader"],payload:req.postDataJSON()})
+      if(sent && writes.length===1) return route.abort("connectionreset")
+      return route.fulfill({json:{...card,reps:1,updated_at:"saved"}})
+    })
+    const open=async(navigate=true)=>{
+      if(navigate) await page.goto("/")
+      await chooseDesktopCourse(page,title)
+      await page.locator('[data-forge-feed-id="flashcard-deck"]').click()
+      await expect(page.getByTestId("flashcard-review-card")).toBeVisible()
+    }
+    const sync=page.getByRole("button",{name:"同步评分",exact:true})
+    await open()
+    await context.setOffline(true)
+    await expect(page.getByText(/离线复习 · 请保持/)).toBeVisible()
+    await page.getByTestId("flashcard-review-card").locator(".sn-card-stack").click()
+    await page.getByTestId("flashcard-rate-2").click()
+    await expect(page.getByText(/待同步 1 张/)).toBeVisible()
+    await context.setOffline(false)
+    if(sent){
+      await sync.click()
+      await expect(page.getByText(/已停止同步/)).toBeVisible()
+    }
+    workspace=b
+    if(mode==="恢复焦点"){
+      const reloaded=page.waitForEvent("framenavigated",frame=>frame===page.mainFrame())
+      await page.evaluate(()=>window.dispatchEvent(new Event("focus")))
+      await reloaded
+      await open(false)
+    }else await open()
+    await expect(sync).toHaveCount(0)
+    await expect(page.getByText(/待同步 1 张/)).toHaveCount(0)
+    expect(writes).toHaveLength(Number(sent))
+    workspace=a
+    await open()
+    await expect(page.getByText(/待同步 1 张/)).toBeVisible()
+    await sync.click()
+    await expect(sync).toHaveCount(0)
+    expect(writes).toHaveLength(Number(sent)+1)
+    expect(writes[0].owner).toBe(a)
+    if(sent) expect(writes[1]).toEqual(writes[0])
+    await page.unrouteAll({behavior:"wait"})
+  })
+}
+
+test("临时评分队列保留无归属旧项，独立新评分可同步",async({page,request,baseURL,context},info)=>{
+  const {open,cards,path}=await studyFixture(page,request,baseURL!,info,"旧评分")
+  const legacyKey="edit:fsrs:"+path.split("/").pop()
+  const legacy=JSON.stringify([{id:randomUUID(),rating:2,version:"old",request_id:randomUUID()},
+    {id:randomUUID(),rating:3,version:"older"}])
+  await page.evaluate(([key,value])=>sessionStorage.setItem(key,value),[legacyKey,legacy])
+  await open("flashcard-deck")
+  await expect(page.getByTestId("flashcard-review-card")).toBeVisible()
+  const sync=page.getByRole("button",{name:"同步评分",exact:true})
+  await expect(sync).toHaveCount(0)
+  await expect(page.getByText(/旧版评分无法确认所属工作区/)).toBeVisible()
+  await context.setOffline(true)
+  await expect(page.getByText(/离线复习 · 请保持/)).toBeVisible()
+  await page.getByTestId("flashcard-review-card").locator(".sn-card-stack").click()
+  await page.getByTestId("flashcard-rate-2").click()
+  await expect(page.getByText(/待同步 1 张/)).toBeVisible()
+  await context.setOffline(false)
+  const writes:string[]=[]
+  page.on("request",req=>{if(req.url().endsWith("/review")) writes.push(req.url())})
+  await sync.click()
+  await expect(sync).toHaveCount(0)
+  expect(writes).toHaveLength(1)
+  expect(writes[0]).toContain(cards)
+  expect(await page.evaluate(key=>sessionStorage.getItem(key),legacyKey)).toBe(legacy)
+})
+
 test("临时评分队列丢失一次成功回执，重试不重复计分",async({page,request,baseURL,context},info)=>{
   const {open,narrow,cards}=await studyFixture(page,request,baseURL!,info,"评分回执")
   const reviewed=async()=> (await (await request.get(cards)).json()).reviewed_today
