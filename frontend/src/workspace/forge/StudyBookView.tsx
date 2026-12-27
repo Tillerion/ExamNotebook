@@ -1468,6 +1468,11 @@ export function StudyBookView({
       applyBookDetail(updated)
       setEditingBlock(null)
       setNotice("已保存你的手动修改。")
+      // Another window may have started a recompile since we opened the editor.
+      // Discover its job so this reader also refreshes when it finishes.
+      if (updated.chapters.some((ch) => ch.id === activeChapter.id && ch.status === "compiling")) {
+        onForgeDataChanged?.()
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存修改失败")
     } finally {

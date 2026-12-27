@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
 import re
 import sqlite3
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -2087,6 +2088,47 @@ def switch_book_chapter_style(
 # ---------- Step 2 & 3: On-Demand Chapter Compilation & Circuit Breaker ----------
 
 
+def _block_versions(chapter: BookChapterResponse) -> dict[str, int]:
+    # Loose leaves survive recompilation and do not belong to a style snapshot.
+    return {b.id: b.revision for b in chapter.blocks if b.block_type != "looseleaf_ref"}
+
+
+def manuscript_conflict() -> WorkspaceError:
+    return WorkspaceError(
+        409, "forge_manuscript_changed",
+        "章节内容已更新，已保留最新修改，本次未覆盖正文。如需重新生成，请查看最新内容后再发起重编。",
+    )
+
+
+@contextmanager
+def _chapter_publish_transaction(
+    store: WorkspaceStore, chapter: BookChapterResponse, style: BookWritingStyle,
+) -> Iterator[tuple[sqlite3.Connection, dict, dict, dict, list[dict[str, Any]]]]:
+    """Compare and replace under the same write lock, without holding it during generation."""
+    with store.transaction(write=True) as conn:
+        row = conn.execute(
+            "SELECT config_json, meta_json FROM forge_books WHERE id = ?", (chapter.book_id,)
+        ).fetchone()
+        if row is None:
+            raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的交互式精讲教材。")
+        config = json.loads(row["config_json"] or "{}")
+        meta = json.loads(row["meta_json"] or "{}")
+        styles = dict(meta.get("chapter_styles") or {})
+        active = _normalize_writing_style(styles.get(chapter.id) or config.get("writing_style"))
+        blocks = _serialize_chapter_blocks_snapshot(conn, chapter.id)
+        # A different style keeps the latest active blocks in their own switchable snapshot.
+        if active != style or {b["id"]: b["revision"] for b in blocks} == _block_versions(chapter):
+            yield conn, config, meta, styles, blocks
+            return
+        conn.execute(
+            "UPDATE forge_book_chapters SET status = ?, updated_at = ? WHERE id = ? AND status = 'compiling'",
+            ("ready" if blocks else "pending", utc_now(), chapter.id),
+        )
+        _recompute_book_status(conn, chapter.book_id)
+    # Raising inside the transaction would roll back the restored reading state.
+    raise manuscript_conflict()
+
+
 async def compile_book_chapter(
     store: WorkspaceStore,
     notebook_id: str,
@@ -2095,6 +2137,7 @@ async def compile_book_chapter(
     req: BookChapterCompileRequest | None = None,
     *,
     on_stage: Any = None,
+    expected_versions: dict[str, int] | None = None,
 ) -> BookDetailResponse:
     req = req or BookChapterCompileRequest()
     with store.transaction(write=False) as conn:
@@ -2104,6 +2147,8 @@ async def compile_book_chapter(
             raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
         if chapter.status == "ready" and not req.force and chapter.blocks:
             return book
+        if expected_versions is not None and expected_versions != _block_versions(chapter):
+            raise manuscript_conflict()
         prev_status = chapter.status
         had_blocks = bool(chapter.blocks)
         target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=False)
@@ -2317,16 +2362,9 @@ async def compile_book_chapter(
 
     now = utc_now()
     compiled_model_label = f"{llm_res.provider_name} · {llm_res.model}"
-    with store.transaction(write=True) as conn:
-        brow = conn.execute(
-            "SELECT config_json, meta_json FROM forge_books WHERE id = ?", (book_id,)
-        ).fetchone()
-        bcfg = json.loads((brow["config_json"] if brow else None) or "{}")
-        bmeta = json.loads((brow["meta_json"] if brow else None) or "{}")
-        ch_styles = dict(bmeta.get("chapter_styles") or {})
-
+    with _chapter_publish_transaction(store, chapter, effective_style) as tx:
+        conn, bcfg, bmeta, ch_styles, prev_blocks_snap = tx
         # Preserve previous style version as a switchable snapshot BEFORE replacing active blocks!
-        prev_blocks_snap = _serialize_chapter_blocks_snapshot(conn, chapter_id)
         if prev_blocks_snap:
             prev_style = _normalize_writing_style(ch_styles.get(chapter_id) or bcfg.get("writing_style"))
             if prev_style != effective_style:
@@ -2733,6 +2771,7 @@ async def compile_all_remaining_chapters(
     on_stage: Any = None,
     on_chapter_done: Any = None,
     on_chapter_failed: Callable[[str], None] | None = None,
+    expected_versions: dict[str, dict[str, int]] | None = None,
 ) -> BookDetailResponse:
     """Compile selected or all remaining pending/failed chapters with consecutive-failure circuit breaker."""
     req = req or BookCompileAllRequest()
@@ -2833,6 +2872,9 @@ async def compile_all_remaining_chapters(
                     reasoning_effort=req.reasoning_effort,
                 ),
                 on_stage=_chapter_stage,
+                expected_versions=(
+                    expected_versions.get(ch.id, {}) if expected_versions is not None else _block_versions(ch)
+                ),
             )
             consecutive_failures = 0
             done_in_batch += 1
@@ -2842,6 +2884,8 @@ async def compile_all_remaining_chapters(
             raise
         except Exception as exc:
             _LOGGER.warning("Book %s chapter %s compile failed: %s", book_id, ch.id, exc)
+            if isinstance(exc, WorkspaceError) and exc.code == "forge_manuscript_changed":
+                raise
             if on_chapter_failed:
                 on_chapter_failed(ch.id)
             if llm_bridge.is_fatal_auth_error(exc):
@@ -3013,11 +3057,11 @@ async def rewrite_book_block(
 
     now = utc_now()
     with store.transaction(write=True) as conn:
-        conn.execute(
+        changed = conn.execute(
             """
             UPDATE forge_book_blocks
             SET title = ?, content_json = ?, source_refs_json = ?, revision = revision + 1, updated_at = ?
-            WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?
+            WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ? AND revision = ?
             """,
             (
                 next_title,
@@ -3028,8 +3072,11 @@ async def rewrite_book_block(
                 chapter_id,
                 book_id,
                 notebook_id,
+                block.revision,
             ),
-        )
+        ).rowcount
+        if not changed:
+            raise manuscript_conflict()
         conn.execute("UPDATE forge_books SET updated_at = ? WHERE id = ?", (now, book_id))
         _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now)
         return get_book_detail(conn, notebook_id, book_id)

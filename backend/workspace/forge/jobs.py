@@ -25,6 +25,7 @@ from .book_service import (
     compile_all_remaining_chapters,
     compile_book_chapter,
     create_book_outline,
+    manuscript_conflict,
     resolve_book_runtime_target,
 )
 from .content_service import REPORT_PRESET_SPECS, create_mindmap, create_report, refine_mindmap
@@ -410,6 +411,7 @@ class _JobRecord:
     target_asset_id: str | None = None
     evidence_coverage: dict[str, Any] | None = None
     retry_request: ForgeJobCreateRequest | None = None
+    manuscript_versions: dict[str, dict[str, int]] | None = None
     saved_fronts: frozenset[str] = frozenset()
     saved_papers: tuple[str, ...] = ()
 
@@ -506,6 +508,7 @@ class ForgeJobManager:
         *,
         saved_fronts: frozenset[str] = frozenset(),
         saved_papers: tuple[str, ...] = (),
+        manuscript_versions: dict[str, dict[str, int]] | None = None,
     ) -> ForgeJobResponse:
         parsed_req = _parse_job_payload(req.kind, req.payload)
         target_kind = _REFINE_KINDS.get(req.kind)
@@ -588,6 +591,26 @@ class ForgeJobManager:
                         ).fetchone()
                         if ch_row is None:
                             raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
+                    # Pin the submitted chapters through queueing and retries. A retry must
+                    # not turn an old force request into consent to replace a newer draft.
+                    versions: dict[str, dict[str, int]] = {}
+                    for block in conn.execute(
+                        """SELECT chapter_id, id, revision FROM forge_book_blocks
+                           WHERE book_id = ? AND notebook_id = ? AND block_type != 'looseleaf_ref'""",
+                        (target_id, notebook_id),
+                    ):
+                        versions.setdefault(block["chapter_id"], {})[block["id"]] = block["revision"]
+                    if manuscript_versions is not None:
+                        if isinstance(parsed_req, BookChapterCompileRequest):
+                            targets = [ch_id]
+                        elif parsed_req.force_compiled:
+                            targets = parsed_req.chapter_ids or []
+                        else:
+                            targets = []
+                        if any(versions.get(cid, {}) != manuscript_versions.get(cid, {}) for cid in targets):
+                            raise manuscript_conflict()
+                    else:
+                        manuscript_versions = versions
                     with self._lock:
                         existing_jobs = list(self._jobs.values())
                     for existing in existing_jobs:
@@ -689,6 +712,7 @@ class ForgeJobManager:
             saved_fronts=saved_fronts,
             saved_papers=saved_papers,
             retry_request=req,
+            manuscript_versions=manuscript_versions,
         )
         with self._lock:
             self._jobs[job_id] = record
@@ -726,6 +750,7 @@ class ForgeJobManager:
         result = self.start_job(
             manager, notebook_id, retry_req,
             saved_fronts=saved_fronts, saved_papers=saved_papers,
+            manuscript_versions=rec.manuscript_versions,
         )
         self.dismiss_job(notebook_id, job_id)
         return result
@@ -867,7 +892,8 @@ class ForgeJobManager:
                         or ""
                     )
                     book = await compile_book_chapter(
-                        store, rec.notebook_id, bid, cid, parsed_req, on_stage=on_stage
+                        store, rec.notebook_id, bid, cid, parsed_req, on_stage=on_stage,
+                        expected_versions=(rec.manuscript_versions or {}).get(cid, {}),
                     )
                     rec.result_id = book.id
                     rec.result_kind = "study_book"
@@ -903,6 +929,7 @@ class ForgeJobManager:
                         on_stage=on_stage,
                         on_chapter_done=on_chapter_done,
                         on_chapter_failed=failed_chapter_ids.append,
+                        expected_versions=rec.manuscript_versions,
                     )
                     rec.result_id = book.id
                     rec.result_kind = "study_book"
