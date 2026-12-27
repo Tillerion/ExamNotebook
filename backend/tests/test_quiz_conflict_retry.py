@@ -11,7 +11,7 @@ import pytest
 from backend.app import app
 from backend.tests.forge_llm_stub import install_forge_llm_stub
 from backend.workspace.common import WorkspaceError
-from backend.workspace.forge import llm_bridge, quiz_service
+from backend.workspace.forge import llm_bridge, quiz_service, verifier_service
 from backend.workspace.forge.jobs import ForgeJobManager
 from backend.workspace.forge.models import ForgeJobCreateRequest
 
@@ -280,12 +280,13 @@ def test_variable_assertion_cannot_be_cleared_by_neighbor_calculation(responses,
         payload.update(quality_mode="standard", counts={"single_choice": 2})
         other = dict(OUTPUT, stem="Python 计算题，执行 print(6 + 4) 时会输出哪个整数？")
         failed = _check("total = 8+3\nassert total == 10", kind=kind)
+        failed["checks"].extend(_check("assert 6+4 == 10", 2, kind)["checks"])
         responses.extend([{"questions": [OUTPUT, other]}, failed, {"repaired": []}])
         _reject(client, path, payload)
     with TestClient(app, base_url=WRITE["Origin"]) as client:
         for invalid in (_computed("6+4", kind=kind), _computed("total", setup="total=6+4\n", kind=kind),
                         _check("assert 6+4 == 10", kind=kind), _computed("10", kind=kind),
-                        _check("print(8+3)", kind=kind), _computed("sum([8, 3])", kind=kind)):
+                        _check("print(8+3)", kind=kind)):
             responses.append(invalid)
             _reject(client, path, payload)
         responses.extend([_computed("8+3", kind=kind), FIX_OUTPUT,
@@ -296,7 +297,7 @@ def test_variable_assertion_cannot_be_cleared_by_neighbor_calculation(responses,
         assert not responses
 
 
-@pytest.mark.parametrize("source", ["complex", "legacy", "ambiguous"])
+@pytest.mark.parametrize("source", ["complex", "legacy", "ambiguous", "unrecognized_result"])
 def test_missing_calculation_cannot_be_supplied_by_a_later_retry(responses, source):
     with TestClient(app, base_url=WRITE["Origin"]) as client:
         path, payload = _request(client)
@@ -306,6 +307,9 @@ def test_missing_calculation_cannot_be_supplied_by_a_later_retry(responses, sour
             checks["checks"] = _check("assert 6+4 == 11")["checks"] + checks["checks"]
         responses.extend([{"questions": [OUTPUT]}, checks, {"repaired": []}])
         _reject(client, path, payload)
+        if source == "unrecognized_result":
+            responses.append(_computed("sum([8, 3])"))
+            _reject(client, path, payload)
         if source == "legacy":
             with app.state.workspace.lease() as store, store.transaction(write=True) as conn:
                 saved = json.loads(conn.execute("SELECT questions_json FROM forge_quiz_checkpoints").fetchone()[0])
@@ -355,7 +359,9 @@ def test_distinct_failures_stay_ambiguous_across_rounds_and_restarts(responses, 
         responses.append(old_value)
         _reject(client, path, payload)
         # Neither the last failure nor a later duplicate can restore a unique basis.
-        responses.extend([original, FIX_OUTPUT, correct])
+        responses.extend([original, FIX_OUTPUT])
+        _reject(client, path, payload)
+        responses.append(correct)
         _reject(client, path, payload)
         responses.append(old_value)
         _reject(client, path, payload)
@@ -396,10 +402,14 @@ def test_verified_result_contradicting_the_key_cannot_be_forgotten(responses, ki
 @pytest.mark.parametrize("kind", ["python", "math", "sql"])
 def test_successful_intermediate_and_other_question_do_not_poison_correction(responses, kind):
     question, _, original, _, correct = _calculation_cases(kind)
-    other = dict(OUTPUT, stem="计算题，求 6+4 的值。")
+    other = dict(OUTPUT, stem={
+        "python": "Python 执行 print(6 + 4) 的输出是多少？",
+        "math": "计算题，求 6+4 的值。",
+        "sql": "SQL 计算题，SELECT 6+4 FROM (SELECT 1) 的唯一值是多少？",
+    }[kind])
     intermediate = (dict(kind="sql", question_number=1, code="SELECT 1+1;", expected_rows_json="[[2]]")
                     if kind == "sql" else _check("assert 1+1 == 2", kind=kind)["checks"][0])
-    unrelated = (dict(kind="sql", question_number=2, code="SELECT 6+4;", expected_rows_json="[[10]]")
+    unrelated = (dict(kind="sql", question_number=2, code="SELECT 6+4 FROM (SELECT 1);", expected_rows_json="[[10]]")
                  if kind == "sql" else _check("assert 6+4 == 10", 2, kind)["checks"][0])
     with TestClient(app, base_url=WRITE["Origin"]) as client:
         path, payload = _request(client)
@@ -445,7 +455,7 @@ def test_second_failure_persists_before_repair_is_interrupted(responses):
         assert not responses
 
 
-@pytest.mark.parametrize("version", [None, 1])
+@pytest.mark.parametrize("version", [None, 1, 2])
 def test_legacy_first_only_digest_is_not_a_complete_history(responses, version):
     question, neighbor, _, old_value, correct = _calculation_cases("python")
     with TestClient(app, base_url=WRITE["Origin"]) as client:
@@ -458,7 +468,9 @@ def test_legacy_first_only_digest_is_not_a_complete_history(responses, version):
             legacy = {k: saved[k] for k in ("questions", "required_checks", "failed_calculations")}
             if version is not None:
                 legacy["calculation_history_version"] = version
-            assert legacy["failed_calculations"]
+            # Reproduce an older checkpoint which trusted a neighbor's expression.
+            from backend.workspace.forge.verifier_service import _quiz_calculation
+            legacy["failed_calculations"] = [[1, "python", _quiz_calculation("assert 6+4 == 11")[0]]]
             conn.execute("UPDATE forge_quiz_checkpoints SET questions_json = ?", (json.dumps(legacy),))
         responses.append(old_value)
         _reject(client, path, payload)
@@ -466,6 +478,256 @@ def test_legacy_first_only_digest_is_not_a_complete_history(responses, version):
         responses.extend([{"questions": [dict(question, answer="B")]}, correct])
         result = client.post(path, headers=WRITE, json=dict(payload, title="全新测验"))
         assert result.status_code == 200, result.text
+        assert not responses
+
+
+@pytest.mark.parametrize("kind", ["python", "math"])
+@pytest.mark.parametrize("reverse,split", [(False, False), (True, False), (False, True), (True, True)])
+def test_unrecognized_computed_contradiction_cannot_be_lost(responses, kind, reverse, split):
+    q = OUTPUT if kind == "python" else dict(OUTPUT, stem="计算题，求 8 + 3 的值。")
+    neighbor = _check("assert 6+4 == 11", kind=kind)
+    alias = _computed("result", q["stem"], kind=kind, setup="s=8+3\nresult=s\n")
+    first, second = (alias, neighbor) if reverse else (neighbor, alias)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.append({"questions": [q]})
+        for batch in ([first, second] if split else [{"checks": first["checks"] + second["checks"]}]):
+            responses.append(batch)
+            if neighbor["checks"][0] in batch["checks"]:
+                responses.append({"repaired": []})
+            _reject(client, path, payload)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        responses.append(_computed("6+4", q["stem"], kind=kind))
+        _reject(client, path, payload)
+        assert not responses
+
+
+def _two_steps(kind):
+    q = dict(OUTPUT, answer="B", explanation="完整结果是 11。", stem={
+        "python": "Python 计算题，执行 print((6+4)+1) 输出多少？",
+        "math": "计算题，求 (6+4)+1 的结果。",
+        "sql": "SQL 计算题，执行 SELECT (6+4)+1 返回什么值？",
+    }[kind])
+
+    def run(expr, claim):
+        if kind == "sql":
+            return dict(kind=kind, question_number=1, code=f"SELECT {expr};", expected_rows_json=json.dumps([[claim]]))
+        return _check(f"assert {expr} == {claim}", kind=kind)["checks"][0]
+
+    return q, run("6+4", 10), run("(6+4)+1", 11), run("6+4", 11), run("(6+4)+1", 10)
+
+
+@pytest.mark.parametrize("kind", ["python", "math", "sql"])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("repair", [True, False])
+def test_intermediate_distractor_cannot_override_complete_result(responses, kind, reverse, repair):
+    q, step, final, _, fail = _two_steps(kind)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        payload["blueprint"]["items"] = [{"number": 1, "knowledge_point": "两步加法", "verify_kind": kind}]
+        responses.append({"questions": [dict(q, answer="A") if repair else q]})
+        if repair:
+            responses.extend([{"checks": [fail]}, FIX_OUTPUT])
+        responses.append({"checks": [final, step] if reverse else [step, final]})
+        if not repair:
+            responses.append({"repaired": []})
+        response = client.post(path, headers=WRITE, json=payload)
+        assert response.status_code == 200, response.text
+        assert response.json()["questions"][0]["answer"] == "B"
+        assert response.json()["config"]["verification_summary"]["passed"]
+        assert responses == ([] if repair else [{"repaired": []}])
+
+
+@pytest.mark.parametrize("kind", ["python", "math", "sql"])
+def test_intermediate_failure_cannot_authorize_wrong_repair(responses, kind):
+    q, step, _, trigger, _ = _two_steps(kind)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        payload["blueprint"]["items"] = [{"number": 1, "knowledge_point": "两步加法", "verify_kind": kind}]
+        responses.extend([{"questions": [q]}, {"checks": [trigger]}, {"repaired": []}])
+        _reject(client, path, payload)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        wrong = {"repaired": [{"question_number": 1, "answer": "A", "explanation": "输出为 10。"}]}
+        responses.extend([{"checks": [trigger]}, wrong, {"checks": [step]}])
+        _reject(client, path, payload)
+        assert responses == [{"checks": [step]}]  # The wrong proposal was never adopted.
+
+
+@pytest.mark.parametrize("change", [
+    {"stem": "Python 计算题，先求 8+3，再求结果加一，输出多少？"},
+    {"options": ["A. 10", "B. 11", "C. 11.0", "D. 13"]},
+])
+def test_uncertain_goal_or_nonunique_option_cannot_authorize_repair(responses, change, monkeypatch):
+    q = dict(OUTPUT, **change)
+    runs = []
+    original = verifier_service.run_python_sandbox
+
+    def observe(code, **kwargs):
+        runs.append(code)
+        return original(code, **kwargs)
+
+    monkeypatch.setattr(verifier_service, "run_python_sandbox", observe)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [q]}, _check("assert 8+3 == 10"), FIX_OUTPUT,
+                          _computed("8+3", q["stem"])])
+        _reject(client, path, payload)
+        if "stem" in change:
+            assert runs == []
+            assert responses == [FIX_OUTPUT, _computed("8+3", q["stem"])]
+        else:
+            assert responses == [_computed("8+3", q["stem"])]
+
+
+@pytest.mark.parametrize("mode,count_mode", [
+    ("instant", "fixed"), ("mock", "fixed"), ("instant", "auto"), ("mock", "auto"),
+])
+def test_required_check_missing_before_publication_is_retryable(responses, mode, count_mode):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client, mode=mode, count_mode=count_mode)
+        payload["quality_mode"] = "standard"
+        batch = {"questions": [dict(OUTPUT, answer="B")]}
+        responses.extend([batch, {"checks": []}])
+        _reject(client, path, payload)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        if (mode, count_mode) == ("mock", "fixed"):
+            responses.append(batch)
+        responses.append(_check("assert 8+3 == 11"))
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert result.json()["config"]["verification_summary"]["passed"]
+        assert not responses
+
+
+@pytest.mark.parametrize("code", ["pass", "assert 6+4 == 10", "print(11)", "x =", "1/0", ""])
+def test_required_check_needs_full_result_not_just_execution(responses, code):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [dict(OUTPUT, answer="B")]}, _check(code)])
+        _reject(client, path, payload)
+        assert not responses
+
+
+@pytest.mark.parametrize("neighbor", [False, True])
+def test_filtered_method_cannot_borrow_permission_or_coverage(responses, monkeypatch, neighbor):
+    q = dict(OUTPUT, stem="Python 计算题，先求 8+3，再求结果加一，输出多少？")
+    runs = []
+    original = verifier_service.run_python_sandbox
+
+    def observe(code, **kwargs):
+        runs.append(code)
+        return original(code, **kwargs)
+
+    monkeypatch.setattr(verifier_service, "run_python_sandbox", observe)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        items = [q, dict(OUTPUT, answer="B")] if neighbor else [q]
+        payload.update(quality_mode="standard", counts={"single_choice": len(items)})
+        script = _check("assert 8+3 == 10")
+        if neighbor:
+            script["checks"] += _check("assert 8+3 == 11", 2)["checks"]
+        responses.extend([{"questions": items}, script, {"repaired": []}])
+        _reject(client, path, payload)
+        assert "assert 8+3 == 10" not in runs
+        assert responses == [{"repaired": []}]
+        if not neighbor:
+            assert not runs
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        responses.clear()
+        responses.append({"checks": []})
+        _reject(client, path, payload)
+        assert not responses
+
+
+def test_explicit_method_does_not_authorize_partial_answer(responses):
+    q = dict(OUTPUT, stem="Python 计算题，先求 8+3，再求结果加一，输出多少？")
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        payload["blueprint"]["items"] = [{"number": 1, "knowledge_point": "求和", "verify_kind": "python"}]
+        responses.extend([{"questions": [q]}, _check("assert 8+3 == 10"), FIX_OUTPUT])
+        _reject(client, path, payload)
+        assert not responses
+
+
+@pytest.mark.parametrize("query", ["SELECT 11;", "SELECT 22/2;", "SELECT 22/2 FROM (SELECT 2);"])
+def test_same_sql_value_without_same_projection_and_source_is_not_proof(responses, query):
+    q, _, fail, _, correct = _calculation_cases("sql")
+    wrong_source = dict(correct["checks"][0], code=query)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [q]}, fail, FIX_OUTPUT, {"checks": [wrong_source]}])
+        _reject(client, path, payload)
+        responses.extend([fail, FIX_OUTPUT, correct])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert result.json()["questions"][0]["answer"] == "B"
+        assert not responses
+
+
+@pytest.mark.parametrize("neighbor_method", ["math", "sql"])
+def test_sql_correction_does_not_grant_sql_to_arithmetic_neighbor(responses, monkeypatch, neighbor_method):
+    q, _, fail, _, correct = _calculation_cases("sql")
+    neighbor = dict(OUTPUT, stem="计算题，求 6+4 的值。")
+    step = dict(kind="sql", question_number=1, code="SELECT 1+1;", expected_rows_json="[[2]]")
+    check = (dict(kind="sql", question_number=2, code="SELECT 6+4;", expected_rows_json="[[10]]")
+             if neighbor_method == "sql" else _check("assert 6+4 == 10", 2, "math")["checks"][0])
+    seen = []
+    original = verifier_service.run_sql_memory_sandbox
+
+    def observe(sql, **kwargs):
+        seen.append(sql)
+        return original(sql, **kwargs)
+
+    monkeypatch.setattr(verifier_service, "run_sql_memory_sandbox", observe)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload.update(quality_mode="standard", counts={"single_choice": 2})
+        responses.extend([{"questions": [q, neighbor]},
+                          {"checks": [*fail["checks"], step, check]}, FIX_OUTPUT,
+                          {"checks": [step, check, *correct["checks"]]}])
+        if neighbor_method == "sql":
+            _reject(client, path, payload)
+        else:
+            result = client.post(path, headers=WRITE, json=payload)
+            assert result.status_code == 200, result.text
+            assert [item["answer"] for item in result.json()["questions"]] == ["B", "A"]
+        assert "SELECT 6+4;" not in seen
+        assert "SELECT 22/2 FROM (SELECT 1);" in seen
+        assert not responses
+
+
+def test_unrelated_invalid_checks_do_not_require_a_concept_question_to_be_calculated(responses):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload.update(quality_mode="standard", counts={"single_choice": 2})
+        checks = _check("assert 8+3 == 11")["checks"]
+        checks.extend(_check("assert False", n)["checks"][0] for n in (99, True))
+        responses.extend([{"questions": [dict(OUTPUT, answer="B"), dict(QUESTION, answer="C")]},
+                          {"checks": checks}])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert [q["answer"] for q in result.json()["questions"]] == ["B", "C"]
+        assert not responses
+
+
+@pytest.mark.parametrize("limit", [False, True])
+def test_required_second_question_cannot_be_omitted_or_over_budget(responses, limit):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload.update(quality_mode="standard", counts={"single_choice": 2})
+        first = dict(OUTPUT, stem="Python 执行 print(6 + 4) 的输出是多少？")
+        checks = _check("assert 6+4 == 10")["checks"]
+        if limit:
+            checks = checks * 12 + _check("assert 8+3 == 10", 2)["checks"]
+        responses.extend([{"questions": [first, OUTPUT]}, {"checks": checks}])
+        _reject(client, path, payload)
         assert not responses
 
 

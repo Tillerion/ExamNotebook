@@ -961,6 +961,7 @@ async def _create_quiz_session(
     questions: list[QuizQuestion] = []
     required_checks: set[tuple[int, str]] = set()
     failed_calculations: dict[tuple[int, str], str] = {}
+    quiz_checks: dict[tuple[int, str], str] = {}
     if is_auto_count or req.mode == "instant":
         checkpoint_key = hashlib.sha256(json.dumps(
             [
@@ -985,10 +986,11 @@ async def _create_quiz_session(
             else:
                 questions = [QuizQuestion(**q) for q in saved["questions"]]
                 required_checks = {(number, kind) for number, kind in saved["required_checks"]}
-                # Version 1 could lose successful calculations contradicting
-                # the key. Keep obligations, but do not trust partial history.
-                if saved.get("calculation_history_version") == 2:
+                # Older histories could attribute an intermediate step to the
+                # final answer. Preserve obligations, never the unsafe digest.
+                if saved.get("calculation_history_version") == 3:
                     failed_calculations = {(n, k): digest for n, k, digest in saved.get("failed_calculations", [])}
+                    quiz_checks = {(n, k): stamp for n, k, stamp in saved.get("quiz_checks", [])}
             if questions:
                 parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题")
 
@@ -996,7 +998,8 @@ async def _create_quiz_session(
         rows = [q.model_dump() for q in questions]
         payload = rows if req.quality_mode == "fast" else {
             "questions": rows, "required_checks": sorted(required_checks),
-            "calculation_history_version": 2,
+            "calculation_history_version": 3,
+            "quiz_checks": [[n, k, stamp] for (n, k), stamp in sorted(quiz_checks.items())],
             "failed_calculations": [[n, k, digest] for (n, k), digest in sorted(failed_calculations.items())],
         }
         with store.transaction(write=True) as conn:
@@ -1149,6 +1152,7 @@ async def _create_quiz_session(
             on_stage=on_stage,
             required_checks=required_checks,
             failed_calculations=failed_calculations,
+            quiz_checks=quiz_checks,
             on_conflicts=remember_conflicts if checkpoint_key is not None else None,
         )
     # Recheck repaired items and resumed instant batches before publication.
