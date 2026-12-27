@@ -187,12 +187,47 @@ def test_legacy_copy_upgrades_only_copy(pair, tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:-1])
         legacy.initialize()
+        _seed_sample_data(legacy)
     assert client.post(BASE + "/existing/preview", json=request(legacy)).status_code == 409
     target = tmp_path / "upgraded"
     assert confirm(client, preview(client, request(legacy, target))).status_code == 200
     for store, version in ((legacy, db.MIGRATIONS[-2][0]), (db.WorkspaceStore(target), db.MIGRATIONS[-1][0])):
         with store.transaction() as conn:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == version
+            assert conn.execute("SELECT count(*) FROM sources").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("phase", ["staged", "published"])
+def test_copy_rejects_missing_registration_and_file(pair, tmp_path, monkeypatch, phase):
+    manager, source, client = pair
+    active = Path(manager.settings()["path"])
+    assert active.is_relative_to(tmp_path)
+    ids = _seed_sample_data(source)
+    target = tmp_path / "copy"
+    check = preview(client, request(source, target))
+    publish = manager._publish_staged_workspace
+
+    def omit_source(stage, destination, *args):
+        if phase == "published":
+            publish(stage, destination, *args)
+        store = db.WorkspaceStore(stage if phase == "staged" else destination)
+        with store.transaction(write=True) as conn:
+            assert conn.execute("DELETE FROM sources WHERE id=?", (ids["src_id"],)).rowcount == 1
+        (store.originals / ids["storage_key"]).unlink()
+        if phase == "staged":
+            publish(stage, destination, *args)
+
+    monkeypatch.setattr(manager, "_publish_staged_workspace", omit_source)
+    response = confirm(client, check)
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "damaged_original"
+    assert not target.exists() and not manager._pending_file.exists() and not manager.location_file.exists()
+    assert manager.settings()["path"] == str(active)
+    assert db.WorkspaceManager(manager.config_root, active).settings()["path"] == str(active)
+    with source.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM sources").fetchone()[0] == 2
+    assert (source.originals / ids["storage_key"]).is_file()
+
 
 def test_running_instances_block_inspection_and_concurrent_start(pair, tmp_path):
     mgr, old, client = pair

@@ -157,9 +157,10 @@ def _inspect(conn: sqlite3.Connection, store: db.WorkspaceStore, version: int):
             else:
                 locked += 1
     digest = hashlib.sha256(json.dumps([courses, providers]).encode())
-    digest.update(validate_originals(conn, store, version).encode())
+    manifest = validate_originals(conn, store, version)
+    digest.update(manifest.encode())
     return dict(version=version, courses=len(courses), providers=len(providers),
-                keys_readable=readable, keys_locked=locked), digest.hexdigest()
+                keys_readable=readable, keys_locked=locked), digest.hexdigest(), manifest
 
 
 @contextmanager
@@ -195,11 +196,11 @@ def inspect_workspace(manager, source: str, target: str | None):
     try:
         with reserved_database(store.db_path) as conn:
             version = validate_schema(conn, allow_upgrade=target is not None)
-            summary, digest = _inspect(conn, store, version)
+            summary, digest, manifest = _inspect(conn, store, version)
             summary.update(current_path=str(current), source=str(root), path=str(destination))
             proof = [identity(store.db_path), digest, summary]
             summary["confirmation"] = hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
-            yield store, destination, summary, lock
+            yield store, destination, summary, lock, manifest
     finally:
         if manager._root_lock is not lock:
             lock.release()

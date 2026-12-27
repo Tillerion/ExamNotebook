@@ -2449,7 +2449,7 @@ class WorkspaceManager:
 
         try:
             with self._exclusive() if confirmation else self.lease():
-                with inspect_workspace(self, source, target) as (store, destination, summary, _):
+                with inspect_workspace(self, source, target) as (store, destination, summary, _, manifest):
                     if confirmation is None:
                         return summary
                     if confirmation != summary["confirmation"]:
@@ -2458,7 +2458,7 @@ class WorkspaceManager:
                         if target is None:
                             self._schedule_switch(destination)
                         else:
-                            self._perform_migrate(destination, conn, source=store)
+                            self._perform_migrate(destination, conn, source=(store, manifest))
                     return self.settings()
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             raise WorkspaceError(500, "switch_failed", "操作失败，请检查目录权限和空间。仍使用原工作区。") from None
@@ -2495,7 +2495,7 @@ class WorkspaceManager:
             raw_target = request.get("path")
             if isinstance(raw_target, str) and raw_target.strip():
                 self._enforce_test_isolation_guard(_resolve_path(Path(raw_target)))
-            with inspect_workspace(self, raw_target, None) as (store, path, _, lock):
+            with inspect_workspace(self, raw_target, None) as (store, path, _, lock, _):
                 self._enforce_test_isolation_guard(path)
                 if str(path) != raw_target or identity(store.db_path) != request.get("identity"):
                     raise ValueError()
@@ -2940,11 +2940,15 @@ class WorkspaceManager:
 
     def _perform_migrate(
         self, target: Path, current_db: sqlite3.Connection, *,
-        expected_current_path: Path | None = None, source: WorkspaceStore | None = None,
+        expected_current_path: Path | None = None, source: tuple[WorkspaceStore, str] | None = None,
     ) -> WorkspaceStore:
         from .existing import instance_lock, reserved_database, validate_originals, validate_schema
 
-        origin = source or self._store
+        if source is None:
+            origin = self._store
+        else:
+            # Keep the manifest captured under the same reservation as the backup.
+            origin, manifest = source
         if expected_current_path is not None:
             expected_resolved = _parse_target_path(expected_current_path)
             if expected_resolved != self._store.root:
@@ -2966,8 +2970,6 @@ class WorkspaceManager:
         created_files: list[Path] = []
 
         try:
-            # Explicit copies already passed inspect_workspace under a source reservation.
-            manifest = None
             if source is None:
                 version = validate_schema(current_db, allow_upgrade=False, full=False)
                 manifest = validate_originals(current_db, origin, version)
@@ -3019,7 +3021,7 @@ class WorkspaceManager:
             with reserved_database(new_store.db_path) as conn:
                 version = validate_schema(conn, allow_upgrade=False, full=False)
                 published = validate_originals(conn, new_store, version)
-                if manifest is not None and published != manifest:
+                if published != manifest:
                     raise WorkspaceError(422, "damaged_original", "目标原件清单与源库不符，未切换目录。")
             if source:
                 self._schedule_switch(target_resolved)
