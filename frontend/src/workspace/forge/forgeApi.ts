@@ -2011,7 +2011,14 @@ export function generatePresentationSlideVisual(
   notebookId: string,
   presId: string,
   slideIndex: number,
-  payload: ForgeModelSelection & { base_revision?: number; visual_id?: string; extra_instruction?: string } = {},
+  payload: ForgeModelSelection & {
+    intent?: "fill" | "redraw"
+    base_revision?: number
+    base_updated_at?: string
+    visual_id?: string
+    expected_status?: SlideVisualStatus
+    extra_instruction?: string
+  } = {},
 ): Promise<PresentationItem> {
   return requestJson<PresentationItem>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/presentations/${encodeURIComponent(presId)}/slides/${slideIndex}/visual/generate`,

@@ -284,8 +284,11 @@ class PresentationThemeUpdateRequest(BaseModel):
 
 
 class PresentationVisualGenerateRequest(ForgeModelSelectionMixin):
+    intent: Literal["fill", "redraw"] = "fill"
     base_revision: int | None = Field(default=None, ge=1)
+    base_updated_at: str | None = Field(default=None, max_length=64)
     visual_id: str | None = Field(default=None, max_length=64)
+    expected_status: SlideVisualStatus | None = None
     extra_instruction: str = Field(default="", max_length=1000)
 
 
@@ -1841,6 +1844,22 @@ async def generate_presentation_slide_visual(
         slide = current.slides[slide_index - 1]
         if req.visual_id is not None and slide.visual_id != req.visual_id:
             raise WorkspaceError(409, "forge_revision_conflict", "本页配图已有变化，请刷新后重试。")
+        # Automatic drawings keep both revision and visual_id. A stale placeholder
+        # (including a legacy client) must never be interpreted as a redraw.
+        if req.intent == "fill":
+            allowed = (
+                slide.visual_kind == "svg" and not slide.visual_code.strip()
+                and (slide.visual_status in ("placeholder", "failed")
+                     or (slide.visual_status == "none" and bool(slide.visual_id or slide.visual_brief)))
+            )
+        else:
+            allowed = (
+                slide.visual_kind == "svg" and bool(slide.visual_code.strip())
+                and req.base_revision == current.revision and req.visual_id == slide.visual_id
+                and req.base_updated_at == current.updated_at
+            )
+        if not allowed or (req.expected_status is not None and req.expected_status != slide.visual_status):
+            raise WorkspaceError(409, "forge_revision_conflict", "本页配图状态已变化，请刷新后重新确认。")
         target = resolve_forge_provider_runtime(
             conn,
             provider_kind=req.provider_kind or current.config.get("provider_kind"),

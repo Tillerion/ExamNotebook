@@ -171,6 +171,7 @@ function isDecoupledSvgPlaceholder(slide: SlideItem): boolean {
   return (
     slide.visual_kind === "svg" &&
     !slide.visual_code.trim() &&
+    slide.visual_status !== "ready" &&
     (slide.visual_status === "placeholder" ||
       slide.visual_status === "failed" ||
       Boolean(slide.visual_brief?.trim()) ||
@@ -2130,7 +2131,13 @@ export function PresentationView({
                             notebookId,
                             activeDeck.id,
                             page,
-                            { ...modelSelection, base_revision: activeDeck.revision, visual_id: activeSlide.visual_id },
+                            {
+                              ...modelSelection,
+                              intent: "fill",
+                              base_revision: activeDeck.revision,
+                              visual_id: activeSlide.visual_id,
+                              expected_status: activeSlide.visual_status,
+                            },
                           )
                           applySavedDeck(updated)
                           setNotice(`第 ${page} 页 SVG 矢量图示已独立绘制并挂回。`)

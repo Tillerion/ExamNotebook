@@ -536,6 +536,10 @@ def blocked_svg(presentation_case):
         if number == 1:
             started.set()
             assert await asyncio.to_thread(release.wait, 10)
+        if number == 2 and "manual_gate" in replies:
+            entered, resume = replies["manual_gate"]
+            entered.set()
+            assert await asyncio.to_thread(resume.wait, 10)
         if number == replies.get("invalid_svg"):
             return "invalid"
         return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><text>图{number}</text></svg>'
@@ -623,14 +627,76 @@ def test_ppt_manual_visual_after_reorder_requires_current_selection(blocked_svg,
     for stale in [{"base_revision": 1}, {"base_revision": 2, "visual_id": "fig-2"}]:
         assert client.post(target, json=stale, headers=WRITE).status_code == 409
     assert not requests
+    updated = client.get(path).json()
     for revision in (2, 3):
-        result = client.post(target, json={"base_revision": revision, "visual_id": "fig-3"}, headers=WRITE)
+        payload = {"base_revision": revision, "visual_id": "fig-3"}
+        if revision == 3:
+            payload.update(intent="redraw", base_updated_at=updated["updated_at"])
+        result = client.post(target, json=payload, headers=WRITE)
         assert result.status_code == 200
         updated = result.json()
         assert "第 2 页《测试第3页》" in calls[-1][1]
         assert updated["revision"] == revision + 1
         assert f"图{revision - 1}" in updated["slides"][1]["visual_code"]
         assert updated["slides"][2] == slides[2]
+
+
+@pytest.mark.parametrize("intent", [None, "fill", "redraw"])
+def test_ppt_completed_auto_visual_is_not_a_missing_slot(blocked_svg, intent):
+    client, url, req, _, release, requests = blocked_svg
+    release.set()
+    deck = client.post(url, json={**req, "svg_visual_mode": "auto"}, headers=WRITE).json()
+    assert deck["revision"] == 1 and deck["slides"][1]["visual_status"] == "ready"
+    path = f"{url}/{deck['id']}"
+    target = path + "/slides/2/visual/generate"
+    payload = {"base_revision": 1, "visual_id": "fig-2"}
+    if intent:
+        payload.update(intent=intent)
+    denied = client.post(target, json=payload, headers=WRITE)
+    assert denied.status_code == 409 and "刷新" in denied.json()["detail"]["message"]
+    assert len(requests) == 2 and client.get(path).json() == deck
+    payload.update(intent="redraw", base_updated_at=deck["updated_at"])
+    redrawn = client.post(target, json=payload, headers=WRITE).json()
+    assert redrawn["revision"] == 2 and "图3" in redrawn["slides"][1]["visual_code"]
+    assert redrawn["slides"][2] == deck["slides"][2]
+
+
+def test_ppt_fill_rechecks_failure_state_and_allows_retry(blocked_svg, presentation_case):
+    client, url, req, _, release, requests = blocked_svg
+    presentation_case[3]["invalid_svg"] = 1
+    release.set()
+    deck = client.post(url, json=req, headers=WRITE).json()
+    target = f"{url}/{deck['id']}/slides/2/visual/generate"
+    payload = {"intent": "fill", "base_revision": 1, "visual_id": "fig-2", "expected_status": "placeholder"}
+    assert client.post(target, json=payload, headers=WRITE).status_code == 502
+    assert client.post(target, json=payload, headers=WRITE).status_code == 409
+    assert len(requests) == 1
+    payload["expected_status"] = "failed"
+    result = client.post(target, json=payload, headers=WRITE)
+    assert result.status_code == 200 and result.json()["slides"][1]["visual_status"] == "ready"
+
+
+def test_ppt_auto_visual_finishing_while_fill_waits(blocked_svg, presentation_case):
+    client, url, req, started, release, _ = blocked_svg
+    entered, resume = threading.Event(), threading.Event()
+    presentation_case[3]["manual_gate"] = entered, resume
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        auto = pool.submit(client.post, url, json={**req, "svg_visual_mode": "auto"}, headers=WRITE)
+        try:
+            assert started.wait(10)
+            deck, = client.get(url).json()
+            path = f"{url}/{deck['id']}"
+            fill = pool.submit(client.post, path + "/slides/2/visual/generate", headers=WRITE,
+                               json={"intent": "fill", "base_revision": 1, "visual_id": "fig-2"})
+            assert entered.wait(10)
+            release.set()
+            ready = auto.result(timeout=10).json()
+            assert ready["revision"] == 1 and "图1" in ready["slides"][1]["visual_code"]
+        finally:
+            release.set()
+            resume.set()
+        assert fill.result(timeout=10).status_code == 409
+    assert client.get(path).json() == ready
 
 
 @pytest.mark.parametrize("outline", [_pages(1, 3), _pages(1, 3) + _pages(3, 3), _pages(1, 5)])
