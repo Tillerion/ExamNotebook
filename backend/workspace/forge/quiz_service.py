@@ -208,7 +208,25 @@ def _normalize_math_answer(value: Any) -> str:
     )
     # Remove remaining $ wrappers inside mixed strings and collapse whitespace
     raw = raw.replace("$", "").replace(r"\%", "%")
-    return re.sub(r"\s+", "", raw).lower()
+    # Only a single script token can lose its braces without changing grouping.
+    raw = re.sub(r"([_^])\{([a-zA-Z0-9])\}", r"\1\2", raw)
+    return re.sub(r"\s+", "", raw)
+
+
+_UNIT_SYMBOL = re.compile(
+    r"(?:[qryzafpnuμmcdhkMGTPEZYRQ]|da)?"
+    r"(?:m|g|s|A|K|mol|cd|Hz|N|Pa|J|W|C|V|F|Ω|S|Wb|T|H|Bq|Gy|Sv|kat|rad|sr|L|l|B|b|eV)"
+)
+
+
+def _plain_words(stem: str, expected: str) -> bool:
+    """Limit case folding to prose. A formula, symbol or unit must match exactly."""
+    if not re.fullmatch(r"[a-zA-Z\u4e00-\u9fff\s'-]+", expected):
+        return False
+    if re.search(r"变量|符号|单位|(?<!不)区分大小写|大小写敏感|\b(?:variable|symbol|unit|case-sensitive)\b", stem, re.I):
+        return False
+    return all(len(word) > 1 and not _UNIT_SYMBOL.fullmatch(word)
+               for word in re.findall(r"[a-zA-Z]+", expected))
 
 
 def _normalize_bool(value: Any) -> bool | None:
@@ -262,17 +280,15 @@ def grade_answer(question: QuizQuestion, user_answer: Any) -> bool:
         ub = _normalize_bool(user_answer)
         return eb is not None and eb == ub
     if qtype == "fill_blank":
-        usr_s = _normalize_text(user_answer)
         usr_math = _normalize_math_answer(user_answer)
-        if not usr_s and not usr_math:
+        if not usr_math:
             return False
-        exp_variants = expected if isinstance(expected, list) else [str(expected)]
+        exp_variants = expected if isinstance(expected, list) else [expected]
         for variant in exp_variants:
-            exp_s = _normalize_text(variant)
             exp_math = _normalize_math_answer(variant)
-            if not exp_s and not exp_math:
-                continue
-            if usr_s == exp_s or (usr_math and exp_math and usr_math == exp_math):
+            if usr_math == exp_math or (
+                _plain_words(question.stem, str(variant)) and usr_math.lower() == exp_math.lower()
+            ):
                 return True
         return False
     return False

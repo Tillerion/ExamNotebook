@@ -899,6 +899,18 @@ def test_inconclusive_critic_not_treated_as_single_choice_pass(monkeypatch, answ
     assert outcome.l3_status == "incomplete"
 
 
+@pytest.mark.parametrize("key,blind", [("mW", "MW"), ("MW", "mW"), ("X", "x"), ("x", "X"),
+                                       ("mA", "MA"), ("MA", "mA"), ("blue", "Blue")])
+def test_blind_fill_keeps_symbol_case(monkeypatch, key, blind):
+    async def respond(*args, **kwargs):
+        return _reply(json.dumps({"solved": [{"question_number": 1, "blind_answer": blind}]}))
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", respond)
+    q = QuizQuestion(index=0, type="fill_blank", stem="填写符号" if key != "blue" else "英文单词，忽略大小写", answer=key)
+    outcome = VerificationOutcome(quality_mode="deep")
+    issues = asyncio.run(verifier_service._run_l3_blind_critic_quiz([q], _dummy_target(), outcome))
+    assert len(issues) == outcome.l3_conflicts == int(key != "blue")
+
+
 def test_reconciliation_includes_question_and_distractors_after_blind_step(monkeypatch):
     calls = []
     async def respond(*args, **kwargs):

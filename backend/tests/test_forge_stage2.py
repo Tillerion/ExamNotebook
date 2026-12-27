@@ -345,6 +345,19 @@ def test_grade_fill_blank_requires_a_complete_answer(answer, attempt, correct):
     assert quiz_service.grade_answer(q, attempt) is correct
 
 
+@pytest.mark.parametrize("key,attempt,correct", [
+    ("MW", "mW", False), ("mW", "MW", False), ("mA", "MA", False), ("MA", "mA", False),
+    ("X", "x", False), ("x", "X", False), ("10 mW", "10 MW", False),
+    (r"$\mathrm{mA}$", "MA", False), ("$X+y$", "x+y", False),
+    ("−2", "-2", True), ("x+y", "x-y", False), ("π", r"\pi", True),
+    ("ＭＷ", "MW", True), ("blue", " BLUE ", True), ("New York", "new york", True),
+    ("r^{2}", "r^2", True), ("r^{23}", "r^23", False),
+])
+def test_fill_symbol_case(key, attempt, correct):
+    q = quiz_service.QuizQuestion(index=0, type="fill_blank", stem="填空", answer=key)
+    assert quiz_service.grade_answer(q, attempt) is correct
+
+
 def test_batch_submit_cannot_regrade_an_instant_session(isolated_client):
     client, ws = isolated_client
     nb = client.post("/api/v1/notebooks", json={"title": "判分"}, headers=WRITE).json()["id"]
