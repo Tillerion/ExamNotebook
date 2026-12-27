@@ -215,7 +215,8 @@ def _normalize_math_answer(value: Any) -> str:
 
 _UNIT_SYMBOL = re.compile(
     r"(?:[qryzafpnuμmcdhkMGTPEZYRQ]|da)?"
-    r"(?:m|g|s|A|K|mol|cd|Hz|N|Pa|J|W|C|V|F|Ω|S|Wb|T|H|Bq|Gy|Sv|kat|rad|sr|L|l|B|b|eV)"
+    r"(?:m|g|s|A|K|mol|cd|Hz|N|Pa|J|W|C|V|F|Ω|S|Wb|T|H|Bq|Gy|Sv|kat|rad|sr|L|l|eV"
+    r"|[AW]h|i?[Bb](?:ps)?)"
 )
 
 
@@ -225,6 +226,11 @@ def _plain_words(stem: str, expected: str) -> bool:
         return False
     if re.search(r"变量|符号|单位|(?<!不)区分大小写|大小写敏感|\b(?:variable|symbol|unit|case-sensitive)\b", stem, re.I):
         return False
+    # Short words (as, us, a) can also be symbols. Respect an explicit language exercise.
+    if re.search(r"不区分大小写|忽略大小写|大小写不限|case[- ]insensitive|ignore case", stem, re.I):
+        return True
+    if re.search(r"单词|介词|代词|冠词|\b(?:word|pronoun|preposition|article)\b", stem, re.I):
+        return True
     return all(len(word) > 1 and not _UNIT_SYMBOL.fullmatch(word)
                for word in re.findall(r"[a-zA-Z]+", expected))
 

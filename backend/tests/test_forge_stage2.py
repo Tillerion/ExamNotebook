@@ -394,6 +394,23 @@ def test_mistake_key_must_be_unambiguous(options, key):
     assert quiz_service.canonical_retry_answer(kind, options, key) is None
 
 
+@pytest.mark.parametrize("stem,key,attempt,correct", [
+    ("电池容量为三千____，填毫安时的缩写", "mAh", "MAh", False),
+    ("网络速率每秒兆字节，写作____", "MBps", "Mbps", False),
+    ("填写", "mWh", "MWh", False), ("填写", "kWh", "kwh", False),
+    ("填写", "Mbps", "MBps", False), ("填写", "ＭＢｐｓ", "MBps", True),
+    ("英文介词，不区分大小写", "as", "AS", True),
+    ("英文代词，不区分大小写", "us", "US", True),
+    ("请填入单词，忽略大小写", "a", "A", True),
+    ("填入英文介词", "as", "AS", True), ("填写英文冠词", "a", "A", True),
+    ("填写变量名", "a", "A", False), ("填写时间单位符号", "as", "AS", False),
+    ("英文介词，不区分大小写", "as", "us", False),
+])
+def test_compound_units_and_plain_words(stem, key, attempt, correct):
+    q = quiz_service.QuizQuestion(index=0, type="fill_blank", stem=stem, answer=key)
+    assert quiz_service.grade_answer(q, attempt) is correct
+
+
 @pytest.mark.parametrize("mode", ["instant", "mock"])
 def test_legacy_ambiguous_session_cannot_record_attempts(isolated_client, mode):
     client, ws = isolated_client
