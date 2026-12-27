@@ -2353,9 +2353,16 @@ async def compile_book_chapter(
         else:
             err_msg = base_msg
         with store.transaction(write=True) as conn:
+            # A failed attempt must not hide a newer saved draft or put it in the
+            # next automatic batch of failed chapters. The job still reports the error.
+            current = dict(conn.execute(
+                "SELECT id, revision FROM forge_book_blocks WHERE chapter_id = ? AND block_type != 'looseleaf_ref'",
+                (chapter_id,),
+            ))
+            keep_draft = bool(current) and current != _block_versions(chapter)
             conn.execute(
-                "UPDATE forge_book_chapters SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
-                (str(err_msg)[:400], utc_now(), chapter_id),
+                "UPDATE forge_book_chapters SET status = ?, error_message = ?, updated_at = ? WHERE id = ?",
+                ("ready" if keep_draft else "failed", "" if keep_draft else str(err_msg)[:400], utc_now(), chapter_id),
             )
             _recompute_book_status(conn, book_id)
         raise

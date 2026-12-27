@@ -794,6 +794,10 @@ export function StudyBookView({
       latest.state === "cancelled"
     ) {
       setCompilingChapterId(null)
+      // The feed may have counted this chapter while its saved draft was hidden.
+      if (latest.state !== "completed" && activeBook.chapters.some((ch) => ch.status === "compiling" && ch.blocks.length)) {
+        onForgeDataChanged?.()
+      }
       if (latest.state === "completed") {
         setError(null)
       } else if (

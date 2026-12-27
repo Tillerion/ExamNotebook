@@ -653,7 +653,7 @@ def test_book_unavailable_target_requires_explicit_reselection(
         assert calls == [(default.cfg.id, "mock-book-llm", True)] * 2
 
 
-@pytest.mark.parametrize("action", ["compile", "rewrite", "job", "batch", "other_style", "cancel"])
+@pytest.mark.parametrize("action", ["compile", "rewrite", "job", "batch", "other_style", "cancel", "failure"])
 def test_manuscript_saved_during_generation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str) -> None:
     import asyncio
     import time
@@ -684,6 +684,8 @@ def test_manuscript_saved_during_generation(monkeypatch: pytest.MonkeyPatch, tmp
                         )
                 if action == "cancel":
                     raise asyncio.CancelledError
+                if action == "failure":
+                    raise book_service.WorkspaceError(502, "test_upstream_error", "模拟重编失败")
         return ForgeLLMResult(text=json.dumps(payload), generation_mode="llm", provider_name="Mock", model=target.model_id)
 
     monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", fake_llm)
@@ -725,7 +727,7 @@ def test_manuscript_saved_during_generation(monkeypatch: pytest.MonkeyPatch, tmp
             if action == "other_style":
                 req["writing_style"] = "beginner_vivid"
             res = client.post(f"{chapter_path}/compile", json=req, headers=WRITE)
-            assert res.status_code == (200 if action == "other_style" else 409), res.text
+            assert res.status_code == {"other_style": 200, "failure": 502}.get(action, 409), res.text
 
         assert len(calls) == 2
         after = client.get(path).json()["chapters"][0]
