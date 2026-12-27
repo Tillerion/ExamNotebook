@@ -830,7 +830,7 @@ async def refine_exam_paper(
             source_ids=current.source_ids,
             conversation_ids=current.conversation_ids,
             requested_difficulty=next_diff,
-            allow_empty_evidence=bool(current.config.get("allow_free_generation")) or not current.source_ids,
+            allow_empty_evidence=current.config.get("allow_free_generation") is True,
             budget=refine_budget,
         )
         if target_err is not None:
@@ -840,7 +840,7 @@ async def refine_exam_paper(
     sys_prompt = _build_exam_system_prompt(
         next_style, next_answer, bundle.effective_difficulty,
         creativity_level=current.config.get("creativity_level") or 2,
-        free_generation=bool(current.config.get("allow_free_generation")),
+        free_generation=current.config.get("allow_free_generation") is True,
     )
     old_blocks = numbered_exam_blocks(current.content_markdown)
     answer_mode_changed = next_answer != current.config.get("answer_mode", "blank_plus_key")

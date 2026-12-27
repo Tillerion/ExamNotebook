@@ -175,6 +175,7 @@ async def create_report(
                     {
                         "preset": req.preset,
                         "extra_prompt": req.extra_prompt,
+                        "allow_free_generation": req.allow_free_generation,
                         "provider_kind": req.provider_kind,
                         "provider_id": req.provider_id,
                         "model": llm_res.model,
@@ -238,7 +239,7 @@ async def refine_report(
             source_ids=current.source_ids,
             conversation_ids=current.conversation_ids,
             requested_difficulty=req.difficulty or current.difficulty,
-            allow_empty_evidence=bool(current.config.get("allow_free_generation")) or not current.source_ids,
+            allow_empty_evidence=current.config.get("allow_free_generation") is True,
             budget=ref_budget,
         )
         if target_err is not None:
@@ -469,6 +470,7 @@ async def create_mindmap(
                         "layout": layout_key,
                         "style_mode": style_key,
                         "extra_prompt": req.extra_prompt,
+                        "allow_free_generation": req.allow_free_generation,
                         "provider_kind": req.provider_kind,
                         "provider_id": req.provider_id,
                         "model": llm_res.model,
@@ -539,7 +541,7 @@ async def refine_mindmap(
             source_ids=current.source_ids,
             conversation_ids=current.conversation_ids,
             requested_difficulty=current.difficulty,
-            allow_empty_evidence=bool(current.config.get("allow_free_generation")) or not current.source_ids,
+            allow_empty_evidence=current.config.get("allow_free_generation") is True,
             budget=mm_ref_budget,
         )
         if target_err is not None:

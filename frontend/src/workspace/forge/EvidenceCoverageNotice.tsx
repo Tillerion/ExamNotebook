@@ -49,6 +49,7 @@ export function EvidenceCoverageNotice({
   className,
 }: EvidenceCoverageNoticeProps) {
   const [fetched, setFetched] = useState<ForgeEvidenceCoverageResponse | null>(null)
+  const [issue, setIssue] = useState<string | null>(null)
   const sourceIdsKey = useMemo(() => [...sourceIds].sort().join(","), [sourceIds])
   const modelKey = useMemo(
     () =>
@@ -68,10 +69,9 @@ export function EvidenceCoverageNotice({
 
   useEffect(() => {
     if (coverageOverride !== undefined) return
-    if (!notebookId || sourceIds.length === 0) {
-      setFetched(null)
-      return
-    }
+    setIssue(null)
+    setFetched(null)
+    if (!notebookId || sourceIds.length === 0) return
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
       void estimateForgeEvidenceCoverage(
@@ -89,8 +89,10 @@ export function EvidenceCoverageNotice({
         .then((res) => {
           if (!controller.signal.aborted) setFetched(res)
         })
-        .catch(() => {
-          if (!controller.signal.aborted) setFetched(null)
+        .catch((error: unknown) => {
+          if (!controller.signal.aborted) {
+            setIssue(error instanceof Error ? error.message : "暂时无法核对资料范围，请稍后重试。")
+          }
         })
     }, 180)
     return () => {
@@ -108,6 +110,9 @@ export function EvidenceCoverageNotice({
     modelKey,
   ])
 
+  if (coverageOverride === undefined && issue) {
+    return <p className="sn-forge-field-hint" role="alert">{issue}</p>
+  }
   const coverage = coverageOverride !== undefined ? coverageOverride : fetched
   if (!coverage || coverage.total_available_chars <= 0) {
     return null

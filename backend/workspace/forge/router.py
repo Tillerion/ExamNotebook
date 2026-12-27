@@ -529,7 +529,7 @@ def api_get_forge_batch_scope_suggestions(
         return get_batch_scope_suggestions(
             conn,
             notebook_id,
-            source_ids=parsed_ids or None,
+            source_ids=parsed_ids if source_ids is not None else None,
         )
 
 
@@ -787,7 +787,7 @@ def api_estimate_forge_evidence_coverage(
             notebook_id,
             source_ids=effective_source_ids,
             conversation_ids=payload.conversation_ids,
-            allow_empty_evidence=True,
+            allow_empty_evidence=payload.allow_free_generation,
             budget=budget,
             follow_source=payload.follow_source,
             query_hint=payload.query_hint.strip() or None,

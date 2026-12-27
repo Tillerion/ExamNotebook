@@ -41,9 +41,8 @@ export function useForgeSourceSelection(notebookId: string) {
       if (!selectionInitialized.current && ids.size > 0) {
         selectionInitialized.current = true
         setSelection([...ids])
-      } else {
-        setSelection((previous) => previous.filter((id) => ids.has(id)))
       }
+      // Keep the user's selection through a rebuild or deletion until they confirm a change.
     }
     sync()
     return subscribeSourcesCache(notebookId, sync)
@@ -52,8 +51,7 @@ export function useForgeSourceSelection(notebookId: string) {
   useEffect(() => {
     if (seed?.course !== notebookId) return
     selectionInitialized.current = true
-    const ready = new Set(readySources(notebookId).map(source=>source.id))
-    setSelection(seed.ids.filter(id=>ready.has(id)))
+    setSelection([...new Set(seed.ids)])
   }, [seed, notebookId])
 
   const work = useContext(WorkContext)
@@ -114,9 +112,18 @@ export function ForgeSourcePicker({
   }
 
   const [expanded, setExpanded] = useState(false)
-  if (!sources.length) return compact ? <p className="sn-plan-empty">暂无可检索资料。可从来源栏导入并建立索引，或选择自由生成。</p> : null
+  if (!sources.length && !selected.size) return compact ? <p className="sn-plan-empty">暂无可检索资料。可从来源栏导入并建立索引，或选择自由生成。</p> : null
   return (
     <section className="sn-forge-sources-box" aria-label={label}>
+      {count < selected.size && (
+        <p className="sn-forge-field-hint" role="alert">
+          所选资料可用 {count}/{selected.size} 份。请等待索引，或
+          <button type="button" className="sn-forge-link-btn"
+            onClick={() => onChange(sources.filter((source) => selected.has(source.id)).map((source) => source.id))}>
+            移除未就绪项
+          </button>
+        </p>
+      )}
       <div className="sn-forge-sources-head">
         <strong>来源资料</strong>
         <div className="sn-forge-sources-ops">
@@ -126,7 +133,7 @@ export function ForgeSourcePicker({
           {(!compact || expanded) && <>
           <button type="button" className="sn-forge-link-btn" disabled={count === sources.length}
             onClick={() => onChange(sources.map((source) => source.id))}>全选</button>
-          <button type="button" className="sn-forge-link-btn" disabled={count === 0}
+          <button type="button" className="sn-forge-link-btn" disabled={selected.size === 0}
             onClick={() => onChange([])}>清空</button>
           </>}
         </div>

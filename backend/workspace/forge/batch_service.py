@@ -18,9 +18,12 @@ from pydantic import ValidationError
 
 from ..common import WorkspaceError, sanitize_error_text, utc_now
 from ..db import WorkspaceManager, WorkspaceStore
+from ..knowledge.contracts import INDEX_VERSION
+from ..sources import OBSIDIAN_SOURCE_VISIBLE_SQL
 from .content_service import create_report
 from .exam_service import create_exam_paper
 from .flashcard_service import generate_flashcards_batch
+from .grounding import ready_forge_sources
 from .llm_bridge import (
     is_fatal_access_or_model_error,
     is_fatal_auth_error,
@@ -508,7 +511,9 @@ def get_batch_scope_suggestions(
             "invalid_input",
             f"source_ids 最多支持 {MAX_SCOPE_SUGGESTION_SOURCE_IDS} 项。",
         )
-    if filter_ids:
+    if source_ids is not None and not filter_ids:
+        outline_rows = []
+    elif filter_ids:
         ph = ",".join("?" for _ in filter_ids)
         outline_rows = conn.execute(
             f"""
@@ -519,14 +524,15 @@ def get_batch_scope_suggestions(
              AND s.notebook_id = o.notebook_id
              AND s.version = o.source_version
             WHERE o.notebook_id = ? AND s.index_status = 'ready' AND o.source_id IN ({ph})
+              AND o.index_version = ? AND {OBSIDIAN_SOURCE_VISIBLE_SQL}
             ORDER BY s.created_at DESC, s.id ASC
             LIMIT 20
             """,
-            (notebook_id, *filter_ids),
+            (notebook_id, *filter_ids, INDEX_VERSION),
         ).fetchall()
     else:
         outline_rows = conn.execute(
-            """
+            f"""
             SELECT o.source_id, s.filename, o.outline_json
             FROM source_outlines AS o
             JOIN sources AS s
@@ -534,10 +540,11 @@ def get_batch_scope_suggestions(
              AND s.notebook_id = o.notebook_id
              AND s.version = o.source_version
             WHERE o.notebook_id = ? AND s.index_status = 'ready'
+              AND o.index_version = ? AND {OBSIDIAN_SOURCE_VISIBLE_SQL}
             ORDER BY s.created_at DESC, s.id ASC
             LIMIT 12
             """,
-            (notebook_id,),
+            (notebook_id, INDEX_VERSION),
         ).fetchall()
 
     for orow in outline_rows:
@@ -722,49 +729,20 @@ class ForgeBatchManager:
                     raise WorkspaceError(404, "notebook_not_found", "未找到对应活跃课程。")
                 course_title = str(nb_row["title"])
 
-                ready_source_map: dict[str, str] = {}
-                if requested_source_ids:
-                    ph = ",".join("?" for _ in requested_source_ids)
-                    s_rows = conn.execute(
-                        f"""
-                        SELECT id, filename, index_status
-                        FROM sources
-                        WHERE notebook_id = ? AND id IN ({ph})
-                        """,
-                        (notebook_id, *requested_source_ids),
-                    ).fetchall()
-                    for srow in s_rows:
-                        if str(srow["index_status"]) == "ready":
-                            ready_source_map[str(srow["id"])] = str(srow["filename"])
-
-                valid_source_ids = [sid for sid in requested_source_ids if sid in ready_source_map]
-                if req.split_mode == "per_source":
-                    if not valid_source_ids:
-                        raise WorkspaceError(
-                            422,
-                            "invalid_input",
-                            "请至少选择 1 份属于当前课程且已建立索引的资料。",
-                        )
-                else:
-                    allow_free = bool(shared_clean.get("allow_free_generation"))
-                    if requested_source_ids and not valid_source_ids and not allow_free:
-                        raise WorkspaceError(
-                            422,
-                            "invalid_input",
-                            "所选资料不属于当前课程或尚未建立索引。",
-                        )
-                    if not requested_source_ids and not allow_free:
-                        all_ready = conn.execute(
-                            "SELECT id FROM sources WHERE notebook_id = ? AND index_status = 'ready' ORDER BY created_at DESC",
-                            (notebook_id,),
-                        ).fetchall()
-                        valid_source_ids = [str(r["id"]) for r in all_ready]
-                        if not valid_source_ids:
-                            raise WorkspaceError(
-                                422,
-                                "invalid_input",
-                                "当前课程暂无已索引资料，请先索引资料或开启自由生成模式。",
-                            )
+                allow_free = shared_clean.get("allow_free_generation") is True
+                use_defaults = (
+                    req.split_mode == "per_scope" and "source_ids" not in req.model_fields_set
+                    and not allow_free
+                )
+                rows = ready_forge_sources(
+                    conn, notebook_id, None if use_defaults else requested_source_ids, error_status=422,
+                )
+                ready_source_map = {str(row["id"]): str(row["filename"]) for row in rows}
+                valid_source_ids = list(ready_source_map) if use_defaults else requested_source_ids
+                if not valid_source_ids and not allow_free:
+                    raise WorkspaceError(
+                        422, "invalid_input", "请至少勾选 1 份已索引资料，或在工具内开启自由生成模式。",
+                    )
 
                 runtime = resolve_forge_provider_runtime(
                     conn,

@@ -642,7 +642,7 @@ async def refine_interactive_html_artifact(
             notebook_id,
             source_ids=art.source_ids,
             conversation_ids=art.conversation_ids,
-            allow_empty_evidence=True,
+            allow_empty_evidence=cfg.get("allow_free_generation") is True,
             budget=ref_budget,
             query_hint=f"{art.title} {req.instruction.strip()}",
         )

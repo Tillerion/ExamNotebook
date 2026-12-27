@@ -11,6 +11,7 @@ import sqlite3
 from typing import Any
 
 from ..common import WorkspaceError
+from ..knowledge.contracts import INDEX_VERSION
 from ..preferences import ForgeDifficulty, resolve_effective_learning_profile
 from ..sources import OBSIDIAN_SOURCE_VISIBLE_SQL
 from .execution_plan import resolve_model_capability
@@ -252,6 +253,7 @@ class CourseEvidenceBundle:
     per_source_coverage: list[dict[str, Any]] = field(default_factory=list)
     past_exam_fully_in_chunks: bool = False
     pairing_note: str = ""
+    free_generation: bool = False
 
     def coverage_summary(self) -> dict[str, Any]:
         total_avail = int(self.total_available_chars)
@@ -328,6 +330,8 @@ class CourseEvidenceBundle:
                 parts.append(entry)
                 used += len(entry) + 1
         if not parts:
+            if not self.free_generation:
+                raise WorkspaceError(400, "forge_grounding_required", "缺少可用证据，请重新选择课程资料。")
             return (
                 "【自由命题模式】用户已主动开启不限课程资料的自由生成模式，"
                 "请严格围绕课程名称、标题与用户补充要求，按该学科权威教材与考试标准高质量命制内容。"
@@ -563,9 +567,9 @@ def _load_usable_source_outlines(
             SELECT o.source_id, o.outline_json
             FROM source_outlines AS o
             JOIN sources AS s ON s.id = o.source_id AND s.version = o.source_version
-            WHERE o.notebook_id = ? AND o.source_id IN ({ph})
+            WHERE o.notebook_id = ? AND o.index_version = ? AND o.source_id IN ({ph})
             """,
-            (notebook_id, *source_ids),
+            (notebook_id, INDEX_VERSION, *source_ids),
         ).fetchall()
     except sqlite3.OperationalError as exc:
         if "no such column" in str(exc).lower():
@@ -787,10 +791,9 @@ def indexed_exam_references(conn, notebook_id: str) -> list[str]:
         key = (notebook_id, source["id"], source["version"])
         rows = conn.execute(
             """SELECT text FROM source_chunks WHERE notebook_id=? AND source_id=? AND source_version=?
-               AND index_version=(SELECT MAX(index_version) FROM source_chunks
-                 WHERE notebook_id=? AND source_id=? AND source_version=?)
+               AND index_version = ?
                ORDER BY ordinal LIMIT 12""",
-            (*key, *key),
+            (*key, INDEX_VERSION),
         )
         sample = "\n".join(str(row["text"] or "").strip() for row in rows)
         if _detect_exam_blueprint_source(source["filename"], sample, False):
@@ -1016,6 +1019,48 @@ def _select_paired_answer_chunks(
     return [all_rows[i] for i in sorted(picked)]
 
 
+def ready_forge_sources(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    source_ids: list[str] | None,
+    *,
+    limit: int = -1,
+    error_status: int = 400,
+) -> list[sqlite3.Row]:
+    """Only omission selects defaults. Explicit selections must be usable in full."""
+    if source_ids is not None and not source_ids:
+        return []
+    ids = source_ids or []
+    selection = "AND s.id IN (" + ",".join("?" for _ in ids) + ")" if ids else ""
+    rows = conn.execute(
+        f"""
+        SELECT s.id, s.filename, s.version, s.forge_provenance_json, s.kind, s.size
+        FROM sources s
+        WHERE s.notebook_id = ? AND s.index_status = 'ready' AND {OBSIDIAN_SOURCE_VISIBLE_SQL}
+          {selection}
+          AND EXISTS (
+              SELECT 1 FROM source_chunks c
+              WHERE c.notebook_id = s.notebook_id AND c.source_id = s.id
+                AND c.source_version = s.version AND c.index_version = ?
+                AND length(trim(c.text, char(9, 10, 13, 32, 12288))) > 0
+          )
+        ORDER BY s.created_at DESC
+        LIMIT ?
+        """,
+        (notebook_id, *ids, INDEX_VERSION, limit),
+    ).fetchall()
+    if ids and len(rows) != len(ids):
+        available = {row["id"] for row in rows}
+        missing = [str(i) for i, sid in enumerate(ids, 1) if sid not in available]
+        positions = "、".join(missing[:8]) + (" 等" if len(missing) > 8 else "")
+        raise WorkspaceError(
+            error_status, "forge_sources_unavailable",
+            f"所选资料可用 {len(rows)}/{len(ids)} 份。第 {positions} 项已移除、未就绪或索引无效。"
+            "请等待或重建索引，也可以重新选择可用资料后再提交。",
+        )
+    return rows
+
+
 def collect_course_evidence(
     conn: sqlite3.Connection,
     notebook_id: str,
@@ -1072,10 +1117,12 @@ def collect_course_evidence(
     conv_ids_explicit = conversation_ids is not None
     clean_source_ids = list(
         dict.fromkeys(s.strip() for s in (source_ids or []) if s and s.strip())
-    )[:_MAX_GROUNDING_ID_LIST]
+    )
     clean_conv_ids = list(
         dict.fromkeys(c.strip() for c in (conversation_ids or []) if c and c.strip())
-    )[:_MAX_GROUNDING_ID_LIST]
+    )
+    if max(len(clean_source_ids), len(clean_conv_ids)) > _MAX_GROUNDING_ID_LIST:
+        raise WorkspaceError(422, "invalid_input", f"资料或对话最多各选 {_MAX_GROUNDING_ID_LIST} 项，请缩小范围。")
 
     # Load conversation messages first so we know the exact conversation reserve (0 when empty!).
     conv_excerpts: list[GroundedConversationExcerpt] = []
@@ -1131,39 +1178,23 @@ def collect_course_evidence(
             )
         )
 
-    # Load indexed chunks for selected sources (or all ready sources only when source_ids is omitted/None).
+    if clean_conv_ids and len(seen_convs) != len(clean_conv_ids):
+        raise WorkspaceError(
+            400, "forge_sources_unavailable",
+            f"已读取所选对话 {len(seen_convs)}/{len(clean_conv_ids)} 个，请重新选择有内容的本课对话或缩小范围。",
+        )
+
+    # Selecting only conversations must not implicitly include the course files.
+    src_rows = ready_forge_sources(
+        conn, notebook_id,
+        clean_source_ids if source_ids_explicit or conv_ids_explicit else None,
+        limit=-1 if source_ids_explicit else 20,
+    )
+
     chunks: list[GroundedChunk] = []
     used_source_ids: list[str] = []
     used_source_names: list[str] = []
     seen_sources: set[str] = set()
-
-    if source_ids_explicit:
-        if clean_source_ids:
-            placeholders = ",".join("?" for _ in clean_source_ids)
-            src_rows = conn.execute(
-                f"""
-                SELECT s.id, s.filename, s.version, s.index_status, s.forge_provenance_json, s.kind, s.size, s.storage_key
-                FROM sources s
-                WHERE s.notebook_id = ? AND s.id IN ({placeholders}) AND {OBSIDIAN_SOURCE_VISIBLE_SQL}
-                ORDER BY s.created_at DESC
-                """,
-                (notebook_id, *clean_source_ids),
-            ).fetchall()
-        else:
-            src_rows = []
-    else:
-        src_rows = conn.execute(
-            f"""
-            SELECT s.id, s.filename, s.version, s.index_status, s.forge_provenance_json, s.kind, s.size, s.storage_key
-            FROM sources s
-            WHERE s.notebook_id = ? AND (s.index_status = 'ready' OR s.kind IN ('markdown', 'text'))
-              AND {OBSIDIAN_SOURCE_VISIBLE_SQL}
-            ORDER BY s.created_at DESC
-            LIMIT 20
-            """,
-            (notebook_id,),
-        ).fetchall()
-
     source_entries: list[dict[str, Any]] = []
     for srow in src_rows:
         sid = str(srow["id"])
@@ -1171,32 +1202,21 @@ def collect_course_evidence(
         ver = int(srow["version"])
         kind = str(srow["kind"] or "")
         size_bytes = int(srow["size"] or 0)
-        storage_key = str(srow["storage_key"] or "")
         all_chunk_rows: list[Any] = list(conn.execute(
             """
             SELECT id, ordinal, text, locator_json
             FROM source_chunks
             WHERE notebook_id = ? AND source_id = ? AND source_version = ?
-              AND index_version = (
-                  SELECT MAX(index_version) FROM source_chunks
-                  WHERE notebook_id = ? AND source_id = ? AND source_version = ?
-              )
+              AND index_version = ?
             ORDER BY ordinal ASC
             """,
-            (notebook_id, sid, ver, notebook_id, sid, ver),
+            (notebook_id, sid, ver, INDEX_VERSION),
         ).fetchall())
-        if not all_chunk_rows and kind in ("markdown", "text"):
-            fallback_txt = _read_plain_text_source_fallback(conn, storage_key)
-            if fallback_txt:
-                all_chunk_rows = [{
-                    "id": f"fallback:{sid}",
-                    "ordinal": 1,
-                    "text": fallback_txt,
-                    "locator_json": '{"kind":"text","line_start":1}',
-                }]
-        if not all_chunk_rows:
-            continue
         total_chars = sum(len(str(r["text"] or "").strip()) for r in all_chunk_rows)
+        if not total_chars:
+            if source_ids_explicit:
+                raise WorkspaceError(400, "forge_sources_unavailable", "所选资料缺少正文，请重建索引或重新选择。")
+            continue
         full_preview = "\n".join(str(r["text"] or "").strip() for r in all_chunk_rows[:12])
         # Relaxed short-doc protection: protect 3,000-8,000 char PDF/text exams (up to 16 chunks)
         # so overlapping PDF chunking never drops a short exam paper into lossy sampling.
@@ -1427,7 +1447,7 @@ def collect_course_evidence(
             if len(chunks) >= effective_max_chunks and (enforce_char_budget or not is_short_doc):
                 break
 
-    if not chunks and not conv_excerpts and not allow_empty_evidence:
+    if not chunks and not conv_excerpts and (not allow_empty_evidence or clean_source_ids or clean_conv_ids):
         raise WorkspaceError(
             400,
             "forge_grounding_required",
@@ -1507,4 +1527,5 @@ def collect_course_evidence(
         per_source_coverage=per_source_coverage,
         past_exam_fully_in_chunks=past_exam_fully_in_chunks,
         pairing_note=pairing_note,
+        free_generation=allow_empty_evidence,
     )

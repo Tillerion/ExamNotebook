@@ -653,7 +653,7 @@ export function fetchForgeBatchScopeSuggestions(
   signal?: AbortSignal,
 ): Promise<ForgeBatchScopeSuggestions> {
   const params = new URLSearchParams()
-  if (sourceIds && sourceIds.length > 0) {
+  if (sourceIds !== undefined) {
     params.set("source_ids", sourceIds.join(","))
   }
   const qs = params.toString()

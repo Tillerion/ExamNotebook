@@ -618,6 +618,7 @@ def test_book_unavailable_target_requires_explicit_reselection(
         ws = WorkspaceManager()
         _configure_mock_provider(ws)
         book_id = str(uuid.uuid4())
+        sid = _seed_source(ws, nb_id, "fixture.md", "Indexed evidence for target selection")
         with ws.lease() as store, store.transaction(write=True) as conn:
             default = llm_bridge.resolve_forge_provider_runtime(conn)
             saved = create_provider(conn, ProviderCreatePayload(
@@ -634,8 +635,9 @@ def test_book_unavailable_target_requires_explicit_reselection(
             elif unavailable == "ambiguous":
                 config = {"model": "mock-book-llm"}
             conn.execute(
-                "INSERT INTO forge_books (id,notebook_id,title,config_json,created_at,updated_at) VALUES (?,?,?,?,?,?)",
-                (book_id, nb_id, "fixture", json.dumps(config), utc_now(), utc_now()),
+                "INSERT INTO forge_books (id,notebook_id,title,config_json,source_ids_json,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (book_id, nb_id, "fixture", json.dumps(config), json.dumps([sid]), utc_now(), utc_now()),
             )
         path = f"/api/v1/notebooks/{nb_id}/forge/books/{book_id}/outline/suggest-chapters"
         payload = {"chapters": [{"index": 1, "title": "fixture-private"}]}
@@ -651,6 +653,54 @@ def test_book_unavailable_target_requires_explicit_reselection(
             conn.execute("UPDATE forge_books SET config_json = '{}' WHERE id = ?", (book_id,))
         assert client.post(path, json=payload, headers=WRITE).status_code == 200
         assert calls == [(default.cfg.id, "mock-book-llm", True)] * 2
+
+
+def test_deleted_source_pauses_next_chapter_and_protects_reopened_draft(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
+    prompts = []
+
+    async def generate(target, *, schema_name, user_prompt, **kwargs):
+        prompts.append(user_prompt)
+        if schema_name == "forge_book_outline":
+            payload = {"title": "隔离教材", "chapters": [{"title": "第一章"}, {"title": "第二章"}]}
+        else:
+            # Simulate removing the selected original while the first response is in flight.
+            with ws.lease() as store, store.transaction(write=True) as conn:
+                conn.execute("DELETE FROM sources WHERE id = ?", (sid,))
+            _seed_source(ws, nb_id, "数据库讲义.md", "REPLACEMENT")
+            payload = _mock_chapter_payload("第一章")
+        return ForgeLLMResult(text=json.dumps(payload), generation_mode="llm",
+                              provider_name="Synthetic", model=target.model_id)
+
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", generate)
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        ws = app.state.workspace
+        assert Path(ws.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
+        nb_id = client.post("/api/v1/notebooks", json={"title": "课程"}, headers=WRITE).json()["id"]
+        _configure_mock_provider(ws)
+        sid = _seed_source(ws, nb_id, "数据库讲义.md", "ORIGINAL")
+        base = f"/api/v1/notebooks/{nb_id}/forge/books"
+        outline = client.post(f"{base}/outline", json={"source_ids": [sid]}, headers=WRITE)
+        assert outline.status_code == 200, outline.text
+        path = f"{base}/{outline.json()['id']}"
+        result = client.post(f"{path}/compile-all", json={}, headers=WRITE)
+        assert result.status_code == 400, result.text
+        assert "0/1" in result.text
+        saved = client.get(path).json()
+        assert saved["status"] == "paused_error" and saved["chapters"][1]["status"] == "pending"
+        first = saved["chapters"][0]
+        assert first["status"] == "ready" and first["blocks"]
+
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        assert Path(app.state.workspace.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
+        chapter = f"{path}/chapters/{first['id']}"
+        assert client.post(f"{chapter}/compile", json={}, headers=WRITE).status_code == 200
+        assert client.post(f"{chapter}/compile", json={"force": True}, headers=WRITE).status_code == 400
+        rewrite = f"{chapter}/blocks/{first['blocks'][1]['id']}/rewrite"
+        assert client.post(rewrite, json={}, headers=WRITE).status_code == 400
+        assert client.get(path).json()["chapters"][0]["blocks"] == first["blocks"]
+        assert len(prompts) == 2 and all("ORIGINAL" in prompt for prompt in prompts)
 
 
 def test_book_job_reports_partial_failure_and_retries_only_failed_chapters(

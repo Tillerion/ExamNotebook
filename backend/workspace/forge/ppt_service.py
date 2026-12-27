@@ -1943,21 +1943,17 @@ async def refine_presentation(
             model=req.model or current.config.get("model"),
             reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
         )
-        evidence_excerpt = ""
-        try:
-            ref_budget = resolve_target_grounding_budget(target, 12, 5000)
-            bundle = collect_course_evidence(
-                conn,
-                notebook_id,
-                source_ids=current.source_ids,
-                conversation_ids=current.conversation_ids,
-                allow_empty_evidence=True,
-                budget=ref_budget,
-                query_hint=req.instruction.strip() or current.title,
-            )
-            evidence_excerpt = bundle.render_prompt_context(max_chars=ref_budget.max_chars)
-        except Exception:
-            evidence_excerpt = ""
+        ref_budget = resolve_target_grounding_budget(target, 12, 5000)
+        bundle = collect_course_evidence(
+            conn,
+            notebook_id,
+            source_ids=current.source_ids,
+            conversation_ids=current.conversation_ids,
+            allow_empty_evidence=current.config.get("allow_free_generation") is True,
+            budget=ref_budget,
+            query_hint=req.instruction.strip() or current.title,
+        )
+        evidence_excerpt = bundle.render_prompt_context(max_chars=ref_budget.max_chars)
 
     skill_block = load_ppt_master_skill_prompt()
     use_strict_ref = llm_bridge.target_supports_strict_json_schema(target)

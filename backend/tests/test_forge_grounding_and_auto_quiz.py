@@ -728,7 +728,7 @@ def test_evidence_coverage_api_and_personal_route_allowlist(tmp_path: Path, monk
 # ---------------------------------------------------------------------------
 
 
-def test_p1_1_evidence_coverage_rejects_over_200_source_ids_with_422_and_collect_caps(
+def test_p1_1_evidence_coverage_and_collect_reject_over_200_source_ids_with_422(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg_dir = tmp_path / "cfg"
@@ -749,16 +749,16 @@ def test_p1_1_evidence_coverage_rejects_over_200_source_ids_with_422_and_collect
         )
         assert resp.status_code == 422
 
-        # Direct collect_course_evidence also deduplicates & caps to <=200 without SQLite variable overflow
+        # Even with free generation enabled, invalid IDs cannot silently become an empty selection.
         with app.state.workspace.lease() as store:
             with store.transaction(write=False) as conn:
-                bundle = collect_course_evidence(
-                    conn,
-                    nb_id,
-                    source_ids=[f"s_{i}" for i in range(5000)],
-                    allow_empty_evidence=True,
-                )
-                assert bundle.source_ids == []
+                from backend.workspace.common import WorkspaceError
+
+                with pytest.raises(WorkspaceError) as exc:
+                    collect_course_evidence(
+                        conn, nb_id, source_ids=[f"s_{i}" for i in range(5000)], allow_empty_evidence=True,
+                    )
+                assert exc.value.status == 422
 
 
 def test_p1_2_redos_anchor_and_title_regex_linear_on_20k_spaces() -> None:

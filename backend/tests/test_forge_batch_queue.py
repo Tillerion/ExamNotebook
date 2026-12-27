@@ -189,6 +189,42 @@ def isolated_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         yield client, ws
 
 
+@pytest.mark.parametrize("kind", ["quiz", "exam_paper", "flashcards", "report"])
+def test_batch_scope_preserves_omitted_empty_and_explicit_selection(isolated_client, kind):
+    client, ws = isolated_client
+    url = "/api/v1/notebooks/nb-a/forge/batches"
+
+    def submit(**options):
+        return client.post(url, headers=ACTION_HEADERS, json={
+            "kind": kind, "split_mode": "per_scope", "scopes": ["第一章"], **options,
+        })
+
+    with (
+        patch.object(batch_service, "resolve_forge_provider_runtime", return_value=_fake_runtime()),
+        patch.object(batch_service.ForgeBatchManager, "_spawn_batch_runner") as spawn,
+    ):
+        assert submit(source_ids=[]).status_code == 422
+        assert submit(source_ids=[" "]).status_code == 422
+        assert submit(source_ids=[], shared_config={"allow_free_generation": "false"}).status_code == 422
+        for mode in ("per_source", "per_scope"):
+            assert submit(split_mode=mode, source_ids=["src-a-1", "src-b-1"]).status_code == 422
+            assert submit(split_mode=mode, source_ids=["src-b-1"],
+                          shared_config={"allow_free_generation": True}).status_code == 422
+        spawn.assert_not_called()
+        all_ids = ["src-a-1", "src-a-2", "src-a-3"]
+        for options, expected in (
+            ({}, all_ids), ({"source_ids": all_ids}, all_ids), ({"source_ids": ["src-a-2"]}, ["src-a-2"]),
+            ({"source_ids": [], "shared_config": {"allow_free_generation": True}}, []),
+        ):
+            result = submit(**options)
+            assert result.status_code == 201, result.text
+            assert sorted(result.json()["items"][0]["source_ids"]) == expected
+        with ws.lease() as store, store.transaction(write=True) as conn:
+            conn.execute("UPDATE source_chunks SET index_version = 999 WHERE source_id = 'src-a-2'")
+        assert submit(source_ids=all_ids).status_code == 422
+        assert spawn.call_count == 4
+
+
 def test_schema_migration_adds_batch_tables_and_preserves_existing(tmp_path: Path) -> None:
     assert MIGRATIONS[-1][0] >= 38
     store = WorkspaceStore(tmp_path / "ws-schema")
@@ -885,14 +921,14 @@ def test_security_limits_isolation_sanitization_and_cloud_routes(isolated_client
         )
         assert r_only_foreign.status_code == 422
 
-        # Mixed local + foreign source + injected secret keys in shared_config
+        # Exercise secret stripping on a valid local selection. Mixed courses are rejected above.
         r_mixed = client.post(
             "/api/v1/notebooks/nb-a/forge/batches",
             headers=ACTION_HEADERS,
             json={
                 "kind": "report",
                 "split_mode": "per_source",
-                "source_ids": ["src-a-1", "src-b-1"],
+                "source_ids": ["src-a-1"],
                 "shared_config": {
                     "preset": "core_keypoints",
                     "api_key": "sk-injected-secret-999999",
@@ -905,7 +941,6 @@ def test_security_limits_isolation_sanitization_and_cloud_routes(isolated_client
         batch_id = r_mixed.json()["id"]
         settled = _poll_batch_until_settled(client, "nb-a", batch_id)
 
-        # Foreign source src-b-1 was strictly excluded
         assert settled["total_items"] == 1
         assert settled["items"][0]["source_ids"] == ["src-a-1"]
 
@@ -1005,6 +1040,9 @@ def test_scope_suggestions_returns_book_chapters_and_outlines_scoped_to_notebook
     assert data["book_chapters"][0]["scopes"] == ["第1章 关系模型", "第2章 SQL 查询"]
     assert len(data["source_outlines"]) == 1
     assert data["source_outlines"][0]["scopes"] == ["第1章 绪论", "第2章 关系代数"]
+    path = "/api/v1/notebooks/nb-a/forge/batch-scope-suggestions"
+    assert client.get(path).json()["source_outlines"] == data["source_outlines"]
+    assert client.get(path + "?source_ids=").json()["source_outlines"] == []
 
 
 def test_p0_1_and_p2_1_live_cross_notebook_cancel_retry_and_archived_notebook(isolated_client) -> None:

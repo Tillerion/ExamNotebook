@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from backend.app import app
+from backend.workspace.common import WorkspaceError
 from backend.workspace.forge.grounding import collect_course_evidence
 from backend.workspace.forge.html_bundler import (
     STRICT_PREVIEW_CSP,
@@ -447,7 +448,7 @@ def test_v26a1_topic_aware_grounding_beats_blind_chapter1(isolated_client):
             assert any("第 20 页" in p or "第 19 页" in p or "第 18 页" in p for p in spread_pages)
 
 
-def test_v26a2_exam_md_blueprint_unindexed_fallback_and_no_math_override(isolated_client):
+def test_v26a2_exam_md_blueprint_requires_index_and_no_math_override(isolated_client):
     """Regression for user bug #2: checked .md with exam types/scores must override DEFAULT_EXAM_SECTIONS."""
     from backend.workspace.forge.exam_service import _build_exam_user_prompt, _resolve_sections
     from backend.workspace.forge.models import ExamPaperCreateRequest
@@ -493,6 +494,17 @@ def test_v26a2_exam_md_blueprint_unindexed_fallback_and_no_math_override(isolate
                     (f"pchk-{idx}", nb_id, pdf_id, idx, f'{{"kind":"pdf","page":{idx}}}', f"第 {idx} 章 数据库关系代数与 SQL 规范化内容。"),
                 )
 
+        with store.transaction(write=False) as conn:
+            with pytest.raises(WorkspaceError, match="1/2"):
+                collect_course_evidence(conn, nb_id, source_ids=[md_id, pdf_id])
+            assert md_id not in collect_course_evidence(conn, nb_id).source_ids
+
+        with store.transaction(write=True) as conn:
+            conn.execute("UPDATE sources SET index_status = 'ready' WHERE id = ?", (md_id,))
+            conn.execute(
+                "INSERT INTO source_chunks (id, notebook_id, source_id, source_version, index_version, ordinal, locator_json, text) "
+                "VALUES ('indexed-md', ?, ?, 1, 1, 1, '{}', ?)", (nb_id, md_id, md_content),
+            )
         with store.transaction(write=False) as conn:
             bundle = collect_course_evidence(
                 conn, nb_id, source_ids=[md_id, pdf_id], max_chunks=8, query_hint="数据库期末模拟卷"

@@ -355,8 +355,9 @@ def test_inactive_obsidian_vault_hides_mirrors_and_keeps_cached_revision(monkeyp
             load_current_chunks(conn, notebook_id, [source["id"]])
         assert load_source_outlines(conn, notebook_id, [source["id"]]) == {}
         assert marker not in collect_course_evidence(conn, notebook_id).render_prompt_context()
-        explicit = collect_course_evidence(conn, notebook_id, source_ids=[source["id"]], allow_empty_evidence=True)
-        assert source["id"] not in explicit.source_ids
+        with pytest.raises(WorkspaceError) as exc:
+            collect_course_evidence(conn, notebook_id, source_ids=[source["id"]], allow_empty_evidence=True)
+        assert exc.value.code == "forge_sources_unavailable"
 
         for ids in (None, [source["id"]]):
             curriculum = _collect_course_curriculum_evidence(conn, notebook_id, source_ids=ids)

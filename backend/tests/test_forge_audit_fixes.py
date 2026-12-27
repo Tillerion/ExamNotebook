@@ -22,6 +22,7 @@ def isolated_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
     install_forge_llm_stub(monkeypatch)
     with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        assert Path(app.state.workspace.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
         yield client, app.state.workspace
 
 
@@ -101,6 +102,61 @@ def scoped_course(isolated_client):
     return client, f"/api/v1/notebooks/{notebook_id}/forge", sid, cid
 
 
+@pytest.mark.parametrize("change", ["deleted", "pending", "failed", "incompatible", "empty", "old_version"])
+def test_missing_selected_evidence_blocks_partial_prompt_and_coverage(scoped_course, monkeypatch, change):
+    client, base, sid, cid = scoped_course
+    ws = app.state.workspace
+    other = _seed_source(ws, base.split("/")[-2], "READY.md")
+    calls = install_forge_llm_stub(monkeypatch)
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        if change == "deleted":
+            conn.execute("DELETE FROM sources WHERE id = ?", (sid,))
+        elif change in ("pending", "failed"):
+            conn.execute("UPDATE sources SET index_status = ? WHERE id = ?", (change, sid))
+        elif change == "incompatible":
+            conn.execute("UPDATE source_chunks SET index_version = 999 WHERE source_id = ?", (sid,))
+        elif change == "old_version":
+            conn.execute("UPDATE sources SET version = 2 WHERE id = ?", (sid,))
+        else:
+            conn.execute("UPDATE source_chunks SET text = ' ' WHERE source_id = ?", (sid,))
+    for endpoint in ("reports", "evidence-coverage"):
+        for free in (False, True):
+            res = client.post(f"{base}/{endpoint}", headers=WRITE, json={
+                "source_ids": [other, sid], "conversation_ids": [cid], "allow_free_generation": free,
+            })
+            assert res.status_code == 400, res.text[:200]
+            assert "1/2" in res.json()["detail"]["message"]
+    assert not calls
+    ok = client.post(f"{base}/reports", headers=WRITE, json={"source_ids": [other]})
+    assert ok.status_code == 200 and ok.json()["source_ids"] == [other]
+    assert "UNSELECTED_" not in calls[-1]["user_prompt"]
+
+
+def test_unindexed_html_never_enters_prompt_and_rebuild_recovers(isolated_client, monkeypatch):
+    import asyncio
+    from backend.workspace.knowledge.index_store import rebuild_index
+
+    client, ws = isolated_client
+    nb_id = client.post("/api/v1/notebooks", json={"title": "网页资料"}, headers=WRITE).json()["id"]
+    base = f"/api/v1/notebooks/{nb_id}"
+    calls = install_forge_llm_stub(monkeypatch)
+    # Hold automatic indexing so the first request deterministically sees the original only.
+    with monkeypatch.context() as pending:
+        pending.setattr(app.state, "index_service", None)
+        uploaded = client.post(f"{base}/sources", headers=WRITE, files={
+            "file": ("fixture.html", b"<html><body>VISIBLE_TEXT<script>HIDDEN_SCRIPT</script></body></html>", "text/html"),
+        })
+    sid = uploaded.json()["id"]
+    path = f"{base}/forge/reports"
+    blocked = client.post(path, headers=WRITE, json={"source_ids": [sid]})
+    assert blocked.status_code == 400 and not calls
+    asyncio.run(rebuild_index(ws, nb_id, sid))
+    result = client.post(path, headers=WRITE, json={"source_ids": [sid]})
+    assert result.status_code == 200, result.text
+    assert "VISIBLE_TEXT" in calls[-1]["user_prompt"]
+    assert "HIDDEN_SCRIPT" not in str(calls)
+
+
 @pytest.mark.parametrize("kind", ["reports", "mindmaps", "exams"])
 def test_refinement_keeps_empty_source_and_chat_selection(scoped_course, monkeypatch, kind):
     client, base, _, _ = scoped_course
@@ -165,6 +221,12 @@ def test_html_respects_selected_sources_and_conversations(scoped_course, monkeyp
         assert ("UNSELECTED_CHAT" in prompt) == (scope in {"implicit", "chat"})
     assert art["source_ids"] == ([sid] if scope in {"implicit", "file"} else [])
     assert art["conversation_ids"] == ([cid] if scope in {"implicit", "chat"} else [])
+    if scope == "file":
+        assert client.delete(f"{base.removesuffix('/forge')}/sources/{sid}", headers=WRITE).is_success
+        path = f"{base}/html-artifacts/{art['id']}"
+        blocked = client.post(f"{path}/refine", json={"instruction": "继续改写"}, headers=WRITE)
+        assert blocked.status_code == 400 and len(prompts) == 2
+        assert client.get(path).json()["current_revision"] == refined.json()["current_revision"]
 
 
 
@@ -494,6 +556,19 @@ def test_ppt_bad_confirmed_plan_never_starts_generation(presentation_case, outli
     res = client.post(url, json={**req, "outline": outline}, headers=WRITE)
     assert res.status_code == 422
     assert not calls
+
+
+def test_ppt_missing_source_blocks_refinement_before_model(presentation_case, scoped_course):
+    client, url, req, _, calls = presentation_case
+    _, base, sid, _ = scoped_course
+    created = client.post(url, json={**req, "source_ids": [sid], "allow_free_generation": False}, headers=WRITE)
+    assert created.status_code == 200, created.text
+    path = f"{url}/{created.json()['id']}"
+    assert client.delete(f"{base.removesuffix('/forge')}/sources/{sid}", headers=WRITE).is_success
+    calls.clear()
+    blocked = client.post(f"{path}/refine", json={"instruction": "整理格式"}, headers=WRITE)
+    assert blocked.status_code == 400 and not calls
+    assert client.get(path).json()["slides"] == created.json()["slides"]
 
 
 def test_ppt_does_not_cut_off_long_user_edits(presentation_case):

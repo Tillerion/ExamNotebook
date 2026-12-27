@@ -241,6 +241,45 @@ describe("ForgeBatchModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
+  it.each([false, true])("preserves cleared shared sources with free generation %s", async (free) => {
+    await act(async () => {
+      root.render(
+        <ForgeBatchModal open onClose={vi.fn()} notebookId="nb-batch-1" notebookTitle="数据库系统"
+          kind="report" sources={makeSources(1)} initialSourceIds={[]}
+          sharedConfig={{ allow_free_generation: free }} modelLabel="Mock Model" modelAvailable />,
+      )
+    })
+    const input = document.body.querySelector('[data-testid="forge-batch-scopes-input"]') as HTMLTextAreaElement
+    await act(async () => setTextareaValue(input, "第一章"))
+    const submit = document.body.querySelector('[data-testid="forge-batch-submit-btn"]') as HTMLButtonElement
+    const checkbox = document.body.querySelector('.sn-forge-batch-shared-sources input') as HTMLInputElement
+    expect(checkbox.checked).toBe(false)
+    expect(submit.disabled).toBe(!free)
+    await act(async () => checkbox.click())
+    expect(submit.disabled).toBe(false)
+    await act(async () => checkbox.click())
+    expect(submit.disabled).toBe(!free)
+  })
+
+  it("requires confirmation before dropping an unavailable selection", async () => {
+    await act(async () => {
+      root.render(
+        <ForgeBatchModal open onClose={vi.fn()} notebookId="nb-batch-1" notebookTitle="数据库系统"
+          kind="report" sources={makeSources(1)} initialSourceIds={["src-1", "missing"]}
+          sharedConfig={{}} modelLabel="Mock Model" modelAvailable />,
+      )
+    })
+    const input = document.body.querySelector('[data-testid="forge-batch-scopes-input"]') as HTMLTextAreaElement
+    await act(async () => setTextareaValue(input, "第一章"))
+    const submit = document.body.querySelector('[data-testid="forge-batch-submit-btn"]') as HTMLButtonElement
+    expect(submit.disabled).toBe(true)
+    expect(document.body.textContent).toContain("可用 1/2")
+    const remove = document.body.querySelector(".sn-forge-batch-alert button") as HTMLButtonElement
+    await act(async () => remove.click())
+    expect(submit.disabled).toBe(false)
+    expect(document.body.textContent).not.toContain("可用 1/2")
+  })
+
   it("enforces the 20-item hard cap in per_scope mode", async () => {
     await act(async () => {
       root.render(

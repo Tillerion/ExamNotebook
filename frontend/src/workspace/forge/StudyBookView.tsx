@@ -996,7 +996,7 @@ export function StudyBookView({
       chapter_count_hint: chapterCountMode === "fixed" ? chapterCountFixed : null,
       source_ids: allowFreeGen ? [] : selectedSourceIds,
       extra_prompt: extraPrompt.trim(),
-      allow_free_generation: allowFreeGen || sources.length === 0,
+      allow_free_generation: allowFreeGen,
       focus_weak_points: focusWeakPoints,
       ...modelSelection,
     }
@@ -2202,7 +2202,7 @@ export function StudyBookView({
                 <Button
                   type="button"
                   variant="default"
-                  disabled={Boolean(busyMsg) || Boolean(activeOutlineJob) || !modelAvailable}
+                  disabled={Boolean(busyMsg) || Boolean(activeOutlineJob) || !modelAvailable || (!allowFreeGen && !selectedSourceIds.length)}
                   onClick={() => void handleGenerateOutline()}
                   data-testid="book-generate-outline-btn"
                 >

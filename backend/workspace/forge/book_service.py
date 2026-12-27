@@ -24,6 +24,7 @@ from .flashcard_service import create_flashcard
 from .grounding import (
     CONDENSED_TYPESETTING_RULES,
     collect_course_evidence,
+    ready_forge_sources,
     resolve_target_grounding_budget,
 )
 from .html_bundler import sanitize_source_html
@@ -1697,15 +1698,12 @@ def update_book_outline(
     if req.source_ids is not None:
         clean_sids = list(dict.fromkeys(str(s).strip() for s in req.source_ids if str(s).strip()))[:200]
         if clean_sids:
-            placeholders = ",".join("?" for _ in clean_sids)
-            srows = conn.execute(
-                f"SELECT id, filename FROM sources WHERE notebook_id = ? AND id IN ({placeholders})",
-                (notebook_id, *clean_sids),
-            ).fetchall()
+            srows = ready_forge_sources(conn, notebook_id, clean_sids)
             found_map = {str(r["id"]): str(r["filename"]) for r in srows}
-            valid_sids = [sid for sid in clean_sids if sid in found_map]
-            next_source_ids_json = json.dumps(valid_sids, ensure_ascii=False)
-            next_source_filenames = [found_map[sid] for sid in valid_sids]
+            next_source_ids_json = json.dumps(clean_sids, ensure_ascii=False)
+            next_source_filenames = [found_map[sid] for sid in clean_sids]
+        elif not current.conversation_ids and cfg.get("allow_free_generation") is not True:
+            raise WorkspaceError(400, "forge_grounding_required", "请为教材选择至少 1 份已索引资料。")
         else:
             next_source_ids_json = "[]"
             next_source_filenames = []
@@ -1844,7 +1842,7 @@ async def suggest_book_chapter_goals(
             notebook_id,
             source_ids=book.source_ids,
             conversation_ids=book.conversation_ids,
-            allow_empty_evidence=True,
+            allow_empty_evidence=book.config.get("allow_free_generation") is True,
             budget=goal_budget,
             query_hint=query_hint or book.title,
         )
@@ -2116,7 +2114,7 @@ async def compile_book_chapter(
             notebook_id,
             source_ids=book.source_ids,
             conversation_ids=book.conversation_ids,
-            allow_empty_evidence=True,
+            allow_empty_evidence=book.config.get("allow_free_generation") is True,
             budget=ch_budget,
             query_hint=query_hint or book.title,
         )
@@ -2172,7 +2170,7 @@ async def compile_book_chapter(
     )
     grounding_rule = (
         "自由创作模式：围绕本章主题写出系统清晰的大学精讲内容。"
-        if book.config.get("allow_free_generation")
+        if book.config.get("allow_free_generation") is True
         else "严格依据下方课程原件编写，公式、定义与例题条件忠于课件，每块填写 `source_refs` 标注出处。"
     )
 
@@ -2866,7 +2864,10 @@ async def compile_all_remaining_chapters(
                     )
                     _recompute_book_status(conn, book_id, paused_error=True)
                 raise WorkspaceError(401, "provider_authorization_required", pause_msg) from exc
-            if llm_bridge.is_fatal_access_or_model_error(exc):
+            if (
+                isinstance(exc, WorkspaceError)
+                and exc.code in {"forge_grounding_required", "forge_sources_unavailable"}
+            ) or llm_bridge.is_fatal_access_or_model_error(exc):
                 pause_msg = (
                     exc.message
                     if isinstance(exc, WorkspaceError) and exc.message
@@ -2947,7 +2948,7 @@ async def rewrite_book_block(
             notebook_id,
             source_ids=book.source_ids,
             conversation_ids=book.conversation_ids,
-            allow_empty_evidence=True,
+            allow_empty_evidence=book.config.get("allow_free_generation") is True,
             budget=rw_budget,
             query_hint=f"{chapter.title} {block.title} {req.instruction}".strip(),
         )
@@ -3215,7 +3216,7 @@ async def ask_book_companion(
             notebook_id,
             source_ids=book.source_ids,
             conversation_ids=book.conversation_ids,
-            allow_empty_evidence=True,
+            allow_empty_evidence=book.config.get("allow_free_generation") is True,
             budget=comp_budget,
             query_hint=query_text,
         )

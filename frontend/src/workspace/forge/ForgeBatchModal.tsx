@@ -113,10 +113,7 @@ export function ForgeBatchModal({
     }
     if (wasOpenRef.current) return
     wasOpenRef.current = true
-    const readyIdSet = new Set(readySources.map((s) => s.id))
-    const initialValid = initialSourceIds.filter((id) => readyIdSet.has(id))
-    const fallbackIds = initialValid.length > 0 ? initialValid : readySources.slice(0, MAX_FORGE_BATCH_ITEMS).map((s) => s.id)
-    setSelectedIds(fallbackIds)
+    setSelectedIds([...initialSourceIds])
     setSplitMode(readySources.length >= 2 ? "per_source" : "per_scope")
     setTitleTemplate("")
     setPromptTemplate(initialPrompt.trim())
@@ -130,6 +127,7 @@ export function ForgeBatchModal({
   useEffect(() => {
     if (!open) return
     const controller = new AbortController()
+    setSuggestions(null)
     setLoadingSuggestions(true)
     void fetchForgeBatchScopeSuggestions(notebookId, selectedIds, controller.signal)
       .then((res) => {
@@ -176,19 +174,21 @@ export function ForgeBatchModal({
     () => (splitMode === "per_scope" ? parsedScopes.find((s) => s.length > MAX_FORGE_BATCH_SCOPE_LEN) ?? null : null),
     [splitMode, parsedScopes],
   )
-  const allowFreeGen = Boolean(sharedConfig.allow_free_generation)
+  const allowFreeGen = sharedConfig.allow_free_generation === true
+  const unavailableCount = selectedIds.length - selectedSourceItems.length
   const missingSharedSources =
-    splitMode === "per_scope" && !allowFreeGen && selectedSourceItems.length === 0 && readySources.length === 0
+    splitMode === "per_scope" && !allowFreeGen && selectedIds.length === 0
 
   const validationIssue = useMemo(() => {
     if (!modelAvailable) return "当前未就绪可用 AI 模型，请先配置或选择模型。"
+    if (unavailableCount) return "所选资料未全部就绪，请等待索引或重新选择。"
     if (splitMode === "per_source" && itemCount === 0) return "请至少勾选 1 份已索引资料。"
     if (splitMode === "per_scope" && itemCount === 0) return "请至少输入 1 条章节/知识点范围（每行一条）。"
     if (overLimit) return `单批最多支持 ${MAX_FORGE_BATCH_ITEMS} 项，当前共 ${itemCount} 项，请精简后再提交。`
     if (overLengthScope) return `单条范围不能超过 ${MAX_FORGE_BATCH_SCOPE_LEN} 字：「${overLengthScope.slice(0, 20)}…」`
-    if (missingSharedSources) return "当前课程暂无已索引资料，请先索引资料或在工具内开启自由生成模式。"
+    if (missingSharedSources) return "请至少勾选 1 份共用参考资料，或在工具内开启自由生成模式。"
     return null
-  }, [modelAvailable, splitMode, itemCount, overLimit, overLengthScope, missingSharedSources])
+  }, [modelAvailable, splitMode, itemCount, overLimit, overLengthScope, missingSharedSources, unavailableCount])
 
   const previewItems = useMemo(() => {
     const tpl = titleTemplate.trim()
@@ -388,6 +388,15 @@ export function ForgeBatchModal({
             </div>
           </div>
 
+          {unavailableCount > 0 && (
+            <div className="sn-forge-batch-alert" role="alert">
+              所选资料可用 {selectedSourceItems.length}/{selectedIds.length} 份。
+              <button type="button" className="sn-forge-link-btn"
+                onClick={() => setSelectedIds(selectedSourceItems.map((item) => item.id))}>
+                移除未就绪项
+              </button>
+            </div>
+          )}
           {splitMode === "per_source" ? (
             <div className="sn-forge-batch-section" data-testid="forge-batch-per-source-panel">
               <div className="sn-forge-batch-section-head">
@@ -547,7 +556,7 @@ export function ForgeBatchModal({
 
               <details className="sn-forge-batch-shared-sources">
                 <summary>
-                  共用参考资料：已选 {selectedSourceItems.length} 份
+                  共用参考资料：已选 {selectedIds.length} 份
                   {allowFreeGen ? "（已开启自由生成）" : ""}
                 </summary>
                 {readySources.length === 0 ? (
@@ -652,16 +661,15 @@ export function ForgeBatchModal({
               </ol>
             </div>
           )}
+        </div>
 
+        <div className="sn-forge-batch-modal-foot">
           {(error || validationIssue) && (
             <div className="sn-forge-batch-alert" role="alert" data-testid="forge-batch-validation-error">
               <AlertCircle size={14} />
               <span>{error || validationIssue}</span>
             </div>
           )}
-        </div>
-
-        <div className="sn-forge-batch-modal-foot">
           <p className="sn-forge-batch-footer-summary" data-testid="forge-batch-footer-summary">
             共 {itemCount} 项 · 使用 {modelLabel || "默认 AI 模型"} · 后台串行逐项生成（刷新或切课不丢进度）
           </p>

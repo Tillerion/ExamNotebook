@@ -347,8 +347,6 @@ export function InteractiveHtmlView({
     if (!modelMeta.available) return
     setError(null)
     setNotice(null)
-    const chosenSourceIds =
-      sources.length > 0 && selectedSourceIds.length > 0 ? selectedSourceIds : []
     const payload = {
       title: titleDraft.trim() || undefined,
       prompt: promptDraft.trim(),
@@ -356,8 +354,8 @@ export function InteractiveHtmlView({
       depth,
       visual_style: visualStyle,
       features,
-      source_ids: chosenSourceIds,
-      allow_free_generation: allowFreeGen || sources.length === 0,
+      source_ids: selectedSourceIds,
+      allow_free_generation: allowFreeGen,
       auto_verify: autoVerify,
       provider_kind: modelSelection.provider_kind ?? undefined,
       provider_id: modelSelection.provider_id ?? undefined,
@@ -708,12 +706,14 @@ export function InteractiveHtmlView({
               <label className="sn-html-check-label">
                 <input
                   type="checkbox"
-                  checked={allowFreeGen || sources.length === 0}
-                  disabled={sources.length === 0}
-                  onChange={(e) => setAllowFreeGen(e.target.checked)}
+                  checked={allowFreeGen}
+                  onChange={(e) => {
+                    setAllowFreeGen(e.target.checked)
+                    if (e.target.checked) setSelectedSourceIds([])
+                  }}
                 />
                 <span>
-                  允许自由命题（不限已有课程资料{sources.length === 0 ? " · 当前无资料已自动开启" : ""}）
+                  允许自由命题（不限已有课程资料）
                 </span>
               </label>
 
@@ -734,7 +734,7 @@ export function InteractiveHtmlView({
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelMeta.available}>{PAGE_TYPE_OPTIONS.find(p => p.value === pageType)?.label ?? "交互网页"}</PlanSummary>
               <Button
                 variant="default"
-                disabled={Boolean(busyMsg) || !modelMeta.available}
+                disabled={Boolean(busyMsg) || !modelMeta.available || (!allowFreeGen && !selectedSourceIds.length)}
                 onClick={() => void handleSubmitCreate()}
                 data-testid="html-create-submit"
               >

@@ -146,6 +146,7 @@ export function InteractiveQuizView({
   )
 
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
+  const selectedReadySources = sources.filter((source) => selectedSourceIds.includes(source.id))
   const pendingRemediationRef = useRef(focusMode === "create" || Boolean(initialExtraPrompt.trim()))
   const sessionLoadSequence = useRef(0)
   const lastRefreshNonceRef = useRef(refreshNonce)
@@ -614,7 +615,8 @@ export function InteractiveQuizView({
                     selectedSourceIds={selectedSourceIds}
                     onChange={setSelectedSourceIds}
                   />
-                  <EvidenceCoverageNotice
+                  {selectedReadySources.length === selectedSourceIds.length && <EvidenceCoverageNotice
+                    key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
                     notebookId={notebookId}
                     toolKind="quiz"
                     sourceIds={selectedSourceIds}
@@ -622,7 +624,7 @@ export function InteractiveQuizView({
                     followSource={countMode === "auto" && autoStrategy === "follow_source"}
                     queryHint={extraPrompt}
                     modelSelection={modelSelection}
-                  />
+                  />}
             </>}
             <ForgeHandoffBanner
               intent={launchIntent}
