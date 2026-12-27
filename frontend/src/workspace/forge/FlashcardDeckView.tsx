@@ -14,6 +14,7 @@ import {
 import { OfflinePack } from "../OfflinePack"
 import { useConnection } from "../useConnection"
 import { storage } from "../../cloud/client"
+import { readerSession } from "../readerSession"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
@@ -54,6 +55,7 @@ import {
   FORGE_DIFFICULTY_OPTIONS,
   generateFlashcards,
   reviewFlashcard,
+  syncQueuedReview,
   updateFlashcard,
   type FlashcardCountMode,
   type FlashcardDeck,
@@ -172,7 +174,7 @@ export function FlashcardDeckView({
   onBackToPath,
 }: FlashcardDeckViewProps) {
   const online = useConnection()
-  type Pending = {id:string; rating:1|2|3; version:string}
+  type Pending = {id:string; rating:1|2|3; version:string; request_id?:string}
   const pendingKey="edit:fsrs:"+notebookId
   function readPending():Pending[] {
     try {
@@ -524,10 +526,19 @@ export function FlashcardDeckView({
     setBusy(true)
     setError(null)
     try {
-      for(const item of readPending()){
-        await reviewFlashcard(notebookId,item.id,{rating:item.rating,base_updated_at:item.version})
-        storePending(readPending().filter(p=>p.id!==item.id))
+      const session=readerSession()
+      const queue=readPending().map(item=>({...item,request_id:item.request_id || crypto.randomUUID()}))
+      storePending(queue)
+      const failures:string[]=[]
+      for(const item of queue){
+        if(session!==readerSession() || !readPending().some(p=>p.request_id===item.request_id)) return
+        const failure=await syncQueuedReview(notebookId,item.id,item.rating,item.version,item.request_id,
+          session && {signal:session.controller.signal,workspace:session.workspace})
+        if(session!==readerSession()) return
+        if(failure) failures.push(failure)
+        else storePending(readPending().filter(p=>p.request_id!==item.request_id))
       }
+      if(failures.length) setError(failures[0]+" 已停止同步 "+failures.length+" 张，已保留待核对评分。")
       onForgeDataChanged?.()
     } catch(err){
       setError((err instanceof Error ? err.message : "同步失败")+"。已停止同步，请核对最新评分，避免重复提交。")

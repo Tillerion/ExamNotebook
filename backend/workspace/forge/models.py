@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, UUID4, model_validator
 
 from ..preferences import ForgeDifficulty, QuizQuestionCounts
 
@@ -357,8 +357,15 @@ class FlashcardGenerateRequest(ForgeModelSelectionMixin):
 
 class FlashcardReviewRequest(BaseModel):
     base_updated_at: str | None = Field(default=None, min_length=1, max_length=64)
+    request_id: UUID4 | None = None
     rating: int = Field(ge=1, le=4)  # 1=Again, 2=Hard, 3=Good, 4=Easy
     elapsed_ms: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def require_review_version(self) -> FlashcardReviewRequest:
+        if self.request_id and not self.base_updated_at:
+            raise ValueError("带请求号的评分需要原卡片版本。")
+        return self
 
 
 class FlashcardResponse(BaseModel):

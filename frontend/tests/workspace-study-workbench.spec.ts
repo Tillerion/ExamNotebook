@@ -3518,6 +3518,9 @@ test("Fusion 同一张卡在另一端已评分时保留待同步项且不覆盖"
   await page.getByTestId("flashcard-rate-2").click()
   const waiting = page.getByText(/待同步 1 张/)
   await expect(waiting).toBeVisible()
+  await card.locator(".sn-card-stack").click()
+  await page.getByTestId("flashcard-rate-2").click()
+  await expect(page.getByText(/待同步 2 张/)).toBeVisible()
   const pending = await page.evaluate(() => {
     const key = Object.keys(sessionStorage).find(k => k.startsWith("edit:fsrs:"))!
     return JSON.parse(sessionStorage.getItem(key)!)[0]
@@ -3529,12 +3532,122 @@ test("Fusion 同一张卡在另一端已评分时保留待同步项且不覆盖"
     data: { rating: 3, base_updated_at: pending.version },
   })
   expect(other.ok()).toBe(true)
+  const reviewed = async () => (await (await request.get(cards)).json()).reviewed_today
+  const before = await reviewed()
   const response = page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === "POST")
   await page.getByRole("button", { name: "同步评分", exact: true }).click()
   expect((await response).status()).toBe(409)
   await expect(page.getByText(/已停止同步/)).toBeVisible()
   await expect(waiting).toBeVisible()
+  expect(await reviewed()).toBe(before + 1)
+  expect(await page.evaluate(() => {
+    const key = Object.keys(sessionStorage).find(k => k.startsWith("edit:fsrs:"))!
+    return JSON.parse(sessionStorage.getItem(key)!)[0].id
+  })).toBe(pending.id)
 })
+
+async function loseOneReceipt(page:Page, suffix:string) {
+  await page.evaluate(suffix=>{
+    const send=window.fetch.bind(window)
+    window.fetch=async (...args)=>{
+      const request=new Request(...args)
+      const response=await send(...args)
+      if(response.status===200 && request.method!=="GET" && new URL(request.url).pathname.endsWith(suffix)){
+        window.fetch=send
+        throw new TypeError("Lost response after commit")
+      }
+      return response
+    }
+  },suffix)
+}
+
+test("临时评分队列丢失一次成功回执，重试不重复计分",async({page,request,baseURL,context},info)=>{
+  const {open,narrow,cards}=await studyFixture(page,request,baseURL!,info,"评分回执")
+  const reviewed=async()=> (await (await request.get(cards)).json()).reviewed_today
+  const before=await reviewed()
+  await open("flashcard-deck")
+  await narrow()
+  await expect(page.getByTestId("flashcard-review-card")).toBeVisible()
+  await context.setOffline(true)
+  await expect(page.getByText(/离线复习 · 请保持/)).toBeVisible()
+  await page.getByTestId("flashcard-review-card").locator(".sn-card-stack").click()
+  await page.getByTestId("flashcard-rate-2").click()
+  await expect(page.getByText(/待同步 1 张/)).toBeVisible()
+  await context.setOffline(false)
+  await loseOneReceipt(page,"/review")
+  const sync=page.getByRole("button",{name:"同步评分",exact:true})
+  await sync.click()
+  await expect(page.getByText(/未收到评分确认/)).toBeVisible()
+  expect(await reviewed()).toBe(before+1)
+  await sync.click()
+  await expect(sync).toHaveCount(0)
+  expect(await reviewed()).toBe(before+1)
+})
+
+for(const kind of ["评分","笔记"]){
+  test("暂存包丢失一次"+kind+"成功回执，重开只确认未决操作",async({page,request,baseURL,context})=>{
+    const title="回执重试"+kind
+    const {headers,path}=await createCourse(request,baseURL!,title)
+    const cards=path+"/forge/flashcards"
+    const card=await (await request.post(cards,{headers,data:{front:"一圈",back:"360 度"}})).json()
+    const note=await (await request.post(path+"/notes",{headers,data:{title:"登记",markdown:"原文"}})).json()
+    const password="test-receipt-passphrase"
+    const open=async (tab:Page)=>{
+      await tab.setViewportSize({width:1440,height:980})
+      await tab.goto("/")
+      await chooseDesktopCourse(tab,title)
+      await tab.locator('[data-forge-feed-id="flashcard-deck"]').click()
+      await tab.evaluate(async()=>{await navigator.serviceWorker.ready})
+    }
+    const act=async(tab:Page,name:string)=>{
+      const pack=tab.locator(".sn-offline-pack:visible").first()
+      if(!await pack.locator("input").isVisible()) await pack.locator(":scope > summary").click()
+      await pack.getByLabel("独立离线口令").fill(password)
+      await pack.getByRole("button",{name,exact:true}).click()
+      return pack
+    }
+    await open(page)
+    await expect(await act(page,"保存待练卡")).toContainText("已加密保存")
+    await page.getByRole("button",{name:"笔记",exact:true}).click()
+    await expect(page.getByTestId("note-markdown-editor")).toBeVisible()
+    await expect(await act(page,"保存这篇笔记")).toContainText("1 篇笔记")
+    const offline=await context.newPage()
+    await offline.goto("/?offline=study")
+    await offline.getByPlaceholder("独立离线口令").fill(password)
+    await offline.getByText("解锁暂存包").click()
+    await offline.getByText("翻面查看答案").click()
+    await offline.getByText(/完全掌握/).click()
+    await expect(offline.getByText(/待同步 1 项/)).toBeVisible()
+    await offline.getByLabel("离线笔记正文").fill("离线稿")
+    await offline.getByText("保存离线笔记").click()
+    await expect(offline.getByText(/待同步 2 项/)).toBeVisible()
+    await offline.close()
+
+    const suffix=kind==="评分"?"/"+card.id+"/review":"/notes/"+note.id
+    await loseOneReceipt(page,suffix)
+    const first=await act(page,"同步回电脑")
+    await expect(first).toContainText("已保留")
+    await expect(first).toContainText("待同步 1 条")
+    const getNote=async()=> (await request.get(path+"/notes/"+note.id)).json()
+    const saved=await getNote()
+    expect(saved.markdown).toBe("离线稿")
+    await page.close()
+    const retry=await context.newPage()
+    await open(retry)
+    const writes:string[]=[]
+    retry.on("request",r=>{
+      if(r.method()!=="GET" && (r.url().endsWith("/review") || r.url().endsWith("/notes/"+note.id))) writes.push(r.url())
+    })
+    const done=await act(retry,"同步回电脑")
+    await expect(done).toContainText("已同步 1 项")
+    await expect(done).toContainText("待同步 0 条")
+    await expect(await act(retry,"同步回电脑")).toContainText("已同步 0 项")
+    expect(writes).toHaveLength(1)
+    expect(writes[0].endsWith(suffix)).toBe(true)
+    expect((await getNote()).updated_at).toBe(saved.updated_at)
+    expect((await (await request.get(cards)).json()).reviewed_today).toBe(1)
+  })
+}
 
 test("Fusion 断网关页重开复习包，评分笔记跨页保留并只同步一次", async ({ page, request, baseURL, context }, info) => {
   const title = "重开复习包"

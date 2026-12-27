@@ -383,6 +383,25 @@ def review_flashcard(
         raise WorkspaceError(404, "flashcard_not_found", "未找到对应的闪卡。")
 
     now_dt = datetime.now(timezone.utc)
+    # The review row is also the receipt. Its indexed text key retains the
+    # original version; reviewed_at is the resulting card version. The write
+    # transaction serializes prefix lookup and insert, including concurrent retries.
+    if req.request_id:
+        prefix = f"offline:{req.request_id}:"
+        review_id = prefix + str(req.base_updated_at)
+        receipt = conn.execute(
+            "SELECT id, notebook_id, card_id, rating, elapsed_ms, reviewed_at "
+            "FROM forge_flashcard_reviews WHERE id GLOB ?", (prefix + "*",),
+        ).fetchone()
+        if receipt is not None:
+            if (receipt["id"], receipt["notebook_id"], receipt["card_id"], receipt["rating"],
+                    receipt["elapsed_ms"]) != (review_id, notebook_id, card_id, req.rating, req.elapsed_ms):
+                raise WorkspaceError(409, "review_request_conflict", "此请求号已用于其他评分，请核对。")
+            if receipt["reviewed_at"] != row["updated_at"]:
+                raise WorkspaceError(409, "flashcard_changed", "评分已保存，但闪卡随后有更新，请核对。")
+            return _row_to_flashcard(row, now_dt=now_dt, with_intervals=True)
+    else:
+        review_id = str(uuid.uuid4())
     if req.base_updated_at is not None and req.base_updated_at != row["updated_at"]:
         raise WorkspaceError(409, "flashcard_changed", "闪卡已更新，请重新核对后操作。")
     card = _load_fsrs_card(row)
@@ -421,7 +440,7 @@ def review_flashcard(
             id, card_id, notebook_id, rating, elapsed_ms, reviewed_at
         ) VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (str(uuid.uuid4()), card_id, notebook_id, req.rating, req.elapsed_ms, now_iso),
+        (review_id, card_id, notebook_id, req.rating, req.elapsed_ms, now_iso),
     )
     updated = conn.execute("SELECT * FROM forge_flashcards WHERE id = ?", (card_id,)).fetchone()
     assert updated is not None

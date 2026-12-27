@@ -432,7 +432,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore json parse error
     }
-    throw new Error(msg)
+    throw Object.assign(new Error(msg), {status:res.status})
   }
   return (await res.json()) as T
 }
@@ -1253,7 +1253,7 @@ export function updateFlashcard(
 export function reviewFlashcard(
   notebookId: string,
   cardId: string,
-  payload: { rating: 1 | 2 | 3 | 4; elapsed_ms?: number; base_updated_at?: string },
+  payload: { rating: 1 | 2 | 3 | 4; elapsed_ms?: number; base_updated_at?: string; request_id?:string },
   offline?: {signal:AbortSignal; workspace?:string},
 ): Promise<FlashcardItem> {
   return requestJson<FlashcardItem>(
@@ -1261,6 +1261,25 @@ export function reviewFlashcard(
     { method: "POST", body: JSON.stringify(payload), signal:offline?.signal,
       headers:offline?.workspace ? {"x-exam-reader":offline.workspace} : undefined },
   )
+}
+
+// Only skip an individual failed review. Abort, authorization and server
+// failures must stop the queue; a missing response never clears the item.
+export async function syncQueuedReview(
+  course:string, id:string, rating:1|2|3, version:string, requestId:string,
+  offline?: {signal:AbortSignal; workspace?:string},
+):Promise<string | undefined> {
+  try {
+    const result = await reviewFlashcard(course,id,{
+      rating, base_updated_at:version, request_id:requestId,
+    },offline)
+    if(result.id!==id || result.notebook_id!==course || !result.updated_at) throw Error("无法核对评分回执")
+  } catch(error) {
+    offline?.signal.throwIfAborted()
+    if(error instanceof TypeError && navigator.onLine) return "未收到评分确认，请重试。"
+    if(error instanceof Error && "status" in error && (error.status===409 || error.status===404)) return error.message
+    throw error
+  }
 }
 
 export function deleteFlashcard(

@@ -5,7 +5,7 @@ import {lockOffline,offlineSignal,recall,remember} from "./offlineKeys"
 import { useEffect,useRef,useState } from "react"
 import { gateway, remote, account, packScope, syncAccount } from "../cloud/client"
 import { bindPack, forgetPack, ownerKey, packKey, unlockPack } from "./vault.js"
-import { reviewFlashcard, type FlashcardItem } from "./forge/forgeApi"
+import { syncQueuedReview, type FlashcardItem } from "./forge/forgeApi"
 import { updateNote } from "./journal/api"
 import { dispatchNotesUpdated } from "./journal/noteEvents"
 import type { Note } from "./journal/types"
@@ -116,29 +116,59 @@ export function OfflinePack({course,cards,note,refresh,embedded,onBusy}:Props) {
           return
         }
         if (!localStorage.getItem(packKey)) throw Error("本设备没有已保存的暂存包")
+        // Persist identities before any request, including for pre-receipt packs.
+        // A tab exit or failed local save after a commit must retry the same ID.
+        let assigned = false
+        for (const card of data.cards) {
+          if (card.rating && !card.request_id) {
+            card.request_id = crypto.randomUUID()
+            assigned = true
+          }
+        }
+        if (data.note?.dirty && !data.note.request_id) {
+          data.note.request_id = crypto.randomUUID()
+          assigned = true
+        }
+        if (assigned) await save()
         let count = 0
-        for (const card of [...data.cards]) {
+        const pendingErrors:string[] = []
+        for (const [index,card] of [...data.cards].entries()) {
           if (!card.rating) continue
           check()
-          await reviewFlashcard(course,card.id,{rating:card.rating,base_updated_at:card.updated_at},{signal,workspace:session?.workspace})
+          const failure = await syncQueuedReview(course,card.id,card.rating,card.updated_at,card.request_id!,
+            {signal,workspace:session?.workspace})
           check()
-          data.cards = data.cards.filter(c=>c.id !== card.id)
+          if (failure) {
+            pendingErrors.push("第 "+(index+1)+" 张闪卡："+failure)
+            continue
+          }
+          data.cards = data.cards.filter(c=>c!==card)
           await save()
           count++
           refresh?.()
         }
         if (data.note?.dirty) {
-          const {id,markdown,updated_at} = data.note
+          const {id,markdown,updated_at,request_id} = data.note
           check()
-          const result = await updateNote(course,id,{markdown,expected_updated_at:updated_at},signal,session?.workspace)
-          check()
-          data.note.updated_at = result.updated_at
-          data.note.dirty = false
-          await save()
-          count++
-          dispatchNotesUpdated(course)
+          try {
+            const result = await updateNote(course,id,{markdown,expected_updated_at:updated_at,request_id},signal,session?.workspace)
+            check()
+            if (result.id!==id || result.notebook_id!==course || result.markdown!==markdown || !result.updated_at)
+              throw Error("无法核对笔记回执")
+            data.note.updated_at = result.updated_at
+            data.note.dirty = false
+            delete data.note.request_id
+            await save()
+            count++
+            dispatchNotesUpdated(course)
+          } catch (error) {
+            check()
+            pendingErrors.push("笔记："+(error instanceof TypeError ? "未收到保存确认，请重试。" :
+              error instanceof Error ? error.message : "未能确认保存。"))
+          }
         }
-        setMessage("已同步 "+count+" 项")
+        setMessage("已同步 "+count+" 项"+(pendingErrors.length
+          ? "。另有 "+pendingErrors.length+" 项已停止同步，本地更改已保留，请核对。"+pendingErrors.join(" ") : ""))
       })
     } catch (e) {
       setMessage("已停止，未确认的更改请核对后重试。"+(e instanceof Error && !(e instanceof DOMException) ? e.message : "请检查离线口令或存储空间。忘记口令可清除本机暂存包并重设。"))

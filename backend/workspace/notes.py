@@ -131,7 +131,8 @@ class NoteUpdate(BaseModel):
             if getattr(self, field_name) is None:
                 raise ValueError(f"字段 {field_name} 不能为 null。")
         if self.request_id and self.append_markdown is None:
-            raise ValueError("仅追加正文时可使用保存请求号。")
+            if self.markdown is None or self.title is not None or not self.expected_updated_at:
+                raise ValueError("带请求号的正文覆盖需要原笔记版本，且不能同时改标题。")
         if self.markdown is not None and self.append_markdown is not None:
             raise ValueError("覆盖和追加正文需要分别提交。")
         return self
@@ -246,7 +247,8 @@ def update_note(
     nb_id = str(notebook_id)
     target_id = str(note_id)
     index_service = getattr(request.app.state, "index_service", None)
-    key = _save_key(nb_id, "append:" + target_id, payload)
+    replace_body = payload.request_id is not None and payload.markdown is not None
+    key = None if replace_body else _save_key(nb_id, "append:" + target_id, payload)
     with source_file_transaction(store) as write_session:
         conn, _ = write_session
         now = utc_now()
@@ -259,6 +261,15 @@ def update_note(
         ).fetchone()
         if existing is None:
             raise WorkspaceError(404, "not_found", "笔记不存在。")
+
+        if replace_body:
+            # Include the committed version in the receipt. A later edit must
+            # never be returned as the new base of an older offline draft.
+            operation = f"replace:{target_id}:"
+            current_key = _save_key(nb_id, operation + existing["updated_at"], payload)
+            if replay := _replay_save(conn, current_key, check_revision=True):
+                return replay.note
+            key = _save_key(nb_id, operation + now, payload)
 
         if payload.expected_updated_at is not None and payload.expected_updated_at != existing["updated_at"]:
             raise WorkspaceError(
@@ -439,7 +450,9 @@ def _save_key(
     return nb_id, payload.request_id, hashlib.sha256(serialized.encode()).hexdigest()
 
 
-def _replay_save(conn: sqlite3.Connection, key: tuple[str, str, str] | None) -> SaveChatTurnToNoteResponse | None:
+def _replay_save(
+    conn: sqlite3.Connection, key: tuple[str, str, str] | None, *, check_revision: bool = False,
+) -> SaveChatTurnToNoteResponse | None:
     if key is None:
         return None
     row = conn.execute(
@@ -451,6 +464,8 @@ def _replay_save(conn: sqlite3.Connection, key: tuple[str, str, str] | None) -> 
     if row is None:
         return None
     if row["payload_hash"] != key[2]:
+        if check_revision:
+            raise WorkspaceError(409, "note_request_conflict", "笔记版本或请求内容已变化，本次未覆盖，请核对。")
         raise WorkspaceError(409, "note_request_conflict", "此保存请求已用于其他内容，请核对笔记。")
     if row["id"] is None:
         raise WorkspaceError(410, "saved_note_deleted", "先前保存的笔记已删除，未重新写入。")
