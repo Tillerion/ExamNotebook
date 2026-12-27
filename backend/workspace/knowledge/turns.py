@@ -1034,13 +1034,45 @@ def _chat_auxiliary(conn: sqlite3.Connection, slot: Literal["vision", "chat_back
     return runtime, model
 
 
+def _describe_recipient(target: tuple[Any, str] | None) -> AttachmentModelRecipient | None:
+    if target is None:
+        return None
+    runtime, model = target
+    return AttachmentModelRecipient(
+        provider_name=runtime.name, model=model,
+        revision="responses" if isinstance(runtime, SubscriptionRecipient) else runtime.recipient_revision,
+    )
+
+
+def _check_displayed_recipients(
+    payload: TurnInput | RegenerateTurnInput, primary: Any, model: str | None,
+    backup: tuple[Any, str] | None, helper: tuple[Any, str] | None, attachments: bool,
+) -> None:
+    shown = payload.recipients
+    if shown is None:  # Older API callers use the current slots at acceptance.
+        return
+    allow_backup = not payload.web_search and _model_search_mode(primary, model) != "native"
+    if (
+        shown.primary != (primary.recipient_revision if primary else "responses")
+        or not payload.model or model != payload.model
+        or (allow_backup and shown.backup != _describe_recipient(backup))
+        or (attachments and shown.vision != _describe_recipient(helper))
+    ):
+        raise WorkspaceError(422, "model_selection_invalid", "模型接收方已变更，未发送。请刷新页面并重新选择模型。")
+
+
 def _hub_chat_target(conn: sqlite3.Connection, provider_id: str | None, model: str | None, *, web_search: bool):
     from ...cloud import policy
     from ..providers.registry import get_provider_runtime, has_slot_binding, list_providers, resolve_slot_runtime
 
     slot = resolve_slot_runtime(conn, "chat") if not provider_id or not model else None
     if provider_id:
-        runtime = get_provider_runtime(conn, provider_id, require_enabled=True)
+        try:
+            runtime = get_provider_runtime(conn, provider_id, require_enabled=True)
+        except WorkspaceError as exc:
+            if exc.code not in ("provider_not_found", "provider_unavailable"):
+                raise
+            raise WorkspaceError(422, "model_selection_invalid", "原平台已停用或删除，请重新选择模型。") from exc
         if not model and slot and slot[0].id == provider_id:
             model = slot[1]
     elif slot:
@@ -1071,8 +1103,11 @@ def _check_chat_recipient(manager: WorkspaceManager, runtime: Any, model: str | 
         return
     from ..providers.registry import get_provider_runtime
 
-    with manager.lease() as store, store.transaction(write=False) as conn:
-        current = get_provider_runtime(conn, runtime.id, require_enabled=True)
+    try:
+        with manager.lease() as store, store.transaction(write=False) as conn:
+            current = get_provider_runtime(conn, runtime.id, require_enabled=True)
+    except WorkspaceError as exc:
+        raise WorkspaceError(422, "model_selection_invalid", "原模型已停用或删除，请重新选择。") from exc
     entry = current.find_model(model) if model else None
     if not entry or not entry.enabled or current.recipient_revision != runtime.recipient_revision:
         raise WorkspaceError(422, "model_selection_invalid", "原模型配置已变更或不可用，请重新选择。")
@@ -1219,18 +1254,8 @@ class TurnService:
                         hub_available = has_enabled_chat_provider(conn)
                         hub_vision_available = resolve_slot_runtime(conn, "vision") is not None
                         try:
-                            helper = _chat_auxiliary(conn, "vision")
-                            if helper is not None:
-                                runtime, model = helper
-                                attachment_vision_helper = AttachmentModelRecipient(
-                                    provider_name=runtime.name, model=model,
-                                )
-                            backup = _chat_auxiliary(conn, "chat_backup")
-                            if backup is not None:
-                                runtime, model = backup
-                                attachment_chat_backup = AttachmentModelRecipient(
-                                    provider_name=runtime.name, model=model,
-                                )
+                            attachment_vision_helper = _describe_recipient(_chat_auxiliary(conn, "vision"))
+                            attachment_chat_backup = _describe_recipient(_chat_auxiliary(conn, "chat_backup"))
                         except WorkspaceError:
                             # Recipient lookup can fail independently of general chat availability.
                             pass
@@ -1452,13 +1477,14 @@ class TurnService:
                         conn, provider_id, selected_model, web_search=payload.web_search
                     )
                     provider_id = hub_runtime.id
-                    backup = _chat_auxiliary(conn, "chat_backup")
-                    if backup:
-                        backup_runtime, backup_model = backup
-                    else:
-                        backup_unavailable = has_slot_binding(conn, "chat_backup")
+                backup = _chat_auxiliary(conn, "chat_backup")
+                if backup:
+                    backup_runtime, backup_model = backup
+                else:
+                    backup_unavailable = has_slot_binding(conn, "chat_backup")
                 if attachment_ids:
                     vision_helper = _chat_auxiliary(conn, "vision")
+                _check_displayed_recipients(payload, hub_runtime, selected_model, backup, vision_helper, bool(attachment_ids))
 
         capability = _model_search_mode(hub_runtime, selected_model)
         if policy.CLOUD and hub_runtime:
@@ -2068,13 +2094,14 @@ class TurnService:
                         conn, provider_id, selected_model, web_search=payload.web_search
                     )
                     provider_id = hub_runtime.id
-                    backup = _chat_auxiliary(conn, "chat_backup")
-                    if backup:
-                        backup_runtime, backup_model = backup
-                    else:
-                        backup_unavailable = has_slot_binding(conn, "chat_backup")
+                backup = _chat_auxiliary(conn, "chat_backup")
+                if backup:
+                    backup_runtime, backup_model = backup
+                else:
+                    backup_unavailable = has_slot_binding(conn, "chat_backup")
                 if attachment_ids:
                     vision_helper = _chat_auxiliary(conn, "vision")
+                _check_displayed_recipients(payload, hub_runtime, selected_model, backup, vision_helper, bool(attachment_ids))
 
         capability = _model_search_mode(hub_runtime, selected_model)
         if policy.CLOUD and hub_runtime:
@@ -2477,6 +2504,11 @@ class TurnService:
             await asyncio.gather(*committing_tasks, return_exceptions=True)
 
     async def _execute_run(self, run: _ActiveRun, manager: WorkspaceManager) -> None:
+        from ..providers.adapters import bind_recipient_check
+
+        def check_recipient(cfg: Any, model: str) -> None:
+            _check_chat_recipient(manager, cfg, model)
+
         effective_turn_timeout = resolve_turn_timeout_seconds(
             self._turn_timeout_seconds,
             reasoning_effort=run.reasoning_effort,
@@ -2616,13 +2648,14 @@ class TurnService:
                     await self._emit_status(run, "retrieving")
                     vision_rt, vision_mod = run.vision_helper
                     _check_chat_recipient(manager, vision_rt, vision_mod)
-                    transcribed, relay_notice = await transcribe_images_with_vision_relay(
-                        run.chat_images,
-                        vision_runtime=vision_rt,
-                        vision_model=vision_mod,
-                        user_question=run.question,
-                        timeout_seconds=min(60.0, max(20.0, deadline - self._monotonic())),
-                    )
+                    with bind_recipient_check(check_recipient):
+                        transcribed, relay_notice = await transcribe_images_with_vision_relay(
+                            run.chat_images,
+                            vision_runtime=vision_rt,
+                            vision_model=vision_mod,
+                            user_question=run.question,
+                            timeout_seconds=min(60.0, max(20.0, deadline - self._monotonic())),
+                        )
                     run.vision_relay_notice = relay_notice
                     relay_block = f"【视觉模型识图转写（共 {len(run.chat_images)} 张上传图片）】\n{transcribed}"
                     run.chat_doc_context = (
@@ -2762,13 +2795,14 @@ class TurnService:
                 run.timing_marks["t_provider_start"] = time.perf_counter()
                 if run.web_target:
                     self._check_web_target(run, manager)
-                draft = await self._run_provider_stage(
-                    run,
-                    evidence,
-                    deadline,
-                    visual_attachments=[*exam_images, *turn_chat_images, *visual_attachments],
-                    image_citation_ids=image_citation_ids,
-                )
+                with bind_recipient_check(check_recipient):
+                    draft = await self._run_provider_stage(
+                        run,
+                        evidence,
+                        deadline,
+                        visual_attachments=[*exam_images, *turn_chat_images, *visual_attachments],
+                        image_citation_ids=image_citation_ids,
+                    )
                 if draft is None:
                     return
                 allowed_rich = (
@@ -4233,6 +4267,9 @@ class TurnService:
             remaining_sec: float,
             active_visuals: Sequence[ProviderVisualAttachment],
         ) -> tuple[AnswerDraft | AnswerDraftV3 | None, Exception | None]:
+            # Retrieval or image transcription may have outlived a provider change.
+            if run.hub_runtime is not None:
+                _check_chat_recipient(self.workspace_manager, run.hub_runtime, run.selected_model)
             with self._lock:
                 if run.phase != "running" or run.cancel_flag.is_set():
                     reason = run.abort_reason or "cancelled"
@@ -4293,7 +4330,10 @@ class TurnService:
             reason_label = self._failover_reason_label(primary_err)
             can_failover = (
                 reason_label is not None
-                and run.provider == "hub"
+                and (run.provider == "hub" or (
+                    run.provider == "responses" and bool(run.selected_model) and isinstance(primary_err, WorkspaceError)
+                    and primary_err.code in ("provider_rate_limited", "turn_timeout")
+                ))
                 and "t_backend_first_delta_emit" not in run.timing_marks
                 and not run.cancel_flag.is_set()
             )
@@ -4319,6 +4359,7 @@ class TurnService:
                     run.provider = "responses"
                     run.hub_runtime = None
                 else:
+                    run.provider = "hub"
                     run.hub_runtime = backup_rt
                 run.provider_id = backup_rt.id
                 run.selected_model = backup_mod

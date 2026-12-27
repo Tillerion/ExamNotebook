@@ -686,6 +686,7 @@ interface SelectedSourceRef {
 
 interface ExecuteTurnParams {
   webTarget?: string
+  recipients?: TurnInput["recipients"]
   webNotice?: string
   questionText: string
   submittedDraft?: string
@@ -955,6 +956,10 @@ export function ConversationThreadView({
   )
   const hubAvailable = hubProviders.length > 0
   const [draftChannel, setDraftChannel] = useState(savedRecipient?.provider)
+  const [draftRevision, setDraftRevision] = useState(savedRecipient?.provider === "hub" ? savedRecipient.revision : undefined)
+  const [unconfirmedDraft, setUnconfirmedDraft] = useState(
+    savedRecipient?.provider === "responses" ? !savedRecipient.model : Boolean(savedRecipient && !savedRecipient.revision),
+  )
   const [responsesAvailable, setResponsesAvailable] = useState(false)
   const hasLiveProvider = hubAvailable || responsesAvailable
   const provider: ProviderName = draftChannel ?? (
@@ -2409,13 +2414,16 @@ export function ConversationThreadView({
     ? savedHubEffort && hubEfforts.includes(savedHubEffort) ? savedHubEffort : "auto"
     : null
 
-  const recipientUnavailable = provider === "hub"
-    ? !activeHubProvider || !activeHubModelEntry
-    : !responsesAvailable
+  const recipientUnavailable = unconfirmedDraft || (provider === "hub"
+    ? !activeHubProvider || !activeHubModelEntry || Boolean(draftRevision && draftRevision !== activeHubProvider.recipient_revision)
+    : !responsesAvailable)
 
   const needsHubReload = hubLoadFailed && (provider === "hub" || !explicitSubscription)
   const [draftSubscriptionModel, setDraftSubscriptionModel] = useState<string | null>(null)
-  const subscriptionModel = selectedModel ?? draftSubscriptionModel ?? convDefaultModel ?? (subscriptionSlot || null)
+  // An old notebook can remember a Hub model without its platform. Never apply it to the subscription.
+  const selectedSubscriptionModel = preferredProvider === "responses" ? selectedModel : null
+  const subscriptionModel = selectedSubscriptionModel ?? draftSubscriptionModel ?? convDefaultModel ?? (subscriptionSlot || null)
+  const activeModelSlug = subscriptionModel ?? modelCatalog?.default_model ?? modelCatalog?.models[0]?.slug ?? null
   const hasDraft = Boolean(questionInput || pendingAttachments.length || examSelection || recovery !== "ready")
   useTabWork(hasDraft || attachmentsBusy || isRunningTurn || !!photos)
   useLayoutEffect(()=>{
@@ -2429,6 +2437,8 @@ export function ConversationThreadView({
   useEffect(() => {
     if (!hasDraft) {
       setDraftChannel(undefined)
+      setDraftRevision(undefined)
+      setUnconfirmedDraft(false)
       setDraftSubscriptionModel(null)
       saveDraftRecipient(notebookId, conversationId, null)
       return
@@ -2436,20 +2446,22 @@ export function ConversationThreadView({
     if (!composerHydrated || loadingProviders || recipientUnavailable) return
     if (provider === "hub" && activeHubProvider && activeHubModelEntry) {
       setDraftChannel("hub")
+      setDraftRevision(activeHubProvider.recipient_revision)
       setDraftSubscriptionModel(null)
       setSelectedHubProviderId(activeHubProvider.id)
       setSelectedModel(activeHubModelEntry.id)
       setPreferredProvider("hub")
       saveDraftRecipient(notebookId, conversationId, {
         provider: "hub", providerId: activeHubProvider.id, model: activeHubModelEntry.id,
+        revision: activeHubProvider.recipient_revision,
       })
     } else if (provider === "responses") {
       setDraftChannel("responses")
-      if (subscriptionModel && !selectedModel) setDraftSubscriptionModel(subscriptionModel)
-      saveDraftRecipient(notebookId, conversationId, { provider: "responses", model: subscriptionModel ?? undefined })
+      if (activeModelSlug && !selectedSubscriptionModel) setDraftSubscriptionModel(activeModelSlug)
+      saveDraftRecipient(notebookId, conversationId, { provider: "responses", model: activeModelSlug ?? undefined })
     }
   }, [notebookId, conversationId, hasDraft,
-    composerHydrated, loadingProviders, recipientUnavailable, provider, activeHubProvider, activeHubModelEntry, selectedModel, subscriptionModel])
+    composerHydrated, loadingProviders, recipientUnavailable, provider, activeHubProvider, activeHubModelEntry, selectedSubscriptionModel, activeModelSlug])
 
   const handleQuickUploadFiles = useCallback(
     async (files: readonly File[]) => {
@@ -2766,12 +2778,6 @@ export function ConversationThreadView({
     [handleUploadTempAttachments, isRunningTurn, notebookId],
   )
 
-  const activeModelSlug = useMemo(() => {
-    const models = modelCatalog?.models ?? []
-    if (subscriptionModel) return subscriptionModel
-    return modelCatalog?.default_model ?? models[0]?.slug ?? null
-  }, [modelCatalog, subscriptionModel])
-
   const activeModelEntry = useMemo(() => {
     if (!activeModelSlug || !modelCatalog?.models) return null
     return modelCatalog.models.find((m) => m.slug === activeModelSlug) ?? null
@@ -3064,6 +3070,7 @@ export function ConversationThreadView({
     }
 
     const input: TurnInput = {
+      recipients: params.recipients,
       run_id: runId,
       question: params.questionText,
       ...(params.webTarget ? { web_search: true, web_search_target: params.webTarget } : {}),
@@ -3273,7 +3280,7 @@ export function ConversationThreadView({
           if (params.submittedDraft !== undefined) {
             setQuestionInput((current) => current === params.submittedDraft ? "" : current)
           }
-          if (params.webTarget && params.attachmentIds?.length) {
+          if (params.attachmentIds?.length) {
             changeItems(pendingAttachments.filter(item => !params.attachmentIds?.includes(item.id)))
           }
           if (params.examSelection === examSelection) setExamDraft(null)
@@ -3487,7 +3494,11 @@ export function ConversationThreadView({
       return
     }
 
-    const hasExplicitSelection = subscriptionModel !== null
+    if (provider === "responses" && (!activeModelSlug ||
+        (pendingAttachments.some(a => a.kind === "image") && !activeModelEntry))) {
+      setComposerError("无法确认订阅型号，请刷新目录并重新选择。")
+      return
+    }
     const hasExplicitEffort = selectedEffort !== null || convDefaultEffort !== null
     if (
       provider === "responses" &&
@@ -3519,11 +3530,8 @@ export function ConversationThreadView({
       setComposerError("请填写本轮搜索问题，附件内容不会作为查询词。")
       return
     }
-    if (turnAttachmentIds.length > 0 && !webEnabled) {
-      changeItems([])
-    }
-
     executeTurn({
+      recipients: displayedRecipients,
       questionText: qCheck.value,
       webTarget: webEnabled ? web.source.target : undefined,
       webNotice: webEnabled ? web.source.notice : undefined,
@@ -3534,7 +3542,7 @@ export function ConversationThreadView({
       learningAids: turnLearningAids,
       visualReview: visualReviewEnabled && !extra?.extraSources?.length,
       examSelection,
-      turnModel: provider === "hub" ? activeHubModelEntry?.id ?? null : hasExplicitSelection || webEnabled ? activeModelSlug : null,
+      turnModel: provider === "hub" ? activeHubModelEntry?.id ?? null : activeModelSlug,
       turnEffort: hasExplicitEffort ? (provider === "hub" ? hubEffort : activeEffortValue) : null,
       turnRichReply: true,
       turnIntent,
@@ -3653,6 +3661,10 @@ export function ConversationThreadView({
 
   function executeRegenerate(messageId: string, style: RegenerateStyle) {
     if (!notebookId || !conversationId || isRunningTurn || turnAbortRef.current) return
+    if (recipientUnavailable || loadingProviders || (provider === "responses" && !activeModelSlug)) {
+      setComposerError("无法确认原模型，请重新选择平台和模型。")
+      return
+    }
     const targetNb = notebookId
     const targetConv = conversationId
     const targetMessage = effective.messages.find((m) => m.id === messageId && m.role === "assistant")
@@ -3681,6 +3693,7 @@ export function ConversationThreadView({
       provider === "hub" ? hubEffort : activeEffortValue
 
     const regenInput: RegenerateTurnInput = {
+      recipients: displayedRecipients,
       run_id: runId,
       style,
       ...(isLive
@@ -4036,12 +4049,19 @@ export function ConversationThreadView({
   const standaloneImages = canViewCourseImages && !visualReviewEnabled
     ? selectedSources.filter(src => readySourceMap.get(src.id)?.kind === "image")
     : []
-  const backup = provider === "hub" && !webEnabled && !choice.native ? attachmentRecipients?.attachment_chat_backup : null
+  const backup = !webEnabled && !choice.native ? attachmentRecipients?.attachment_chat_backup : null
   const needsImageHelper = provider === "hub"
     ? !activeHubModelEntry?.supports_vision && !activeHubModelEntry?.input_modalities?.includes("image")
     : activeModelEntry?.supports_vision === false
   const imageHelper = attachmentRecipients?.attachment_vision_helper
-  const imageBackupNotice = backup ? `失败时可能转交备用模型「${backup.provider_name} · ${backup.model}」。` : ""
+  const displayedRecipients: TurnInput["recipients"] = {
+    primary: provider === "hub" ? activeHubProvider?.recipient_revision ?? "" : "responses",
+    vision: imageHelper ?? null,
+    backup: backup ?? null,
+  }
+  const imageBackupNotice = backup
+    ? `${provider === "responses" ? "限流或超时" : "失败"}时可能转交备用模型「${backup.provider_name} · ${backup.model}」。`
+    : ""
   const visualReviewConsentText = visualReviewEnabled
     ? (provider === "responses" && !subscriptionModel
         ? "本轮由订阅配置的视觉模型回答。"
@@ -4133,6 +4153,8 @@ export function ConversationThreadView({
     setExplicitSubscription(false)
     setPreferredProvider("hub")
     setDraftChannel(undefined)
+    setDraftRevision(undefined)
+    setUnconfirmedDraft(false)
     setSelectedHubProviderId(target.id)
     setSelectedModel(firstModel)
     setSelectedEffort(null)
@@ -6208,7 +6230,7 @@ export function ConversationThreadView({
                             loadingCatalog={loadingCatalog}
                             conversationDefaultModel={convDefaultModel ?? (subscriptionSlot || null)}
                             conversationDefaultEffort={convDefaultEffort}
-                            selectedModel={selectedModel ?? draftSubscriptionModel}
+                            selectedModel={selectedSubscriptionModel ?? draftSubscriptionModel}
                             selectedEffort={selectedEffort}
                             savingDefault={savingModelDefault}
                             disabled={isRunningTurn}
@@ -6217,6 +6239,7 @@ export function ConversationThreadView({
                             onSelectModel={(slug) => {
                               userTouchedModelRef.current = true
                               setExplicitSubscription(true)
+                              setUnconfirmedDraft(false)
                               userTouchedProviderRef.current = true
                               const nextModel = slug || null
                               setDraftSubscriptionModel(null)
@@ -6288,6 +6311,8 @@ export function ConversationThreadView({
                                           userTouchedModelRef.current = true
                                           setPickerCampOverride(null)
                                           setDraftChannel(undefined)
+                                          setDraftRevision(undefined)
+                                          setUnconfirmedDraft(false)
                                           setPreferredProvider("hub")
                                           setSelectedHubProviderId(platform.id)
                                           setSelectedModel(m.id)
@@ -6653,13 +6678,15 @@ export function ConversationThreadView({
                 <div className="sn-study-attachment-preview"><SafeMarkdownContent content={examSelection.previewMarkdown} /></div>
               </details>}
             </div>}
-            {!recipientUnavailable && pendingAttachments.some(a => a.kind === "image") && (needsImageHelper || backup) && (
+            {!recipientUnavailable && (backup || (needsImageHelper && pendingAttachments.some(a => a.kind === "image"))) && (
               <div className="sn-journal-visual-consent" role="status">
                 <span>
-                  {needsImageHelper && (imageHelper
+                  {pendingAttachments.some(a => a.kind === "image") && needsImageHelper && (imageHelper
                     ? `图片将交由「${imageHelper.provider_name} · ${imageHelper.model}」识图转写。`
                     : "未找到可用的看图模型，请重新选择。")}
                   {imageBackupNotice}
+                  {pendingAttachments.some(a => a.kind === "image") && !needsImageHelper && backup && imageHelper &&
+                    `备用模型无法看图时，可能交由「${imageHelper.provider_name} · ${imageHelper.model}」转写。`}
                 </span>
               </div>
             )}

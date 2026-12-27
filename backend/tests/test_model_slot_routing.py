@@ -44,6 +44,8 @@ def bind(client, **targets):
 
 
 @pytest.mark.parametrize("scenario,expected", [
+    ("sub_limit", ["first", "second"]), ("sub_timeout", ["first", "alpha"]),
+    ("sub_denied", ["first"]), ("changed_backup", []), ("changed_image", []),
     ("default", ["second"]), ("manual", ["first"]), ("backup", ["alpha", "second"]),
     ("timeout", ["alpha", "second"]), ("image", ["second", "alpha"]), ("stale_image", []),
     ("disabled_image", []), ("stale_subscription_image", []),
@@ -61,6 +63,9 @@ def test_chat_slot_recipients(workspace, monkeypatch, scenario, expected):
         if selected_model == "gone":
             raise subscription.Unavailable(422, "请重新选择模型")
         calls.append(selected_model or "first")
+        if selected_model == "first" and scenario.startswith("sub_"):
+            status = {"sub_limit": 429, "sub_timeout": 504, "sub_denied": 422}[scenario]
+            raise subscription.Unavailable(status, "合成失败")
         assert require_vision == ("input_image" in str(input_items))
         return subscription.ResponsesResult(selected_model or "first", "合成转写内容", 1, 1, 1)
 
@@ -92,7 +97,11 @@ def test_chat_slot_recipients(workspace, monkeypatch, scenario, expected):
     cid = client.post(url + "/conversations", json={}).json()["id"]
     payload = dict(run_id=str(uuid.uuid4()), question="解释合成题", mode="free", response_format="v4",
                    selected_source_ids=[], provider="responses")
-    if scenario == "manual":
+    if scenario.startswith("sub_"):
+        if scenario == "sub_timeout":
+            bind(client, chat_backup=(pid, "alpha"))
+        payload.update(model="first")
+    elif scenario == "manual":
         payload.update(model="first")
     elif scenario == "stale_subscription_image":
         payload.update(model="gone")
@@ -110,7 +119,16 @@ def test_chat_slot_recipients(workspace, monkeypatch, scenario, expected):
         upload = client.post(url + "/chat-attachments", data={"conversation_id": cid},
                              files={"files": ("fixture.png", buf.getvalue(), "image/png")})
         payload.update(attachment_ids=[upload.json()[0]["id"]])
+    if scenario.startswith("changed_"):
+        cap = client.get("/api/v1/knowledge/provider").json()
+        revision = client.get("/api/v1/providers").json()["providers"][0]["recipient_revision"]
+        payload.update(recipients=dict(primary=revision, vision=cap["attachment_vision_helper"],
+                                       backup=cap["attachment_chat_backup"]))
+        bind(client, **({"vision": (pid, "eye")} if scenario == "changed_image" else {"chat_backup": (pid, "alpha")}))
     result = client.post(f"{url}/conversations/{cid}/turns", json=payload)
+    if scenario == "sub_denied":
+        assert calls == expected and "event: error" in result.text
+        return
     assert calls == expected, result.text[-500:]
     if not expected or scenario == "disabled_backup":
         assert "选择" in result.text or "切换" in result.text
@@ -145,6 +163,9 @@ def test_fast_job_keeps_original_recipient_on_retry(workspace, monkeypatch, kind
         assert state["state"] == "failed"
         assert calls == ["alpha"] * (i + 1)
         assert "alpha" in job["model_label"] and "alpha" in state["model_label"]
+    client.patch("/api/v1/providers/" + pid, json={"base_url": "https://other.invalid/v1"}).raise_for_status()
+    retry = client.post(f"{jobs}/{job['id']}/retry")
+    assert retry.is_error and "重新选择" in retry.text and calls == ["alpha", "alpha"]
     client.patch("/api/v1/providers/" + pid, json={"enabled": False}).raise_for_status()
     retry = client.post(f"{jobs}/{job['id']}/retry")
     assert retry.is_error and "重新选择" in retry.text and calls == ["alpha", "alpha"]
@@ -168,3 +189,60 @@ def test_unavailable_default_never_substitutes_other_slot(workspace, kind, monke
     }})
     assert result.status_code == 422 and "重新选择" in result.text
     assert client.get(url + "/forge/jobs").json() == [] and not calls
+
+
+@pytest.mark.parametrize("status", [400, 404, 422])
+def test_hub_rejected_request_never_triggers_backup(workspace, monkeypatch, status):
+    client, url, pid = workspace
+    calls = []
+
+    def reject(request):
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(status, json={"error": {"message": "rejected"}})
+
+    monkeypatch.setattr(adapters, "DEFAULT_HUB_TRANSPORT", httpx.MockTransport(reject))
+    bind(client, chat=(pid, "alpha"), chat_backup=(pid, "beta"))
+    cid = client.post(url + "/conversations", json={}).json()["id"]
+    result = client.post(f"{url}/conversations/{cid}/turns", json={
+        "run_id": str(uuid.uuid4()), "question": "解释合成题", "mode": "free",
+        "response_format": "v4", "selected_source_ids": [], "provider": "hub",
+    })
+    assert calls and set(calls) == {"alpha"}
+    assert "model_selection_invalid" in result.text
+
+
+@pytest.mark.parametrize("phase", ["queued", "sending"])
+def test_job_rechecks_same_provider_after_address_change(workspace, monkeypatch, phase):
+    from backend.workspace.forge.jobs import ForgeJobManager
+
+    client, url, pid = workspace
+    bind(client, chat=(pid, "alpha"))
+    calls = []
+
+    def receive(request):
+        calls.append(request.url)
+        return httpx.Response(401)
+
+    owner, entry = (ForgeJobManager, "_execute_job") if phase == "queued" else (adapters, "_run_openai_compat")
+    original = getattr(owner, entry)
+    changed = []
+
+    async def replace_address(*args, **kwargs):
+        with app.state.workspace.lease() as store, store.transaction(write=True) as conn:
+            conn.execute("UPDATE provider_configs SET base_url=? WHERE id=?", ("https://other.invalid/v1", pid))
+        changed.append(True)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(adapters, "DEFAULT_HUB_TRANSPORT", httpx.MockTransport(receive))
+    monkeypatch.setattr(owner, entry, replace_address)
+    jobs = url + "/forge/jobs"
+    job = client.post(jobs, json={"kind": "study_book_outline", "payload": {
+        "allow_free_generation": True, "extra_prompt": "解释合成题", "source_ids": [],
+    }}).json()
+    for _ in range(150):
+        state = next(j for j in client.get(jobs).json() if j["id"] == job["id"])
+        if state["state"] == "failed":
+            break
+        time.sleep(0.02)
+    assert changed and not calls
+    assert state["state"] == "failed" and "重新选择" in state["error_message"]

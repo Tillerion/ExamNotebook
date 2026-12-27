@@ -416,6 +416,16 @@ class AttachmentModelRecipient(BaseModel):
 
     provider_name: str
     model: str
+    revision: str
+
+
+class TurnRecipients(BaseModel):
+    """What the composer displayed, including the absence of a backup or helper."""
+
+    model_config = ConfigDict(extra="forbid")
+    primary: StrictStr
+    vision: AttachmentModelRecipient | None
+    backup: AttachmentModelRecipient | None
 
 
 class KnowledgeProviderCapability(BaseModel):
@@ -460,6 +470,7 @@ class TurnInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run_id: UUID
+    recipients: TurnRecipients | None = None
     question: StrictStr
     exam_selection: TutorQuestionSelection | None = None
     mode: TurnMode
@@ -548,6 +559,7 @@ class RegenerateTurnInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run_id: UUID
+    recipients: TurnRecipients | None = None
     style: RegenerateStyle = "retry"
     mode: TurnMode | None = None
     selected_source_ids: list[UUID] | None = Field(default=None, max_length=MAX_SELECTED_SOURCES)

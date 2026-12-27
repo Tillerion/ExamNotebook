@@ -520,7 +520,7 @@ def test_chat_attachments_9_images_vision_relay_archive_and_mistake_import(
     capability = client.get("/api/v1/knowledge/provider")
     assert capability.status_code == 200, capability.text
     assert capability.json()["attachment_vision_helper"] == {
-        "provider_name": "智谱视觉", "model": "glm-4.6v",
+        "provider_name": "智谱视觉", "model": "glm-4.6v", "revision": vis["recipient_revision"],
     }
     assert capability.json()["attachment_chat_backup"] is None
     assert "sk-vis" not in capability.text

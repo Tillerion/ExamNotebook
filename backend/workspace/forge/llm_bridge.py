@@ -25,7 +25,7 @@ from ..knowledge.provider import (
     is_responses_available,
     is_workspace_responses_enabled,
 )
-from ..providers.adapters import _extract_json_payload, run_hub_completion, strictify_json_schema
+from ..providers.adapters import _extract_json_payload, bind_recipient_check, run_hub_completion, strictify_json_schema
 from ..providers.registry import (
     PRESET_BY_ID,
     ProviderRuntimeConfig,
@@ -309,6 +309,45 @@ class ForgeRuntimeTarget:
     model_id: str = ""
     reasoning_effort: str | None = None
     display_label: str = ""
+
+
+# Keep only opaque revisions in job history, never the runtime's decrypted credentials.
+ForgeRecipients = tuple[tuple[str, str], ...]
+_JOB_RECIPIENTS: ContextVar[ForgeRecipients] = ContextVar("forge_job_recipients", default=())
+
+
+def forge_recipient(target: ForgeRuntimeTarget) -> tuple[str, str]:
+    return (target.cfg.recipient_revision if target.kind == "hub" else "codex_siwc", target.model_id)
+
+
+@contextmanager
+def bind_forge_recipients(store: WorkspaceStore, recipients: ForgeRecipients) -> Iterator[None]:
+    if not recipients:
+        yield
+        return
+
+    def check(cfg: ProviderRuntimeConfig, model: str) -> None:
+        changed = WorkspaceError(422, "model_selection_invalid", "原模型配置已变更或不可用，请重新选择模型。")
+        try:
+            with store.transaction(write=False) as conn:
+                current = get_provider_runtime(conn, cfg.id)
+        except WorkspaceError as exc:
+            raise changed from exc
+        if current.recipient_revision != cfg.recipient_revision or (cfg.recipient_revision, model) not in recipients:
+            raise changed
+
+    token = _JOB_RECIPIENTS.set(recipients)
+    try:
+        with bind_recipient_check(check):
+            yield
+    finally:
+        _JOB_RECIPIENTS.reset(token)
+
+
+def _check_job_recipient(target: ForgeRuntimeTarget) -> None:
+    recipients = _JOB_RECIPIENTS.get()
+    if recipients and forge_recipient(target) not in recipients:
+        raise WorkspaceError(422, "model_selection_invalid", "原模型配置已变更，请重新选择模型。")
 
 
 def _read_db_model_snapshot(
@@ -1014,6 +1053,7 @@ async def call_forge_llm_with_runtime(
         )
         effective_schema_name = schema_name if wire_schema is not None else None
         for attempt_idx in range(resolved_max_retries + 1):
+            _check_job_recipient(target)
             elapsed_s = max(0.0, time.monotonic() - started_at)
             attempt_timeout = max(1.0, effective_timeout - elapsed_s)
             # Allow deep reasoning models up to 5 min silent thinking per chunk and up to 20 min total
@@ -1101,6 +1141,7 @@ async def call_forge_llm_with_runtime(
     )
 
     for attempt_idx in range(resolved_max_retries + 1):
+        _check_job_recipient(target)
         elapsed_s = max(0.0, time.monotonic() - started_at)
         attempt_timeout = max(1.0, effective_timeout - elapsed_s)
         on_text_delta, on_thinking_delta, _on_activity = _build_stage_stream_callbacks(

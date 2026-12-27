@@ -38,7 +38,7 @@ function persistDraft(key: string, value: string) {
 }
 
 export type DraftRecipient =
-  | { provider: "hub"; providerId: string; model: string }
+  | { provider: "hub"; providerId: string; model: string; revision?: string }
   | { provider: "responses"; model?: string }
 
 // A tab can hold a different unsent draft from another tab of the same conversation.
@@ -52,7 +52,10 @@ export function loadDraftRecipient(notebookId: string, conversationId: string): 
     }
     if (data?.provider === "hub" && typeof data.providerId === "string" && data.providerId &&
         typeof data.model === "string" && data.model) {
-      return { provider: "hub", providerId: data.providerId, model: data.model }
+      return {
+        provider: "hub", providerId: data.providerId, model: data.model,
+        revision: typeof data.revision === "string" ? data.revision : undefined,
+      }
     }
   } catch {
     // Keep the existing text draft readable.

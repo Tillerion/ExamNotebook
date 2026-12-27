@@ -35,7 +35,10 @@ from .html_service import (
     create_interactive_html_artifact,
     refine_interactive_html_artifact,
 )
-from .llm_bridge import bind_forge_stream_progress, resolve_critic_provider_runtime, resolve_forge_provider_runtime
+from .llm_bridge import (
+    ForgeRecipients, bind_forge_recipients, bind_forge_stream_progress, forge_recipient,
+    resolve_critic_provider_runtime, resolve_forge_provider_runtime,
+)
 from .ppt_service import (
     PPT_THEME_META,
     PresentationCreateRequest,
@@ -415,6 +418,7 @@ class _JobRecord:
     target_asset_id: str | None = None
     evidence_coverage: dict[str, Any] | None = None
     retry_request: ForgeJobCreateRequest | None = None
+    recipients: ForgeRecipients = ()
     saved_fronts: frozenset[str] = frozenset()
     saved_papers: tuple[str, ...] = ()
 
@@ -511,6 +515,7 @@ class ForgeJobManager:
         *,
         saved_fronts: frozenset[str] = frozenset(),
         saved_papers: tuple[str, ...] = (),
+        expected_recipients: ForgeRecipients = (),
     ) -> ForgeJobResponse:
         parsed_req = _parse_job_payload(req.kind, req.payload)
         target_kind = _REFINE_KINDS.get(req.kind)
@@ -662,7 +667,11 @@ class ForgeJobManager:
             tts_cfg = getattr(parsed_req, "tts", None)
             model_label = getattr(tts_cfg, "model_id", None) or "语音合成"
 
+        recipients: ForgeRecipients = ()
         if runtime is not None and req.kind in _BOUND_GENERATION_KINDS:
+            recipients = tuple(forge_recipient(t) for t in (runtime, critic) if t is not None)
+            if expected_recipients and recipients != expected_recipients:
+                raise WorkspaceError(422, "model_selection_invalid", "原模型配置已变更，请重新选择模型后生成。")
             if not runtime.model_id:
                 raise WorkspaceError(422, "model_selection_invalid", "无法确认任务型号，请重新选择具体模型。")
             # Keep the reviewed plan on the same model even if default slots change during a retry.
@@ -702,6 +711,7 @@ class ForgeJobManager:
             saved_fronts=saved_fronts,
             saved_papers=saved_papers,
             retry_request=req,
+            recipients=recipients,
         )
         with self._lock:
             self._jobs[job_id] = record
@@ -739,6 +749,7 @@ class ForgeJobManager:
         result = self.start_job(
             manager, notebook_id, retry_req,
             saved_fronts=saved_fronts, saved_papers=saved_papers,
+            expected_recipients=rec.recipients,
         )
         self.dismiss_job(notebook_id, job_id)
         return result
@@ -815,7 +826,11 @@ class ForgeJobManager:
                 rec.updated_at = utc_now()
 
         try:
-            with manager.lease() as store, bind_forge_stream_progress(on_stage):
+            with (
+                manager.lease() as store,
+                bind_forge_stream_progress(on_stage),
+                bind_forge_recipients(store, rec.recipients),
+            ):
                 if rec.kind in _REFINE_KINDS and rec.target_asset_id:
                     if rec.kind == "interactive_html_refine":
                         art = await refine_interactive_html_artifact(

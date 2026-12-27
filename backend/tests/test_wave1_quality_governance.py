@@ -271,7 +271,7 @@ def test_forge_job_manager_cross_notebook_isolation_and_cancel_race(
         "resolve_forge_provider_runtime",
         lambda conn, **kw: SimpleNamespace(
             kind="hub",
-            cfg=SimpleNamespace(id="prov-1"),
+            cfg=SimpleNamespace(id="prov-1", recipient_revision="synthetic"),
             model_id="demo-model",
             display_label="Demo Model",
             reasoning_effort=None,
@@ -337,7 +337,7 @@ def test_forge_job_manager_error_redaction_and_thread_safe_listing(
         "resolve_forge_provider_runtime",
         lambda conn, **kw: SimpleNamespace(
             kind="hub",
-            cfg=SimpleNamespace(id="prov-1"),
+            cfg=SimpleNamespace(id="prov-1", recipient_revision="synthetic"),
             model_id="demo-model",
             display_label="Demo Model",
             reasoning_effort=None,

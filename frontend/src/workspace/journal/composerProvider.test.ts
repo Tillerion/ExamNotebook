@@ -4,13 +4,13 @@ import { createRoot } from "react-dom/client"
 import { afterEach, expect, it, vi } from "vitest"
 import { apiFetch } from "../../cloud/client"
 import { loadConversationComposerState, saveConversationComposerState, saveGlobalComposerLocalPref } from "../settings/learningPersonalizationApi"
-import { saveDraftRecipient } from "./useConversationDraft"
+import { loadDraftRecipient, saveDraftRecipient } from "./useConversationDraft"
 import { ConversationThreadView } from "./ConversationThreadView"
 
 vi.mock("../../cloud/client", async importOriginal => ({
   ...await importOriginal<typeof import("../../cloud/client")>(),
   remote: true,
-  supports: (feature: string) => feature === "desktop_preferences",
+  supports: (feature: string) => feature === "desktop_preferences" || feature === "models",
   apiFetch: vi.fn(),
 }))
 
@@ -95,4 +95,36 @@ it("never redirects a subscription draft to an available API provider", async ()
 
 it("requires reselection after deleting a bound Hub instead of choosing the next provider", async () => {
   await checkProvider("hub", "providers", true)
+})
+
+it("pins the visible catalog default for a draft even when the subscription slot was blank", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  sessionStorage.setItem("sn.draft:nb:chat", "Unsent")
+  let slot = ""
+  vi.mocked(apiFetch).mockImplementation(async path => {
+    if (path.endsWith("/providers")) return Response.json({
+      slots: [{ slot: "chat", provider_kind: "codex_siwc", model_id: slot }], providers: [],
+    })
+    if (path.endsWith("/knowledge/provider")) return Response.json({ responses_available: true })
+    if (path.endsWith("/knowledge/models")) return Response.json({
+      available: true, default_model: "visible", models: [{ slug: "visible" }, { slug: "other" }],
+    })
+    if (path.endsWith("/composer-defaults")) return Response.json({ source_ids: [], mode: "free" })
+    if (path.endsWith("/settings/learning")) return Response.json({})
+    if (path.endsWith("/context")) return Response.json({ usage_ratio: 0 })
+    return Response.json([])
+  })
+  for (slot of ["", "other"]) {
+    const container = document.createElement("div")
+    const root = createRoot(container)
+    try {
+      await act(async () => root.render(createElement(ConversationThreadView, {
+        notebookId: "nb", conversationId: "chat", conversationTitle: "Test",
+      })))
+      expect(loadDraftRecipient("nb", "chat")).toEqual({ provider: "responses", model: "visible" })
+      expect(container.querySelector('[data-testid="composer-model-trigger"]')?.textContent).toContain("visible")
+    } finally {
+      act(() => root.unmount())
+    }
+  }
 })
