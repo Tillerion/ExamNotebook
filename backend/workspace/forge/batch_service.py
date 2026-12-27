@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -30,6 +31,7 @@ from .llm_bridge import (
 from .models import (
     ExamPaperCreateRequest,
     FlashcardGenerateRequest,
+    FlashcardResponse,
     ForgeBatchCreateRequest,
     ForgeBatchItemResponse,
     ForgeBatchJobResponse,
@@ -430,34 +432,75 @@ def recover_interrupted_forge_batches(
     return recovered
 
 
-def _append_tag_to_flashcards(
-    store: WorkspaceStore,
-    notebook_id: str,
-    card_ids: list[str],
-    tag: str,
-) -> None:
-    clean_tag = re.sub(r"\s+", " ", str(tag or "")).strip()[:40]
-    if not clean_tag or not card_ids:
-        return
-    with store.transaction(write=True) as conn:
-        for cid in card_ids:
-            row = conn.execute(
-                "SELECT tags_json FROM forge_flashcards WHERE id = ? AND notebook_id = ?",
-                (cid, notebook_id),
-            ).fetchone()
-            if row is None:
-                continue
-            try:
-                parsed = json.loads(row["tags_json"] or "[]")
-                tags = [str(t).strip() for t in parsed if str(t).strip()] if isinstance(parsed, list) else []
-            except ValueError:
-                tags = []
-            if clean_tag not in tags:
-                tags.append(clean_tag)
-                conn.execute(
-                    "UPDATE forge_flashcards SET tags_json = ? WHERE id = ? AND notebook_id = ?",
-                    (json.dumps(tags[:12], ensure_ascii=False), cid, notebook_id),
-                )
+_CARD_PROGRESS = "_flashcard_progress_v1"
+
+
+def _card_progress(
+    batch_id: str, item_id: str, payload: dict[str, Any],
+    ids: list[str], fronts: frozenset[str], finished: bool,
+) -> dict[str, Any]:
+    # Bind saved work to this exact child and original request, including its source selection.
+    data = [batch_id, item_id, payload, ids, sorted(fronts), finished]
+    checksum = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    return {"ids": ids, "fronts": sorted(fronts), "finished": finished, "checksum": checksum}
+
+
+async def _generate_item_cards(
+    store: WorkspaceStore, notebook_id: str, batch_id: str, item_id: str, label: str,
+    payload: dict[str, Any], saved_count: int,
+) -> tuple[str | None, str, str, int]:
+    progress = payload.pop(_CARD_PROGRESS, None)
+    # An attempted legacy item may have committed cards without recording any ownership.
+    # Never infer progress from a deck's size, current text, timestamps or editable tags.
+    invalid = WorkspaceError(409, "flashcard_progress_unknown", "无法确认此项已保存的闪卡，已停止补做。请核对卡盒后另建剩余任务。")
+    if not isinstance(progress, dict) or not isinstance(payload.get("source_ids"), list):
+        raise invalid
+    ids, hashes, finished = progress.get("ids"), progress.get("fronts"), progress.get("finished")
+    if (
+        not isinstance(ids, list) or not isinstance(hashes, list) or not isinstance(finished, bool)
+        or not all(isinstance(x, str) and x for x in ids + hashes)
+        or len(ids) != saved_count or len(set(ids)) != saved_count or len(set(hashes)) != saved_count
+        or progress != _card_progress(batch_id, item_id, payload, ids, frozenset(hashes), finished)
+    ):
+        raise invalid
+    req = FlashcardGenerateRequest.model_validate(payload)
+
+    def save_chunk(
+        conn: sqlite3.Connection, cards: list[FlashcardResponse], fronts: frozenset[str], done: bool,
+    ) -> None:
+        tag = re.sub(r"\s+", " ", label).strip()[:40]
+        source_id = req.source_ids[0] if len(req.source_ids) == 1 else None
+        for card in cards:
+            tags = card.tags + ([tag] if tag and tag not in card.tags else [])
+            conn.execute(
+                "UPDATE forge_flashcards SET tags_json = ?, source_id = ? WHERE notebook_id = ? AND id = ?",
+                (json.dumps(tags, ensure_ascii=False), source_id, notebook_id, card.id),
+            )
+        ids.extend(c.id for c in cards)
+        snapshot = _card_progress(batch_id, item_id, payload, ids, fronts, done)
+        updated = conn.execute(
+            """UPDATE forge_batch_items SET payload_json = ?, result_count = ?, updated_at = ?
+               WHERE id = ? AND batch_id = ? AND status = 'running' AND COALESCE(result_count, 0) = ?""",
+            (json.dumps({**payload, _CARD_PROGRESS: snapshot}, ensure_ascii=False), len(ids), utc_now(),
+             item_id, batch_id, len(ids) - len(cards)),
+        )
+        if updated.rowcount != 1:
+            raise invalid
+
+    if not finished:
+        await generate_flashcards_batch(
+            store, notebook_id, req, saved_fronts=frozenset(hashes), on_batch_write=save_chunk,
+        )
+
+    # Deletion does not undo generation or authorize a replacement. Link only to a surviving card.
+    with store.transaction(write=False) as conn:
+        placeholders = ",".join("?" for _ in ids)
+        live = {row[0] for row in conn.execute(
+            f"SELECT id FROM forge_flashcards WHERE notebook_id = ? AND id IN ({placeholders})",
+            (notebook_id, *ids),
+        )}
+    result_id = next((cid for cid in ids if cid in live), None)
+    return result_id, "flashcards", f"{label} · 新增 {len(ids)} 张闪卡", len(ids)
 
 
 def get_batch_scope_suggestions(
@@ -1121,18 +1164,18 @@ class ForgeBatchManager:
         kind: ForgeBatchKind,
         label: str,
         payload_dict: dict[str, Any],
+        batch_id: str,
+        item_id: str,
+        saved_count: int,
     ) -> tuple[str | None, str, str, int]:
+        if kind == "flashcards":
+            return await _generate_item_cards(store, notebook_id, batch_id, item_id, label, payload_dict, saved_count)
         model_cls = _ITEM_REQUEST_MODELS[kind]
         parsed_req = model_cls.model_validate(payload_dict)
 
         if kind == "quiz":
             session = await create_quiz_session(store, notebook_id, parsed_req)
             return session.id, "quiz", session.title, int(session.total_count)
-        if kind == "flashcards":
-            cards = await generate_flashcards_batch(store, notebook_id, parsed_req)
-            _append_tag_to_flashcards(store, notebook_id, [c.id for c in cards], label)
-            result_id = cards[0].id if cards else None
-            return result_id, "flashcards", f"{label} · 新增 {len(cards)} 张闪卡", len(cards)
         if kind == "report":
             asset = await create_report(store, notebook_id, parsed_req)
             return asset.id, "report", asset.title, 1
@@ -1173,7 +1216,7 @@ class ForgeBatchManager:
                     )
                     queued_rows = conn.execute(
                         """
-                        SELECT id, label, payload_json
+                        SELECT id, label, payload_json, attempts, result_count
                         FROM forge_batch_items
                         WHERE batch_id = ? AND status = 'queued'
                         ORDER BY item_index ASC
@@ -1182,12 +1225,13 @@ class ForgeBatchManager:
                     ).fetchall()
 
             target_items = [
-                (str(r["id"]), str(r["label"]), _safe_json_loads(r["payload_json"]))
+                (str(r["id"]), str(r["label"]), _safe_json_loads(r["payload_json"]),
+                 int(r["attempts"]), int(r["result_count"] or 0))
                 for r in queued_rows
                 if only_item_ids is None or str(r["id"]) in only_item_ids
             ]
 
-            for item_id, label, payload_dict in target_items:
+            for item_id, label, payload_dict, attempts, saved_count in target_items:
                 if self._is_cancelled(batch_id):
                     break
 
@@ -1205,6 +1249,15 @@ class ForgeBatchManager:
                             ).fetchone()
                             if status_row is None or str(status_row["status"]) == "cancelled":
                                 break
+                            if kind == "flashcards" and not attempts and _CARD_PROGRESS not in payload_dict:
+                                # Mark a known empty start atomically with the first attempt.
+                                payload_dict[_CARD_PROGRESS] = _card_progress(
+                                    batch_id, item_id, payload_dict, [], frozenset(), False,
+                                )
+                                conn.execute(
+                                    "UPDATE forge_batch_items SET payload_json = ? WHERE id = ?",
+                                    (json.dumps(payload_dict, ensure_ascii=False), item_id),
+                                )
                             conn.execute(
                                 """
                                 UPDATE forge_batch_items
@@ -1229,6 +1282,9 @@ class ForgeBatchManager:
                                 kind,
                                 label,
                                 payload_dict,
+                                batch_id,
+                                item_id,
+                                saved_count,
                             )
                     except asyncio.CancelledError:
                         raise

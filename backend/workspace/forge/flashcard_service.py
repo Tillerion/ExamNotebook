@@ -441,6 +441,7 @@ async def generate_flashcards_batch(
     on_stage: Any = None,
     saved_fronts: frozenset[str] = frozenset(),
     on_batch_saved: Callable[[frozenset[str]], None] | None = None,
+    on_batch_write: Callable[[sqlite3.Connection, list[FlashcardResponse], frozenset[str], bool], None] | None = None,
 ) -> list[FlashcardResponse]:
     if on_stage:
         on_stage("collecting", "正在读取课程资料…", 18, "")
@@ -646,19 +647,18 @@ async def generate_flashcards_batch(
                 f"{previous}本批需要 {expected} 张，有效且不重复的闪卡只有 {len(drafts)} 张，本批未入库，请重试。",
             )
 
-        # Update the resume cursor only after the entire batch commits.
+        finished = batch_idx == max_batches or (is_auto and (not has_more or len(drafts) < 3))
         with store.transaction(write=True) as conn:
             batch = [create_flashcard(conn, notebook_id, draft) for draft in drafts]
+            # The persistent queue must commit ownership and cards together, even on process loss.
+            if on_batch_write:
+                on_batch_write(conn, batch, frozenset(seen_fronts), finished)
         created.extend(batch)
         if on_batch_saved:
             on_batch_saved(frozenset(seen_fronts))
 
-        if is_auto:
-            if not has_more or len(drafts) < 3:
-                break
-        else:
-            if len(created) >= target_total:
-                break
+        if finished:
+            break
 
     if on_stage:
         on_stage("saving", f"已完成入库 {len(created)} 张 FSRS 闪卡", 95, runtime_target.display_label)

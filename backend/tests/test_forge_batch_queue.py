@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -247,6 +249,8 @@ def test_per_source_all_four_kinds_and_exam_forces_single_paper(isolated_client)
         )
 
     async def fake_flashcards(store, notebook_id, req, **_kw):
+        from backend.workspace.forge.flashcard_service import _card_front_digest
+
         captured_fc_reqs.append(req)
         idx = len(captured_fc_reqs)
         with store.transaction(write=True) as conn:
@@ -260,6 +264,7 @@ def test_per_source_all_four_kinds_and_exam_forces_single_paper(isolated_client)
                     tags=["原有标签"],
                 ),
             )
+            _kw["on_batch_write"](conn, [card], frozenset({_card_front_digest(card.front)}), True)
         return [card]
 
     async def fake_report(store, notebook_id, req, **_kw):
@@ -1413,3 +1418,213 @@ def test_p2_2_and_p2_3_graceful_shutdown_marks_paused_error_and_windows_space_pa
         asyncio.run(_run())
     finally:
         ws.close()
+
+
+@pytest.fixture()
+def card_queue(isolated_client, monkeypatch):
+    from backend.workspace.forge import flashcard_service
+    from backend.workspace.forge.llm_bridge import ForgeLLMResult
+
+    client, ws = isolated_client
+    calls = []
+    actions = {}
+    waiting = threading.Event()
+
+    async def generate(target, *, user_prompt, **kwargs):
+        sources = re.findall(r"训练卷(\d)\.pdf 核心知识点正文", user_prompt)
+        scope = re.search(r"专题标签：范围(\d)", user_prompt)
+        if scope:
+            assert sorted(sources) == ["1", "2"]
+            source = scope[1]
+        else:
+            source, = sources
+        count = int(re.search(r"(?:请生成|本批最多输出) (\d+) 张", user_prompt)[1])
+        calls.append((source, count))
+        action = actions.get(len(calls))
+        if action == "hold":
+            waiting.set()
+            await asyncio.sleep(60)
+        if action == "fail":
+            raise WorkspaceError(502, "fixture", "模拟中断")
+        start = 0 if count == 25 or action == "duplicate" else 25
+        cards = [{"card_type": "qa", "front": f"{source}-{i}", "back": "答案"}
+                 for i in range(start, start + count)]
+        return ForgeLLMResult(text=json.dumps({"cards": cards}), generation_mode="llm",
+                              provider_name="Test", model=target.model_id)
+
+    for module in (batch_service, flashcard_service):
+        monkeypatch.setattr(module, "resolve_forge_provider_runtime", lambda *a, **kw: _fake_runtime())
+    monkeypatch.setattr(flashcard_service, "call_forge_llm_with_runtime", generate)
+    base = "/api/v1/notebooks/nb-a/forge"
+
+    def start(**config):
+        response = client.post(base + "/batches", headers=ACTION_HEADERS, json={
+            "kind": "flashcards", "split_mode": "per_source",
+            "source_ids": ["src-a-1", "src-a-2"], "shared_config": {"count": 30, **config},
+        })
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    return client, ws, base, calls, actions, waiting, start
+
+
+@pytest.mark.parametrize("interrupt", ["hold", "fail"])
+def test_flashcard_queue_resumes_committed_chunks(card_queue, interrupt):
+    client, _, base, calls, actions, waiting, start = card_queue
+    actions[2] = interrupt
+    batch = start()
+    url = f"{base}/batches/{batch}"
+    if interrupt == "hold":
+        assert waiting.wait(3), calls
+        assert client.post(url + "/cancel", headers=ACTION_HEADERS).is_success
+    stopped = _poll_batch_until_settled(client, "nb-a", batch)
+    assert stopped["status"] == ("cancelled" if interrupt == "hold" else "partial_failed"), stopped
+    before = client.get(base + "/flashcards").json()["cards"]
+    assert stopped["items"][0]["result_count"] == 25
+    assert len(before) == (25 if interrupt == "hold" else 55), (calls, stopped)
+    assert client.post(url + "/retry", headers=ACTION_HEADERS, json={}).is_success
+    done = _poll_batch_until_settled(client, "nb-a", batch)
+    cards = client.get(base + "/flashcards").json()["cards"]
+    assert len(cards) == 60, (len(cards), calls, done)
+    assert done["status"] == "completed"
+    assert [i["id"] for i in done["items"]] == [i["id"] for i in stopped["items"]]
+    assert [i["result_count"] for i in done["items"]] == [30, 30]
+    assert {c["id"] for c in before} <= {c["id"] for c in cards}
+    assert len({c["front"] for c in cards}) == 60
+    assert all(c["source_id"] == "src-a-" + c["front"][0] for c in cards)
+    assert all("训练卷" + c["front"][0] in c["tags"] for c in cards)
+    assert [n for source, n in calls if source == "1"] == [25, 5, 5]
+    assert [n for source, n in calls if source == "2"] == [25, 5]
+
+
+def test_flashcard_item_retry_preserves_review_deletion_and_order(card_queue):
+    client, ws, base, calls, actions, waiting, start = card_queue
+    actions.update({2: "hold", 3: "hold", 4: "duplicate"})
+    batch = start()
+    url = f"{base}/batches/{batch}"
+    deck = base + "/flashcards"
+    assert waiting.wait(3)
+    waiting.clear()
+    stopped = client.post(url + "/cancel", headers=ACTION_HEADERS).json()
+    item = stopped["items"][0]["id"]
+
+    def retry():
+        return client.post(url + "/retry", headers=ACTION_HEADERS, json={"item_id": item})
+
+    cards = client.get(deck).json()["cards"]
+    remove, rate = cards[:2]
+    assert client.delete(f"{deck}/{remove['id']}", headers=ACTION_HEADERS).is_success
+    assert client.post(f"{deck}/{rate['id']}/review", headers=ACTION_HEADERS,
+                       json={"base_updated_at": rate["updated_at"], "rating": 3}).is_success
+    before = client.get(deck).json()
+    with ws.lease() as store:
+        _seed_ready_source(store, "nb-a", "src-a-4", "训练卷4.pdf")
+
+    assert retry().is_success
+    assert waiting.wait(3)
+    assert retry().status_code == 409
+    assert client.post(url + "/cancel", headers=ACTION_HEADERS).is_success
+    assert retry().is_success
+    failed = _poll_batch_until_settled(client, "nb-a", batch)
+    assert failed["items"][0]["status"] == "failed"
+    assert failed["items"][0]["result_count"] == 25
+    assert client.get(deck).json()["cards"] == before["cards"]
+    assert retry().is_success
+    done = _poll_batch_until_settled(client, "nb-a", batch)
+    first, other = done["items"]
+    assert first["status"] == "completed" and first["result_count"] == 30
+    assert other["attempts"] == 0
+    assert retry().status_code == 409
+    assert calls == [("1", 25)] + [("1", 5)] * 4
+    after = client.get(deck).json()
+    live = {card["id"]: card for card in after["cards"]}
+    assert len(live) == 29 and first["result_id"] in live
+    assert remove["front"] not in {card["front"] for card in live.values()}
+    assert all(live[card["id"]] == card for card in before["cards"])
+    assert after["reviewed_today"] == before["reviewed_today"] == 1
+    assert [c["id"] for c in after["due_queue"]] == [c["id"] for c in before["due_queue"]]
+
+
+@pytest.mark.parametrize("damage", ["legacy", "wrong_item", "changed_source"])
+def test_flashcard_retry_stops_on_unknown_ownership(card_queue, damage):
+    client, ws, base, calls, actions, _, start = card_queue
+    actions[2] = "fail"
+    batch = start()
+    first, second = _poll_batch_until_settled(client, "nb-a", batch)["items"]
+    assert first["status"] == "failed"
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        child = first if damage != "wrong_item" else second
+        payload = json.loads(conn.execute(
+            "SELECT payload_json FROM forge_batch_items WHERE id = ?", (child["id"],)
+        ).fetchone()[0])
+        if damage == "legacy":
+            del payload[batch_service._CARD_PROGRESS]
+        if damage == "changed_source":
+            payload["source_ids"] = ["src-a-3"]
+        conn.execute("UPDATE forge_batch_items SET payload_json = ?, result_count = ? WHERE id = ?",
+                     (json.dumps(payload), None if damage == "legacy" else child["result_count"], first["id"]))
+    before = client.get(base + "/flashcards").json()["cards"]
+    assert client.post(f"{base}/batches/{batch}/retry", headers=ACTION_HEADERS, json={}).is_success
+    failed = _poll_batch_until_settled(client, "nb-a", batch)["items"][0]
+    assert failed["status"] == "failed" and "无法确认" in failed["error_message"]
+    assert len(calls) == 4
+    assert client.get(base + "/flashcards").json()["cards"] == before
+
+
+def test_flashcard_auto_resume_after_final_commit_before_status(card_queue):
+    client, ws, base, calls, _, _, start = card_queue
+    batch = start(count_mode="auto")
+    completed = _poll_batch_until_settled(client, "nb-a", batch)
+    assert completed["status"] == "completed"
+    first = completed["items"][0]
+    with ws.lease() as store:
+        # Simulate a restart between the last card commit and the queue status update.
+        with store.transaction(write=True) as conn:
+            conn.execute("UPDATE forge_batch_items SET status='running', result_id=NULL WHERE id=?",
+                         (first["id"],))
+            conn.execute("UPDATE forge_batch_jobs SET status='running' WHERE id=?", (batch,))
+        assert batch_service.recover_interrupted_forge_batches(store) == 1
+    assert client.post(f"{base}/batches/{batch}/retry", headers=ACTION_HEADERS, json={}).is_success
+    done = _poll_batch_until_settled(client, "nb-a", batch)
+    assert done["status"] == "completed"
+    assert done["items"][0]["result_id"] == first["result_id"]
+    assert calls == [("1", 25), ("2", 25)]
+    assert len(client.get(base + "/flashcards").json()["cards"]) == 50
+
+
+def test_flashcard_scope_retry_with_shared_sources(card_queue):
+    client, _, base, calls, actions, _, _ = card_queue
+    actions[2] = "fail"
+    res = client.post(base + "/batches", headers=ACTION_HEADERS, json={
+        "kind": "flashcards", "split_mode": "per_scope", "scopes": ["范围1", "范围2"],
+        "source_ids": ["src-a-1", "src-a-2"], "shared_config": {"count": 28},
+    })
+    assert res.status_code == 201
+    batch = res.json()["id"]
+    assert _poll_batch_until_settled(client, "nb-a", batch)["status"] == "partial_failed"
+    assert client.post(f"{base}/batches/{batch}/retry", headers=ACTION_HEADERS, json={}).is_success
+    assert _poll_batch_until_settled(client, "nb-a", batch)["status"] == "completed"
+    cards = client.get(base + "/flashcards").json()["cards"]
+    assert len(cards) == len({c["front"] for c in cards}) == 56
+    assert all(c["source_id"] is None and "范围" + c["front"][0] in c["tags"] for c in cards)
+    assert calls == [("1", 25), ("1", 3), ("2", 25), ("2", 3), ("1", 3)]
+
+
+def test_flashcard_progress_and_cards_roll_back_together(card_queue):
+    client, ws, base, calls, _, _, start = card_queue
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        conn.execute("""CREATE TRIGGER fail_progress BEFORE UPDATE OF result_count ON forge_batch_items
+                        WHEN NEW.item_index = 0 AND NEW.result_count = 25
+                        BEGIN SELECT RAISE(ABORT, 'checkpoint failed'); END""")
+    batch = start()
+    failed = _poll_batch_until_settled(client, "nb-a", batch)
+    assert failed["status"] == "partial_failed"
+    assert not failed["items"][0]["result_count"]
+    assert len(client.get(base + "/flashcards").json()["cards"]) == 30
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        conn.execute("DROP TRIGGER fail_progress")
+    assert client.post(f"{base}/batches/{batch}/retry", headers=ACTION_HEADERS, json={}).is_success
+    assert _poll_batch_until_settled(client, "nb-a", batch)["status"] == "completed"
+    cards = client.get(base + "/flashcards").json()["cards"]
+    assert len(cards) == len({c["front"] for c in cards}) == 60
+    assert calls == [("1", 25), ("2", 25), ("2", 5), ("1", 25), ("1", 5)]
