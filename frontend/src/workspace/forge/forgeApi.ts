@@ -2011,7 +2011,7 @@ export function generatePresentationSlideVisual(
   notebookId: string,
   presId: string,
   slideIndex: number,
-  payload: ForgeModelSelection & { extra_instruction?: string } = {},
+  payload: ForgeModelSelection & { base_revision?: number; visual_id?: string; extra_instruction?: string } = {},
 ): Promise<PresentationItem> {
   return requestJson<PresentationItem>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/presentations/${encodeURIComponent(presId)}/slides/${slideIndex}/visual/generate`,

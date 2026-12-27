@@ -284,6 +284,8 @@ class PresentationThemeUpdateRequest(BaseModel):
 
 
 class PresentationVisualGenerateRequest(ForgeModelSelectionMixin):
+    base_revision: int | None = Field(default=None, ge=1)
+    visual_id: str | None = Field(default=None, max_length=64)
     extra_instruction: str = Field(default="", max_length=1000)
 
 
@@ -1759,9 +1761,11 @@ async def create_presentation(
     # Optional decoupled SVG generation: ONLY when full_deck + svg_visual_mode == "auto";
     # missing/failed optional SVGs NEVER fail the presentation!
     if not is_outline_only and req.svg_visual_mode == "auto":
+        # Every queued page belongs to this original plan, even after the first drawing returns.
+        original = created
         pending_svg_indices = [
-            s.index
-            for s in created.slides
+            position
+            for position, s in enumerate(original.slides, 1)
             if s.visual_kind == "svg" and not s.visual_code.strip() and s.visual_status == "placeholder"
         ]
         for v_idx, slide_no in enumerate(pending_svg_indices[:4], 1):
@@ -1785,11 +1789,24 @@ async def create_presentation(
                         reasoning_effort=req.reasoning_effort,
                     ),
                     fail_soft=True,
+                    auto_snapshot=original,
                 )
             except Exception as svg_exc:
                 _LOGGER.warning("Optional PPT SVG for slide %s skipped: %s", slide_no, svg_exc)
 
     return created
+
+
+def _same_visual_target(latest: PresentationResponse, original: PresentationResponse, position: int) -> bool:
+    # Renames/themes and optional SVG writes can change without incrementing revision.
+    # Page numbers and visual IDs alone are reusable. Include the entire page and its visual intent.
+    return (
+        latest.id == original.id and latest.notebook_id == original.notebook_id
+        and latest.revision == original.revision
+        and latest.title == original.title and latest.theme == original.theme
+        and 1 <= position <= min(len(latest.slides), len(original.slides))
+        and latest.slides[position - 1] == original.slides[position - 1]
+    )
 
 
 async def generate_presentation_slide_visual(
@@ -1800,14 +1817,21 @@ async def generate_presentation_slide_visual(
     req: PresentationVisualGenerateRequest | None = None,
     *,
     fail_soft: bool = False,
+    auto_snapshot: PresentationResponse | None = None,
 ) -> PresentationResponse:
     """Independently generate, sanitize, and attach a decoupled SVG diagram for one slide."""
     req = req or PresentationVisualGenerateRequest()
     with store.transaction(write=False) as conn:
         current = get_presentation(conn, notebook_id, pres_id)
+        if auto_snapshot is not None and not _same_visual_target(current, auto_snapshot, slide_index):
+            return current
+        if req.base_revision is not None and current.revision != req.base_revision:
+            raise WorkspaceError(409, "forge_revision_conflict", "演示文稿已有更新，请刷新后重试。")
         if slide_index < 1 or slide_index > len(current.slides):
             raise WorkspaceError(404, "forge_slide_not_found", "未找到对应的幻灯片页面。")
         slide = current.slides[slide_index - 1]
+        if req.visual_id is not None and slide.visual_id != req.visual_id:
+            raise WorkspaceError(409, "forge_revision_conflict", "本页配图已有变化，请刷新后重试。")
         target = resolve_forge_provider_runtime(
             conn,
             provider_kind=req.provider_kind or current.config.get("provider_kind"),
@@ -1827,7 +1851,7 @@ async def generate_presentation_slide_visual(
         done_criteria="返回完整可渲染的 `<svg>...</svg>` 源码。",
     )
     user_prompt = (
-        f"演示文稿：《{current.title}》 · 第 {slide.index} 页《{slide.title}》\n"
+        f"演示文稿：《{current.title}》 · 第 {slide_index} 页《{slide.title}》\n"
         f"副标题：{slide.subtitle}\n"
         f"图示说明（visual_brief）：{slide.visual_brief or slide.title}\n"
         + (f"页面要点：{'；'.join(slide.bullets[:5])}\n" if slide.bullets else "")
@@ -1842,6 +1866,7 @@ async def generate_presentation_slide_visual(
         step_max_tokens=24576,
         timeout_seconds=360.0,
     )
+    failure = None
     try:
         with llm_bridge.bind_forge_execution_plan(svg_plan):
             llm_res = await llm_bridge.call_forge_llm_with_runtime(
@@ -1855,52 +1880,28 @@ async def generate_presentation_slide_visual(
         cleaned_svg = sanitize_svg_markup(llm_res.text)
         if not cleaned_svg:
             raise WorkspaceError(502, "forge_invalid_model_output", "模型未返回合法的 SVG 矢量图示，请重试。")
+        visual = {"visual_code": cleaned_svg[:16_000], "visual_status": "ready", "visual_error": ""}
     except Exception as exc:
+        failure = exc
         err_msg = getattr(exc, "message", None) or str(exc) or "SVG 图示生成失败"
-        now_fail = utc_now()
-        with store.transaction(write=True) as conn:
-            latest = get_presentation(conn, notebook_id, pres_id)
-            if 1 <= slide_index <= len(latest.slides):
-                updated_slides = list(latest.slides)
-                cur_s = updated_slides[slide_index - 1]
-                updated_slides[slide_index - 1] = cur_s.model_copy(
-                    update={
-                        "visual_kind": "svg",
-                        "visual_id": cur_s.visual_id or f"vis-s{slide_index}",
-                        "visual_status": "failed",
-                        "visual_error": str(err_msg)[:240],
-                    }
-                )
-                conn.execute(
-                    "UPDATE forge_presentations SET slides_json = ?, updated_at = ? WHERE id = ? AND notebook_id = ?",
-                    (
-                        json.dumps([s.model_dump() for s in updated_slides], ensure_ascii=False),
-                        now_fail,
-                        pres_id,
-                        notebook_id,
-                    ),
-                )
-            if fail_soft:
-                return get_presentation(conn, notebook_id, pres_id)
-        raise
+        visual = {"visual_status": "failed", "visual_error": str(err_msg)[:240]}
 
-    now = utc_now()
+    # Check success and failure in the same write transaction as the update.
     with store.transaction(write=True) as conn:
         latest = get_presentation(conn, notebook_id, pres_id)
-        if slide_index < 1 or slide_index > len(latest.slides):
-            raise WorkspaceError(404, "forge_slide_not_found", "未找到对应的幻灯片页面。")
+        if not _same_visual_target(latest, current, slide_index):
+            if fail_soft:
+                return latest
+            raise WorkspaceError(409, "forge_revision_conflict", "本页在配图期间已有变化，请刷新后重试。")
         updated_slides = list(latest.slides)
-        cur_s = updated_slides[slide_index - 1]
-        updated_slides[slide_index - 1] = cur_s.model_copy(
+        updated_slides[slide_index - 1] = slide.model_copy(
             update={
                 "visual_kind": "svg",
-                "visual_code": cleaned_svg[:16_000],
-                "visual_id": cur_s.visual_id or f"vis-s{slide_index}",
-                "visual_status": "ready",
-                "visual_error": "",
+                "visual_id": slide.visual_id or f"vis-s{slide_index}",
+                **visual,
             }
         )
-        next_rev = latest.revision if fail_soft else latest.revision + 1
+        next_rev = latest.revision if fail_soft or failure is not None else latest.revision + 1
         conn.execute(
             """
             UPDATE forge_presentations
@@ -1910,12 +1911,15 @@ async def generate_presentation_slide_visual(
             (
                 json.dumps([s.model_dump() for s in updated_slides], ensure_ascii=False),
                 next_rev,
-                now,
+                utc_now(),
                 pres_id,
                 notebook_id,
             ),
         )
-        return get_presentation(conn, notebook_id, pres_id)
+        saved = get_presentation(conn, notebook_id, pres_id)
+    if failure is not None and not fail_soft:
+        raise failure
+    return saved
 
 
 async def refine_presentation(

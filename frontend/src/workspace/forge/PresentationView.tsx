@@ -967,8 +967,8 @@ export function PresentationView({
     setOutlineEditText(activeDeck?.outline_markdown || "")
   }, [activeDeck?.id, activeDeck?.revision, activeDeck?.outline_markdown])
 
-  const activeSlide =
-    activeDeck?.slides[Math.min(currentSlideIdx, Math.max(0, (activeDeck?.slides.length ?? 1) - 1))] ?? null
+  const activeSlidePosition = Math.min(currentSlideIdx, Math.max(0, (activeDeck?.slides.length ?? 1) - 1))
+  const activeSlide = activeDeck?.slides[activeSlidePosition] ?? null
   const activeMaxSteps = activeSlide ? countRevealSteps(activeSlide) : 1
 
   useEffect(() => {
@@ -2115,20 +2115,21 @@ export function PresentationView({
                         if (stepMode) setRevealedSteps(activeMaxSteps)
                         else setQuizRevealed(true)
                       }}
-                      generatingSvg={generatingSvgSlide === activeSlide.index}
+                      generatingSvg={generatingSvgSlide === activeSlidePosition + 1}
                       onGenerateSvg={async () => {
                         if (!activeDeck || generatingSvgSlide !== null) return
-                        setGeneratingSvgSlide(activeSlide.index)
+                        const page = activeSlidePosition + 1
+                        setGeneratingSvgSlide(page)
                         setError(null)
                         try {
                           const updated = await generatePresentationSlideVisual(
                             notebookId,
                             activeDeck.id,
-                            activeSlide.index,
-                            modelSelection,
+                            page,
+                            { ...modelSelection, base_revision: activeDeck.revision, visual_id: activeSlide.visual_id },
                           )
                           applySavedDeck(updated)
-                          setNotice(`第 ${activeSlide.index} 页 SVG 矢量图示已独立绘制并挂回。`)
+                          setNotice(`第 ${page} 页 SVG 矢量图示已独立绘制并挂回。`)
                         } catch (err) {
                           setError(err instanceof Error ? err.message : "生成 SVG 图示失败")
                         } finally {

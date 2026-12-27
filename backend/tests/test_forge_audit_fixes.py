@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import threading
 import uuid
 
 from fastapi.testclient import TestClient
@@ -22,6 +25,7 @@ def isolated_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
     install_forge_llm_stub(monkeypatch)
     with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        assert Path(app.state.workspace.settings()["path"]).resolve() == (tmp_path / "data").resolve()
         yield client, app.state.workspace
 
 
@@ -474,6 +478,8 @@ def presentation_case(scoped_course, monkeypatch):
     async def answer(_target, *, schema_name, user_prompt, **kwargs):
         calls.append((schema_name, user_prompt))
         payload = replies.get(schema_name, {"slides": _pages(1, 4)})
+        if callable(payload):
+            return ForgeLLMResult(text=await payload(), generation_mode="llm", provider_name="Test", model="fixture")
         return ForgeLLMResult(
             text=json.dumps(payload), generation_mode="llm", provider_name="Test", model="fixture",
             truncated=payload.get("truncated", False),
@@ -486,6 +492,119 @@ def presentation_case(scoped_course, monkeypatch):
 
 def _pages(first, last):
     return [{"index": i, "title": f"测试第{i}页", "layout": "content_bullets"} for i in range(first, last + 1)]
+
+
+@pytest.fixture()
+def blocked_svg(presentation_case):
+    client, url, req, replies, _ = presentation_case
+    pages = _pages(1, 4)
+    for page in pages[1:3]:
+        page.update(layout="diagram_focus", visual_kind="svg", visual_id=f"fig-{page['index']}", visual_brief="原图")
+    replies["forge_presentation_deck"] = {"slides": pages}
+    started, release = threading.Event(), threading.Event()
+    requests = []
+
+    async def draw():
+        number = len(requests) + 1
+        requests.append(number)
+        if number == 1:
+            started.set()
+            assert await asyncio.to_thread(release.wait, 10)
+        if number == replies.get("invalid_svg"):
+            return "invalid"
+        return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><text>图{number}</text></svg>'
+
+    replies["forge_presentation_visual_svg"] = draw
+    return client, url, req, started, release, requests
+
+
+@pytest.mark.parametrize("entry,change", [
+    ("auto", "remove"), ("auto", "reorder"), ("auto", "rename"), ("auto", "revision"),
+    ("auto", "manual"), ("auto", "unchanged"), ("manual", "body"), ("manual", "theme"),
+    ("manual", "manual"), ("manual", "remove"), ("manual", "same_revision_failure"),
+])
+def test_ppt_late_visual_checks_original_page_and_pending_queue(blocked_svg, presentation_case, entry, change):
+    client, url, req, started, release, requests = blocked_svg
+    _, _, _, replies, _ = presentation_case
+    if change in {"body", "rename"}:
+        replies["invalid_svg"] = 1
+    elif change == "same_revision_failure":
+        replies["invalid_svg"] = 2
+    if entry == "manual":
+        deck = client.post(url, json=req, headers=WRITE).json()
+        target = f"{url}/{deck['id']}/slides/2/visual/generate"
+    else:
+        target = url
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, target, headers=WRITE,
+                              json={**req, "svg_visual_mode": "auto"} if entry == "auto" else {})
+        try:
+            assert started.wait(10)
+            deck, = client.get(url).json()
+            path = f"{url}/{deck['id']}"
+            slides = deck["slides"]
+            if change == "rename":
+                saved = client.patch(f"{url.removesuffix('/presentations')}/artifacts/presentation/{deck['id']}/title",
+                                     json={"title": "另一主题"}, headers=WRITE)
+            elif change == "theme":
+                saved = client.patch(path + "/theme", json={"theme": "dark_tech"}, headers=WRITE)
+            elif change == "manual":
+                saved = client.post(path + "/slides/2/visual/generate", json={"extra_instruction": "新图"}, headers=WRITE)
+                assert "图2" in saved.json()["slides"][1]["visual_code"]
+            elif change == "same_revision_failure":
+                failed = client.post(path + "/slides/2/visual/generate", json={}, headers=WRITE)
+                assert failed.status_code == 502
+                saved = client.get(path)
+                assert saved.json()["revision"] == 1 and saved.json()["slides"][1]["visual_status"] == "failed"
+            elif change == "unchanged":
+                saved = client.get(path)
+            else:
+                if change == "remove":
+                    slides[1].update(title="新页", visual_kind="none", visual_status="none", visual_id="", visual_brief="")
+                elif change == "reorder":
+                    slides[1], slides[2] = slides[2], slides[1]
+                elif change == "body":
+                    slides[1]["bullets"] = ["已修改正文"]
+                saved = client.patch(path + "/outline", json={"base_revision": 1, "slides": slides}, headers=WRITE)
+            assert saved.status_code == 200, saved.text
+            before = client.get(path).json()
+        finally:
+            release.set()
+        result = pending.result(timeout=10)
+    after = client.get(path).json()
+    if change == "unchanged":
+        assert after["revision"] == 1
+        assert [s["visual_status"] for s in after["slides"][1:3]] == ["ready", "ready"]
+    else:
+        assert after == before
+    assert len(requests) == (2 if change in {"manual", "unchanged", "same_revision_failure"} else 1)
+    if entry == "auto":
+        assert result.status_code == 200 and result.json() == after
+    else:
+        assert result.status_code == 409 and result.json()["detail"]["code"] == "forge_revision_conflict"
+
+
+def test_ppt_manual_visual_after_reorder_requires_current_selection(blocked_svg, presentation_case):
+    client, url, req, _, release, requests = blocked_svg
+    _, _, _, _, calls = presentation_case
+    deck = client.post(url, json=req, headers=WRITE).json()
+    path = f"{url}/{deck['id']}"
+    slides = deck["slides"]
+    slides[1], slides[2] = slides[2], slides[1]
+    assert client.patch(path + "/outline", json={"slides": slides}, headers=WRITE).status_code == 200
+    target = path + "/slides/2/visual/generate"
+    release.set()
+    for stale in [{"base_revision": 1}, {"base_revision": 2, "visual_id": "fig-2"}]:
+        assert client.post(target, json=stale, headers=WRITE).status_code == 409
+    assert not requests
+    for revision in (2, 3):
+        result = client.post(target, json={"base_revision": revision, "visual_id": "fig-3"}, headers=WRITE)
+        assert result.status_code == 200
+        updated = result.json()
+        assert "第 2 页《测试第3页》" in calls[-1][1]
+        assert updated["revision"] == revision + 1
+        assert f"图{revision - 1}" in updated["slides"][1]["visual_code"]
+        assert updated["slides"][2] == slides[2]
 
 
 @pytest.mark.parametrize("outline", [_pages(1, 3), _pages(1, 3) + _pages(3, 3), _pages(1, 5)])
