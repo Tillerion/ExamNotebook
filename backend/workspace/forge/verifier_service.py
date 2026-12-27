@@ -138,6 +138,12 @@ class VerificationOutcome:
         if (required_checks and not required_checks <= covered) or any(
             issue.get("layer") in {"L2_sandbox", "L3_blind_critic"} for issue in self.remaining_issues
         ):
+            if required_checks and any(
+                kind in {"python", "math", "sql"} and (number, kind) not in self._failed_calculations
+                for number, kind in required_checks - covered
+            ):
+                raise WorkspaceError(502, "forge_verification_conflict",
+                                     "验算依据不明确，无法确认答案，未保存此次结果。请修改补充提示词后重新生成。")
             raise WorkspaceError(502, "forge_verification_conflict",
                                  "纠偏后仍有题目或答案存在冲突，未保存此次结果，请重新生成。")
 
@@ -512,6 +518,14 @@ def _quiz_result_matches(question: dict[str, Any], actual: Any) -> bool:
             and type(actual) in (str, int, float) and str(actual) == expected.strip())
 
 
+def _quiz_is_choice_value(question: dict[str, Any], actual: Any) -> bool:
+    # Bare assertions and SQL may check intermediate quantities. Only infer
+    # a competing answer when the result actually names a displayed choice.
+    return question["type"] == "single_choice" and any(
+        _quiz_result_matches(dict(question, answer=label), actual) for label in "ABCDEF"
+    )
+
+
 def _detect_verifiable_modalities(
     text: str,
     blueprint: PropositionBlueprint | None = None,
@@ -679,6 +693,7 @@ async def _run_l2_sandbox_verification(
         }:
             continue
 
+        calculation = None
         if kind == "sql" and run_res.ok:
             # A successful SELECT alone says nothing about the claimed result.
             try:
@@ -700,52 +715,54 @@ async def _run_l2_sandbox_verification(
                     f"声称 {str(expected)[:180]}，实际 {str(rows)[:180]}", "sql",
                 ))
                 continue
-            if isinstance(quiz, list) and (qnum, kind) in outcome._required_checks:
-                # Matching the model's expected rows is insufficient if it
-                # switched queries or the current answer still says otherwise.
+            if isinstance(quiz, list):
                 value = (rows[0][0] if len(rows) == 1 and len(rows[0]) == 1
                          else json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
-                if not _quiz_result_matches(quiz[qnum - 1], value):
-                    record_conflict(qnum, kind, sql_digest)
-                    continue
-                if outcome._failed_calculations.get((qnum, kind)) != sql_digest:
-                    continue
+                calculation = sql_digest, value
         if not run_res.ok and run_res.exception_type != "AssertionError":
             continue
         stdout_fail = "FAIL:" in (run_res.stdout or "")
         mismatch = False
-        if run_res.ok and not stdout_fail and isinstance(quiz, list) and (qnum, kind) in rechecks:
+        if run_res.ok and not stdout_fail and isinstance(quiz, list):
+            # Examine successful results from the very first check. The set
+            # used to build the prompt predates all evidence in this batch.
             question = quiz[qnum - 1]
-            digest = outcome._failed_calculations.get((qnum, kind))
-            comparison = _quiz_calculation(code)
-            if not digest or not comparison:
-                continue
-            if run_res.payload.get("stem") == question["stem"] and "computed" in run_res.payload:
-                actual = run_res.payload["computed"]
-                if not _valid_blind_answer(actual) and type(actual) not in (int, float):
+            key = (qnum, kind)
+            explicit = False
+            if kind != "sql":
+                comparison = _quiz_calculation(code)
+                if comparison and run_res.payload.get("stem") == question["stem"] and "computed" in run_res.payload:
+                    value = run_res.payload["computed"]
+                    if _valid_blind_answer(value) or type(value) in (int, float):
+                        calculation = comparison[0], value
+                        explicit = True
+                elif comparison and not run_res.payload and comparison[1] is not None:
+                    calculation = comparison
+            if calculation:
+                digest, actual = calculation
+                matches = _quiz_result_matches(question, actual)
+                if not matches and (explicit or _quiz_is_choice_value(question, actual)):
+                    # A contradictory result is evidence even if the script
+                    # passed. Only a matching independent recheck can repair.
+                    if key in outcome._required_checks and (
+                        not explicit or outcome._failed_calculations.get(key) != digest
+                    ):
+                        record_conflict(qnum, kind, digest)
+                        continue
+                    mismatch = True
+                elif key in outcome._required_checks and (
+                    not matches or outcome._failed_calculations.get(key) != digest
+                ):
                     continue
-                mismatch = not _quiz_result_matches(question, actual)
-            elif not run_res.payload:
-                # A matching equality assertion actually ran in the sandbox.
-                actual = comparison[1]
-                if not _quiz_result_matches(question, actual):
-                    record_conflict(qnum, kind, comparison[0])
-                    continue
-            else:
-                continue
-            if comparison[0] != digest:
-                # A different calculation cannot validate or repair this
-                # answer, but a contradictory result makes the basis ambiguous.
-                if mismatch:
-                    record_conflict(qnum, kind, comparison[0])
+            elif key in outcome._required_checks:
                 continue
         if run_res.ok and not stdout_fail and not mismatch:
             outcome._checked.add((qnum, kind))
         else:
             outcome.l2_failures += 1
-            comparison = (_quiz_calculation(code) if isinstance(quiz, list)
-                          and (mismatch or run_res.exception_type == "AssertionError") else None)
-            record_conflict(qnum, kind, comparison[0] if comparison else None)
+            if isinstance(quiz, list) and run_res.exception_type == "AssertionError":
+                calculation = _quiz_calculation(code)
+            record_conflict(qnum, kind, calculation[0] if calculation else None)
             ev_parts = []
             if mismatch:
                 ev_parts.append(f"独立复算结果：{str(actual)[:180]}，与当前答案不一致。")

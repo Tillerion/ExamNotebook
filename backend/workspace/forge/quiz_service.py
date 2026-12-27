@@ -985,9 +985,9 @@ async def _create_quiz_session(
             else:
                 questions = [QuizQuestion(**q) for q in saved["questions"]]
                 required_checks = {(number, kind) for number, kind in saved["required_checks"]}
-                # Older checkpoints could silently drop later contradictions.
-                # Preserve their obligations but never trust a first-only digest.
-                if saved.get("calculation_history_version") == 1:
+                # Version 1 could lose successful calculations contradicting
+                # the key. Keep obligations, but do not trust partial history.
+                if saved.get("calculation_history_version") == 2:
                     failed_calculations = {(n, k): digest for n, k, digest in saved.get("failed_calculations", [])}
             if questions:
                 parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题")
@@ -996,7 +996,7 @@ async def _create_quiz_session(
         rows = [q.model_dump() for q in questions]
         payload = rows if req.quality_mode == "fast" else {
             "questions": rows, "required_checks": sorted(required_checks),
-            "calculation_history_version": 1,
+            "calculation_history_version": 2,
             "failed_calculations": [[n, k, digest] for (n, k), digest in sorted(failed_calculations.items())],
         }
         with store.transaction(write=True) as conn:

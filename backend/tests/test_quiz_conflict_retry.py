@@ -362,19 +362,54 @@ def test_distinct_failures_stay_ambiguous_across_rounds_and_restarts(responses, 
         assert not responses
 
 
-@pytest.mark.parametrize("kind", ["python", "math", "sql"])
-def test_verified_result_contradicting_the_key_cannot_be_forgotten(responses, kind):
+@pytest.mark.parametrize("kind,assertion", [
+    ("python", False), ("math", False), ("sql", False), ("python", True), ("math", True),
+])
+@pytest.mark.parametrize("grouped,reverse", [(False, False), (False, True), (True, False), (True, True)])
+def test_verified_result_contradicting_the_key_cannot_be_forgotten(responses, kind, assertion, grouped, reverse):
     question, neighbor, _, old_value, correct = _calculation_cases(kind)
+    if assertion:
+        expr = "8+3" if kind == "python" else "19-8"
+        correct = _check(f"assert {expr} == 11", kind=kind)
+    first, second = (correct, neighbor) if reverse else (neighbor, correct)
     with TestClient(app, base_url=WRITE["Origin"]) as client:
         path, payload = _request(client)
         payload["quality_mode"] = "standard"
-        responses.extend([{"questions": [question]}, neighbor, {"repaired": []}])
+        initial = {"checks": first["checks"] + second["checks"]} if grouped else first
+        responses.extend([{"questions": [question]}, initial, {"repaired": []}])
         _reject(client, path, payload)
-        # The computation ran successfully but its value contradicts the key.
-        responses.append(correct)
-        _reject(client, path, payload)
+        if not grouped:
+            responses.append(second)
+            if reverse:
+                responses.append({"repaired": []})
+            _reject(client, path, payload)
+        with app.state.workspace.lease() as store, store.transaction() as conn:
+            saved = json.loads(conn.execute("SELECT questions_json FROM forge_quiz_checkpoints").fetchone()[0])
+            assert saved["required_checks"] == [[1, kind]]
+            assert saved["failed_calculations"] == []
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
         responses.append(old_value)
         _reject(client, path, payload)
+        assert not responses
+
+
+@pytest.mark.parametrize("kind", ["python", "math", "sql"])
+def test_successful_intermediate_and_other_question_do_not_poison_correction(responses, kind):
+    question, _, original, _, correct = _calculation_cases(kind)
+    other = dict(OUTPUT, stem="计算题，求 6+4 的值。")
+    intermediate = (dict(kind="sql", question_number=1, code="SELECT 1+1;", expected_rows_json="[[2]]")
+                    if kind == "sql" else _check("assert 1+1 == 2", kind=kind)["checks"][0])
+    unrelated = (dict(kind="sql", question_number=2, code="SELECT 6+4;", expected_rows_json="[[10]]")
+                 if kind == "sql" else _check("assert 6+4 == 10", 2, kind)["checks"][0])
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload.update(quality_mode="standard", counts={"single_choice": 2})
+        responses.extend([{"questions": [question, other]},
+                          {"checks": [*original["checks"], intermediate, unrelated]}, FIX_OUTPUT,
+                          {"checks": [intermediate, unrelated, *correct["checks"]]}])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert [q["answer"] for q in result.json()["questions"]] == ["B", "A"]
         assert not responses
 
 
@@ -410,7 +445,8 @@ def test_second_failure_persists_before_repair_is_interrupted(responses):
         assert not responses
 
 
-def test_legacy_first_only_digest_is_not_a_complete_history(responses):
+@pytest.mark.parametrize("version", [None, 1])
+def test_legacy_first_only_digest_is_not_a_complete_history(responses, version):
     question, neighbor, _, old_value, correct = _calculation_cases("python")
     with TestClient(app, base_url=WRITE["Origin"]) as client:
         path, payload = _request(client)
@@ -420,6 +456,8 @@ def test_legacy_first_only_digest_is_not_a_complete_history(responses):
         with app.state.workspace.lease() as store, store.transaction(write=True) as conn:
             saved = json.loads(conn.execute("SELECT questions_json FROM forge_quiz_checkpoints").fetchone()[0])
             legacy = {k: saved[k] for k in ("questions", "required_checks", "failed_calculations")}
+            if version is not None:
+                legacy["calculation_history_version"] = version
             assert legacy["failed_calculations"]
             conn.execute("UPDATE forge_quiz_checkpoints SET questions_json = ?", (json.dumps(legacy),))
         responses.append(old_value)
