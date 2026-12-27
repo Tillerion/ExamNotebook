@@ -1307,7 +1307,12 @@ export function PresentationView({
         format === "md"
           ? `${activeDeck.title || "presentation"}_PPT大纲.md`
           : `${activeDeck.title || "presentation"}.${format}`
-      await downloadForgeFileBlob(presentationExportUrl(notebookId, activeDeck.id, format), fallback)
+      const warning = await downloadForgeFileBlob(presentationExportUrl(notebookId, activeDeck.id, format), fallback)
+      if (warning) {
+        setNotice(null)
+        setError(warning)
+        return
+      }
       setNotice(
         format === "md"
           ? "已发起保存深度 Markdown 大纲（.md），可直接上传给 AiPPT / Gamma / Kimi 或交给专业 PPT Agent。"

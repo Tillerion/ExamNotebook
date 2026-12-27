@@ -2188,7 +2188,7 @@ export async function fetchAudioOverviewBlob(audioUrl: string): Promise<Blob> {
 export async function downloadForgeFileBlob(
   url: string,
   fallbackFilename: string,
-): Promise<void> {
+): Promise<string | null> {
   const resp = await fetch(url, { credentials: "same-origin" })
   if (!resp.ok) {
     let msg = `导出文件失败（HTTP ${resp.status}）`
@@ -2233,6 +2233,10 @@ export async function downloadForgeFileBlob(
   } finally {
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000)
   }
+  const missing = resp.headers.get("X-Missing-Visual-Pages")
+  return missing
+    ? `已发起保存，但第 ${missing.split(",").join("、")} 页缺少配图。请检查这些页面的图示后重新导出。`
+    : null
 }
 
 export function listAudioOverviews(notebookId: string): Promise<AudioOverviewItem[]> {

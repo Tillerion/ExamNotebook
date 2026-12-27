@@ -1120,7 +1120,9 @@ def _render_three_part_column_cards(
         anim_groups.append(grp)
 
 
-def export_presentation_pptx(pres: PresentationResponse) -> tuple[bytes, str]:
+def export_presentation_pptx(
+    pres: PresentationResponse, *, visual_pages: set[int] | None = None
+) -> tuple[bytes, str]:
     """Generate a strictly ECMA-376 validated, MS Office / WPS-ready 16:9 .pptx with AiPPT anti-void layouts."""
     pal = _THEME_PALETTES.get(pres.theme, _THEME_PALETTES["academic_blue"])
     prs = Presentation()
@@ -1556,6 +1558,8 @@ def export_presentation_pptx(pres: PresentationResponse) -> tuple[bytes, str]:
                         anim_groups.extend([v_grp, r_grp])
                     else:
                         anim_groups.extend([r_grp, v_grp])
+                if v_pic is not None and visual_pages is not None:
+                    visual_pages.add(idx)
 
             # 10. AGENDA / SUMMARY (AiPPT Left Dark Hero Anchor + Right Compact Horizontal Banners!)
             elif s.layout in ("agenda", "summary") and len(_cards_from_slide(s)) >= 2:
@@ -1767,7 +1771,9 @@ def _render_card_html(c: SlideCard, ci: int, *, horizontal: bool = False) -> str
     )
 
 
-def _build_slides_print_html(pres: PresentationResponse, rendered_visuals: dict[str, Path]) -> str:
+def _build_slides_print_html(
+    pres: PresentationResponse, rendered_visuals: dict[str, Path], visual_pages: set[int]
+) -> str:
     pal = _THEME_PALETTES.get(pres.theme, _THEME_PALETTES["academic_blue"])
 
     def _img_data_uri(p: Path | None) -> str:
@@ -1863,6 +1869,7 @@ def _build_slides_print_html(pres: PresentationResponse, rendered_visuals: dict[
             )
             body_html = f'<table class="slide-table"><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table>'
         elif vis_uri:
+            visual_pages.add(idx)
             aspect = _image_aspect_ratio(vis_path)
             if s.visual_kind != "chart" and aspect >= 2.05:
                 ins_cards = _cards_from_slide(s)[:4]
@@ -2078,7 +2085,9 @@ def _compile_slides_typst_fallback(pres: PresentationResponse) -> bytes:
     return bytes(typst.compile(src.encode("utf-8")))
 
 
-def export_presentation_pdf(pres: PresentationResponse) -> tuple[bytes, str]:
+def export_presentation_pdf(
+    pres: PresentationResponse, *, visual_pages: set[int] | None = None
+) -> tuple[bytes, str]:
     """Export 16:9 HD presentation PDF via offline headless Chromium (Typst fallback if unavailable)."""
     pal = _THEME_PALETTES.get(pres.theme, _THEME_PALETTES["academic_blue"])
     with tempfile.TemporaryDirectory(prefix="forge_ppt_pdf_") as tmp_dir:
@@ -2117,8 +2126,11 @@ def export_presentation_pdf(pres: PresentationResponse) -> tuple[bytes, str]:
                     )
                 )
         rendered = rasterize_visual_blocks(specs, tmp) if specs else {}
-        html_doc = _build_slides_print_html(pres, rendered)
+        embedded: set[int] = set()
+        html_doc = _build_slides_print_html(pres, rendered, embedded)
         pdf_bytes = render_html_to_slides_pdf(html_doc)
         if pdf_bytes and pdf_bytes.startswith(b"%PDF-"):
+            if visual_pages is not None:
+                visual_pages.update(embedded)
             return pdf_bytes, _safe_filename(pres.title, "pdf")
     return _compile_slides_typst_fallback(pres), _safe_filename(pres.title, "pdf")

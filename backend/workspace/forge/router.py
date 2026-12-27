@@ -1838,27 +1838,32 @@ def api_export_presentation(
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
         pres = get_presentation(conn, notebook_id, pres_id)
+    visual_pages: set[int] = set()
     if format == "md":
         data, filename = export_presentation_markdown(pres)
         media_type = "text/markdown; charset=utf-8"
         fallback_name = "presentation_outline.md"
     elif format == "pdf":
-        data, filename = export_presentation_pdf(pres)
+        data, filename = export_presentation_pdf(pres, visual_pages=visual_pages)
         media_type = "application/pdf"
         fallback_name = "presentation.pdf"
     else:
-        data, filename = export_presentation_pptx(pres)
+        data, filename = export_presentation_pptx(pres, visual_pages=visual_pages)
         media_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
         fallback_name = "presentation.pptx"
     encoded = quote(filename, safe="")
-    return Response(
-        content=data,
-        media_type=media_type,
-        headers={
-            "Content-Disposition": f'attachment; filename="{fallback_name}"; filename*=UTF-8\'\'{encoded}',
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    headers = {
+        "Content-Disposition": f'attachment; filename="{fallback_name}"; filename*=UTF-8\'\'{encoded}',
+        "X-Content-Type-Options": "nosniff",
+    }
+    if format != "md":
+        missing = [
+            str(page) for page, slide in enumerate(pres.slides, 1)
+            if slide.visual_kind != "none" and page not in visual_pages
+        ]
+        if missing:
+            headers["X-Missing-Visual-Pages"] = ",".join(missing)
+    return Response(content=data, media_type=media_type, headers=headers)
 
 
 @router.delete(

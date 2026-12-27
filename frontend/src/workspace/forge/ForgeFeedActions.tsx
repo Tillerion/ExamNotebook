@@ -68,10 +68,11 @@ function PublishedSources({
 }
 
 export function ForgeFeedActions({
-  notebookId, target, onDismiss, onOpen, onOpenSource, onChanged,
+  notebookId, target, onDismiss, onOpen, onOpenSource, onChanged, onExportNotice,
 }: {
   notebookId: string
   target: ForgeMenuTarget
+  onExportNotice: (message: string | null) => void
   onDismiss: () => void
   onOpen: (item: ForgeFeedItem) => void
   onOpenSource: (sourceId: string) => void
@@ -106,6 +107,20 @@ export function ForgeFeedActions({
   function dismiss() {
     trigger.focus({ preventScroll: true })
     onDismiss()
+  }
+
+  async function downloadSlides(format: "pptx" | "pdf") {
+    dismiss()
+    onExportNotice(null)
+    try {
+      const warning = await downloadForgeFileBlob(
+        presentationExportUrl(notebookId, entry.id, format),
+        `${entry.title || "presentation"}.${format}`,
+      )
+      if (warning) onExportNotice(`${entry.title} · ${warning}`)
+    } catch (err) {
+      onExportNotice(err instanceof Error ? err.message : "导出失败")
+    }
   }
 
   useEffect(() => {
@@ -271,13 +286,7 @@ export function ForgeFeedActions({
                 type="button"
                 className="sn-sources-context-item"
                 role="menuitem"
-                onClick={() => {
-                  dismiss()
-                  void downloadForgeFileBlob(
-                    presentationExportUrl(notebookId, entry.id, "pptx"),
-                    `${entry.title || "presentation"}.pptx`,
-                  )
-                }}
+                onClick={() => void downloadSlides("pptx")}
               >
                 导出可编辑 .pptx
               </button>
@@ -286,13 +295,7 @@ export function ForgeFeedActions({
                 className="sn-sources-context-item"
                 data-exam-export="pdf"
                 role="menuitem"
-                onClick={() => {
-                  dismiss()
-                  void downloadForgeFileBlob(
-                    presentationExportUrl(notebookId, entry.id, "pdf"),
-                    `${entry.title || "presentation"}.pdf`,
-                  )
-                }}
+                onClick={() => void downloadSlides("pdf")}
               >
                 导出高清 PDF
               </button>

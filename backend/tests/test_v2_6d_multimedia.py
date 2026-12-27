@@ -383,6 +383,78 @@ def test_visual_curated_report_pdf_embeds_svg_mermaid_and_chart() -> None:
     assert fallback is False
 
 
+def test_slide_svg_viewbox_only_is_bounded_and_keeps_aspect(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from backend.workspace.forge.visual_rasterizer import VisualBlockSpec, rasterize_visual_blocks
+
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 340"><rect width="640" height="340" fill="#e90082"/></svg>'
+    items = [
+        VisualBlockSpec("viewbox", "svg", svg, 980, 460),
+        VisualBlockSpec("zero", "svg", svg.replace("640 340", "640 0"), 980, 460),
+        VisualBlockSpec("sized", "svg", svg.replace("viewBox", 'width="640" height="340" viewBox'), 980, 460),
+        VisualBlockSpec("portrait", "svg", svg.replace("640 340", "170 340"), 980, 460),
+    ]
+    images = rasterize_visual_blocks(items, tmp_path, timeout_sec=12)
+    assert set(images) == {"viewbox", "sized", "portrait"}
+    for key, path in images.items():
+        with Image.open(path) as image:
+            assert 0 < image.width <= 1960 and 0 < image.height <= 920
+            assert image.width / image.height == pytest.approx(0.5 if key == "portrait" else 640 / 340, rel=0.005)
+            assert image.convert("RGB").getpixel((image.width // 2, image.height // 2)) == (233, 0, 130)
+
+
+def test_visual_timeout_recovers_only_completed_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    from backend.workspace.forge import visual_rasterizer as vr
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("node", 1, output=b'__VIS_DONE__:"vis_2"\n__VIS_DONE__:"vis_3')
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    items = [vr.VisualBlockSpec(key, "svg", "") for key in ("vis_2", "vis_3")]
+    for item in items:
+        (tmp_path / f"{item.id}.png").write_bytes(b"file")
+    assert vr.rasterize_visual_blocks(items, tmp_path) == {"vis_2": tmp_path / "vis_2.png"}
+
+
+def test_slide_export_reports_only_bad_page_and_keeps_neighbors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pypdf import PdfReader
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    from backend.workspace.forge import ppt_exporter, router
+
+    svg = '<svg viewBox="0 0 640 340"><circle cx="50" cy="40" r="24"/></svg>'
+    slides = [
+        SlideItem(index=i, layout="diagram_focus", title=f"图示 {i}", visual_kind="svg", visual_code=code)
+        for i, code in enumerate([svg, "<svg><rect></svg>", svg], 1)
+    ]
+    deck = PresentationResponse(
+        id="p1", notebook_id="nb1", title="混合课件", theme="academic_blue", difficulty="L2",
+        slide_count=3, slides=slides, created_at=utc_now(), updated_at=utc_now(),
+    )
+    monkeypatch.setattr(router, "get_presentation", lambda *args: deck)
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        assert Path(app.state.workspace.settings()["path"]).resolve() == (tmp_path / "data").resolve()
+        nb = client.post("/api/v1/notebooks", json={"title": "导出回归"}, headers=WRITE).json()["id"]
+        url = f"/api/v1/notebooks/{nb}/forge/presentations/p1/export?format="
+        pptx, pdf = client.get(url + "pptx"), client.get(url + "pdf")
+        for response in (pptx, pdf):
+            assert response.status_code == 200
+            assert response.headers["X-Missing-Visual-Pages"] == "2"
+        reopened = Presentation(io.BytesIO(pptx.content))
+        assert [sum(sh.shape_type == MSO_SHAPE_TYPE.PICTURE for sh in sl.shapes) for sl in reopened.slides] == [1, 0, 1]
+        assert [len(page.images) for page in PdfReader(io.BytesIO(pdf.content)).pages] == [1, 0, 1]
+        assert "X-Missing-Visual-Pages" not in client.get(url + "md").headers
+        # The text-only fallback must not claim the images prepared for Chromium.
+        monkeypatch.setattr(ppt_exporter, "render_html_to_slides_pdf", lambda html: None)
+        fallback = client.get(url + "pdf")
+        assert fallback.status_code == 200
+        assert fallback.headers["X-Missing-Visual-Pages"] == "1,2,3"
+
+
 def test_ppt_dual_export_pptx_and_pdf_preserve_editable_text_tables_and_notes() -> None:
     pres = PresentationResponse(
         id="p1",
@@ -469,9 +541,8 @@ def test_ppt_dual_export_pptx_and_pdf_preserve_editable_text_tables_and_notes() 
         pres_xml = zf.read("ppt/presentation.xml").decode("utf-8")
         assert 'cx="12192000"' in pres_xml and 'cy="6858000"' in pres_xml
         assert "screen4x3" not in pres_xml
-        # Visual rasterizer must embed the SVG image (catches rfind("{") nested JSON regression!)
-        media_files = [n for n in zf.namelist() if n.startswith("ppt/media/")]
-        assert len(media_files) >= 1
+        # A formula on another page must not mask a missing diagram.
+        assert b"<p:pic>" in zf.read("ppt/slides/slide7.xml")
         # OOXML schema order: <p:transition> MUST appear BEFORE <p:timing>
         s6_xml = zf.read("ppt/slides/slide6.xml").decode("utf-8")
         assert "<p:transition" in s6_xml and "<p:timing" in s6_xml
