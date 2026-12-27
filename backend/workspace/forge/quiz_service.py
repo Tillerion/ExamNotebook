@@ -21,6 +21,7 @@ from .blueprint_service import (
     generate_quiz_blueprint,
     render_blueprint_prompt_block,
 )
+from .exam_blocks import _OPTION, choice_key
 from .execution_plan import resolve_model_capability
 from .grounding import (
     CONDENSED_TYPESETTING_RULES,
@@ -246,30 +247,34 @@ def _normalize_bool(value: Any) -> bool | None:
     return None
 
 
-_CHOICE_MARK = re.compile(
-    r"^(?:[-*+•]\s+)?(\*\*)?([A-F])(\*\*)?\s*[.、．:：）)]", re.I
-)
-
-
 def _choice_parts(raw: str) -> tuple[str, str]:
     """Match the importer's Markdown labels without stripping emphasis from the body."""
     raw = raw.strip()
-    mark = _CHOICE_MARK.match(raw)
+    mark = _OPTION.match(raw)
+    if _OPTION.search(raw, 1):
+        # Older imports sometimes swallowed the next label into the previous body.
+        return "", ""
     if not mark:
         return "", raw
     text = raw[mark.end():].strip()
-    if mark[1] and not mark[3]:
-        if text.startswith("**"):  # **C.** body
-            text = text[2:].strip()
-        elif text.endswith("**"):  # **C. body**
-            text = "**" + text
+    wrapper = mark[1]
+    if mark[3] and mark[3] != wrapper:
+        return "", ""
+    if wrapper and not mark[3]:
+        if text.startswith(wrapper):  # **C.** body
+            text = text[len(wrapper):].strip()
+        elif text.endswith(wrapper):  # **C. body**
+            text = wrapper + text
         else:
             return "", ""
-    return mark[2].upper(), text
+    return choice_key(mark[2]), text
 
 
 def _choice_body(text: str) -> str:
-    return text[2:-2].strip() if text.startswith("**") and text.endswith("**") else text
+    for wrapper in ("**", "__", "*", "_"):
+        if text.startswith(wrapper) and text.endswith(wrapper):
+            return text[len(wrapper):-len(wrapper)].strip()
+    return text
 
 
 def _choices(options: list[str]) -> list[tuple[str, str]]:
@@ -298,12 +303,14 @@ def canonical_retry_answer(kind: str, options: list[str], answer: Any) -> Any:
         return None
     key = answer.strip()
     label, body = _choice_parts(key)
-    if re.fullmatch("[A-F]", key, re.I):
-        label, body = key.upper(), ""
+    if not label and not body:
+        return None
+    if re.fullmatch("[A-FＡ-Ｆ]", key, re.I):
+        label, body = choice_key(key), ""
     matches = []
     for letter, text in _choices(options):
         text = _choice_body(text)
-        if label and not body and key == text and label != letter:
+        if label and not body and choice_key(text) == label and label != letter:
             return None  # The same key denotes another option's literal text.
         if (label and letter != label) or (body and _choice_body(body) != text):
             continue
@@ -448,8 +455,8 @@ def _option_indices(kind: str, options: list[str], selection: Any) -> set[int]:
     if kind not in {"single_choice", "multiple_choice"}:
         return set()
     values = selection if isinstance(selection, list) else [selection]
-    letters = {_normalize_text(value) for value in values}
-    return {i for i, (label, _) in enumerate(_choices(options)) if label.lower() in letters}
+    letters = {choice_key(str(value).strip()) for value in values}
+    return {i for i, (label, _) in enumerate(_choices(options)) if label in letters}
 
 
 def _wrong_option_indices(kind: str, options: list[str], answer: Any, selection: Any) -> set[int]:
@@ -640,9 +647,9 @@ def _parse_quiz_questions(parsed: dict | None) -> list[QuizQuestion]:
         answer = item.get("answer")
         if kind in ("single_choice", "multiple_choice"):
             if isinstance(answer, str):
-                answer = answer.strip().upper()
+                answer = choice_key(answer.strip())
             elif isinstance(answer, list):
-                answer = [a.strip().upper() if isinstance(a, str) else a for a in answer]
+                answer = [choice_key(a.strip()) if isinstance(a, str) else a for a in answer]
             terms = [
                 _choice_parts(options[index])[1]
                 for index in _option_indices(kind, options, answer)
@@ -751,7 +758,7 @@ async def _create_quiz_session(
                     ORDER BY updated_at DESC, id DESC
                     """,
                     (notebook_id, json.dumps(req.mistake_ids)),
-                ).fetchall()
+                )
             else:
                 mrows = conn.execute(
                     """
@@ -759,37 +766,36 @@ async def _create_quiz_session(
                     WHERE notebook_id = ? AND is_removed = 0 AND question_type != 'review_only'
                     AND (saved_as_good = 0 OR wrong_count > wrong_count_offset OR exam_origin_json IS NOT NULL)
                     ORDER BY retry_correct_count ASC, updated_at DESC
-                    LIMIT 20
                     """,
                     (notebook_id,),
-                ).fetchall()
-            if not mrows:
-                raise WorkspaceError(
-                    400, "no_active_mistakes", "当前没有可重做的错题。复习条目可在错题本里查看。"
                 )
 
-            questions = [
-                QuizQuestion(
-                    index=i,
+            questions = []
+            for m in mrows:
+                options = json.loads(m["options_json"] or "[]")
+                key = canonical_retry_answer(m["question_type"], options, json.loads(m["answer_json"] or "null"))
+                if key is None:
+                    if req.mistake_ids:
+                        raise WorkspaceError(409, "mistake_answer_ambiguous", "所选错题中有无法确定正确选项的题目，请单独复习。")
+                    continue
+                questions.append(QuizQuestion(
+                    index=len(questions),
                     type=m["question_type"],
                     stem=str(m["stem"]),
-                    options=json.loads(m["options_json"] or "[]"),
-                    answer=canonical_retry_answer(m["question_type"], json.loads(m["options_json"] or "[]"),
-                                                  json.loads(m["answer_json"] or "null")),
+                    options=options,
+                    answer=key,
                     explanation=str(m["explanation"] or ""),
                     knowledge_point=str(m["knowledge_point"] or ""),
                     source_citation=str(m["source_citation"] or ""),
                     mistake_id=str(m["id"]),
                     hint=str(m["hint"]),
+                ))
+                if not req.mistake_ids and len(questions) == 20:
+                    break
+            if not questions:
+                raise WorkspaceError(
+                    400, "no_active_mistakes", "当前没有可重做的错题。复习条目可在错题本里查看。"
                 )
-                for i, m in enumerate(mrows)
-            ]
-            if not req.mistake_ids:
-                questions = [q for q in questions if q.answer is not None]
-                for i, q in enumerate(questions):
-                    q.index = i
-            if not questions or any(q.answer is None for q in questions):
-                raise WorkspaceError(409, "mistake_answer_ambiguous", "所选错题中有无法确定正确选项的题目，请单独复习。")
             session_id = str(uuid.uuid4())
             now = utc_now()
             title = req.title.strip() or f"{nb['title']} · 错题重刷（{len(questions)} 题）"

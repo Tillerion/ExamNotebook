@@ -390,6 +390,16 @@ describe("QuizReader & InteractiveQuizView give-up ('我不会') button", () => 
     expect(restoreChoiceDraft(["**C.** 七", "A. 八"], "A")).toBeUndefined()
   })
 
+  it("refuses a merged label in old snapshots and matches full-width labels", () => {
+    const merged = ["**C**. 蓝色", "**A**. 黄色\nC) 红色", "**D**. 绿色"]
+    expect(bookAnswerIndex(merged, "C", "single_choice")).toBe(-1)
+    expect(restoreChoiceDraft(merged, "A")).toBeUndefined()
+    expect(bookAnswerIndex(["Ｃ．红", "Ａ）黄", "Ｂ：蓝"], "Ｃ", "single_choice")).toBe(0)
+    expect(bookAnswerIndex(["（Ｃ）红", "*A*. 黄", "Ｂ：蓝"], "Ｃ", "single_choice")).toBe(0)
+    expect(bookAnswerIndex(["（Ｃ）红", "*A*. Ｃ", "Ｂ：蓝"], "C", "single_choice")).toBe(-1)
+    expect(bookAnswerIndex(["C. 红", "A. *红*"], "C", "single_choice")).toBe(-1)
+  })
+
   it.each([false, true])("uses the displayed letter when shuffled (multi=%s)", multi => {
     const session = makeSession("instant")
     const question = session.questions[0]

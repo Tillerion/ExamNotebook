@@ -359,7 +359,7 @@ def test_fill_symbol_case(key, attempt, correct):
     assert quiz_service.grade_answer(q, attempt) is correct
 
 
-@pytest.mark.parametrize("style", ["{}.", "**{}.**", "- {}.", "- **{}.**"])
+@pytest.mark.parametrize("style", ["{}.", "**{}.**", "- {}.", "- **{}.**", "{}）", "**{}**："])
 def test_permuted_choice_labels(style):
     from backend.workspace.forge.exam_selection import extract_exam_questions
 
@@ -388,10 +388,53 @@ def test_permuted_choice_labels(style):
     (["七", "八", "九", "十"], ["A", "A"]),
     (["C", "D", "B", "A"], "C"),
     (["A. **七**", "B. 七", "C. 九", "D. 十"], "A"),
+    (["A. *七*", "B. 七", "C. 九", "D. 十"], "A"),
+    (["**C**. 蓝色", "**A**. 黄色\nC) 红色", "**D**. 绿色"], "C"),
 ])
 def test_mistake_key_must_be_unambiguous(options, key):
     kind = "multiple_choice" if isinstance(key, list) else "single_choice"
     assert quiz_service.canonical_retry_answer(kind, options, key) is None
+
+
+@pytest.mark.parametrize("mark", ["C)", "C）", "Ｃ．", "c:", "• **C：**", "Ｃ、", "C .", "C.", "（Ｃ）", "(C)", "*C*."])
+def test_exam_mixed_duplicate_labels_are_review_only(mark):
+    from backend.workspace.forge.exam_selection import extract_exam_questions
+
+    paper = f"## 一、单项选择题\n\n1. 找出红色\n\n**C**. 蓝色\n**A**. 黄色\n{mark}红色\n**D**. 绿色\n\n## 参考答案\n\n1. C"
+    item, = extract_exam_questions(paper)
+    assert item.kind == "review_only" and item.grade_answer is None
+    assert len(item.options) == 4
+
+
+def test_exam_mixed_width_labels_retain_identity():
+    from backend.workspace.forge.exam_selection import extract_exam_questions
+
+    paper = "## 一、多项选择题\n\n1. 偶数\n\n**Ｃ**. 3\nA）1\n- Ｂ：2\nD) 4\n\n## 参考答案\n\n1. Ｄ、Ｂ"
+    item, = extract_exam_questions(paper)
+    assert item.kind == "multiple_choice" and item.grade_answer == ["D", "B"]
+    assert quiz_service._option_indices(item.kind, list(item.options), item.grade_answer) == {2, 3}
+
+
+def test_old_merged_choices_are_excluded_before_paging_and_retry_limit(isolated_client):
+    client, ws = isolated_client
+    nb = client.post("/api/v1/notebooks", json={"title": "重练"}, headers=WRITE).json()["id"]
+    path = f"/api/v1/notebooks/{nb}/forge"
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        for i in range(21):
+            options = ["C. 蓝", "A. 黄\nC) 红" if i else "A. 黄", "D. 绿"]
+            conn.execute("""INSERT INTO forge_mistakes
+                (id, notebook_id, question_fingerprint, question_type, stem, options_json, answer_json, created_at, updated_at)
+                VALUES (?, ?, ?, 'single_choice', ?, ?, ?, ?, ?)""",
+                (str(i), nb, str(i), f"颜色 {i}", json.dumps(options), json.dumps("C"), utc_now(), utc_now()))
+    def browse(**filters):
+        return client.post(path + "/mistakes/browse", json=filters, headers=WRITE).json()
+    page = browse(limit=1)
+    assert page["items"][0]["question_type"] == "review_only"
+    assert page["retry_ids"] == ["0"] and page["default_retryable"] == 1
+    assert browse(retryable=True)["total"] == 1
+    assert browse(retryable=False)["total"] == browse(types=["review_only"])["total"] == 20
+    retry = client.post(path + "/quizzes", json={"mode": "mistake_retry"}, headers=WRITE).json()
+    assert [q["mistake_id"] for q in retry["questions"]] == ["0"]
 
 
 @pytest.mark.parametrize("stem,key,attempt,correct", [

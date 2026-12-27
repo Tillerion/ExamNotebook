@@ -1,18 +1,24 @@
-// Keep in sync with quiz_service._choice_parts. Only unlabeled sets use array positions.
+// Keep in sync with exam_blocks._OPTION. Only unlabeled sets use array positions.
+const choiceMark = /^[ \t]*(?:[-*+•][ \t]+)?(\*{1,2}|_{1,2})?(?:[（(](?=[A-FＡ-Ｆ][)）]))?([A-FＡ-Ｆ])(\*{1,2}|_{1,2})?[ \t]*[.、．:：）)]/i
+
 function choiceParts(raw: string) {
   const value = raw.trim()
-  const prefix = /^(?:[-*+•]\s+)?(\*\*)?([A-F])(\*\*)?\s*[.、．:：）)]/i.exec(value)
+  if (value.split("\n").slice(1).some(line => choiceMark.test(line))) return { letter: undefined, text: "" }
+  const prefix = choiceMark.exec(value)
   let text = value.slice(prefix?.[0].length ?? 0).trim()
-  if (prefix?.[1] && !prefix[3]) {
-    if (text.startsWith("**")) text = text.slice(2).trim()
-    else if (text.endsWith("**")) text = "**" + text
+  const wrapper = prefix?.[1]
+  if (prefix?.[3] && prefix[3] !== wrapper) return { letter: undefined, text: "" }
+  if (wrapper && !prefix?.[3]) {
+    if (text.startsWith(wrapper)) text = text.slice(wrapper.length).trim()
+    else if (text.endsWith(wrapper)) text = wrapper + text
     else text = ""
   }
-  return { letter: prefix?.[2].toUpperCase(), text }
+  return { letter: prefix?.[2].normalize("NFKC").toUpperCase(), text }
 }
 
 function choiceBody(text: string) {
-  return text.startsWith("**") && text.endsWith("**") ? text.slice(2, -2).trim() : text
+  const wrapper = ["**", "__", "*", "_"].find(w => text.startsWith(w) && text.endsWith(w))
+  return wrapper ? text.slice(wrapper.length, -wrapper.length).trim() : text
 }
 
 export function choiceOptions(options: string[]) {
@@ -40,11 +46,12 @@ export function restoreChoiceDraft(options: string[], draft: unknown) {
 export function bookAnswerIndex(options: string[], answer: string, kind: string): number {
   const key = String(answer ?? "").trim()
   if (!key) return -1
-  const { letter, text: body } = /^[A-F]$/i.test(key) ? { letter: key.toUpperCase(), text: "" } : choiceParts(key)
+  const { letter, text: body } = /^[A-FＡ-Ｆ]$/i.test(key)
+    ? { letter: key.normalize("NFKC").toUpperCase(), text: "" } : choiceParts(key)
   const truth = (s: string) => /^(正确|对|是|true|t|yes|√|1)$/i.test(s) ? true
     : /^(错误|错|否|false|f|no|×|0)$/i.test(s) ? false : undefined
   const choices = choiceOptions(options).map(o => ({ ...o, text: choiceBody(o.text) }))
-  if (letter && !body && choices.some(o => o.text === key && o.letter !== letter)) return -1
+  if (letter && !body && choices.some(o => o.text.normalize("NFKC").toUpperCase() === letter && o.letter !== letter)) return -1
   const matches = choices.map(o => {
     if (letter) return o.letter === letter && (!body || o.text === choiceBody(body))
     if (kind === "true_false" && truth(key) !== undefined) return truth(key) === truth(o.text)

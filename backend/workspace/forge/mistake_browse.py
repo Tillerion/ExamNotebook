@@ -10,10 +10,10 @@ from pydantic import BaseModel, Field
 
 from .folders import require_folder
 from .models import MistakeResponse
-from .quiz_service import serialize_mistakes
+from .quiz_service import canonical_retry_answer, serialize_mistakes
 
 _DIMENSIONS = {
-    "types": "question_type",
+    "types": "effective_type",
     "topics": "knowledge_point",
     "exams": "json_extract(exam_origin_json, '$.asset_id')",
 }
@@ -51,8 +51,21 @@ class MistakePage(BaseModel):
 
 def browse_mistakes(conn: sqlite3.Connection, notebook_id: str, req: MistakeBrowseRequest) -> MistakePage:
     base = "notebook_id = ? AND is_removed = 0"
+    # Legacy imports retain their stored type. Apply the same read-time check as
+    # serialization before filtering, counting or building the cross-page retry list.
+    ambiguous = [
+        row["id"] for row in conn.execute(
+            f"SELECT id, question_type, options_json, answer_json FROM forge_mistakes WHERE {base} "
+            "AND question_type IN ('single_choice', 'multiple_choice', 'true_false')", (notebook_id,),
+        )
+        if canonical_retry_answer(row["question_type"], json.loads(row["options_json"] or "[]"),
+                                  json.loads(row["answer_json"] or "null")) is None
+    ]
+    source = "(SELECT *, CASE WHEN id IN (SELECT value FROM json_each(?)) THEN 'review_only' " \
+             "ELSE question_type END AS effective_type FROM forge_mistakes)"
+    base_params = [json.dumps(ambiguous), notebook_id]
     where = [base]
-    parameters: list[object] = [notebook_id]
+    parameters: list[object] = [*base_params]
     if req.folder_id == "unfiled":
         where.append("folder_id IS NULL")
     elif req.folder_id is not None:
@@ -82,25 +95,25 @@ def browse_mistakes(conn: sqlite3.Connection, notebook_id: str, req: MistakeBrow
     if origin_clauses:
         where.append("(" + " OR ".join(origin_clauses) + ")")
     if req.retryable is not None:
-        where.append("question_type <> 'review_only'" if req.retryable else "question_type = 'review_only'")
+        where.append("effective_type <> 'review_only'" if req.retryable else "effective_type = 'review_only'")
     if req.practised is not None:
         where.append("retry_correct_count > 0" if req.practised else "retry_correct_count = 0")
     sql_filter = " AND ".join(where)
     order = "wrong_count - wrong_count_offset DESC, " if req.sort == "wrong" else ""
     order += "updated_at DESC, id DESC"
     rows = conn.execute(
-        f"SELECT * FROM forge_mistakes WHERE {sql_filter} ORDER BY {order} LIMIT ? OFFSET ?",
+        f"SELECT * FROM {source} WHERE {sql_filter} ORDER BY {order} LIMIT ? OFFSET ?",
         [*parameters, req.limit, req.offset],
     ).fetchall()
-    count = conn.execute(f"SELECT COUNT(*) FROM forge_mistakes WHERE {sql_filter}", parameters).fetchone()[0]
+    count = conn.execute(f"SELECT COUNT(*) FROM {source} WHERE {sql_filter}", parameters).fetchone()[0]
     retry_ids = [row["id"] for row in conn.execute(
-        f"SELECT id FROM forge_mistakes WHERE {sql_filter} AND question_type <> 'review_only' ORDER BY {order}",
+        f"SELECT id FROM {source} WHERE {sql_filter} AND effective_type <> 'review_only' ORDER BY {order}",
         parameters,
     )]
     default_retryable = conn.execute(
-        f"SELECT COUNT(*) FROM forge_mistakes WHERE {base} AND question_type <> 'review_only' "
+        f"SELECT COUNT(*) FROM {source} WHERE {base} AND effective_type <> 'review_only' "
         "AND (saved_as_good = 0 OR wrong_count > wrong_count_offset OR exam_origin_json IS NOT NULL)",
-        (notebook_id,),
+        base_params,
     ).fetchone()[0]
 
     facets: dict[str, list[MistakeOption]] = {}
@@ -113,7 +126,7 @@ def browse_mistakes(conn: sqlite3.Connection, notebook_id: str, req: MistakeBrow
             )
             facets[key] = [MistakeOption(value=row["value"], label=row["label"] or row["value"]) for row in values if row["value"]]
         else:
-            values = conn.execute(f"SELECT DISTINCT {column} FROM forge_mistakes WHERE {base} ORDER BY {column}", (notebook_id,))
+            values = conn.execute(f"SELECT DISTINCT {column} FROM {source} WHERE {base} ORDER BY {column}", base_params)
             facets[key] = [MistakeOption(value=row[0], label=row[0] or "未标注") for row in values]
     for key, column in _ARRAY_DIMENSIONS.items():
         values = conn.execute(

@@ -5,7 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-_OPTION = re.compile(r"(?m)^[ \t]*(?:[-*+•][ \t]+)?(?:\*\*)?([A-F])(?:\*\*)?[.．、](?:\*\*)?\s+")
+# Splitting the paper and decoding a stored choice must recognize the same labels.
+# Never consume a newline here: it may start a second (possibly duplicate) option.
+_OPTION = re.compile(
+    r"^[ \t]*(?:[-*+•][ \t]+)?(\*{1,2}|_{1,2})?(?:[（(](?=[A-FＡ-Ｆ][)）]))?"
+    r"([A-FＡ-Ｆ])(\*{1,2}|_{1,2})?[ \t]*[.．、:：）)]", re.M | re.I
+)
+_LABEL_WIDTH = str.maketrans("ＡＢＣＤＥＦａｂｃｄｅｆ", "ABCDEFabcdef")
+
+
+def choice_key(value: str) -> str:
+    return value.translate(_LABEL_WIDTH).upper()
+
+
 _HEADING = re.compile(r"^#{1,4}\s+(.+)$")
 _QUESTION = re.compile(r"^(?:\*\*)?(?:第\s*(\d+)\s*题|([0-9]+)[.．、](?=$|\s|\*\*|[（(【\u4e00-\u9fff]))\s*(?:\*\*)?\s*(.*)$")
 _KEY_HEADING = re.compile(r"^(?:【|\*\*)*(?:参考答案|标准答案|参考解答|答案与解析|答案及解析|试题解析|评分标准)")
