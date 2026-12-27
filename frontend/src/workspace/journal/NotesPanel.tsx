@@ -13,6 +13,7 @@ import {
   buildNotePatch,
   formatErrorMessage,
   formatTimestamp,
+  getNote,
   isAbortError,
   JournalApiError,
   listNotes,
@@ -120,6 +121,10 @@ export function NotesPanel({
     ...recovered<NoteSnapshot>(draftKey),
   }))
   const [loadAttempt, setLoadAttempt] = useState(0)
+  const [refresh, setRefresh] = useState<AbortController | null>(null)
+
+  // Consent to replace the draft applies only to the editor state at click time.
+  useEffect(() => () => refresh?.abort(), [refresh, notebookId, state])
 
   useEffect(() => onResume(() => setLoadAttempt(n => n+1)), [])
   const activeNotebookRef = useRef(notebookId)
@@ -361,6 +366,38 @@ export function NotesPanel({
       return {...prev,mode:"view",selectedNoteId:null,draftTitle:"",draftMarkdown:"",draftBase:null,
         conflict:false,saveNotice:null,saveError:null}
     })
+  }
+
+  async function refreshNote() {
+    if (!latest || refresh || !window.confirm("用最新保存的版本替换当前草稿？未保存的改动将丢失。")) return
+    const controller = new AbortController()
+    setRefresh(controller)
+    try {
+      const note = await getNote(notebookId, latest.id, controller.signal)
+      if (controller.signal.aborted || activeNotebookRef.current !== notebookId) return
+      if (note.id !== latest.id || note.notebook_id !== notebookId ||
+          typeof note.updated_at !== "string" || !note.updated_at.trim() ||
+          typeof note.title !== "string" || typeof note.markdown !== "string") {
+        throw new Error("Invalid note response")
+      }
+      setState(prev => prev !== state ? prev : {
+        ...prev,
+        notes: sortByUpdatedDesc(prev.notes.map(item => item.id === note.id ? note : item)),
+        draftTitle: note.title,
+        draftMarkdown: note.markdown,
+        draftBase: null,
+        conflict: false,
+        saveNotice: null,
+        saveError: null,
+      })
+    } catch {
+      if (controller.signal.aborted || activeNotebookRef.current !== notebookId) return
+      setState(prev => prev !== state ? prev : {
+        ...prev, saveError: "读取最新笔记失败，当前草稿已保留。请重试或另存为新笔记。",
+      })
+    } finally {
+      setRefresh(null)
+    }
   }
 
   async function handleSave(asCopy = false, overwrite = false) {
@@ -771,8 +808,10 @@ export function NotesPanel({
             {!online && <p role="status">离线 · {isDirty ? "笔记尚未同步，保留本页，联网后点击保存。" : "可以继续编辑已打开的笔记。"}</p>}
             {effective.conflict && latest && <div className="sn-conflict">
               <span>其他设备已修改这篇笔记，草稿仍保留。</span>
-              <button disabled={effective.loading || effective.saving} onClick={()=>setState(prev=>({...prev,draftTitle:latest.title,draftMarkdown:latest.markdown,draftBase:null,conflict:false,saveError:null}))}>刷新取最新</button>
-              <button disabled={effective.loading || effective.saving || !!effective.loadError} onClick={()=>{if(window.confirm("用当前草稿覆盖已读取的新版本？")) void handleSave(false,true)}}>覆盖最新版本</button>
+              <button disabled={effective.loading || effective.saving || !!refresh} onClick={refreshNote}>
+                {refresh ? "正在读取…" : "刷新取最新"}
+              </button>
+              <button disabled={effective.loading || effective.saving || !!refresh || !!effective.loadError} onClick={()=>{if(window.confirm("用当前草稿覆盖已读取的新版本？")) void handleSave(false,true)}}>覆盖最新版本</button>
             </div>}
             <div className="sn-journal-editor" onKeyDown={handleEditorKeyDown}
               onFocusCapture={()=>{if(!editing)onEditing?.(true)}}>
