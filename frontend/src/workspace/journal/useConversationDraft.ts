@@ -39,7 +39,7 @@ function persistDraft(key: string, value: string) {
 
 export type DraftRecipient =
   | { provider: "hub"; providerId: string; model: string }
-  | { provider: "responses" }
+  | { provider: "responses"; model?: string }
 
 // A tab can hold a different unsent draft from another tab of the same conversation.
 export function loadDraftRecipient(notebookId: string, conversationId: string): DraftRecipient | null {
@@ -47,7 +47,9 @@ export function loadDraftRecipient(notebookId: string, conversationId: string): 
     if (!readDraft(`sn.draft:${notebookId}:${conversationId}`) &&
         !readDraft(`sn.pending:${notebookId}:${conversationId}`)) return null
     const data = JSON.parse(readDraft(`sn.recipient:${notebookId}:${conversationId}`) || "null")
-    if (data?.provider === "responses") return { provider: "responses" }
+    if (data?.provider === "responses") return {
+      provider: "responses", model: typeof data.model === "string" && data.model || undefined,
+    }
     if (data?.provider === "hub" && typeof data.providerId === "string" && data.providerId &&
         typeof data.model === "string" && data.model) {
       return { provider: "hub", providerId: data.providerId, model: data.model }

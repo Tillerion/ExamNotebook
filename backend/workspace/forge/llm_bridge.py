@@ -31,6 +31,7 @@ from ..providers.registry import (
     ProviderRuntimeConfig,
     get_codex_slot_model,
     get_provider_runtime,
+    has_slot_binding,
     has_text_chat_capability,
     infer_model_vendor,
     is_text_chat_capable,
@@ -532,6 +533,7 @@ def resolve_forge_provider_runtime(
     model: str | None = None,
     reasoning_effort: str | None = None,
     prefer_fast: bool = False,
+    strict_slots: bool = False,
 ) -> ForgeRuntimeTarget:
     """Resolve the explicit or default real AI model runtime.
 
@@ -635,6 +637,8 @@ def resolve_forge_provider_runtime(
                         reasoning_effort=clean_effort,
                         display_label=f"Codex · {use_model or '默认模型'}",
                     )
+                if strict_slots:
+                    raise WorkspaceError(422, "model_selection_invalid", "订阅已不可用，请重新选择模型。")
                 continue
             use_model = _select_chat_model(cfg, clean_model or slot_model)
             if use_model:
@@ -645,6 +649,9 @@ def resolve_forge_provider_runtime(
                     reasoning_effort=clean_effort,
                     display_label=f"{cfg.name} · {use_model}",
                 )
+
+        if strict_slots and has_slot_binding(conn, slot_name):
+            raise WorkspaceError(422, "model_selection_invalid", "默认模型已不可用，请重新选择模型或更新默认槽位。")
 
     # 3. Official Codex SIWC when authorized
     if not policy.CLOUD and is_responses_available():

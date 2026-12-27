@@ -21,7 +21,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-async function checkProvider(expected: "hub" | "responses", delayed: "providers" | "knowledge/provider") {
+async function checkProvider(expected: "hub" | "responses", delayed: "providers" | "knowledge/provider", orphan = false) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
   const container = document.createElement("div")
   const root = createRoot(container)
@@ -32,7 +32,7 @@ async function checkProvider(expected: "hub" | "responses", delayed: "providers"
   vi.mocked(apiFetch).mockImplementation(async (path, init) => {
     if (path.endsWith("/" + delayed)) await pending
     if (path.endsWith("/providers")) return Response.json({
-      slots: [], providers: [{
+      slots: orphan ? [{slot: "chat", provider_id: null, model_id: "deleted"}] : [], providers: [{
         id: "api", name: "Test API", enabled: true, preset_id: "custom_openai",
         protocol: "openai_compat", models: [{id: "fixture", display_name: "Fixture"}],
       }],
@@ -56,12 +56,12 @@ async function checkProvider(expected: "hub" | "responses", delayed: "providers"
     expect(writes.length).toBeGreaterThan(0)
     for (const write of writes) expect(write).toMatchObject({provider: expected, mode: "free"})
     expect(loadConversationComposerState("chat")).toMatchObject({
-      provider: expected, providerId: expected === "hub" ? "api" : null,
+      provider: expected, providerId: expected === "hub" && !orphan ? "api" : null,
     })
     expect(earlyWrites).toEqual([])
     expect(beforeResolution).toEqual(initial)
     expect(container.querySelector('[data-testid="composer-model-trigger"]')?.textContent)
-      .toContain(expected === "hub" ? "Fixture" : "模型不可用")
+      .toContain(expected === "hub" && !orphan ? "Fixture" : "模型不可用")
   } finally {
     act(() => root.unmount())
   }
@@ -91,4 +91,8 @@ it("never redirects a subscription draft to an available API provider", async ()
   sessionStorage.setItem("sn.draft:nb:chat", "Unsent")
   saveDraftRecipient("nb", "chat", {provider: "responses"})
   await checkProvider("responses", "knowledge/provider")
+})
+
+it("requires reselection after deleting a bound Hub instead of choosing the next provider", async () => {
+  await checkProvider("hub", "providers", true)
 })

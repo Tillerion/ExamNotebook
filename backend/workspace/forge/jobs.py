@@ -87,6 +87,11 @@ _JOB_KIND_LABELS: dict[ForgeJobKind, str] = {
     "presentation_refine": "修订教学 PPT",
 }
 
+_BOUND_GENERATION_KINDS = (
+    "presentation", "flashcards", "report", "mindmap", "quiz", "exam_paper", "interactive_html",
+    "study_book_outline", "audio_overview",
+)
+
 _REFINE_KINDS = {
     "exam_refine": "exam_paper",
     "mindmap_refine": "mindmap",
@@ -616,6 +621,14 @@ class ForgeJobManager:
                         provider_kind=parsed_req.provider_kind or target_config.get("provider_kind"),
                         provider_id=parsed_req.provider_id or target_config.get("provider_id"),
                         model=parsed_req.model or target_config.get("model"),
+                        # Match the services' fast defaults before freezing execution and retry.
+                        prefer_fast=req.kind == "audio_overview" or (
+                            req.kind == "study_book_outline" and not (
+                                parsed_req.provider_kind or parsed_req.provider_id
+                                or parsed_req.model or parsed_req.reasoning_effort
+                            )
+                        ),
+                        strict_slots=req.kind in _BOUND_GENERATION_KINDS,
                         reasoning_effort=parsed_req.reasoning_effort or target_config.get("reasoning_effort"),
                     )
 
@@ -649,9 +662,9 @@ class ForgeJobManager:
             tts_cfg = getattr(parsed_req, "tts", None)
             model_label = getattr(tts_cfg, "model_id", None) or "语音合成"
 
-        if runtime is not None and req.kind in (
-            "presentation", "flashcards", "report", "mindmap", "quiz", "exam_paper", "interactive_html",
-        ):
+        if runtime is not None and req.kind in _BOUND_GENERATION_KINDS:
+            if not runtime.model_id:
+                raise WorkspaceError(422, "model_selection_invalid", "无法确认任务型号，请重新选择具体模型。")
             # Keep the reviewed plan on the same model even if default slots change during a retry.
             binding = {
                 "provider_kind": runtime.kind,

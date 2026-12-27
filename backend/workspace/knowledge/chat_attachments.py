@@ -595,15 +595,30 @@ async def save_chat_attachment_to_sources(
     }
 
 
+@dataclass(frozen=True)
+class SubscriptionRecipient:
+    """A subscription slot has no Hub provider id or Hub credentials."""
+
+    name: str = "Codex 官方订阅"
+    id: None = None
+    protocol: str = "codex_siwc"
+
+
 def resolve_vision_helper_runtime(
     conn: sqlite3.Connection,
 ) -> tuple[Any, str] | None:
     """Resolve explicit 'vision' capability slot, or auto-pick an enabled vision-capable Hub model."""
-    from ..providers.registry import list_providers, get_provider_runtime, resolve_slot_runtime
+    from ..providers.registry import get_provider_runtime, has_slot_binding, list_providers, resolve_slot_runtime
 
     explicit = resolve_slot_runtime(conn, "vision")
     if explicit is not None:
-        return explicit[0], explicit[1]
+        runtime, model, _ = explicit
+        entry = runtime.find_model(model)
+        if entry and entry.enabled and (entry.supports_vision or "image" in (entry.input_modalities or [])):
+            return runtime, model
+        return None
+    if has_slot_binding(conn, "vision"):
+        return None
 
     for prov in list_providers(conn):
         if not prov.enabled or prov.protocol in ("codex_siwc", "local_cli"):
@@ -647,6 +662,29 @@ async def transcribe_images_with_vision_relay(
         f"请完整转写以下 {len(images)} 张图片（{labels}）中的题目、公式、图表与手写过程。"
         f"\n用户提问参考：{user_question.strip()[:300]}"
     )
+    if isinstance(vision_runtime, SubscriptionRecipient):
+        from ... import subscription
+        from ...cloud import policy
+        from .provider import is_responses_available
+
+        policy.require_inference()
+        if not vision_model or not is_responses_available():
+            raise WorkspaceError(422, "vision_model_required", "订阅看图模型不可用，请重新选择。")
+        try:
+            res = await subscription.run_structured_response(
+                input_items=[{"role": "user", "content": [
+                    {"type": "input_text", "text": prompt},
+                    *({"type": "input_image", "image_url": image.data_url, "detail": "high"} for image in images),
+                ]}],
+                instructions=instructions, selected_model=vision_model, require_vision=True,
+                overall_timeout=timeout_seconds, transport=transport,
+            )
+        except subscription.Unavailable as exc:
+            raise WorkspaceError(422, "vision_relay_failed", "订阅看图模型不可用或转写失败，请重新选择或重试。") from exc
+        if not res.output_text.strip():
+            raise WorkspaceError(502, "vision_relay_failed", "订阅看图模型未返回转写内容，请重试。")
+        return res.output_text.strip(), f"当前主模型不支持直接看图，已由「{vision_runtime.name} · {res.model}」识图转写后交由主模型解答。"
+
     res = await run_hub_completion(
         vision_runtime,
         model=vision_model,
