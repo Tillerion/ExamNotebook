@@ -17,6 +17,7 @@ from ..common import WorkspaceError, require_notebook, utc_now
 from ..db import WorkspaceStore
 from ..knowledge.chat_attachments import (
     ChatAttachmentMeta,
+    image_blob_intact,
     list_message_attachments_map,
     resolve_vision_helper_runtime,
 )
@@ -446,16 +447,29 @@ def save_extracted_chat_mistakes(
             if f_row is not None:
                 folder_id = str(f_row["id"])
 
-        # Preload source attachment blobs once
+        # A text-only import may still carry stale IDs after the user unchecks the images.
         source_blobs: list[sqlite3.Row] = []
-        if req.source_attachment_ids:
+        # Legacy text-only requests omit keep_images (its historical default is True).
+        keep_images = any(
+            item.keep_images and (req.source_attachment_ids or "keep_images" in item.model_fields_set)
+            for item in req.items
+        )
+        if keep_images and req.source_attachment_ids:
             placeholders = ",".join("?" for _ in req.source_attachment_ids)
             source_blobs = conn.execute(
-                f"SELECT id, filename, mime, width, height, content_blob "
+                f"SELECT id, filename, mime, width, height, byte_size, sha256, content_blob "
                 f"FROM chat_attachments WHERE notebook_id = ? AND kind = 'image' "
                 f"AND id IN ({placeholders}) ORDER BY created_at ASC",
                 (notebook_id, *req.source_attachment_ids),
             ).fetchall()
+        if keep_images and (
+            not source_blobs or len(source_blobs) != len(set(req.source_attachment_ids))
+            or not all(image_blob_intact(row) for row in source_blobs)
+        ):
+            raise WorkspaceError(
+                409, "mistake_image_missing",
+                "原题配图缺失或损坏，本次未收录。请恢复配图，或取消勾选「附带原题配图」后重试。",
+            )
 
         for item in req.items:
             fp = _chat_question_fingerprint(item.question_type, item.stem)
@@ -518,9 +532,7 @@ def save_extracted_chat_mistakes(
             )
             if item.keep_images and source_blobs:
                 for pos, blob_row in enumerate(source_blobs, start=1):
-                    blob = bytes(blob_row["content_blob"] or b"")
-                    if not blob:
-                        continue
+                    blob = bytes(blob_row["content_blob"])
                     conn.execute(
                         """
                         INSERT INTO forge_mistake_images (

@@ -207,6 +207,15 @@ def _extract_temp_doc_text(filename: str, raw_bytes: bytes) -> tuple[str, bool]:
     return text[:MAX_CHAT_DOC_EXTRACTED_CHARS], large
 
 
+def image_blob_intact(row: sqlite3.Row) -> bool:
+    """Check stored chat or note image bytes before giving them a new owner."""
+    blob = row["content_blob"]
+    return (
+        isinstance(blob, bytes) and bool(blob) and len(blob) == row["byte_size"]
+        and hashlib.sha256(blob).hexdigest() == row["sha256"]
+    )
+
+
 def _build_preview_url(notebook_id: str, attachment_id: str, kind: str) -> str | None:
     if kind != "image":
         return None
