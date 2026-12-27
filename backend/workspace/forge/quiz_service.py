@@ -544,13 +544,13 @@ async def create_quiz_session(
             defaults = load_global_learning_settings(conn).forge_quiz_defaults
         counts = defaults.instant if req.mode == "instant" else defaults.mock
         req = req.model_copy(update={"counts": counts.model_dump()})
-    if req.mode != "instant":
+    if req.mode != "instant" and req.count_mode != "auto":
         return await _create_quiz_session(store, notebook_id, req, on_stage=on_stage)
     request_json = json.dumps(req.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
     lock_key = (store.root, notebook_id, request_json)
     lock = _quiz_generation_locks.setdefault(lock_key, asyncio.Lock())
     if lock.locked():
-        raise WorkspaceError(409, "quiz_generation_in_progress", "相同的即时测验正在生成。")
+        raise WorkspaceError(409, "quiz_generation_in_progress", "相同的测验正在生成。")
     async with lock:
         return await _create_quiz_session(store, notebook_id, req, on_stage=on_stage)
 
@@ -958,9 +958,9 @@ async def _create_quiz_session(
     checkpoint_key = None
     parsed_title = ""
     provider, model = runtime_target.display_label, runtime_target.model_id
-    if is_auto_count:
-        auto_batch_size = 12 if runtime_cap.recommended_batch_scale <= 0.6 else _QUIZ_BATCH_SIZE
-        max_total = int(req.max_total_count)
+    questions: list[QuizQuestion] = []
+    required_checks: set[tuple[int, str]] = set()
+    if is_auto_count or req.mode == "instant":
         checkpoint_key = hashlib.sha256(json.dumps(
             [
                 req.model_dump(mode="json"), sys_prompt, user_prompt, bundle.source_ids,
@@ -974,13 +974,47 @@ async def _create_quiz_session(
                 "SELECT questions_json, title FROM forge_quiz_checkpoints WHERE notebook_id = ? AND request_key = ?",
                 (notebook_id, checkpoint_key),
             ).fetchone()
-        questions = [QuizQuestion(**q) for q in json.loads(checkpoint["questions_json"])] if checkpoint else []
-        parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题") if checkpoint else ""
+        if checkpoint:
+            saved = json.loads(checkpoint["questions_json"])
+            if isinstance(saved, list):
+                # Old complete batches have no record of prior rejections. Only
+                # fast quizzes and unfinished fixed batches are safe to resume.
+                if req.quality_mode == "fast" or (not is_auto_count and len(saved) < total_requested):
+                    questions = [QuizQuestion(**q) for q in saved]
+            else:
+                questions = [QuizQuestion(**q) for q in saved["questions"]]
+                required_checks = {(number, kind) for number, kind in saved["required_checks"]}
+            if questions:
+                parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题")
+
+    def save_checkpoint() -> None:
+        rows = [q.model_dump() for q in questions]
+        payload = rows if req.quality_mode == "fast" else {
+            "questions": rows, "required_checks": sorted(required_checks),
+        }
+        with store.transaction(write=True) as conn:
+            conn.execute(
+                """INSERT INTO forge_quiz_checkpoints (notebook_id, request_key, questions_json, title)
+                   VALUES (?, ?, ?, ?) ON CONFLICT (notebook_id, request_key)
+                   DO UPDATE SET questions_json = excluded.questions_json, title = excluded.title""",
+                (notebook_id, checkpoint_key, json.dumps(payload, ensure_ascii=False), parsed_title),
+            )
+
+    def remember_conflicts(checks: set[tuple[int, str]]) -> None:
+        # Keep the original batch until the verified result is committed. A
+        # cancelled or failed repair must not remove any review obligations.
+        if not checks <= required_checks:
+            required_checks.update(checks)
+            save_checkpoint()
+
+    if is_auto_count:
+        auto_batch_size = 12 if runtime_cap.recommended_batch_scale <= 0.6 else _QUIZ_BATCH_SIZE
+        max_total = int(req.max_total_count)
         seen = {_question_fingerprint("", q.stem) for q in questions}
         stalled = 0
         batch_num = 0
         max_batches = max(6, math.ceil(max_total / max(1, auto_batch_size)) + 4)
-        while len(questions) < max_total and batch_num < max_batches:
+        while not required_checks and len(questions) < max_total and batch_num < max_batches:
             batch_num += 1
             batch_limit = min(auto_batch_size, max_total - len(questions))
             if on_stage:
@@ -1020,13 +1054,7 @@ async def _create_quiz_session(
             added_now = len(questions) - before
             if added_now > 0:
                 stalled = 0
-                with store.transaction(write=True) as conn:
-                    conn.execute(
-                        """INSERT INTO forge_quiz_checkpoints (notebook_id, request_key, questions_json, title)
-                           VALUES (?, ?, ?, ?) ON CONFLICT (notebook_id, request_key)
-                           DO UPDATE SET questions_json = excluded.questions_json, title = excluded.title""",
-                        (notebook_id, checkpoint_key, json.dumps([q.model_dump() for q in questions], ensure_ascii=False), parsed_title),
-                    )
+                save_checkpoint()
             else:
                 stalled += 1
                 if questions:
@@ -1044,21 +1072,6 @@ async def _create_quiz_session(
             if not has_more or len(questions) >= max_total:
                 break
     elif req.mode == "instant":
-        checkpoint_key = hashlib.sha256(json.dumps(
-            [
-                req.model_dump(mode="json"), sys_prompt, user_prompt, bundle.source_ids,
-                bundle.conversation_ids, runtime_target.kind, getattr(runtime_target.cfg, "id", None),
-                runtime_target.model_id, runtime_target.reasoning_effort,
-            ],
-            sort_keys=True, ensure_ascii=False,
-        ).encode()).hexdigest()
-        with store.transaction(write=False) as conn:
-            checkpoint = conn.execute(
-                "SELECT questions_json, title FROM forge_quiz_checkpoints WHERE notebook_id = ? AND request_key = ?",
-                (notebook_id, checkpoint_key),
-            ).fetchone()
-        questions = [QuizQuestion(**q) for q in json.loads(checkpoint["questions_json"])] if checkpoint else []
-        parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题") if checkpoint else ""
         remaining = Counter(req.counts)
         remaining.subtract(q.type for q in questions)
         seen = {_question_fingerprint("", q.stem) for q in questions}
@@ -1100,13 +1113,7 @@ async def _create_quiz_session(
                         f"已保存 {len(questions)}/{total_requested} 题。模型连续返回重复或无效题目，用相同设置可继续生成。")
                 continue
             stalled = 0
-            with store.transaction(write=True) as conn:
-                conn.execute(
-                    """INSERT INTO forge_quiz_checkpoints (notebook_id, request_key, questions_json, title)
-                       VALUES (?, ?, ?, ?) ON CONFLICT (notebook_id, request_key)
-                       DO UPDATE SET questions_json = excluded.questions_json, title = excluded.title""",
-                    (notebook_id, checkpoint_key, json.dumps([q.model_dump() for q in questions], ensure_ascii=False), parsed_title),
-                )
+            save_checkpoint()
     else:
         if on_stage:
             on_stage("generating", f"正在由 {runtime_target.display_label} 出题…", 48, runtime_target.display_label)
@@ -1133,11 +1140,12 @@ async def _create_quiz_session(
             gen_target=runtime_target,
             critic_target=critic_target,
             on_stage=on_stage,
+            on_conflicts=remember_conflicts if checkpoint_key is not None else None,
         )
     # Recheck repaired items and resumed instant batches before publication.
     _validate_quiz_questions(questions, +Counter(req.counts), count_mode=req.count_mode, mode=req.mode)
     if verification_outcome is not None:
-        verification_outcome.require_no_conflicts()
+        verification_outcome.require_no_conflicts(required_checks)
 
     if on_stage:
         on_stage("saving", f"正在保存 {len(questions)} 道题…", 92, f"{provider} · {model}")

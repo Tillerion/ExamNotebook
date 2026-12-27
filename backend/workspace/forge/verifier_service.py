@@ -125,9 +125,14 @@ class VerificationOutcome:
     _checked: set[tuple[int, str]] = field(default_factory=set, init=False, repr=False)
     _reviewed: set[int] = field(default_factory=set, init=False, repr=False)
 
-    def require_no_conflicts(self) -> None:
+    _on_conflicts: Callable[[set[tuple[int, str]]], None] | None = field(default=None, repr=False)
+
+    def require_no_conflicts(self, required_checks: set[tuple[int, str]] | None = None) -> None:
         # A missing check is distinct from an explicit unresolved contradiction.
-        if any(issue.get("layer") in {"L2_sandbox", "L3_blind_critic"} for issue in self.remaining_issues):
+        covered = self._checked | {(number, "blind") for number in self._reviewed}
+        if (required_checks and not required_checks <= covered) or any(
+            issue.get("layer") in {"L2_sandbox", "L3_blind_critic"} for issue in self.remaining_issues
+        ):
             raise WorkspaceError(502, "forge_verification_conflict",
                                  "纠偏后仍有题目或答案存在冲突，未保存此次结果，请重新生成。")
 
@@ -566,6 +571,8 @@ async def _run_l2_sandbox_verification(
             if rows != expected:
                 completed += 1
                 outcome.l2_failures += 1
+                if outcome._on_conflicts:
+                    outcome._on_conflicts({(qnum, kind)})
                 issues.append(VerificationIssue(
                     qnum, "L2_sandbox", "SQL 查询结果与原答案不一致。",
                     f"声称 {str(expected)[:180]}，实际 {str(rows)[:180]}", "sql",
@@ -579,6 +586,8 @@ async def _run_l2_sandbox_verification(
             outcome._checked.add((qnum, kind))
         else:
             outcome.l2_failures += 1
+            if outcome._on_conflicts:
+                outcome._on_conflicts({(qnum, kind)})
             ev_parts = []
             if run_res.exception_type:
                 ev_parts.append(f"{run_res.exception_type}: {run_res.exception_message}")
@@ -904,6 +913,8 @@ async def _run_l3_blind_critic_quiz(
             )
         else:
             outcome._reviewed.add(qnum)
+    if issues and outcome._on_conflicts:
+        outcome._on_conflicts({(issue.question_number, "blind") for issue in issues})
     if complete:
         outcome.l3_status = "completed"
     return issues
@@ -1239,11 +1250,13 @@ async def verify_and_repair_quiz_questions(
     gen_target: ForgeRuntimeTarget,
     critic_target: ForgeRuntimeTarget | None = None,
     on_stage: Callable[[str, str, int, str | None], None] | None = None,
+    on_conflicts: Callable[[set[tuple[int, str]]], None] | None = None,
 ) -> tuple[list[QuizQuestion], VerificationOutcome]:
     """Run L1 (+ L2 sandbox for standard/deep, + L3 blind critic for deep) and local repair on QuizQuestion list."""
     outcome = VerificationOutcome(
         quality_mode=quality_mode,
         blueprint_used=blueprint is not None,
+        _on_conflicts=on_conflicts,
     )
     if quality_mode == "fast" or not questions:
         return questions, outcome
