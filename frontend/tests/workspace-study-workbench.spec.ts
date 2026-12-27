@@ -3849,7 +3849,7 @@ test("Fusion 断网关页重开复习包，评分笔记跨页保留并只同步�
   await expect(again.getByLabel("离线笔记正文")).toHaveValue("重开后的修改")
   await expect(again.getByText(/待同步 2 项/)).toBeVisible()
   await again.screenshot({path:info.outputPath("offline-reopen.png")})
-  await again.close()
+  await again.getByLabel("离线笔记正文").fill("同步期间仍在编辑")
   await context.unroute(baseURL!)
   await context.setOffline(false)
   const back = await context.newPage()
@@ -3860,6 +3860,9 @@ test("Fusion 断网关页重开复习包，评分笔记跨页保留并只同步�
   await chooseDesktopCourse(back,title)
   await back.getByRole("button",{name:"笔记",exact:true}).click()
   await expect(await usePack(back,"同步回电脑")).toHaveText("已同步 2 项")
+  await expect(again.getByLabel("离线笔记正文")).toHaveValue("同步期间仍在编辑")
+  await expect(again.getByLabel("离线笔记正文")).not.toBeEditable()
+  await expect(again.getByText(/请先复制/)).toBeVisible()
   await expect(await usePack(back,"同步回电脑")).toHaveText("已同步 0 项")
   expect(writes).toBe(2)
   expect((await (await request.get(path+"/notes")).json()).find((n:{id:string})=>n.id===note.id).markdown).toBe("重开后的修改")
@@ -3886,6 +3889,7 @@ test("Fusion 断网关页重开复习包，评分笔记跨页保留并只同步�
   back.once("dialog",dialog=>dialog.accept())
   await expect(await usePack(back,"清除本机暂存包并重设")).toHaveText("已清除")
   await expect(conflict.getByLabel("离线笔记正文")).toHaveCount(0)
+  await expect(again.getByLabel("离线笔记正文")).toHaveCount(0)
 })
 
 const fusionLesson = testWithMockChat("数据库课程回环",[

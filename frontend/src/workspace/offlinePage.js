@@ -2,10 +2,21 @@
 const root = document.querySelector("main")
 const lock = () => location.reload()
 let revision = 0
+// Another tab may finish syncing while this editor waits for the pack lock.
+// Keep unsaved input available for copying, never write it over the new snapshot.
+function stopEditing(message, allowCopy) {
+  const draft = root.querySelector("textarea[data-unsaved]")
+  root.replaceChildren(message)
+  if (!allowCopy || !draft || !localStorage.getItem(packKey) || localStorage.getItem(ownerKey) !== packOwner) return
+  add("p","此页的修改尚未保存，请先复制下方正文，再打开最新暂存包核对。")
+  draft.readOnly = true
+  root.append(draft)
+  add("button","锁定").onclick = lock
+}
 window.addEventListener("storage", e => {
   if (!e.key || e.key === ownerKey || e.key === packKey) {
     revision++
-    root.replaceChildren("暂存包已变化，请重新打开。")
+    stopEditing("暂存包已变化，请重新打开。", e.key === packKey && e.newValue !== null)
   }
 })
 window.addEventListener("pageshow", e => { if (e.persisted) lock() })
@@ -35,7 +46,7 @@ if (packOwner && !(packOwner.startsWith("locked:") && packOwner.includes("/v2-")
         try {
           await navigator.locks.request(packKey, async () => {check(); change(); await save()})
           render()
-        } catch { root.replaceChildren("未写入，请检查剩余空间或重新打开最新版本。") }
+        } catch { stopEditing("未写入，请检查剩余空间或重新打开最新版本。", true) }
       }
       function render() {
         if (revision !== current || root.dataset.activeReader==="true") return
@@ -75,6 +86,7 @@ if (packOwner && !(packOwner.startsWith("locked:") && packOwner.includes("/v2-")
           editor.rows = 9
           const store = add("button","保存离线笔记")
           editor.oninput = () => {
+            editor.toggleAttribute("data-unsaved", editor.value !== note.markdown)
             for (const b of root.querySelectorAll("button")) b.disabled = b !== store
           }
           store.onclick = () => commit(()=>{note.markdown=editor.value; note.dirty=true})

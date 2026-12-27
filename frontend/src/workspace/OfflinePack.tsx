@@ -6,6 +6,7 @@ import { useEffect,useRef,useState } from "react"
 import { gateway, remote, account, packScope, syncAccount } from "../cloud/client"
 import { bindPack, forgetPack, ownerKey, packKey, unlockPack } from "./vault.js"
 import { syncQueuedReview, type FlashcardItem } from "./forge/forgeApi"
+import { matchesSavedMarkdown } from "./offlineNoteReceipt"
 import { updateNote } from "./journal/api"
 import { dispatchNotesUpdated } from "./journal/noteEvents"
 import type { Note } from "./journal/types"
@@ -153,8 +154,11 @@ export function OfflinePack({course,cards,note,refresh,embedded,onBusy}:Props) {
           try {
             const result = await updateNote(course,id,{markdown,expected_updated_at:updated_at,request_id},signal,session?.workspace)
             check()
-            if (result.id!==id || result.notebook_id!==course || result.markdown!==markdown || !result.updated_at)
+            if (result.id!==id || result.notebook_id!==course || typeof result.updated_at!=="string" ||
+                !result.updated_at.trim() || result.updated_at===updated_at ||
+                !matchesSavedMarkdown(course,markdown,result.markdown,result.attachment_rewrites))
               throw Error("无法核对笔记回执")
+            data.note.markdown = result.markdown
             data.note.updated_at = result.updated_at
             data.note.dirty = false
             delete data.note.request_id

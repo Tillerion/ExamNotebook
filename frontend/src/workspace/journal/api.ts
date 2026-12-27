@@ -605,7 +605,7 @@ export function updateNote(
   input: UpdateNoteInput,
   signal?: AbortSignal,
   workspace?: string,
-): Promise<Note> {
+): Promise<Note & { attachment_rewrites?: { from: string; to: string }[] }> {
   const payload: UpdateNoteInput = {}
   if (input.title !== undefined) {
     payload.title = input.title
