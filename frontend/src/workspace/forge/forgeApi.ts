@@ -538,6 +538,11 @@ export interface ForgeBatchItem {
   updated_at: string
 }
 
+export interface ForgeBatchRetryPreview {
+  confirmation: string
+  items: { id: string; label: string; filenames: string[] }[]
+}
+
 export interface ForgeBatchJob {
   id: string
   notebook_id: string
@@ -555,6 +560,8 @@ export interface ForgeBatchJob {
   updated_at: string
   finished_at: string | null
   items: ForgeBatchItem[]
+  needs_retry_confirmation?: boolean
+  retry_preview?: ForgeBatchRetryPreview | null
 }
 
 export interface ForgeBatchCreatePayload {
@@ -633,16 +640,34 @@ export function cancelForgeBatch(
   )
 }
 
+export async function previewForgeBatchRetry(
+  notebookId: string,
+  batchId: string,
+  itemId?: string,
+): Promise<ForgeBatchRetryPreview> {
+  const params = new URLSearchParams({ preview_retry: "true" })
+  if (itemId) params.set("item_id", itemId)
+  const batch = await requestJson<ForgeBatchJob>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/batches/${encodeURIComponent(batchId)}?${params}`,
+  )
+  const preview = batch.retry_preview
+  if (!preview?.confirmation || !preview.items.length) {
+    throw new Error("无法核对重试范围，请刷新队列后再试。")
+  }
+  return preview
+}
+
 export function retryForgeBatch(
   notebookId: string,
   batchId: string,
   itemId?: string,
+  confirmation?: string,
 ): Promise<ForgeBatchJob> {
   return requestJson<ForgeBatchJob>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/batches/${encodeURIComponent(batchId)}/retry`,
     {
       method: "POST",
-      body: JSON.stringify(itemId ? { item_id: itemId } : {}),
+      body: JSON.stringify({ item_id: itemId, confirmation }),
     },
   )
 }

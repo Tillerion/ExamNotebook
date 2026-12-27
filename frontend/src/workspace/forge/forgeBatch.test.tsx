@@ -12,6 +12,7 @@ const mockFetchSuggestions = vi.fn()
 const mockListForgeBatches = vi.fn()
 const mockCancelForgeBatch = vi.fn()
 const mockRetryForgeBatch = vi.fn()
+const mockPreviewRetry = vi.fn()
 
 vi.mock("./forgeApi", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./forgeApi")>()
@@ -22,6 +23,7 @@ vi.mock("./forgeApi", async (importOriginal) => {
     listForgeBatches: (...args: unknown[]) => mockListForgeBatches(...args),
     cancelForgeBatch: (...args: unknown[]) => mockCancelForgeBatch(...args),
     retryForgeBatch: (...args: unknown[]) => mockRetryForgeBatch(...args),
+    previewForgeBatchRetry: (...args: unknown[]) => mockPreviewRetry(...args),
   }
 })
 
@@ -125,6 +127,9 @@ let container: HTMLDivElement
 let root: Root
 
 beforeEach(() => {
+  // JSDOM lacks the native dialog methods used by ForgeActionDialog.
+  HTMLDialogElement.prototype.showModal ??= function () { this.open = true }
+  HTMLDialogElement.prototype.close ??= function () { this.open = false }
   ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   container = document.createElement("div")
   document.body.appendChild(container)
@@ -149,6 +154,7 @@ beforeEach(() => {
   mockListForgeBatches.mockReset().mockResolvedValue([])
   mockCancelForgeBatch.mockReset()
   mockRetryForgeBatch.mockReset()
+  mockPreviewRetry.mockReset()
 })
 
 afterEach(async () => {
@@ -313,6 +319,46 @@ describe("ForgeBatchModal", () => {
 })
 
 describe("ForgeBatchProgressPanel", () => {
+  it("does not retry if a saved file is unavailable", async () => {
+    const batch = { ...makeSampleBatch({ split_mode: "per_scope" }), needs_retry_confirmation: true }
+    mockPreviewRetry.mockRejectedValueOnce(new Error("资料已移除"))
+    await act(async () => {
+      root.render(<ForgeBatchProgressPanel notebookId={batch.notebook_id} initialBatches={[batch]} />)
+    })
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="forge-batch-retry-all-btn"]')!.click())
+    expect(mockRetryForgeBatch).not.toHaveBeenCalled()
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("资料已移除")
+    expect(document.querySelector("dialog")).toBeNull()
+  })
+
+  it.each([true, false])("confirms only the saved retry scope, single=%s", async (single) => {
+    const batch = { ...makeSampleBatch({ split_mode: "per_scope" }), needs_retry_confirmation: true }
+    const itemId = single ? "fbitem_2" : undefined
+    mockPreviewRetry.mockResolvedValue({
+      confirmation: "scope-check",
+      items: [{ id: "fbitem_2", label: "第二章", filenames: ["选中.pdf", "旧讲义.md"] }],
+    })
+    mockRetryForgeBatch.mockResolvedValue(batch)
+    await act(async () => {
+      root.render(<ForgeBatchProgressPanel notebookId={batch.notebook_id} initialBatches={[batch]} />)
+    })
+    const retry = container.querySelector<HTMLButtonElement>(single
+      ? '[data-testid="forge-batch-retry-item-fbitem_2"]' : '[data-testid="forge-batch-retry-all-btn"]')!
+    await act(async () => retry.click())
+    expect(mockRetryForgeBatch).not.toHaveBeenCalled()
+    expect(mockPreviewRetry).toHaveBeenCalledWith(batch.notebook_id, batch.id, itemId)
+    const dialog = document.querySelector("dialog")!
+    expect(dialog.textContent).toContain("选中.pdf")
+    expect(dialog.textContent).toContain("旧讲义.md")
+    expect(dialog.textContent).toContain("不含对话")
+    await act(async () => dialog.querySelector<HTMLButtonElement>('[data-testid="retry-scope-cancel"]')!.click())
+    expect(mockRetryForgeBatch).not.toHaveBeenCalled()
+    expect(document.querySelector("dialog")).toBeNull()
+    await act(async () => retry.click())
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="retry-scope-confirm"]')!.click())
+    expect(mockRetryForgeBatch).toHaveBeenCalledExactlyOnceWith(batch.notebook_id, batch.id, itemId, "scope-check")
+  })
+
   it("hides completely when there are no batches", async () => {
     mockListForgeBatches.mockResolvedValueOnce([])
     await act(async () => {

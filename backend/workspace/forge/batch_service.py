@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -37,6 +38,8 @@ from .models import (
     ForgeBatchItemResponse,
     ForgeBatchJobResponse,
     ForgeBatchKind,
+    ForgeBatchRetryItem,
+    ForgeBatchRetryPreview,
     ForgeBatchScopeGroup,
     ForgeBatchScopeSuggestionsResponse,
     QuizCreateRequest,
@@ -217,7 +220,7 @@ def _batch_free_generation(config: dict[str, Any]) -> bool:
     return flag
 
 
-def _validate_retry_scope(raw_payload: str, *, allow_free: bool, split_mode: str) -> None:
+def _validate_retry_scope(raw_payload: str, *, allow_free: bool, split_mode: str) -> list[str]:
     # Old batches could store a raw string/number on the parent and a coerced
     # boolean with the whole course on the child. Never infer intent from that list.
     payload = _safe_json_loads(raw_payload)
@@ -232,6 +235,57 @@ def _validate_retry_scope(raw_payload: str, *, allow_free: bool, split_mode: str
         or payload.get("conversation_ids")
     ):
         raise WorkspaceError(422, "invalid_input", "保存的批量资料范围无效或与自由生成开关不一致，请重新选源并创建批次。")
+    return ids
+
+
+def _legacy_scope(row: sqlite3.Row, shared: dict[str, Any]) -> bool:
+    # An older per-scope job may have discarded the user's original selection.
+    return row["split_mode"] == "per_scope" and shared.get("scope_validated") is not True
+
+
+def _retry_targets(
+    conn: sqlite3.Connection, row: sqlite3.Row, item_id: str | None,
+) -> tuple[str, set[str], ForgeBatchRetryPreview | None]:
+    """Resolve the same saved targets for read-only preview and transactional recheck."""
+    shared = _safe_json_loads(row["shared_payload_json"])
+    if misplaced_scope(shared, {"allow_free_generation"}):
+        raise WorkspaceError(422, "invalid_input", "保存的批量共享设置包含错位选源，请重新选源并创建批次。")
+    allow_free = _batch_free_generation(shared)
+    channel = str(shared.get("channel_key") or "default:default")
+    children = conn.execute(
+        """SELECT id, label, status, attempts, updated_at, payload_json FROM forge_batch_items
+           WHERE batch_id = ? AND (? IS NULL OR id = ?) ORDER BY item_index""",
+        (row["id"], item_id, item_id),
+    ).fetchall()
+    if item_id is not None:
+        if not children:
+            raise WorkspaceError(404, "batch_item_not_found", "未找到对应的批量子项。")
+        if children[0]["status"] not in ("failed", "cancelled"):
+            raise WorkspaceError(409, "batch_item_not_retryable", "该子项当前状态无需重试。")
+    targets = [c for c in children if c["status"] in ("failed", "cancelled", "queued")]
+    if not targets:
+        raise WorkspaceError(409, "batch_nothing_to_retry", "该批次没有可重试或可继续的子项。")
+    selection = {
+        c["id"]: _validate_retry_scope(c["payload_json"], allow_free=allow_free, split_mode=row["split_mode"])
+        for c in targets
+    }
+    if not _legacy_scope(row, shared) or not any(selection.values()):
+        return channel, set(selection), None
+
+    # Never resolve the current course defaults. Reject unavailable or foreign IDs.
+    ids = list(dict.fromkeys(sid for selected in selection.values() for sid in selected))
+    files = {
+        s["id"]: (s["filename"], s["version"])
+        for s in ready_forge_sources(conn, row["notebook_id"], ids, error_status=422)
+    }
+    items = [
+        ForgeBatchRetryItem(id=c["id"], label=c["label"], filenames=[files[sid][0] for sid in selection[c["id"]]])
+        for c in targets
+    ]
+    # This fingerprint binds confirmation to the target set, attempt and files shown.
+    snapshot = [row["notebook_id"], row["id"], item_id, row["shared_payload_json"], [tuple(c) for c in targets], files]
+    confirmation = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+    return channel, set(selection), ForgeBatchRetryPreview(items=items, confirmation=confirmation)
 
 
 def _whitelist_shared_config(kind: ForgeBatchKind, raw_config: dict[str, Any]) -> dict[str, Any]:
@@ -373,6 +427,7 @@ def _row_to_batch_response(
 ) -> ForgeBatchJobResponse:
     shared = _safe_json_loads(row["shared_payload_json"])
     model_label = sanitize_batch_text(str(shared.get("model_label") or ""), max_len=120)
+    items = [_row_to_item_response(item) for item in item_rows]
     return ForgeBatchJobResponse(
         id=str(row["id"]),
         notebook_id=str(row["notebook_id"]),
@@ -389,7 +444,8 @@ def _row_to_batch_response(
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
         finished_at=row["finished_at"],
-        items=[_row_to_item_response(item) for item in item_rows],
+        items=items,
+        needs_retry_confirmation=_legacy_scope(row, shared) and any(item.source_ids for item in items),
     )
 
 
@@ -721,10 +777,19 @@ class ForgeBatchManager:
         store: WorkspaceStore,
         notebook_id: str,
         batch_id: str,
+        *,
+        preview_retry: bool = False,
+        item_id: str | None = None,
     ) -> ForgeBatchJobResponse:
         self._ensure_recovered(store)
         with store.transaction(write=False) as conn:
-            return self._load_batch(conn, notebook_id, batch_id)
+            batch = self._load_batch(conn, notebook_id, batch_id)
+            if preview_retry:
+                row = conn.execute(
+                    "SELECT * FROM forge_batch_jobs WHERE id = ? AND notebook_id = ?", (batch_id, notebook_id),
+                ).fetchone()
+                _, _, batch.retry_preview = _retry_targets(conn, row, item_id)
+            return batch
 
     def create_batch(
         self,
@@ -863,6 +928,7 @@ class ForgeBatchManager:
             )
             stored_shared = {
                 **shared_bound,
+                "scope_validated": True,
                 "model_label": sanitize_batch_text(model_label, max_len=120),
                 "channel_key": channel_key,
             }
@@ -987,6 +1053,7 @@ class ForgeBatchManager:
         batch_id: str,
         *,
         item_id: str | None = None,
+        confirmation: str | None = None,
     ) -> ForgeBatchJobResponse:
         now = utc_now()
         only_item_ids: set[str] | None = None
@@ -1019,53 +1086,17 @@ class ForgeBatchManager:
                         self._cancelled_batches.discard(batch_id)
                         reserved_active = True
 
-                    shared = _safe_json_loads(row["shared_payload_json"])
-                    if misplaced_scope(shared, {"allow_free_generation"}):
-                        raise WorkspaceError(422, "invalid_input", "保存的批量共享设置包含错位选源，请重新选源并创建批次。")
-                    allow_free = _batch_free_generation(shared)
-                    channel_key = str(shared.get("channel_key") or "default:default")
-
-                    if item_id:
-                        item_row = conn.execute(
-                            "SELECT id, status, payload_json FROM forge_batch_items WHERE id = ? AND batch_id = ?",
-                            (item_id, batch_id),
-                        ).fetchone()
-                        if item_row is None:
-                            raise WorkspaceError(404, "batch_item_not_found", "未找到对应的批量子项。")
-                        if str(item_row["status"]) not in ("failed", "cancelled"):
-                            raise WorkspaceError(409, "batch_item_not_retryable", "该子项当前状态无需重试。")
-                        _validate_retry_scope(item_row["payload_json"], allow_free=allow_free, split_mode=row["split_mode"])
-                        conn.execute(
-                            """
-                            UPDATE forge_batch_items
-                            SET status = 'queued', error_message = '', updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (now, item_id),
+                    channel_key, only_item_ids, preview = _retry_targets(conn, row, item_id)
+                    if confirmation != (preview.confirmation if preview else None):
+                        raise WorkspaceError(
+                            409, "batch_retry_confirmation_required",
+                            "请重新核对本次重试的资料范围并确认，任务尚未加入队列。",
                         )
-                        only_item_ids = {item_id}
-                    else:
-                        for child in conn.execute(
-                            "SELECT payload_json FROM forge_batch_items WHERE batch_id = ? AND status IN ('failed', 'cancelled', 'queued')",
-                            (batch_id,),
-                        ):
-                            _validate_retry_scope(child["payload_json"], allow_free=allow_free, split_mode=row["split_mode"])
-                        conn.execute(
-                            """
-                            UPDATE forge_batch_items
-                            SET status = 'queued', error_message = '', updated_at = ?
-                            WHERE batch_id = ? AND status IN ('failed', 'cancelled')
-                            """,
-                            (now, batch_id),
-                        )
-                        queued_count = int(
-                            conn.execute(
-                                "SELECT COUNT(*) FROM forge_batch_items WHERE batch_id = ? AND status = 'queued'",
-                                (batch_id,),
-                            ).fetchone()[0]
-                        )
-                        if queued_count == 0:
-                            raise WorkspaceError(409, "batch_nothing_to_retry", "该批次没有可重试或可继续的子项。")
+                    conn.executemany(
+                        """UPDATE forge_batch_items SET status = 'queued', error_message = '', updated_at = ?
+                           WHERE batch_id = ? AND id = ? AND status IN ('failed', 'cancelled')""",
+                        [(now, batch_id, target) for target in only_item_ids],
+                    )
 
                     completed_cnt, failed_cnt, _, _ = _recount_batch_stats(conn, batch_id)
                     conn.execute(

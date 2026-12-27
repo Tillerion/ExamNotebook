@@ -780,7 +780,19 @@ class ForgeBatchCreateRequest(BaseModel):
 
 
 class ForgeBatchRetryRequest(BaseModel, extra="forbid"):
-    item_id: str | None = Field(default=None, max_length=100)
+    item_id: str | None = Field(default=None, min_length=1, max_length=100)
+    confirmation: str | None = Field(default=None, max_length=64)
+
+
+class ForgeBatchRetryItem(BaseModel):
+    id: str
+    label: str
+    filenames: list[str]
+
+
+class ForgeBatchRetryPreview(BaseModel):
+    items: list[ForgeBatchRetryItem]
+    confirmation: str
 
 
 class ForgeBatchItemResponse(BaseModel):
@@ -818,6 +830,8 @@ class ForgeBatchJobResponse(BaseModel):
     updated_at: str
     finished_at: str | None = None
     items: list[ForgeBatchItemResponse] = Field(default_factory=list)
+    needs_retry_confirmation: bool = False
+    retry_preview: ForgeBatchRetryPreview | None = None
 
 
 class ForgeBatchScopeGroup(BaseModel):

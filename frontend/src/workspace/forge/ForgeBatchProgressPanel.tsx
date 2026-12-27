@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { Button } from "../../components/ui/button"
+import { ForgeActionDialog } from "./ForgeActionDialog"
 import {
   AlertCircle,
   CheckCircle2,
@@ -17,11 +19,13 @@ import {
   FORGE_BATCHES_CHANGED_EVENT,
   isActiveForgeBatch,
   listForgeBatches,
+  previewForgeBatchRetry,
   retryForgeBatch,
   type ForgeBatchItem,
   type ForgeBatchItemStatus,
   type ForgeBatchJob,
   type ForgeBatchKind,
+  type ForgeBatchRetryPreview,
   type ForgeBatchStatus,
 } from "./forgeApi"
 
@@ -81,6 +85,11 @@ export function ForgeBatchProgressPanel({
   })
   const [panelCollapsed, setPanelCollapsed] = useState(false)
   const [busyBatchId, setBusyBatchId] = useState<string | null>(null)
+  const [pendingRetry, setPendingRetry] = useState<{
+    batch: ForgeBatchJob
+    itemId?: string
+    preview: ForgeBatchRetryPreview
+  } | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const prevCompletedByBatchRef = useRef<Map<string, number>>(new Map())
   const initializedRef = useRef(Boolean(initialBatches))
@@ -157,6 +166,7 @@ export function ForgeBatchProgressPanel({
     prevCompletedByBatchRef.current.clear()
     setActionError(null)
     setBusyBatchId(null)
+    setPendingRetry(null)
     initializedRef.current = Boolean(initialBatches)
     if (initialBatches) {
       for (const b of initialBatches) {
@@ -234,13 +244,22 @@ export function ForgeBatchProgressPanel({
     }
   }
 
-  const handleRetry = async (batchId: string, itemId?: string) => {
-    if (busyBatchId) return
+  const handleRetry = async (batch: ForgeBatchJob, itemId?: string, confirmation?: string) => {
+    if (busyBatchId || batch.notebook_id !== notebookId) return
+    const batchId = batch.id
     const targetNb = notebookId
     setBusyBatchId(batchId)
     setActionError(null)
     try {
-      const updated = await retryForgeBatch(targetNb, batchId, itemId)
+      if (batch.needs_retry_confirmation && !confirmation) {
+        const preview = await previewForgeBatchRetry(targetNb, batchId, itemId)
+        if (activeNotebookIdRef.current === targetNb) setPendingRetry({ batch, itemId, preview })
+        return
+      }
+      setPendingRetry(null)
+      const updated = confirmation
+        ? await retryForgeBatch(targetNb, batchId, itemId, confirmation)
+        : await retryForgeBatch(targetNb, batchId, itemId)
       if (activeNotebookIdRef.current !== targetNb) return
       setBatches((prev) => prev.map((b) => (b.id === updated.id ? updated : b)))
       setExpandedIds((prev) => new Set(prev).add(batchId))
@@ -299,6 +318,31 @@ export function ForgeBatchProgressPanel({
           <AlertCircle size={12} />
           <span>{actionError}</span>
         </div>
+      )}
+
+      {pendingRetry && pendingRetry.batch.notebook_id === notebookId && (
+        <ForgeActionDialog title="核对重试范围" onClose={() => setPendingRetry(null)}>
+          <p className="sn-retry-scope-note">
+            旧批次保存的资料可能与最初选择不同。确认后将向模型发送下列文件的内容，不含对话或后来新增的资料。
+          </p>
+          <div className="sn-forge-action-sources sn-retry-scope-list" tabIndex={0}>
+            {pendingRetry.preview.items.map((item) => (
+              <section key={item.id}>
+                <strong>{item.label} · {item.filenames.length} 份文件</strong>
+                <ul>{item.filenames.map((name, index) => <li key={index}>{name}</li>)}</ul>
+              </section>
+            ))}
+          </div>
+          <p className="sn-retry-scope-note">如需更改资料，请取消并重新创建批次。</p>
+          <div className="sn-forge-action-buttons">
+            <Button type="button" variant="outline" data-testid="retry-scope-cancel"
+              onClick={() => setPendingRetry(null)}>取消</Button>
+            <Button type="button" data-testid="retry-scope-confirm" disabled={Boolean(busyBatchId)}
+              onClick={() => void handleRetry(pendingRetry.batch, pendingRetry.itemId, pendingRetry.preview.confirmation)}>
+              确认重试 {pendingRetry.preview.items.length} 项
+            </Button>
+          </div>
+        </ForgeActionDialog>
       )}
 
       {!panelCollapsed && (
@@ -382,7 +426,7 @@ export function ForgeBatchProgressPanel({
                         className="sn-forge-job-action"
                         disabled={busyBatchId === batch.id}
                         data-testid="forge-batch-retry-all-btn"
-                        onClick={() => void handleRetry(batch.id)}
+                        onClick={() => void handleRetry(batch)}
                       >
                         <RotateCcw size={11} />
                         <span>
@@ -439,7 +483,7 @@ export function ForgeBatchProgressPanel({
                                 className="sn-forge-batch-item-btn is-retry"
                                 disabled={busyBatchId === batch.id}
                                 data-testid={`forge-batch-retry-item-${item.id}`}
-                                onClick={() => void handleRetry(batch.id, item.id)}
+                                onClick={() => void handleRetry(batch, item.id)}
                               >
                                 <RotateCcw size={11} />
                                 <span>重试</span>

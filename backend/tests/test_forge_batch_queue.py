@@ -407,6 +407,69 @@ def test_batch_retry_checks_saved_scope_before_requeue(isolated_client, single, 
         assert run.await_args.args[-1] == payload
 
 
+@pytest.mark.parametrize("kind", ["report", "quiz", "flashcards", "exam_paper"])
+@pytest.mark.parametrize("single", [True, False])
+def test_legacy_retry_confirms_saved_targets_before_requeue(isolated_client, kind, single):
+    client, ws = isolated_client
+    url = "/api/v1/notebooks/nb-a/forge/batches"
+    with (
+        patch.object(batch_service, "resolve_forge_provider_runtime", return_value=_fake_runtime()),
+        patch.object(batch_service.ForgeBatchManager, "_execute_single_item",
+                     side_effect=WorkspaceError(502, "mock", "模拟失败")) as run,
+    ):
+        created = client.post(url, headers=ACTION_HEADERS, json={
+            "kind": kind, "split_mode": "per_scope", "scopes": ["甲", "乙", "丙"],
+            "source_ids": ["src-a-2", "src-a-1"],
+        }).json()
+        bid = created["id"]
+        detail = f"{url}/{bid}"
+        settled = _poll_batch_until_settled(client, "nb-a", bid)
+        assert not settled.get("needs_retry_confirmation")
+        first, second, third = settled["items"]
+        with ws.lease() as store, store.transaction(write=True) as conn:
+            conn.execute("UPDATE forge_batch_jobs SET shared_payload_json='{}' WHERE id=?", (bid,))
+            conn.execute("UPDATE forge_batch_items SET status='completed' WHERE id=?", (first["id"],))
+            conn.execute("UPDATE forge_batch_items SET status='queued' WHERE id=?", (third["id"],))
+        before = client.get(detail).json()
+        target = {"item_id": second["id"]} if single else {}
+        params = {"preview_retry": True, **target}
+        with patch.object(batch_service.ForgeBatchManager, "_spawn_batch_runner") as spawn:
+            assert client.post(detail + "/retry", headers=ACTION_HEADERS, json=target).status_code == 409
+            assert before["needs_retry_confirmation"]
+            preview = client.get(detail, params=params).json()["retry_preview"]
+            assert [i["label"] for i in preview["items"]] == (["乙"] if single else ["乙", "丙"])
+            for item in preview["items"]:
+                assert item["filenames"] == ["训练卷2.pdf", "训练卷1.pdf"]
+            assert client.get(detail).json() == before
+            other = {} if single else {"item_id": second["id"]}
+            confirmed = {"confirmation": preview["confirmation"]}
+            assert client.post(detail + "/retry", headers=ACTION_HEADERS, json={**other, **confirmed}).status_code == 409
+            with ws.lease() as store, store.transaction(write=True) as conn:
+                conn.execute("UPDATE sources SET filename='新名称.pdf' WHERE id='src-a-1'")
+            assert client.post(detail + "/retry", headers=ACTION_HEADERS, json={**target, **confirmed}).status_code == 409
+            preview = client.get(detail, params=params).json()["retry_preview"]
+            with ws.lease() as store, store.transaction(write=True) as conn:
+                conn.execute("UPDATE sources SET index_status='failed' WHERE id='src-a-2'")
+            body = {**target, "confirmation": preview["confirmation"]}
+            assert client.post(detail + "/retry", headers=ACTION_HEADERS, json=body).status_code == 422
+            assert client.get(detail, params=params).status_code == 422
+            assert client.get(detail).json() == before
+            spawn.assert_not_called()
+        with ws.lease() as store:
+            with store.transaction(write=True) as conn:
+                conn.execute("UPDATE sources SET index_status='ready' WHERE id='src-a-2'")
+            _seed_ready_source(store, "nb-a", "later", "后来新增.pdf")
+        run.reset_mock()
+        run.side_effect = None
+        run.return_value = ("result", kind, "结果", 1)
+        assert client.post(detail + "/retry", headers=ACTION_HEADERS, json=body).status_code == 200
+        _poll_batch_until_settled(client, "nb-a", bid)
+        assert run.await_count == (1 if single else 2)
+        for call in run.await_args_list:
+            assert call.args[-1]["source_ids"] == ["src-a-2", "src-a-1"]
+            assert call.args[-1]["conversation_ids"] == []
+
+
 def test_schema_migration_adds_batch_tables_and_preserves_existing(tmp_path: Path) -> None:
     assert MIGRATIONS[-1][0] >= 38
     store = WorkspaceStore(tmp_path / "ws-schema")

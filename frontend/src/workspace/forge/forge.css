@@ -3795,6 +3795,11 @@
 .sn-forge-action-cards input { margin-block-start: 0.25em; }
 .sn-forge-action-cards span { overflow-wrap: anywhere; }
 .sn-forge-action-sources small { display: block; padding-inline: 9px; color: var(--sn-ink-muted); }
+.sn-retry-scope-note { margin: 0; line-height: 1.6; }
+.sn-retry-scope-list { min-width: 0; overflow-wrap: anywhere; line-height: 1.6; }
+.sn-retry-scope-list section { padding: 4px 6px; }
+.sn-retry-scope-list section + section { border-top: 1px solid var(--sn-border); padding-top: 10px; }
+.sn-retry-scope-list ul { margin: 4px 0 0; padding-inline-start: 1.4em; list-style: disc; }
 .sn-forge-action-details { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; }
 .sn-forge-action-details dt { color: var(--sn-ink-muted); }
 

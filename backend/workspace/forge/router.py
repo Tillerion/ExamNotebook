@@ -578,12 +578,14 @@ async def api_create_forge_batch(
 def api_get_forge_batch(
     notebook_id: str,
     batch_id: str,
+    preview_retry: bool = False,
+    item_id: str | None = Query(default=None, min_length=1, max_length=100),
     store: WorkspaceStore = Depends(get_workspace),
     batches: ForgeBatchManager = Depends(get_forge_batch_manager),
 ) -> ForgeBatchJobResponse:
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
-    return batches.get_batch(store, notebook_id, batch_id)
+    return batches.get_batch(store, notebook_id, batch_id, preview_retry=preview_retry, item_id=item_id)
 
 
 @router.post(
@@ -615,7 +617,9 @@ async def api_retry_forge_batch(
     batches: ForgeBatchManager = Depends(get_forge_batch_manager),
 ) -> ForgeBatchJobResponse:
     item_id = payload.item_id if payload is not None else None
-    return batches.retry_batch(manager, notebook_id, batch_id, item_id=item_id)
+    return batches.retry_batch(
+        manager, notebook_id, batch_id, item_id=item_id, confirmation=payload.confirmation if payload else None,
+    )
 
 
 @router.get(
