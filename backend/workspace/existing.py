@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import tempfile
 from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -65,6 +67,32 @@ def _invalid() -> WorkspaceError:
     return WorkspaceError(422, "invalid_workspace", "请选择完整的 ExamNotebook 工作区，需包含原件目录和有效数据库。")
 
 
+@contextmanager
+def _startup_reader(path: Path) -> Iterator[sqlite3.Connection]:
+    # Even mode=ro can create or rewrite -shm. Rebuild the WAL index only on
+    # a private copy, then recheck the real database under its writer lock.
+    wal = Path(f"{path}-wal")
+    if wal.exists():
+        def stamp(file: Path) -> tuple[int, int, int, int]:
+            info = file.stat()
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+        with tempfile.TemporaryDirectory(prefix="examnotebook-startup-") as directory:
+            snapshot = Path(directory) / path.name
+            before = stamp(path), stamp(wal)
+            shutil.copyfile(path, snapshot)
+            shutil.copyfile(wal, Path(directory) / wal.name)
+            if before != (stamp(path), stamp(wal)):
+                raise WorkspaceError(409, "workspace_busy", "数据库正在变化，请关闭其他应用后重试。")
+            with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True, timeout=0)) as conn:
+                yield conn
+        return
+
+    query = "?mode=ro" if Path(f"{path}-journal").exists() else "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(path.as_uri() + query, uri=True, timeout=0)) as conn:
+        yield conn
+
+
 def is_new_workspace(store: db.WorkspaceStore, *, configured: bool) -> bool:
     """Reject invalid roots before initialization. Only a blank, unregistered root is new."""
     path = store.db_path
@@ -81,12 +109,7 @@ def is_new_workspace(store: db.WorkspaceStore, *, configured: bool) -> bool:
             )
         if not path.stat().st_size or path.resolve() != path:
             raise WorkspaceError(422, "invalid_workspace", "工作区数据库为空或路径异常，请从完整备份恢复。")
-        # Cold WAL databases must not acquire sidecars just to reject a foreign
-        # schema. When a log exists, let SQLite read the committed WAL frames.
-        query = "?mode=ro"
-        if not any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-journal")):
-            query += "&immutable=1"
-        with closing(sqlite3.connect(path.as_uri() + query, uri=True, timeout=0)) as conn:
+        with _startup_reader(path) as conn:
             conn.execute("PRAGMA trusted_schema=OFF")
             conn.execute("BEGIN")
             validate_schema(conn, allow_upgrade=True, full=False)

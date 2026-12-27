@@ -1,5 +1,6 @@
 """Only synthetic workspaces. No external model or desktop profile required."""
 import json
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -333,6 +334,70 @@ def test_startup_rejects_before_initialization(tmp_path, monkeypatch, route, dam
         assert error.value.code == code
         assert snapshot() == before
         assert (config / "workspace-location.json").exists() == (route == "configured")
+
+
+@pytest.mark.parametrize("with_shm", [False, True])
+@pytest.mark.parametrize("kind", ["future", "foreign", "healthy"])
+def test_startup_cold_wal(tmp_path, with_shm, kind):
+    config = tmp_path / "config"
+    root = config / "workspace"
+    root.mkdir(parents=True)
+    source = db.WorkspaceStore(tmp_path / "source")
+    source.root.mkdir()
+    if kind != "foreign":
+        source.initialize()
+        _seed_sample_data(source)
+        shutil.copytree(source.originals, root / "originals")
+    with closing(sqlite3.connect(source.db_path)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        if kind == "future":
+            writer.execute(f"PRAGMA user_version={db.MIGRATIONS[-1][0] + 1}")
+        elif kind == "foreign":
+            writer.execute("CREATE TABLE unrelated(data)")
+        else:
+            writer.execute("UPDATE notebooks SET title='committed in WAL'")
+        writer.commit()
+        suffixes = ("", "-wal", "-shm") if with_shm else ("", "-wal")
+        for suffix in suffixes:
+            shutil.copyfile(f"{source.db_path}{suffix}", root / f"workspace.sqlite3{suffix}")
+
+    def snapshot():
+        return {p: p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+    before = snapshot()
+    for _ in range(2):
+        if kind == "healthy":
+            manager = db.WorkspaceManager(config)
+            assert manager.settings()["path"] == str(root)
+            with manager.lease() as store, store.transaction() as conn:
+                assert conn.execute("SELECT count(*) FROM notebooks WHERE title='committed in WAL'").fetchone()[0] == 2
+        else:
+            with pytest.raises(db.WorkspaceError) as error:
+                db.WorkspaceManager(config)
+            assert error.value.code == ("newer_workspace" if kind == "future" else "invalid_workspace")
+            assert snapshot() == before
+
+
+def test_startup_rejects_changing_wal_snapshot(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    manager = db.WorkspaceManager(config)
+    assert manager.settings()["path"] == str(config / "workspace")
+    with manager.lease() as store, closing(sqlite3.connect(store.db_path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("PRAGMA user_version=999")
+        copy = shutil.copyfile
+
+        def copy_then_commit(src, dst):
+            result = copy(src, dst)
+            if src == store.db_path:
+                writer.execute("PRAGMA user_version=1000")
+            return result
+
+        monkeypatch.setattr(shutil, "copyfile", copy_then_commit)
+        with pytest.raises(db.WorkspaceError) as error:
+            db.WorkspaceManager(config)
+        assert error.value.code == "workspace_busy"
 
 
 def test_startup_checks_writer_and_committed_wal_before_initialization(tmp_path, monkeypatch):
