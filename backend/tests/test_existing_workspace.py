@@ -1,6 +1,8 @@
 """Only synthetic workspaces. No external model or desktop profile required."""
+import json
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -188,7 +190,7 @@ def test_legacy_copy_upgrades_only_copy(pair, tmp_path, monkeypatch):
     assert client.post(BASE + "/existing/preview", json=request(legacy)).status_code == 409
     target = tmp_path / "upgraded"
     assert confirm(client, preview(client, request(legacy, target))).status_code == 200
-    for store, version in ((legacy, 36), (db.WorkspaceStore(target), 37)):
+    for store, version in ((legacy, db.MIGRATIONS[-2][0]), (db.WorkspaceStore(target), db.MIGRATIONS[-1][0])):
         with store.transaction() as conn:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == version
 
@@ -251,3 +253,171 @@ def test_blank_configured_db_is_not_reinitialized(pair, tmp_path):
     with pytest.raises(db.WorkspaceError, match="数据库为空"):
         db.WorkspaceManager(mgr.config_root)
     assert store.db_path.stat().st_size == 0
+
+
+@pytest.mark.parametrize("route", ["default", "env", "configured"])
+@pytest.mark.parametrize("damage,code", [
+    ("missing", "workspace_missing"), ("empty", "invalid_workspace"),
+    ("foreign", "invalid_workspace"), ("binary", "invalid_workspace"),
+    ("column", "invalid_workspace"), ("future", "newer_workspace"),
+])
+def test_startup_rejects_before_initialization(tmp_path, monkeypatch, route, damage, code):
+    config = tmp_path / "config"
+    root = config / "workspace" if route == "default" else tmp_path / "data"
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(config))
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(root))
+    config.mkdir()
+    if route == "configured":
+        (config / "workspace-location.json").write_text(json.dumps({"path": str(root)}), "utf-8")
+    store = db.WorkspaceStore(root)
+    store.originals.mkdir(parents=True)
+    (store.originals / "saved.txt").write_bytes(b"keep")
+    if damage == "empty":
+        store.db_path.touch()
+    elif damage == "binary":
+        store.db_path.write_bytes(b"invalid")
+    elif damage == "foreign":
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            conn.execute("CREATE TABLE unrelated(data)")
+    elif damage in ("future", "column"):
+        store.initialize()
+        with store.transaction(write=True) as conn:
+            if damage == "future":
+                conn.execute(f"PRAGMA user_version={db.MIGRATIONS[-1][0] + 1}")
+            else:
+                conn.execute("ALTER TABLE notebooks RENAME COLUMN title TO wrong_title")
+
+    def snapshot():
+        return {p: p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+    before = snapshot()
+    monkeypatch.setattr(db.WorkspaceStore, "initialize", lambda self, **kw: pytest.fail("unexpected initialization"))
+    for _ in range(2):
+        with pytest.raises(db.WorkspaceError) as error:
+            db.WorkspaceManager(config if route == "default" else None, serving=True)
+        assert error.value.code == code
+        assert snapshot() == before
+        assert (config / "workspace-location.json").exists() == (route == "configured")
+
+
+def test_startup_checks_writer_and_committed_wal_before_initialization(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    manager = db.WorkspaceManager(config)
+    assert manager.settings()["path"] == str(config / "workspace")
+    monkeypatch.setattr(db.WorkspaceStore, "initialize", lambda self, **kw: pytest.fail("unexpected initialization"))
+    with manager.lease() as store, closing(sqlite3.connect(store.db_path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(db.WorkspaceError) as busy:
+            db.WorkspaceManager(config)
+        assert busy.value.code == "workspace_busy"
+        writer.execute(f"PRAGMA user_version={db.MIGRATIONS[-1][0] + 1}")
+        writer.commit()
+        db_before = store.db_path.read_bytes()
+        wal = Path(f"{store.db_path}-wal")
+        wal_before = wal.read_bytes()
+        with pytest.raises(db.WorkspaceError) as newer:
+            db.WorkspaceManager(config)
+        assert newer.value.code == "newer_workspace"
+        assert wal.read_bytes() == wal_before and store.db_path.read_bytes() == db_before
+
+
+@pytest.mark.parametrize("phase", ["source", "published"])
+@pytest.mark.parametrize("change", ["missing", "longer", "same", "note"])
+def test_migrate_rejects_changed_originals(tmp_path, monkeypatch, phase, change):
+    from backend.workspace.sources import sync_note_to_source
+
+    config = tmp_path / "config"
+    manager = db.WorkspaceManager(config)
+    assert Path(manager.settings()["path"]).is_relative_to(tmp_path)
+    store = manager.migrate(tmp_path / "current")
+    ids = _seed_sample_data(store)
+    key = ids["storage_key"]
+    if change == "note":
+        sync_note_to_source(store, notebook_id=ids["nb_active"], note_id=ids["note_id"])
+        with store.transaction() as conn:
+            key = conn.execute("SELECT storage_key FROM sources WHERE note_id=?", (ids["note_id"],)).fetchone()[0]
+
+    def damage(path):
+        if change == "missing":
+            path.unlink()
+        else:
+            data = path.read_bytes()
+            path.write_bytes(data + b"!" if change == "longer" else b"!" + data[1:])
+
+    target = tmp_path / "destination"
+    original = store.originals / key
+    if phase == "source":
+        damage(original)
+        monkeypatch.setattr(manager, "_copy_originals", lambda *_: pytest.fail("copied invalid source"))
+    else:
+        publish = manager._publish_staged_workspace
+
+        def publish_changed(*args):
+            publish(*args)
+            damage(target / "originals" / key)
+
+        monkeypatch.setattr(manager, "_publish_staged_workspace", publish_changed)
+    before = original.read_bytes() if original.exists() else None
+    location = manager.location_file.read_bytes()
+    with pytest.raises(db.WorkspaceError) as error:
+        manager.migrate(target)
+    assert error.value.code in ("missing_original", "damaged_original")
+    assert not target.exists()
+    assert manager.location_file.read_bytes() == location
+    assert (original.read_bytes() if original.exists() else None) == before
+    assert manager.settings()["path"] == str(store.root)
+    assert db.WorkspaceManager(config).settings()["path"] == str(store.root)
+
+
+@pytest.mark.parametrize("omission", ["enumeration", "database"])
+def test_migrate_requires_complete_published_manifest(pair, tmp_path, monkeypatch, omission):
+    manager, _, client = pair
+    assert Path(manager.settings()["path"]).is_relative_to(tmp_path)
+    with manager.lease() as store:
+        ids = _seed_sample_data(store)
+    target = tmp_path / "destination"
+    if omission == "enumeration":
+        monkeypatch.setattr(manager, "_copy_originals", lambda *_: [])
+    else:
+        publish = manager._publish_staged_workspace
+
+        def omit_row(*args):
+            publish(*args)
+            with db.WorkspaceStore(target).transaction(write=True) as conn:
+                conn.execute("DELETE FROM sources WHERE id=?", (ids["src_id"],))
+
+        monkeypatch.setattr(manager, "_publish_staged_workspace", omit_row)
+    response = client.put(BASE, json={"path": str(target)})
+    assert response.status_code == 422
+    assert not target.exists() and not manager.location_file.exists()
+    assert manager.settings()["path"] == str(store.root)
+    assert (store.originals / ids["storage_key"]).is_file()
+
+
+def test_first_start_upgrade_and_repeated_migration_with_note(tmp_path, monkeypatch):
+    from backend.workspace.sources import sync_note_to_source
+
+    config = tmp_path / "config"
+    (config / "workspace").mkdir(parents=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:-1])
+        manager = db.WorkspaceManager(config)
+        assert manager.new_workspace and manager.settings()["path"] == str(config / "workspace")
+        with manager.lease() as store:
+            ids = _seed_sample_data(store)
+            sync_note_to_source(store, notebook_id=ids["nb_active"], note_id=ids["note_id"])
+            originals = {p.relative_to(store.root): p.read_bytes() for p in store.originals.rglob("*") if p.is_file()}
+            assert len(originals) == 2
+    manager = db.WorkspaceManager(config)
+    assert not manager.new_workspace
+    for path in (tmp_path / "second", tmp_path / "third"):
+        old = Path(manager.settings()["path"])
+        manager.migrate(path)
+        manager = db.WorkspaceManager(config)
+        assert manager.settings()["path"] == str(path)
+        for rel, data in originals.items():
+            assert (old / rel).read_bytes() == (path / rel).read_bytes() == data
+        with manager.lease() as store, store.transaction() as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == db.MIGRATIONS[-1][0]
+            assert conn.execute("SELECT count(*) FROM sources").fetchone()[0] == 2
