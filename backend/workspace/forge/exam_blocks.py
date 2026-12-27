@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-_OPTION = re.compile(r"(?m)^[ \t]*(?:[-*+] )?(?:\*\*)?([A-F])[.．、](?:\*\*)?\s+")
+_OPTION = re.compile(r"(?m)^[ \t]*(?:[-*+•][ \t]+)?(?:\*\*)?([A-F])(?:\*\*)?[.．、](?:\*\*)?\s+")
 _HEADING = re.compile(r"^#{1,4}\s+(.+)$")
 _QUESTION = re.compile(r"^(?:\*\*)?(?:第\s*(\d+)\s*题|([0-9]+)[.．、](?=$|\s|\*\*|[（(【\u4e00-\u9fff]))\s*(?:\*\*)?\s*(.*)$")
 _KEY_HEADING = re.compile(r"^(?:【|\*\*)*(?:参考答案|标准答案|参考解答|答案与解析|答案及解析|试题解析|评分标准)")

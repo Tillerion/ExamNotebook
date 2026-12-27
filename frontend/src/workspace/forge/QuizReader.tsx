@@ -18,6 +18,7 @@ import type { InteractiveQuizViewProps } from "./InteractiveQuizView"
 import { resolveSourceIdFromCitation, SourceChip, StudySourceLink, useForgeShowSources } from "./SourceChip"
 import { StudyHint } from "./StudyHint"
 import { StudyQuestionTutor } from "./StudyQuestionTutor"
+import { choiceOptions, restoreChoiceDraft } from "./choiceOptions"
 
 type Drafts = Record<number, string | boolean | string[]>
 type QuizReaderProps = Pick<InteractiveQuizViewProps, "onAskTutor" | "onOpenSource"> & {
@@ -54,7 +55,9 @@ function loadProgress(key: string, session: QuizSession) {
     if (session.questions[stored.position] && Number.isInteger(stored.position)) position = stored.position
     for (const q of session.questions) {
       if (session.answers[q.index] || session.status === "completed") continue
-      const value = stored.drafts?.[q.index]
+      const draft = stored.drafts?.[q.index]
+      const value = draft != null && !stored.choiceLabels && (q.type === "multiple_choice" || q.type === "single_choice")
+        ? restoreChoiceDraft(q.options.map(stripInlineCitationNoise), draft) : draft
       if (q.type === "multiple_choice" ? Array.isArray(value) && value.every(v => typeof v === "string")
         : typeof value === (q.type === "true_false" ? "boolean" : "string")) drafts[q.index] = value
     }
@@ -99,7 +102,7 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
   useEffect(() => {
     try {
       const ungraded = Object.fromEntries(Object.entries(drafts).filter(([idx]) => !answers[idx] && !session.pending_short?.[idx]))
-      scopedStorage("sessionStorage").setItem(key, JSON.stringify({ position, drafts: ungraded }))
+      scopedStorage("sessionStorage").setItem(key, JSON.stringify({ position, drafts: ungraded, choiceLabels: true }))
     } catch { /* Keep the live in-memory draft. */ }
   }, [key, drafts, position, answers, session.pending_short])
 
@@ -159,8 +162,11 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
           const truth = q.type === "true_false"
           const fill = q.type === "fill_blank"
           const short = q.type === "short_answer"
+          const options = truth ? ["正确", "错误"] : q.options.map(stripInlineCitationNoise)
+          const choices = choiceOptions(options)
+          const reviewOnly = (multi || q.type === "single_choice") && (!choices.length || (!pending && q.answer == null))
           const submitted = session.pending_short?.[i]
-          const canGiveUp = !mock && !grade && !(short && submitted)
+          const canGiveUp = !reviewOnly && !mock && !grade && !(short && submitted)
           const giveUpBtn = canGiveUp ? (
             <Button
               type="button"
@@ -174,10 +180,9 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
               <HelpCircle size={14} aria-hidden="true" /> 我不会
             </Button>
           ) : null
-          const confirm = !short && !mock && !grade && (multi || fill || !instant)
+          const confirm = !reviewOnly && !short && !mock && !grade && (multi || fill || !instant)
           const saved = session.in_mistake_book_indices?.includes(i)
           const collected = grade?.is_correct ? session.collected_indices?.includes(i) : saved
-          const options = truth ? ["正确", "错误"] : q.options.map(stripInlineCitationNoise)
           const change = (answer: Drafts[number]) => {
             if (busy || grade) return
             setProgress(prev => ({ ...prev, drafts: { ...prev.drafts, [i]: answer } }))
@@ -214,10 +219,11 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
                 onClick={() => onReference(i, String(draft))}>提交并查看参考答案</Button>)}
             </section> : fill ? <input type="text" className="sn-forge-input sn-study-fill" disabled={!!grade || busy}
               placeholder="输入填空答案…" value={String(value ?? "")} onChange={event => change(event.target.value)} />
-              : <div className="sn-study-options">
-                {options.map((opt, idx) => {
-                  const prefix = opt.match(/^\s*([A-F])\s*[.、．:：）)]\s*/i)
-                  const letter = prefix?.[1].toUpperCase() ?? String.fromCharCode(65 + idx)
+              : reviewOnly ? <div className="sn-study-text">
+                <p>标号或答案有歧义，仅供复习。</p>
+                {options.map((opt, idx) => <SafeMarkdownContent key={idx} content={opt} />)}
+              </div> : <div className="sn-study-options">
+                {choices.map(({ letter, text }, idx) => {
                   const choice = truth ? idx === 0 : letter
                   const list = Array.isArray(value) ? value : []
                   const picked = multi ? list.includes(letter) : value === choice
@@ -227,10 +233,10 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
                   const optionLocked = Boolean(grade || busy)
                   return <button key={idx} type="button" className="sn-study-option" data-state={state}
                     aria-disabled={optionLocked || undefined} aria-pressed={picked}
-                    aria-label={grade ? undefined : opt}
+                    aria-label={grade ? undefined : truth ? text : letter + ". " + text}
                     onClick={() => { if (!optionLocked) change(multi ? picked ? list.filter(x => x !== letter) : [...list, letter] : choice) }}>
                     {!truth && <b>{letter}</b>}
-                    <div className="sn-study-text"><SafeMarkdownContent content={opt.slice(prefix?.[0].length ?? 0)} /></div>
+                    <div className="sn-study-text"><SafeMarkdownContent content={text} /></div>
                     {grade && (right || picked) ? <span className="sn-study-verdict">
                       {right ? <><CheckCircle2 size={18}/>{multi && !picked ? "漏选" : "正确"}</>
                         : <><XCircle size={18}/>错选</>}

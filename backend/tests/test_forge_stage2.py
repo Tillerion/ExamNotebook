@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import permutations
 import json
 from pathlib import Path
 import uuid
@@ -356,6 +357,65 @@ def test_grade_fill_blank_requires_a_complete_answer(answer, attempt, correct):
 def test_fill_symbol_case(key, attempt, correct):
     q = quiz_service.QuizQuestion(index=0, type="fill_blank", stem="填空", answer=key)
     assert quiz_service.grade_answer(q, attempt) is correct
+
+
+@pytest.mark.parametrize("style", ["{}.", "**{}.**", "- {}.", "- **{}.**"])
+def test_permuted_choice_labels(style):
+    from backend.workspace.forge.exam_selection import extract_exam_questions
+
+    for order in permutations("ABCD"):
+        options = [f"{style.format(letter)} {ord(letter) - 64}" for letter in order]
+        for kind, key in (("single_choice", "C"), ("multiple_choice", ["B", "D"])):
+            section = "单项选择题" if kind == "single_choice" else "多项选择题"
+            paper = f"## 一、{section}\n\n1. 选数\n\n" + "\n".join(options) + "\n\n## 参考答案\n\n1. " + "、".join(key)
+            item, = extract_exam_questions(paper)
+            assert (item.kind, list(item.options), item.grade_answer) == (kind, options, key)
+            q = quiz_service.QuizQuestion(index=0, type=kind, stem="选数", options=options,
+                                          answer=key, explanation="按数值选择")
+            assert quiz_service._valid_generated_question(q)
+            assert quiz_service.canonical_retry_answer(kind, options, key) == key
+            assert quiz_service._option_indices(kind, options, key) == {order.index(k) for k in key}
+            assert quiz_service._wrong_option_indices(kind, options, key, ["A"]) == {order.index("A")}
+        assert quiz_service.canonical_retry_answer("single_choice", options, "3") == "C"
+
+
+@pytest.mark.parametrize("options,key", [
+    (["**C.** 七", "A. 八", "- C. 九", "B. 十"], "A"),
+    (["**C.** 七", "八", "九", "十"], "C"),
+    (["A. 七", "B. 八", "C. 九", "D. 十"], "C. 七"),
+    (["A. 七", "B. 七", "C. 九", "D. 十"], "七"),
+    (["七", "八", "九", "十"], ["A", "E"]),
+    (["七", "八", "九", "十"], ["A", "A"]),
+    (["C", "D", "B", "A"], "C"),
+    (["A. **七**", "B. 七", "C. 九", "D. 十"], "A"),
+])
+def test_mistake_key_must_be_unambiguous(options, key):
+    kind = "multiple_choice" if isinstance(key, list) else "single_choice"
+    assert quiz_service.canonical_retry_answer(kind, options, key) is None
+
+
+@pytest.mark.parametrize("mode", ["instant", "mock"])
+def test_legacy_ambiguous_session_cannot_record_attempts(isolated_client, mode):
+    client, ws = isolated_client
+    nb = client.post("/api/v1/notebooks", json={"title": "旧题"}, headers=WRITE).json()["id"]
+    path = f"/api/v1/notebooks/{nb}/forge/quizzes"
+    session = client.post(path, json={"mode": mode, "source_ids": [_seed_source(ws, nb)],
+                                      "counts": {"single_choice": 2}}, headers=WRITE).json()
+    sid = session["id"]
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        questions = json.loads(conn.execute("SELECT questions_json FROM forge_quiz_sessions WHERE id=?", (sid,)).fetchone()[0])
+        questions[1]["options"] = ["**C.** 七", "A. 八", "- C. 九", "B. 十"]
+        raw = json.dumps(questions)
+        conn.execute("UPDATE forge_quiz_sessions SET questions_json=? WHERE id=?", (raw, sid))
+    if mode == "mock":
+        result = client.post(f"{path}/{sid}/submit", json={"answers": {"0": "A", "1": "A"}}, headers=WRITE)
+    else:
+        result = client.post(f"{path}/{sid}/answer", json={"question_index": 1, "user_answer": "A"}, headers=WRITE)
+    assert result.status_code == 409
+    assert client.get(f"/api/v1/notebooks/{nb}/forge/mistakes").json() == []
+    with ws.lease() as store, store.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM forge_quiz_attempts WHERE session_id=?", (sid,)).fetchone()[0] == 0
+        assert conn.execute("SELECT questions_json FROM forge_quiz_sessions WHERE id=?", (sid,)).fetchone()[0] == raw
 
 
 def test_batch_submit_cannot_regrade_an_instant_session(isolated_client):
