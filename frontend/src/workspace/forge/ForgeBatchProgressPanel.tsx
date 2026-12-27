@@ -94,6 +94,9 @@ export function ForgeBatchProgressPanel({
   const prevCompletedByBatchRef = useRef<Map<string, number>>(new Map())
   const initializedRef = useRef(Boolean(initialBatches))
   const activeNotebookIdRef = useRef(notebookId)
+  // Workspace passes an inline callback. A new identity must not reset a pending preview.
+  const onForgeDataChangedRef = useRef(onForgeDataChanged)
+  onForgeDataChangedRef.current = onForgeDataChanged
   const requestSeqRef = useRef(0)
   const inFlightControllerRef = useRef<AbortController | null>(null)
   activeNotebookIdRef.current = notebookId
@@ -127,10 +130,10 @@ export function ForgeBatchProgressPanel({
         return auto
       })
       if (anyProgress) {
-        onForgeDataChanged?.()
+        onForgeDataChangedRef.current?.()
       }
     },
-    [onForgeDataChanged],
+    [],
   )
 
   const refreshNow = useCallback(
@@ -329,7 +332,12 @@ export function ForgeBatchProgressPanel({
             {pendingRetry.preview.items.map((item) => (
               <section key={item.id}>
                 <strong>{item.label} · {item.filenames.length} 份文件</strong>
-                <ul>{item.filenames.map((name, index) => <li key={index}>{name}</li>)}</ul>
+                <ul>{item.filenames.map((name, index) => (
+                  <li key={index}>
+                    {name}
+                    {item.versions?.[index] != null && <small>第 {item.versions[index]} 版</small>}
+                  </li>
+                ))}</ul>
               </section>
             ))}
           </div>

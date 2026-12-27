@@ -319,6 +319,28 @@ describe("ForgeBatchModal", () => {
 })
 
 describe("ForgeBatchProgressPanel", () => {
+  it("keeps the preview on same-course parent renders and clears it on course switch", async () => {
+    const batch = { ...makeSampleBatch({ split_mode: "per_scope" }), needs_retry_confirmation: true }
+    const initialBatches = [batch]
+    mockPreviewRetry.mockResolvedValue({
+      confirmation: "scope-check",
+      items: [{ id: "fbitem_2", label: "第二章", filenames: ["讲义.md"], versions: [2] }],
+    })
+    const render = (id: string) => root.render(
+      <ForgeBatchProgressPanel notebookId={id} initialBatches={initialBatches} onForgeDataChanged={() => {}} />,
+    )
+    await act(async () => render(batch.notebook_id))
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="forge-batch-retry-all-btn"]')!.click())
+    const dialog = document.querySelector("dialog")!
+    expect(dialog).not.toBeNull()
+    await act(async () => render(batch.notebook_id))
+    expect(document.querySelector("dialog")).toBe(dialog)
+    expect(dialog.textContent).toContain("第 2 版")
+    await act(async () => render("other"))
+    expect(document.querySelector("dialog")).toBeNull()
+    expect(mockRetryForgeBatch).not.toHaveBeenCalled()
+  })
+
   it("does not retry if a saved file is unavailable", async () => {
     const batch = { ...makeSampleBatch({ split_mode: "per_scope" }), needs_retry_confirmation: true }
     mockPreviewRetry.mockRejectedValueOnce(new Error("资料已移除"))

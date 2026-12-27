@@ -18,6 +18,7 @@ from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
 from ..preferences import resolve_effective_learning_profile
 from .grounding import (
+    ConfirmedSources,
     CONDENSED_TYPESETTING_RULES,
     DIFFICULTY_DESCRIPTIONS,
     EXAM_CRAFT_RUBRIC,
@@ -439,6 +440,7 @@ async def generate_flashcards_batch(
     req: FlashcardGenerateRequest,
     *,
     on_stage: Any = None,
+    confirmed_sources: ConfirmedSources | None = None,
     saved_fronts: frozenset[str] = frozenset(),
     on_batch_saved: Callable[[frozenset[str]], None] | None = None,
 ) -> list[FlashcardResponse]:
@@ -477,6 +479,7 @@ async def generate_flashcards_batch(
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
             budget=fc_budget,
+            confirmed_sources=confirmed_sources,
             follow_source=(req.count_mode == "auto"),
             query_hint=fc_query or None,
         )

@@ -540,7 +540,7 @@ export interface ForgeBatchItem {
 
 export interface ForgeBatchRetryPreview {
   confirmation: string
-  items: { id: string; label: string; filenames: string[] }[]
+  items: { id: string; label: string; filenames: string[]; versions?: number[] }[]
 }
 
 export interface ForgeBatchJob {

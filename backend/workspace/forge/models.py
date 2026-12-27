@@ -788,6 +788,7 @@ class ForgeBatchRetryItem(BaseModel):
     id: str
     label: str
     filenames: list[str]
+    versions: list[int]
 
 
 class ForgeBatchRetryPreview(BaseModel):

@@ -19,6 +19,7 @@ from .blueprint_service import (
 )
 from .exam_blocks import _ANSWER, _EXPLANATION, _OPTION, _QUESTION, ExamBlock, numbered_exam_blocks, split_exam_answer
 from .grounding import (
+    ConfirmedSources,
     CONDENSED_TYPESETTING_RULES,
     CREATIVITY_LEVEL_DESCRIPTIONS,
     DIFFICULTY_DESCRIPTIONS,
@@ -529,6 +530,7 @@ async def create_exam_paper(
     req: ExamPaperCreateRequest,
     *,
     on_stage: Any = None,
+    confirmed_sources: ConfirmedSources | None = None,
     avoid_stems: list[str] | None = None,
     batch_index: int = 1,
     batch_total: int = 1,
@@ -567,6 +569,7 @@ async def create_exam_paper(
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
             budget=budget,
+            confirmed_sources=confirmed_sources,
             follow_source=follow_src,
             query_hint=exam_query or None,
         )

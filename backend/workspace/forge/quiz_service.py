@@ -23,6 +23,7 @@ from .blueprint_service import (
 )
 from .execution_plan import resolve_model_capability
 from .grounding import (
+    ConfirmedSources,
     CONDENSED_TYPESETTING_RULES,
     CREATIVITY_LEVEL_DESCRIPTIONS,
     DIFFICULTY_DESCRIPTIONS,
@@ -538,6 +539,7 @@ async def create_quiz_session(
     req: QuizCreateRequest,
     *,
     on_stage: Any = None,
+    confirmed_sources: ConfirmedSources | None = None,
 ) -> QuizSessionResponse:
     if req.mode != "mistake_retry" and req.count_mode == "fixed" and "counts" not in req.model_fields_set:
         with store.transaction(write=False) as conn:
@@ -545,14 +547,14 @@ async def create_quiz_session(
         counts = defaults.instant if req.mode == "instant" else defaults.mock
         req = req.model_copy(update={"counts": counts.model_dump()})
     if req.mode != "instant":
-        return await _create_quiz_session(store, notebook_id, req, on_stage=on_stage)
+        return await _create_quiz_session(store, notebook_id, req, on_stage=on_stage, confirmed_sources=confirmed_sources)
     request_json = json.dumps(req.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
     lock_key = (store.root, notebook_id, request_json)
     lock = _quiz_generation_locks.setdefault(lock_key, asyncio.Lock())
     if lock.locked():
         raise WorkspaceError(409, "quiz_generation_in_progress", "相同的即时测验正在生成。")
     async with lock:
-        return await _create_quiz_session(store, notebook_id, req, on_stage=on_stage)
+        return await _create_quiz_session(store, notebook_id, req, on_stage=on_stage, confirmed_sources=confirmed_sources)
 
 
 def _parse_quiz_questions(parsed: dict | None) -> list[QuizQuestion]:
@@ -666,6 +668,7 @@ async def _create_quiz_session(
     req: QuizCreateRequest,
     *,
     on_stage: Any = None,
+    confirmed_sources: ConfirmedSources | None = None,
 ) -> QuizSessionResponse:
     # Mode: mistake_retry builds directly from active mistakes without calling LLM
     if req.mode == "mistake_retry":
@@ -788,6 +791,7 @@ async def _create_quiz_session(
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
             budget=quiz_budget,
+            confirmed_sources=confirmed_sources,
             follow_source=follow_source,
             query_hint=req.extra_prompt.strip() or None,
         )

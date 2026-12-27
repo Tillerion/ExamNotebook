@@ -1019,6 +1019,10 @@ def _select_paired_answer_chunks(
     return [all_rows[i] for i in sorted(picked)]
 
 
+# Internal only. One confirmed retry item maps source IDs to (filename, version).
+ConfirmedSources = dict[str, tuple[str, int]]
+
+
 def ready_forge_sources(
     conn: sqlite3.Connection,
     notebook_id: str,
@@ -1026,6 +1030,7 @@ def ready_forge_sources(
     *,
     limit: int = -1,
     error_status: int = 400,
+    confirmed_sources: ConfirmedSources | None = None,
 ) -> list[sqlite3.Row]:
     """Only omission selects defaults. Explicit selections must be usable in full."""
     if source_ids is not None and not source_ids:
@@ -1049,6 +1054,15 @@ def ready_forge_sources(
         """,
         (notebook_id, *ids, INDEX_VERSION, limit),
     ).fetchall()
+    # Compare the exact rows used to read chunks, in the same SQLite snapshot.
+    # No lock or transaction is held while waiting for the model.
+    if confirmed_sources is not None and {
+        s["id"]: (s["filename"], s["version"]) for s in rows
+    } != confirmed_sources:
+        raise WorkspaceError(
+            409, "batch_retry_sources_changed",
+            "确认后的资料已变更或不可用，本项未发送。请检查资料后重新预览并确认重试。",
+        )
     if ids and len(rows) != len(ids):
         available = {row["id"] for row in rows}
         missing = [str(i) for i, sid in enumerate(ids, 1) if sid not in available]
@@ -1066,6 +1080,7 @@ def collect_course_evidence(
     notebook_id: str,
     *,
     source_ids: list[str] | None = None,
+    confirmed_sources: ConfirmedSources | None = None,
     conversation_ids: list[str] | None = None,
     requested_difficulty: ForgeDifficulty | None = None,
     allow_empty_evidence: bool = False,
@@ -1121,6 +1136,10 @@ def collect_course_evidence(
     clean_conv_ids = list(
         dict.fromkeys(c.strip() for c in (conversation_ids or []) if c and c.strip())
     )
+    if confirmed_sources is not None and (
+        not source_ids_explicit or clean_conv_ids or set(clean_source_ids) != confirmed_sources.keys()
+    ):
+        raise WorkspaceError(409, "batch_retry_scope_changed", "资料范围已变更，本项未发送。请重新预览并确认重试。")
     if max(len(clean_source_ids), len(clean_conv_ids)) > _MAX_GROUNDING_ID_LIST:
         raise WorkspaceError(422, "invalid_input", f"资料或对话最多各选 {_MAX_GROUNDING_ID_LIST} 项，请缩小范围。")
 
@@ -1189,6 +1208,7 @@ def collect_course_evidence(
         conn, notebook_id,
         clean_source_ids if source_ids_explicit or conv_ids_explicit else None,
         limit=-1 if source_ids_explicit else 20,
+        confirmed_sources=confirmed_sources,
     )
 
     chunks: list[GroundedChunk] = []

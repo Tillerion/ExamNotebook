@@ -470,6 +470,110 @@ def test_legacy_retry_confirms_saved_targets_before_requeue(isolated_client, kin
             assert call.args[-1]["conversation_ids"] == []
 
 
+@pytest.mark.parametrize("kind, entry", [
+    ("report", "create_report"), ("quiz", "create_quiz_session"),
+    ("flashcards", "generate_flashcards_batch"), ("exam_paper", "create_exam_paper"),
+])
+@pytest.mark.parametrize("single", [True, False])
+def test_legacy_retry_rechecks_version_at_evidence_read(isolated_client, kind, entry, single):
+    client, ws = isolated_client
+    url = "/api/v1/notebooks/nb-a/forge/batches"
+    with (
+        patch.object(batch_service, "resolve_forge_provider_runtime", return_value=_fake_runtime()),
+        patch.object(batch_service.ForgeBatchManager, "_execute_single_item",
+                     side_effect=WorkspaceError(502, "mock", "模拟失败")),
+    ):
+        bid = client.post(url, headers=ACTION_HEADERS, json={
+            "kind": kind, "split_mode": "per_scope", "scopes": ["甲", "乙"], "source_ids": ["src-a-1"],
+        }).json()["id"]
+        first, second = _poll_batch_until_settled(client, "nb-a", bid)["items"]
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        conn.execute("UPDATE forge_batch_jobs SET shared_payload_json='{}' WHERE id=?", (bid,))
+        conn.execute("UPDATE forge_batch_items SET status='completed' WHERE id=?", (first["id"],))
+    detail = f"{url}/{bid}"
+    target = {"item_id": second["id"]} if single else {}
+    params = {"preview_retry": True, **target}
+    preview = client.get(detail, params=params).json()["retry_preview"]
+    body = {**target, "confirmation": preview["confirmation"]}
+    generate = getattr(batch_service, entry)
+
+    async def replace_before_read(store, *args, **kwargs):
+        # Even a scheduler-side check just before calling the service is too early.
+        with store.transaction(write=True) as conn:
+            conn.execute("UPDATE sources SET version=2 WHERE id='src-a-1'")
+            conn.execute("UPDATE source_chunks SET source_version=2, text='未经确认的新稿' WHERE source_id='src-a-1'")
+        return await generate(store, *args, **kwargs)
+
+    with patch.object(batch_service, entry, side_effect=replace_before_read):
+        assert client.post(detail + "/retry", headers=ACTION_HEADERS, json=body).status_code == 200
+        done, failed = _poll_batch_until_settled(client, "nb-a", bid)["items"]
+    assert done["status"] == "completed" and done["attempts"] == first["attempts"]
+    assert failed["status"] == "failed" and "重新预览并确认" in failed["error_message"]
+    assert client.post(detail + "/retry", headers=ACTION_HEADERS, json=body).status_code == 409
+    renewed = client.get(detail, params=params).json()["retry_preview"]
+    assert renewed["confirmation"] != preview["confirmation"]
+    assert [x["id"] for x in renewed["items"]] == [second["id"]]
+    assert renewed["items"][0]["versions"] == [2]
+
+
+def test_legacy_retry_reads_only_confirmed_scope_in_one_snapshot(isolated_client):
+    from backend.workspace.forge import grounding
+
+    _, ws = isolated_client
+    confirmed = {"src-a-1": ("训练卷1.pdf", 1)}
+    ready = grounding.ready_forge_sources
+    with ws.lease() as store, store.transaction() as conn:
+        def replace_after_check(*args, **kwargs):
+            rows = ready(*args, **kwargs)
+            with store.transaction(write=True) as writer:
+                writer.execute("UPDATE sources SET version=2 WHERE id='src-a-1'")
+                writer.execute("UPDATE source_chunks SET source_version=2, text='新稿' WHERE source_id='src-a-1'")
+            return rows
+
+        with patch.object(grounding, "ready_forge_sources", side_effect=replace_after_check):
+            bundle = grounding.collect_course_evidence(
+                conn, "nb-a", source_ids=["src-a-1"], confirmed_sources=confirmed,
+            )
+        assert [chunk.text for chunk in bundle.chunks] == ["训练卷1.pdf 核心知识点正文"]
+        for ids, chats in [(None, []), (["src-a-2"], []), (["src-a-1"], ["other"])]:
+            with pytest.raises(WorkspaceError, match="重新预览并确认"):
+                grounding.collect_course_evidence(
+                    conn, "nb-a", source_ids=ids, conversation_ids=chats, confirmed_sources=confirmed,
+                )
+
+
+def test_legacy_queued_retry_cannot_replay_after_restart(isolated_client):
+    from backend.workspace.forge.models import ForgeBatchCreateRequest
+
+    _, ws = isolated_client
+    with (
+        ws.lease() as store,
+        patch.object(batch_service, "resolve_forge_provider_runtime", return_value=_fake_runtime()),
+        patch.object(batch_service.ForgeBatchManager, "_spawn_batch_runner"),
+    ):
+        mgr = batch_service.ForgeBatchManager()
+        bid = mgr.create_batch(ws, "nb-a", ForgeBatchCreateRequest(
+            kind="report", split_mode="per_scope", scopes=["甲"], source_ids=["src-a-1"],
+        )).id
+        with store.transaction(write=True) as conn:
+            conn.execute("UPDATE forge_batch_jobs SET shared_payload_json='{}' WHERE id=?", (bid,))
+        # Simulate two shutdowns before the first attempt starts. The child stays queued.
+        resumed = batch_service.ForgeBatchManager()
+        old = resumed.get_batch(store, "nb-a", bid, preview_retry=True).retry_preview
+        resumed.retry_batch(ws, "nb-a", bid, confirmation=old.confirmation)
+        restarted = batch_service.ForgeBatchManager()
+        fresh = restarted.get_batch(store, "nb-a", bid, preview_retry=True).retry_preview
+        assert fresh.confirmation != old.confirmation
+        with pytest.raises(WorkspaceError, match="重新核对"):
+            restarted.retry_batch(ws, "nb-a", bid, confirmation=old.confirmation)
+        # A preview left open across a clean restart must expire even if no row changed.
+        reopened = batch_service.ForgeBatchManager()
+        with pytest.raises(WorkspaceError, match="重新核对"):
+            reopened.retry_batch(ws, "nb-a", bid, confirmation=fresh.confirmation)
+        current = reopened.get_batch(store, "nb-a", bid, preview_retry=True).retry_preview
+        reopened.retry_batch(ws, "nb-a", bid, confirmation=current.confirmation)
+
+
 def test_schema_migration_adds_batch_tables_and_preserves_existing(tmp_path: Path) -> None:
     assert MIGRATIONS[-1][0] >= 38
     store = WorkspaceStore(tmp_path / "ws-schema")
@@ -1424,7 +1528,7 @@ def test_p1_1_concurrent_list_between_create_commit_and_spawn_does_not_kill_batc
         observed_during_spawn: list[str] = []
         orig_spawn = mgr._spawn_batch_runner
 
-        def intercept_spawn(manager, notebook_id, batch_id, *, channel_key, only_item_ids=None):
+        def intercept_spawn(manager, notebook_id, batch_id, *, channel_key, retry_targets=None):
             with manager.lease() as st:
                 listed = mgr.list_batches(st, notebook_id)
                 observed_during_spawn.extend(b.status for b in listed if b.id == batch_id)
@@ -1433,7 +1537,7 @@ def test_p1_1_concurrent_list_between_create_commit_and_spawn_does_not_kill_batc
                 notebook_id,
                 batch_id,
                 channel_key=channel_key,
-                only_item_ids=only_item_ids,
+                retry_targets=retry_targets,
             )
 
         async def ok_report(store, notebook_id, req, **_kw):

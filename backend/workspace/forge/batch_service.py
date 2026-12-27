@@ -24,7 +24,7 @@ from ..sources import OBSIDIAN_SOURCE_VISIBLE_SQL
 from .content_service import create_report
 from .exam_service import create_exam_paper
 from .flashcard_service import generate_flashcards_batch
-from .grounding import ready_forge_sources
+from .grounding import ConfirmedSources, ready_forge_sources
 from .llm_bridge import (
     is_fatal_access_or_model_error,
     is_fatal_auth_error,
@@ -243,9 +243,13 @@ def _legacy_scope(row: sqlite3.Row, shared: dict[str, Any]) -> bool:
     return row["split_mode"] == "per_scope" and shared.get("scope_validated") is not True
 
 
+# Kept only for this run. A recovered queue must request a fresh confirmation.
+RetryTargets = dict[str, ConfirmedSources | None]
+
+
 def _retry_targets(
-    conn: sqlite3.Connection, row: sqlite3.Row, item_id: str | None,
-) -> tuple[str, set[str], ForgeBatchRetryPreview | None]:
+    conn: sqlite3.Connection, row: sqlite3.Row, item_id: str | None, confirmation_epoch: str,
+) -> tuple[str, RetryTargets, ForgeBatchRetryPreview | None]:
     """Resolve the same saved targets for read-only preview and transactional recheck."""
     shared = _safe_json_loads(row["shared_payload_json"])
     if misplaced_scope(shared, {"allow_free_generation"}):
@@ -270,7 +274,7 @@ def _retry_targets(
         for c in targets
     }
     if not _legacy_scope(row, shared) or not any(selection.values()):
-        return channel, set(selection), None
+        return channel, dict.fromkeys(selection), None
 
     # Never resolve the current course defaults. Reject unavailable or foreign IDs.
     ids = list(dict.fromkeys(sid for selected in selection.values() for sid in selected))
@@ -279,13 +283,21 @@ def _retry_targets(
         for s in ready_forge_sources(conn, row["notebook_id"], ids, error_status=422)
     }
     items = [
-        ForgeBatchRetryItem(id=c["id"], label=c["label"], filenames=[files[sid][0] for sid in selection[c["id"]]])
+        ForgeBatchRetryItem(
+            id=c["id"], label=c["label"],
+            filenames=[files[sid][0] for sid in selection[c["id"]]],
+            versions=[files[sid][1] for sid in selection[c["id"]]],
+        )
         for c in targets
     ]
-    # This fingerprint binds confirmation to the target set, attempt and files shown.
-    snapshot = [row["notebook_id"], row["id"], item_id, row["shared_payload_json"], [tuple(c) for c in targets], files]
+    # Expire open previews on restart, even if recovery did not modify any row.
+    snapshot = [
+        confirmation_epoch, row["notebook_id"], row["id"], row["updated_at"], item_id, row["shared_payload_json"],
+        [tuple(c) for c in targets], files,
+    ]
     confirmation = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
-    return channel, set(selection), ForgeBatchRetryPreview(items=items, confirmation=confirmation)
+    confirmed: RetryTargets = {key: {sid: files[sid] for sid in ids} for key, ids in selection.items()}
+    return channel, confirmed, ForgeBatchRetryPreview(items=items, confirmation=confirmation)
 
 
 def _whitelist_shared_config(kind: ForgeBatchKind, raw_config: dict[str, Any]) -> dict[str, Any]:
@@ -679,6 +691,7 @@ class ForgeBatchManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._confirmation_epoch = uuid.uuid4().hex
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._active_batch_ids: set[str] = set()
         self._cancelled_batches: set[str] = set()
@@ -788,7 +801,7 @@ class ForgeBatchManager:
                 row = conn.execute(
                     "SELECT * FROM forge_batch_jobs WHERE id = ? AND notebook_id = ?", (batch_id, notebook_id),
                 ).fetchone()
-                _, _, batch.retry_preview = _retry_targets(conn, row, item_id)
+                _, _, batch.retry_preview = _retry_targets(conn, row, item_id, self._confirmation_epoch)
             return batch
 
     def create_batch(
@@ -1056,7 +1069,6 @@ class ForgeBatchManager:
         confirmation: str | None = None,
     ) -> ForgeBatchJobResponse:
         now = utc_now()
-        only_item_ids: set[str] | None = None
         reserved_active = False
         with manager.lease() as store:
             self._ensure_recovered(store)
@@ -1086,7 +1098,7 @@ class ForgeBatchManager:
                         self._cancelled_batches.discard(batch_id)
                         reserved_active = True
 
-                    channel_key, only_item_ids, preview = _retry_targets(conn, row, item_id)
+                    channel_key, retry_targets, preview = _retry_targets(conn, row, item_id, self._confirmation_epoch)
                     if confirmation != (preview.confirmation if preview else None):
                         raise WorkspaceError(
                             409, "batch_retry_confirmation_required",
@@ -1095,7 +1107,7 @@ class ForgeBatchManager:
                     conn.executemany(
                         """UPDATE forge_batch_items SET status = 'queued', error_message = '', updated_at = ?
                            WHERE batch_id = ? AND id = ? AND status IN ('failed', 'cancelled')""",
-                        [(now, batch_id, target) for target in only_item_ids],
+                        [(now, batch_id, target) for target in retry_targets],
                     )
 
                     completed_cnt, failed_cnt, _, _ = _recount_batch_stats(conn, batch_id)
@@ -1119,7 +1131,7 @@ class ForgeBatchManager:
                     notebook_id,
                     batch_id,
                     channel_key=channel_key,
-                    only_item_ids=only_item_ids,
+                    retry_targets=retry_targets,
                 )
             except BaseException:
                 if reserved_active:
@@ -1137,7 +1149,7 @@ class ForgeBatchManager:
         batch_id: str,
         *,
         channel_key: str,
-        only_item_ids: set[str] | None = None,
+        retry_targets: RetryTargets | None = None,
     ) -> None:
         def _cleanup_done_task(done_task: asyncio.Task[Any]) -> None:
             with self._lock:
@@ -1155,7 +1167,7 @@ class ForgeBatchManager:
                     notebook_id,
                     batch_id,
                     channel_key=channel_key,
-                    only_item_ids=only_item_ids,
+                    retry_targets=retry_targets,
                 )
             )
             self._tasks[batch_id] = task
@@ -1168,25 +1180,27 @@ class ForgeBatchManager:
         kind: ForgeBatchKind,
         label: str,
         payload_dict: dict[str, Any],
+        *,
+        confirmed_sources: ConfirmedSources | None = None,
     ) -> tuple[str | None, str, str, int]:
         model_cls = _ITEM_REQUEST_MODELS[kind]
         parsed_req = model_cls.model_validate(payload_dict)
 
         if kind == "quiz":
-            session = await create_quiz_session(store, notebook_id, parsed_req)
+            session = await create_quiz_session(store, notebook_id, parsed_req, confirmed_sources=confirmed_sources)
             return session.id, "quiz", session.title, int(session.total_count)
         if kind == "flashcards":
-            cards = await generate_flashcards_batch(store, notebook_id, parsed_req)
+            cards = await generate_flashcards_batch(store, notebook_id, parsed_req, confirmed_sources=confirmed_sources)
             _append_tag_to_flashcards(store, notebook_id, [c.id for c in cards], label)
             result_id = cards[0].id if cards else None
             return result_id, "flashcards", f"{label} · 新增 {len(cards)} 张闪卡", len(cards)
         if kind == "report":
-            asset = await create_report(store, notebook_id, parsed_req)
+            asset = await create_report(store, notebook_id, parsed_req, confirmed_sources=confirmed_sources)
             return asset.id, "report", asset.title, 1
         if kind == "exam_paper":
             if getattr(parsed_req, "paper_count", 1) != 1:
                 parsed_req = parsed_req.model_copy(update={"paper_count": 1})
-            asset = await create_exam_paper(store, notebook_id, parsed_req)
+            asset = await create_exam_paper(store, notebook_id, parsed_req, confirmed_sources=confirmed_sources)
             return asset.id, "exam_paper", asset.title, 1
         raise WorkspaceError(422, "invalid_input", f"不支持的批量类型：{kind}")
 
@@ -1197,7 +1211,7 @@ class ForgeBatchManager:
         batch_id: str,
         *,
         channel_key: str,
-        only_item_ids: set[str] | None = None,
+        retry_targets: RetryTargets | None = None,
     ) -> None:
         sem = self._channel_semaphore(channel_key)
         consecutive_failures = 0
@@ -1231,7 +1245,7 @@ class ForgeBatchManager:
             target_items = [
                 (str(r["id"]), str(r["label"]), _safe_json_loads(r["payload_json"]))
                 for r in queued_rows
-                if only_item_ids is None or str(r["id"]) in only_item_ids
+                if retry_targets is None or str(r["id"]) in retry_targets
             ]
 
             for item_id, label, payload_dict in target_items:
@@ -1276,6 +1290,7 @@ class ForgeBatchManager:
                                 kind,
                                 label,
                                 payload_dict,
+                                confirmed_sources=retry_targets[item_id] if retry_targets is not None else None,
                             )
                     except asyncio.CancelledError:
                         raise

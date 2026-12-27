@@ -12,6 +12,7 @@ from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
 from .exam_service import _row_to_asset
 from .grounding import (
+    ConfirmedSources,
     CONDENSED_TYPESETTING_RULES,
     DIFFICULTY_DESCRIPTIONS,
     collect_course_evidence,
@@ -60,6 +61,7 @@ async def create_report(
     req: ReportCreateRequest,
     *,
     on_stage: Any = None,
+    confirmed_sources: ConfirmedSources | None = None,
 ) -> ForgeAssetResponse:
     if on_stage:
         on_stage("collecting", "正在读取课程资料…", 18, "")
@@ -89,6 +91,7 @@ async def create_report(
             requested_difficulty=req.difficulty,
             allow_empty_evidence=req.allow_free_generation,
             budget=report_budget,
+            confirmed_sources=confirmed_sources,
             query_hint=report_query or None,
         )
         if target_err is not None:
