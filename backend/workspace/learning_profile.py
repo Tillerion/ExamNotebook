@@ -662,6 +662,8 @@ class _PendingTurns(BaseModel):
     revision: str = ""
     start: str = ""
     ids: list[str] = Field(default_factory=list, max_length=16)
+    # A completed reply can be visible to manual extraction before its queue callback.
+    manual_ids: list[str] = Field(default_factory=list, max_length=16)
 
 
 def _pending(conn: sqlite3.Connection, notebook_id: str) -> _PendingTurns:
@@ -672,6 +674,8 @@ def _pending(conn: sqlite3.Connection, notebook_id: str) -> _PendingTurns:
         pending = _PendingTurns.model_validate_json(row[0])
         if pending.start > memory_window_start(conn, notebook_id):
             return pending
+        # Receipts can only suppress admission. Never carry queued work across a reset.
+        return _PendingTurns(manual_ids=pending.manual_ids)
     return _PendingTurns()
 
 
@@ -1434,9 +1438,14 @@ async def extract_course_memory_facts(
     with store.transaction(write=True) as wconn:
         check(wconn)
         current = _pending(wconn, notebook_id)
-        if current.revision == revision:
-            processed = {t["ref_id"] for t in turns}
-            current.ids = [mid for mid in current.ids if f"msg:{mid}" not in processed]
+        if force or current.revision == revision:
+            processed = [t["ref_id"].removeprefix("msg:") for t in turns]
+            current.ids = [mid for mid in current.ids if mid not in processed]
+            if force:
+                # Commit exact IDs with the facts and counter, including replies not yet
+                # admitted. Neither an upstream error nor a rolled-back write consumes them.
+                previous = [mid for mid in current.manual_ids if mid not in processed]
+                current.manual_ids = (previous + processed)[-16:]
             _save_pending(wconn, notebook_id, current)
         ext_cnt, mrg_cnt, res_cnt = _apply_extracted_facts(
             wconn,
@@ -1513,8 +1522,10 @@ def schedule_background_memory_extraction(
                     return False
                 revision = _recipient_revision(conn, store, notebook_id, target)
                 pending = _pending(conn, notebook_id)
+                if assistant_id in pending.manual_ids:
+                    return False
                 if pending.revision != revision:
-                    pending = _PendingTurns(revision=revision, start=row[0])
+                    pending = _PendingTurns(revision=revision, start=row[0], manual_ids=pending.manual_ids)
                 if assistant_id not in pending.ids and row[0] >= pending.start:
                     pending.ids = [*pending.ids, assistant_id][-16:]
                     _save_pending(conn, notebook_id, pending)

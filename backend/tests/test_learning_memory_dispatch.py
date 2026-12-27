@@ -556,3 +556,66 @@ def test_failed_or_cancelled_extraction_releases_course(lab, deliveries, monkeyp
     assert len(deliveries) == int(mode == "manual_cancel")
     assert client.post(path, json=client.post(path + "/preview").json()).status_code == 200
     assert _progress(manager, nb)[1] == 0
+
+
+@pytest.mark.parametrize("already_admitted", [0, 3])
+def test_successful_manual_extraction_excludes_late_admissions(lab, deliveries, already_admitted):
+    client, manager, nb, _ = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract"
+    original = [add_pair(manager, nb, f"original-{i}") for i in range(4)]
+    _admit(manager, nb, original[:already_admitted])
+    approval = client.post(path + "/preview").json()
+    assert client.post(path, json=approval).status_code == 200
+    assert _progress(manager, nb) == (4, 0)
+    assert [t["ref_id"] for t in deliveries[0][1]["recent_turns"]] == [f"msg:{mid}" for mid in original]
+
+    # Database commit has already made the replies visible to the manual request.
+    # The completion callback for one or more of them runs only after it succeeds.
+    _admit(manager, nb, original[already_admitted:])
+    _join_extraction(nb)
+    assert _progress(manager, nb) == (4, 0)
+    fresh = [add_pair(manager, nb, f"fresh-{i}") for i in range(3)]
+    _admit(manager, nb, fresh)
+    _join_extraction(nb)
+    assert len(deliveries) == 1 and _progress(manager, nb) == (4, 3)
+    fresh.append(add_pair(manager, nb, "fresh-3"))
+    _admit(manager, nb, fresh[-1:])
+    _join_extraction(nb)
+    assert len(deliveries) == 2 and _progress(manager, nb) == (8, 0)
+    assert [t["ref_id"] for t in deliveries[1][1]["recent_turns"]] == [f"msg:{mid}" for mid in fresh]
+
+    assert client.post(path, json=client.post(path + "/preview").json()).status_code == 200
+    assert len(deliveries) == 3 and _progress(manager, nb) == (16, 0)
+
+
+@pytest.mark.parametrize("outcome", ["error", "cancel", "rollback"])
+def test_unsuccessful_manual_extraction_does_not_consume_late_turn(lab, deliveries, monkeypatch, outcome):
+    client, manager, nb, _ = lab
+    path = API + f"notebooks/{nb}/learning-profile/extract"
+    ids = [add_pair(manager, nb, f"retry-{i}") for i in range(4)]
+    _admit(manager, nb, ids[:3])
+    approval = client.post(path + "/preview").json()
+
+    async def interrupt(*args, **kwargs):
+        if outcome == "cancel":
+            raise asyncio.CancelledError()
+        raise lp.WorkspaceError(502, "fixture_failure", "合成上游失败")
+
+    def rollback(*args, **kwargs):
+        raise lp.WorkspaceError(500, "fixture_rollback", "模拟写入回滚")
+
+    with monkeypatch.context() as patch, manager.lease() as store:
+        if outcome == "rollback":
+            patch.setattr(lp, "_apply_extracted_facts", rollback)
+        else:
+            patch.setattr(lp, "call_forge_llm_with_runtime", interrupt)
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else lp.WorkspaceError):
+            asyncio.run(lp.extract_learning_profile_route(
+                UUID(nb), lp.MemoryExtractionConfirmation(**approval), force=True, store=store,
+            ))
+    # In the rollback case the failed manual operation already reached the mock provider.
+    assert len(deliveries) == int(outcome == "rollback") and _progress(manager, nb) == (0, 3)
+    _admit(manager, nb, ids[3:])
+    _join_extraction(nb)
+    assert len(deliveries) == 1 + int(outcome == "rollback") and _progress(manager, nb) == (4, 0)
+    assert [t["ref_id"] for t in deliveries[-1][1]["recent_turns"]] == [f"msg:{mid}" for mid in ids]
