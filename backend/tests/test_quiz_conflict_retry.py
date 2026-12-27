@@ -20,6 +20,18 @@ QUESTION = dict(type="single_choice", stem="三个苹果加两个苹果等于几
                 options=["A. 三", "B. 四", "C. 五", "D. 六"], answer="B", explanation="应为五个。")
 SOLVED = {"solved": [{"question_number": 1, "blind_answer": "C"}]}
 REPAIR = {"repaired": [{"question_number": 1, "answer": "C"}]}
+OUTPUT = dict(QUESTION, stem="Python 计算题，执行 print(8 + 3) 时会输出哪个整数？",
+              options=["A. 10", "B. 11", "C. 12", "D. 13"], answer="A",
+              knowledge_point="整数输出", explanation="输出为 10。")
+FIX_OUTPUT = {"repaired": [{"question_number": 1, "answer": "B", "explanation": "输出为 11。"}]}
+
+
+def _check(code, number=1, kind="python"):
+    return {"checks": [dict(kind=kind, question_number=number, code=code, claim_summary="输出为 10")]}
+
+
+def _computed(expr, stem=OUTPUT["stem"]):
+    return _check(f"__VERIFY_RESULT__['stem'] = {stem!r}\n__VERIFY_RESULT__['computed'] = {expr}")
 
 
 @pytest.fixture()
@@ -157,11 +169,107 @@ def test_sql_conflict_survives_missing_check_despite_blind_agreement(responses):
         _reject(client, path, payload)
         responses.extend([{"checks": []}, agree])
         _reject(client, path, payload)
+        # A different query returning the old value, or a correct computation
+        # compared with a new claim, must not clear the unchanged wrong key.
+        for replacement in (dict(check, code="SELECT 2+2;"), dict(check, expected_rows_json="[[5]]")):
+            responses.extend([{"checks": [replacement]}, agree])
+            _reject(client, path, payload)
         responses.extend([{"checks": [check]}, SOLVED, REPAIR,
                           {"checks": [dict(check, expected_rows_json="[[5]]")]}, SOLVED])
         result = client.post(path, headers=WRITE, json=payload)
         assert result.status_code == 200, result.text
         assert result.json()["questions"][0]["answer"] == "C"
+        assert not responses
+
+
+@pytest.mark.parametrize("retry", [
+    "print(8 + 3)", "pass", "assert True", "assert 6+4 == 10",
+    "assert 8+3 == 11", "if False: assert 8+3 == 10",
+])
+def test_successful_script_without_answer_evidence_cannot_release_rejected_quiz(responses, retry):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [OUTPUT]}, _check("assert 8+3 == 10"), {"repaired": []}])
+        _reject(client, path, payload)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        for code in (retry, "print(11)"):
+            responses.append(_check(code))
+            _reject(client, path, payload)
+        assert not responses
+
+
+@pytest.mark.parametrize("kind", ["python", "math"])
+def test_recheck_must_match_current_answer_and_subject_after_repair(responses, kind):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload.update(quality_mode="standard", counts={"single_choice": 2})
+        other = dict(OUTPUT, stem="Python 计算题，执行 print(6 + 4) 时会输出哪个整数？")
+        failed = _check("assert 8+3 == 10", kind=kind)
+        responses.extend([{"questions": [OUTPUT, other]}, failed, FIX_OUTPUT, _check("pass", kind=kind)])
+        _reject(client, path, payload)
+        for number in (2, 1):
+            responses.append(_check("assert 6+4 == 10", number, kind))
+            _reject(client, path, payload)
+        responses.extend([failed, FIX_OUTPUT, _check("assert 8+3 == 11", kind=kind)])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert [q["answer"] for q in result.json()["questions"]] == ["B", "A"]
+        assert not responses
+
+
+def test_blind_python_recalculation_checks_stem_expression_and_displayed_value(responses, monkeypatch):
+    original = llm_bridge.call_forge_llm_with_runtime
+    prompts = []
+
+    async def capture(*args, **kwargs):
+        if kwargs["schema_name"] == "forge_l2_sandbox_scripts":
+            prompts.append(kwargs["user_prompt"])
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", capture)
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [OUTPUT]}, _check("assert 8+3 == 10"), {"repaired": []}])
+        _reject(client, path, payload)
+        for invalid in (_computed("8+3", "另一道题"), _computed("6+4"), _computed("10")):
+            responses.append(invalid)
+            _reject(client, path, payload)
+        responses.extend([_computed("8 + 3"), FIX_OUTPUT, _computed("8 + 3")])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert result.json()["questions"][0]["answer"] == "B"
+        assert '"answer"' in prompts[0]
+        assert all('"answer"' not in p and '"explanation"' not in p for p in prompts[1:])
+        assert not responses
+
+
+def test_normal_python_quiz_still_publishes_without_prior_conflict(responses):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [dict(OUTPUT, answer="B", explanation="输出 11。")]},
+                          _check("assert 8+3 == 11")])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert result.json()["config"]["verification_summary"]["passed"] is True
+        assert not responses
+
+
+def test_complex_failure_needs_explicit_recalculation_even_without_expression_digest(responses):
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [OUTPUT]}, _check("x = 8+3\nassert x == 10"), {"repaired": []}])
+        _reject(client, path, payload)
+        for invalid in (_check("assert 6+4 == 10"), _computed("10"), _check("print(8+3)")):
+            responses.append(invalid)
+            _reject(client, path, payload)
+        responses.extend([_computed("sum([8, 3])"), FIX_OUTPUT, _computed("sum([8, 3])")])
+        result = client.post(path, headers=WRITE, json=payload)
+        assert result.status_code == 200, result.text
+        assert result.json()["questions"][0]["answer"] == "B"
         assert not responses
 
 

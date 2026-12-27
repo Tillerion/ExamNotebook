@@ -960,6 +960,7 @@ async def _create_quiz_session(
     provider, model = runtime_target.display_label, runtime_target.model_id
     questions: list[QuizQuestion] = []
     required_checks: set[tuple[int, str]] = set()
+    failed_calculations: dict[tuple[int, str], str] = {}
     if is_auto_count or req.mode == "instant":
         checkpoint_key = hashlib.sha256(json.dumps(
             [
@@ -984,6 +985,7 @@ async def _create_quiz_session(
             else:
                 questions = [QuizQuestion(**q) for q in saved["questions"]]
                 required_checks = {(number, kind) for number, kind in saved["required_checks"]}
+                failed_calculations = {(n, k): digest for n, k, digest in saved.get("failed_calculations", [])}
             if questions:
                 parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题")
 
@@ -991,6 +993,7 @@ async def _create_quiz_session(
         rows = [q.model_dump() for q in questions]
         payload = rows if req.quality_mode == "fast" else {
             "questions": rows, "required_checks": sorted(required_checks),
+            "failed_calculations": [[n, k, digest] for (n, k), digest in failed_calculations.items()],
         }
         with store.transaction(write=True) as conn:
             conn.execute(
@@ -1003,7 +1006,9 @@ async def _create_quiz_session(
     def remember_conflicts(checks: set[tuple[int, str]]) -> None:
         # Keep the original batch until the verified result is committed. A
         # cancelled or failed repair must not remove any review obligations.
-        if not checks <= required_checks:
+        # A previously unmarked calculation may now have a concrete failing
+        # expression even if the question and check type were already known.
+        if not checks <= required_checks or checks.intersection(failed_calculations):
             required_checks.update(checks)
             save_checkpoint()
 
@@ -1140,6 +1145,8 @@ async def _create_quiz_session(
             gen_target=runtime_target,
             critic_target=critic_target,
             on_stage=on_stage,
+            required_checks=required_checks,
+            failed_calculations=failed_calculations,
             on_conflicts=remember_conflicts if checkpoint_key is not None else None,
         )
     # Recheck repaired items and resumed instant batches before publication.
