@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Literal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
@@ -241,7 +241,7 @@ class PresentationCreateRequest(ForgeModelSelectionMixin):
     slide_count_max: int | None = Field(default=None, ge=4, le=40)
     audience: str = Field(default="", max_length=80)
     extra_prompt: str = Field(default="", max_length=2000)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
     focus_weak_points: bool = False
     svg_visual_mode: PptSvgVisualMode = "placeholder"
     outline: list[PresentationOutlineItem] | None = Field(default=None, min_length=4, max_length=40)

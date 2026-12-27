@@ -11,18 +11,20 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from backend.app import app
 from backend.cloud.routes import permitted
 from backend.workspace.common import WorkspaceError
 from backend.workspace.db import MIGRATIONS, WorkspaceStore, utc_now
-from backend.workspace.forge import batch_service
+from backend.workspace.forge import batch_service, jobs
 from backend.workspace.forge.flashcard_service import create_flashcard
 from backend.workspace.forge.llm_bridge import ForgeRuntimeTarget
 from backend.workspace.forge.models import (
     FlashcardCreateRequest,
     FlashcardResponse,
     ForgeAssetResponse,
+    ForgeEvidenceCoverageRequest,
     QuizSessionResponse,
 )
 from backend.workspace.providers.registry import ProviderModelEntry, ProviderRuntimeConfig
@@ -190,6 +192,73 @@ def isolated_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.parametrize("kind", ["quiz", "exam_paper", "flashcards", "report"])
+@pytest.mark.parametrize("flag", ["true", 1, "false", 0, None])
+def test_batch_rejects_non_boolean_before_scope_expansion(isolated_client, kind, flag):
+    client, ws = isolated_client
+    with (
+        patch.object(batch_service, "ready_forge_sources", wraps=batch_service.ready_forge_sources) as sources,
+        patch.object(batch_service, "resolve_forge_provider_runtime", return_value=_fake_runtime()) as runtime,
+        patch.object(batch_service.ForgeBatchManager, "_spawn_batch_runner") as spawn,
+    ):
+        for selection in ({}, {"source_ids": []}, {"source_ids": ["src-a-1"]},
+                          {"split_mode": "per_source", "source_ids": ["src-a-1"]}):
+            response = client.post("/api/v1/notebooks/nb-a/forge/batches", headers=ACTION_HEADERS, json={
+                "kind": kind, "split_mode": "per_scope", "scopes": ["第一章"], **selection,
+                "shared_config": {"allow_free_generation": flag},
+            })
+            assert response.status_code == 422, response.text
+            assert "allow_free_generation" in response.text
+        sources.assert_not_called()
+        runtime.assert_not_called()
+        spawn.assert_not_called()
+        with ws.lease() as store, store.transaction() as conn:
+            for table in ("forge_batch_jobs", "forge_batch_items"):
+                assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+def test_misplaced_scope_never_defaults_to_whole_course(isolated_client):
+    client, _ = isolated_client
+    forge = "/api/v1/notebooks/nb-a/forge"
+    with (
+        patch.object(batch_service, "resolve_forge_provider_runtime", return_value=_fake_runtime()),
+        patch.object(batch_service.ForgeBatchManager, "_spawn_batch_runner") as spawn,
+        patch.object(jobs.ForgeJobManager, "start_job", side_effect=AssertionError("unexpected job")),
+    ):
+        for misplaced in ({"allow_free_generation": True}, {"shared_config": {"source_ids": []}}):
+            result = client.post(f"{forge}/batches", headers=ACTION_HEADERS, json={
+                "kind": "report", "split_mode": "per_scope", "scopes": ["第一章"], **misplaced,
+            })
+            assert result.status_code == 422
+        spawn.assert_not_called()
+        for misplaced in ({"allow_free_generation": True}, {"source_ids": []}):
+            result = client.post(f"{forge}/jobs", headers=ACTION_HEADERS, json={"kind": "report", **misplaced})
+            assert result.status_code == 422
+
+
+@pytest.mark.parametrize("kind", [
+    "quiz", "exam_paper", "flashcards", "report", "mindmap", "interactive_html",
+    "presentation", "audio_overview", "study_book_outline",
+])
+def test_forge_job_payload_requires_real_boolean(kind):
+    for flag in (True, False):
+        req = jobs._parse_job_payload(kind, {"allow_free_generation": flag})
+        assert req.allow_free_generation is flag
+    for flag in ("true", 1, "false", 0, None):
+        with pytest.raises(WorkspaceError) as exc:
+            jobs._parse_job_payload(kind, {"allow_free_generation": flag})
+        assert exc.value.status == 422
+        assert "allow_free_generation" in exc.value.message
+
+
+def test_coverage_requires_real_boolean():
+    for flag in (True, False):
+        assert ForgeEvidenceCoverageRequest(allow_free_generation=flag).allow_free_generation is flag
+    for flag in ("true", 1, "false", 0, None):
+        with pytest.raises(ValidationError):
+            ForgeEvidenceCoverageRequest(allow_free_generation=flag)
+
+
+@pytest.mark.parametrize("kind", ["quiz", "exam_paper", "flashcards", "report"])
 def test_batch_scope_preserves_omitted_empty_and_explicit_selection(isolated_client, kind):
     client, ws = isolated_client
     url = "/api/v1/notebooks/nb-a/forge/batches"
@@ -215,6 +284,9 @@ def test_batch_scope_preserves_omitted_empty_and_explicit_selection(isolated_cli
         for options, expected in (
             ({}, all_ids), ({"source_ids": all_ids}, all_ids), ({"source_ids": ["src-a-2"]}, ["src-a-2"]),
             ({"source_ids": [], "shared_config": {"allow_free_generation": True}}, []),
+            ({"shared_config": {"allow_free_generation": True}}, []),
+            ({"shared_config": {"allow_free_generation": False}}, all_ids),
+            ({"source_ids": ["src-a-2"], "shared_config": {"allow_free_generation": True}}, ["src-a-2"]),
         ):
             result = submit(**options)
             assert result.status_code == 201, result.text
@@ -222,7 +294,60 @@ def test_batch_scope_preserves_omitted_empty_and_explicit_selection(isolated_cli
         with ws.lease() as store, store.transaction(write=True) as conn:
             conn.execute("UPDATE source_chunks SET index_version = 999 WHERE source_id = 'src-a-2'")
         assert submit(source_ids=all_ids).status_code == 422
-        assert spawn.call_count == 4
+        assert submit(source_ids=all_ids, shared_config={"allow_free_generation": True}).status_code == 422
+        assert spawn.call_count == 7
+
+
+@pytest.mark.parametrize("single", [True, False])
+@pytest.mark.parametrize("free", [True, False])
+def test_batch_retry_checks_saved_scope_before_requeue(isolated_client, single, free):
+    client, ws = isolated_client
+    url = "/api/v1/notebooks/nb-a/forge/batches"
+    runner = batch_service.ForgeBatchManager
+    with (
+        patch.object(batch_service, "resolve_forge_provider_runtime", return_value=_fake_runtime()),
+        patch.object(runner, "_execute_single_item", side_effect=WorkspaceError(502, "mock", "保留失败")) as run,
+    ):
+        created = client.post(url, headers=ACTION_HEADERS, json={
+            "kind": "report", "split_mode": "per_scope", "scopes": ["第一章"],
+            "shared_config": {"allow_free_generation": free},
+        }).json()
+        bid = created["id"]
+        item = _poll_batch_until_settled(client, "nb-a", bid)["items"][0]
+        assert item["status"] == "failed"
+        body = {"item_id": item["id"]} if single else {}
+        with ws.lease() as store, store.transaction() as conn:
+            shared = json.loads(conn.execute("SELECT shared_payload_json FROM forge_batch_jobs WHERE id=?", (bid,)).fetchone()[0])
+            payload = json.loads(conn.execute("SELECT payload_json FROM forge_batch_items WHERE batch_id=?", (bid,)).fetchone()[0])
+        assert payload["allow_free_generation"] is shared["allow_free_generation"] is free
+        assert sorted(payload["source_ids"]) == ([] if free else ["src-a-1", "src-a-2", "src-a-3"])
+
+        def save(config, child):
+            with ws.lease() as store, store.transaction(write=True) as conn:
+                conn.execute("UPDATE forge_batch_jobs SET shared_payload_json=? WHERE id=?", (json.dumps(config), bid))
+                conn.execute("UPDATE forge_batch_items SET payload_json=? WHERE batch_id=?", (json.dumps(child), bid))
+
+        with patch.object(runner, "_spawn_batch_runner") as spawn:
+            for override in ({"source_ids": []}, {"shared_config": {"allow_free_generation": True}}):
+                response = client.post(f"{url}/{bid}/retry", headers=ACTION_HEADERS, json={**body, **override})
+                assert response.status_code == 422
+            for flag in ("true", 1):
+                # Older builds persisted the raw flag alongside a coerced, auto-expanded child.
+                save({**shared, "allow_free_generation": flag},
+                     {**payload, "allow_free_generation": True, "source_ids": ["src-a-1", "src-a-2"]})
+                assert client.post(f"{url}/{bid}/retry", headers=ACTION_HEADERS, json=body).status_code == 422
+            for invalid in ({"allow_free_generation": 1}, {"allow_free_generation": not free}, {"source_ids": None}):
+                save(shared, {**payload, **invalid})
+                assert client.post(f"{url}/{bid}/retry", headers=ACTION_HEADERS, json=body).status_code == 422
+            spawn.assert_not_called()
+            save(shared, payload)
+            assert client.get(f"{url}/{bid}").json()["items"][0] == item
+        run.side_effect = None
+        run.return_value = ("report-1", "report", "第一章", 1)
+        assert client.post(f"{url}/{bid}/retry", headers=ACTION_HEADERS, json=body).status_code == 200
+        assert _poll_batch_until_settled(client, "nb-a", bid)["status"] == "completed"
+        assert run.await_count == 2
+        assert run.await_args.args[-1] == payload
 
 
 def test_schema_migration_adds_batch_tables_and_preserves_existing(tmp_path: Path) -> None:

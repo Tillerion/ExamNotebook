@@ -466,6 +466,8 @@ def _parse_job_payload(kind: ForgeJobKind, payload: dict[str, Any]) -> Any:
     except ValidationError as exc:
         first = exc.errors()[0] if exc.errors() else {}
         msg = first.get("msg") or "生成参数无效。"
+        if first.get("loc") == ("allow_free_generation",):
+            msg = "allow_free_generation 必须是布尔值 true 或 false。"
         raise WorkspaceError(422, "invalid_input", f"生成参数校验失败：{msg}") from exc
 
 

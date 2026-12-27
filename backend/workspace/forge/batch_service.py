@@ -205,6 +205,33 @@ def _clean_scopes(raw_scopes: list[str]) -> list[str]:
     return cleaned
 
 
+def _batch_free_generation(config: dict[str, Any]) -> bool:
+    # This untyped dictionary must agree with the StrictBool on every child request.
+    flag = config.get("allow_free_generation", False)
+    if not isinstance(flag, bool):
+        raise WorkspaceError(
+            422, "invalid_input",
+            "自由生成开关 allow_free_generation 必须是布尔值 true 或 false，请检查后重新创建批次。",
+        )
+    return flag
+
+
+def _validate_retry_scope(raw_payload: str, *, allow_free: bool, split_mode: str) -> None:
+    # Old batches could store a raw string/number on the parent and a coerced
+    # boolean with the whole course on the child. Never infer intent from that list.
+    payload = _safe_json_loads(raw_payload)
+    ids = payload.get("source_ids")
+    if (
+        _batch_free_generation(payload) != allow_free
+        or not isinstance(ids, list)
+        or any(not isinstance(sid, str) or not sid.strip() for sid in ids)
+        or (not ids and not allow_free)
+        or (split_mode == "per_source" and len(ids) != 1)
+        or payload.get("conversation_ids")
+    ):
+        raise WorkspaceError(422, "invalid_input", "保存的批量资料范围无效或与自由生成开关不一致，请重新选源并创建批次。")
+
+
 def _whitelist_shared_config(kind: ForgeBatchKind, raw_config: dict[str, Any]) -> dict[str, Any]:
     allowed = _ALLOWED_SHARED_CONFIG_KEYS[kind]
     normalized: dict[str, Any] = {}
@@ -703,6 +730,7 @@ class ForgeBatchManager:
         notebook_id: str,
         req: ForgeBatchCreateRequest,
     ) -> ForgeBatchJobResponse:
+        allow_free = _batch_free_generation(req.shared_config)
         shared_clean = _whitelist_shared_config(req.kind, req.shared_config)
         requested_source_ids = _dedup_strings(req.source_ids)
 
@@ -729,7 +757,6 @@ class ForgeBatchManager:
                     raise WorkspaceError(404, "notebook_not_found", "未找到对应活跃课程。")
                 course_title = str(nb_row["title"])
 
-                allow_free = shared_clean.get("allow_free_generation") is True
                 use_defaults = (
                     req.split_mode == "per_scope" and "source_ids" not in req.model_fields_set
                     and not allow_free
@@ -991,17 +1018,19 @@ class ForgeBatchManager:
                         reserved_active = True
 
                     shared = _safe_json_loads(row["shared_payload_json"])
+                    allow_free = _batch_free_generation(shared)
                     channel_key = str(shared.get("channel_key") or "default:default")
 
                     if item_id:
                         item_row = conn.execute(
-                            "SELECT id, status FROM forge_batch_items WHERE id = ? AND batch_id = ?",
+                            "SELECT id, status, payload_json FROM forge_batch_items WHERE id = ? AND batch_id = ?",
                             (item_id, batch_id),
                         ).fetchone()
                         if item_row is None:
                             raise WorkspaceError(404, "batch_item_not_found", "未找到对应的批量子项。")
                         if str(item_row["status"]) not in ("failed", "cancelled"):
                             raise WorkspaceError(409, "batch_item_not_retryable", "该子项当前状态无需重试。")
+                        _validate_retry_scope(item_row["payload_json"], allow_free=allow_free, split_mode=row["split_mode"])
                         conn.execute(
                             """
                             UPDATE forge_batch_items
@@ -1012,6 +1041,11 @@ class ForgeBatchManager:
                         )
                         only_item_ids = {item_id}
                     else:
+                        for child in conn.execute(
+                            "SELECT payload_json FROM forge_batch_items WHERE batch_id = ? AND status IN ('failed', 'cancelled', 'queued')",
+                            (batch_id,),
+                        ):
+                            _validate_retry_scope(child["payload_json"], allow_free=allow_free, split_mode=row["split_mode"])
                         conn.execute(
                             """
                             UPDATE forge_batch_items

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from ..preferences import ForgeDifficulty, QuizQuestionCounts
 
@@ -89,7 +89,7 @@ class ExamPaperCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
     sections: list[ExamSectionSpec] = Field(default_factory=list, max_length=30)
     duration_minutes: int = Field(default=120, ge=15, le=300)
     extra_prompt: str = Field(default="", max_length=2000)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
     focus_weak_points: bool = False
 
 
@@ -184,7 +184,7 @@ class QuizCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
     )
     mistake_ids: list[str] = Field(default_factory=list, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
     allow_mock_hints: bool = False
     focus_weak_points: bool = False
 
@@ -351,7 +351,7 @@ class FlashcardGenerateRequest(ForgeModelSelectionMixin):
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
     difficulty: ForgeDifficulty | None = None
     extra_prompt: str = Field(default="", max_length=2000)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
     focus_weak_points: bool = False
 
 
@@ -410,7 +410,7 @@ class ReportCreateRequest(ForgeModelSelectionMixin):
     source_ids: list[str] | None = Field(default=None, max_length=200)
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
 
 
 class ReportRefineRequest(ForgeModelSelectionMixin):
@@ -438,7 +438,7 @@ class MindMapCreateRequest(ForgeModelSelectionMixin):
     source_ids: list[str] | None = Field(default=None, max_length=200)
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
 
 
 class MindMapRefineRequest(ForgeModelSelectionMixin):
@@ -578,7 +578,7 @@ class InteractiveHtmlCreateRequest(BaseModel):
     features: list[InteractiveHtmlFeature] = Field(default_factory=list, max_length=8)
     source_ids: list[str] = Field(default_factory=list, max_length=200)
     conversation_ids: list[str] = Field(default_factory=list, max_length=200)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
     auto_verify: bool = True
     provider_kind: ForgeProviderKind | None = None
     provider_id: str | None = None
@@ -639,12 +639,19 @@ class ForgeJobCreateRequest(BaseModel):
     title: str = Field(default="", max_length=120)
     payload: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def check_scope_location(cls, data: Any) -> Any:
+        if isinstance(data, dict) and {"allow_free_generation", "source_ids", "conversation_ids"} & data.keys():
+            raise ValueError("请在 payload 内指定 allow_free_generation、source_ids 和 conversation_ids。")
+        return data
+
 
 class ForgeEvidenceCoverageRequest(ForgeModelSelectionMixin):
     tool_kind: ForgeArtifactKind = "quiz"
     source_ids: list[str] | None = Field(default=None, max_length=200)
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
     follow_source: bool = False
     query_hint: str = Field(default="", max_length=2000)
 
@@ -722,8 +729,19 @@ class ForgeBatchCreateRequest(BaseModel):
     prompt_template: str = Field(default="", max_length=4000)
     shared_config: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def check_scope_location(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if "allow_free_generation" in data:
+                raise ValueError("请在 shared_config 内指定 allow_free_generation。")
+            shared = data.get("shared_config")
+            if isinstance(shared, dict) and "source_ids" in shared:
+                raise ValueError("请在批量请求顶层指定 source_ids。")
+        return data
 
-class ForgeBatchRetryRequest(BaseModel):
+
+class ForgeBatchRetryRequest(BaseModel, extra="forbid"):
     item_id: str | None = Field(default=None, max_length=100)
 
 

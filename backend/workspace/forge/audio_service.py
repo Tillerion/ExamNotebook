@@ -13,7 +13,7 @@ import sqlite3
 from typing import Any, Literal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
@@ -79,7 +79,7 @@ class AudioOverviewCreateRequest(ForgeModelSelectionMixin):
     style_tone: AudioStyleTone = "conversational"
     target_minutes: int = Field(default=3, ge=1, le=10)
     extra_prompt: str = Field(default="", max_length=2000)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
     focus_weak_points: bool = False
     tts: AudioTtsConfig = Field(default_factory=AudioTtsConfig)
     confirmed_turns: list[AudioScriptTurn] | None = Field(default=None, min_length=1, max_length=40)

@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Callable, Literal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..common import WorkspaceError, require_notebook
 from ..db import WorkspaceStore, utc_now
@@ -285,7 +285,7 @@ class BookOutlineCreateRequest(ForgeModelSelectionMixin):
     source_ids: list[str] | None = Field(default=None, max_length=200)
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
-    allow_free_generation: bool = False
+    allow_free_generation: StrictBool = False
     focus_weak_points: bool = False
 
 
