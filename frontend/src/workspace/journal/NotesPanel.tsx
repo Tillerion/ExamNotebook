@@ -4,9 +4,9 @@ import {ActionPanel} from "../TouchOptions"
 import {useTouchWorkspace} from "../ReaderBar"
 import { OfflinePack } from "../OfflinePack"
 import { useConnection } from "../useConnection"
-import { onResume, recovered, useRecovery } from "../../cloud/drafts"
+import { ensureNoteDraft, onResume, recovered, useRecovery } from "../../cloud/drafts"
 import {createPortal} from "react-dom"
-import {storage,remote,isPersonalCloud} from "../../cloud/client"
+import {storage} from "../../cloud/client"
 import { useNoteCreation } from "./useNoteCreation"
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react"
 import {
@@ -277,15 +277,18 @@ export function NotesPanel({
     draftBase: selectedNote, draftTitle: effective.draftTitle, draftMarkdown: effective.draftMarkdown,
   }
   const ready=!effective.loading&&!effective.loadError
-  useRecovery(draftKey,pending,snapshot,ready)
+  const [draftBlocked, setDraftBlocked] = useState(false)
+  // A list refresh must not unregister edits while the editor is still live.
+  useRecovery(draftKey,pending,snapshot,ready || pending)
+  useEffect(()=>{
+    setDraftBlocked(pending && !ensureNoteDraft(notebookId))
+  },[notebookId,pending,snapshot])
   useEffect(()=>{
     if(!ready)return
     try{
-      const store=storage("sessionStorage")
-      store.setItem("selection:"+draftKey,JSON.stringify(effective.selectedNoteId))
-      if(pending&&(!remote||isPersonalCloud()))store.setItem("edit:"+draftKey,JSON.stringify(snapshot))
-    }catch{/* Keep the in-memory draft and beforeunload guard when storage is blocked. */}
-  },[draftKey,ready,pending,snapshot])
+      storage("sessionStorage").setItem("selection:"+draftKey,JSON.stringify(effective.selectedNoteId))
+    }catch{/* Selection is optional and independent of the draft. */}
+  },[draftKey,ready,effective.selectedNoteId])
   useEffect(() => {
     onDirtyChangeRef.current?.(pending)
     if (!pending) return
@@ -745,6 +748,11 @@ export function NotesPanel({
             </div>}
             <div className="sn-journal-editor" onKeyDown={handleEditorKeyDown}
               onFocusCapture={()=>{if(!editing)onEditing?.(true)}}>
+              {pending && draftBlocked && (
+                <div className="sn-journal-alert" role="alert">
+                  本课最新笔记改动未能暂存。请在离开前逐篇保存草稿。
+                </div>
+              )}
               {effective.saveError && (
                 <div className="sn-journal-alert" role="alert">
                   <span>{effective.saveError}</span>

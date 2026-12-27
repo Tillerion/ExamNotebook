@@ -11,6 +11,19 @@ export function recovered<T>(key: string): T | null {
   try { return JSON.parse(storage("sessionStorage").getItem("edit:"+key) ?? "null") }
   catch { return null }
 }
+// The existing key can still contain an older snapshot after a failed write.
+// Verify the whole course (including parked notes), retrying only that key.
+export function ensureNoteDraft(notebookId: string): boolean {
+  const key = "edit:note:" + notebookId
+  const latest = unsaved.get(key)
+  if (latest === undefined) return false
+  try {
+    const store = storage("sessionStorage")
+    if (store.getItem(key) === latest) return true
+    store.setItem(key, latest)
+    return store.getItem(key) === latest
+  } catch { return false }
+}
 export function useRecovery(key: string, dirty: boolean, draft: unknown, ready: boolean) {
   useEffect(() => {
     if (!ready) return

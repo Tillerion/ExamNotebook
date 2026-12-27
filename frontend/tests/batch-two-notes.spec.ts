@@ -1,5 +1,70 @@
 import {test,expect} from "@playwright/test"
 
+for (const old of [true, false]) {
+  test("笔记暂存拒写时切课保护最新正文 " + (old ? "有旧稿" : "无旧稿"), async ({ page, baseURL, request }) => {
+    const headers = { Origin: baseURL!, "X-ExamNotebook-Action": "workspace" }
+    const create = async (title: string) => {
+      const response = await request.post("/api/v1/notebooks", { headers, data: { title } })
+      expect(response.status()).toBe(201)
+      return (await response.json()).id as string
+    }
+    const title = old ? "暂存甲" : "暂存乙"
+    const other = title + "对照"
+    await create(other)
+    const id = await create(title)
+    const path = "/api/v1/notebooks/" + id + "/notes"
+    await request.post(path, { headers, data: { title: "记录", markdown: "原文" } })
+    const choose = async (name: string) => {
+      await page.getByRole("button", { name: "切换课程", exact: true }).click()
+      await page.getByRole("button", { name, exact: true }).click()
+    }
+    const open = () => page.getByRole("tab", { name: "笔记列表", exact: true }).click()
+    const editor = page.getByTestId("note-markdown-editor").locator(".cm-content")
+    const append = async (text: string) => {
+      await editor.press("Control+End")
+      await page.keyboard.insertText(text)
+      await expect(editor).toContainText(text)
+    }
+    const key = "edit:note:" + id
+    const cached = () => page.evaluate(k => JSON.parse(sessionStorage.getItem(k) ?? "null")?.draftMarkdown ?? null, key)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto("/")
+    await choose(title)
+    await open()
+    await expect(editor).toHaveText("原文")
+    if (old) await append("旧稿")
+    await expect.poll(cached).toBe(old ? "原文旧稿" : null)
+    const restore = await page.evaluateHandle(k => {
+      const write = Storage.prototype.setItem
+      Storage.prototype.setItem = function (name, value) {
+        if (this === sessionStorage && name === k) throw new DOMException("full", "QuotaExceededError")
+        write.call(this, name, value)
+      }
+      return () => { Storage.prototype.setItem = write }
+    }, key)
+    await append("最新")
+    const warnings: string[] = []
+    page.on("dialog", async dialog => {
+      warnings.push(dialog.message())
+      if (warnings.length === 1) await dialog.dismiss()
+      else await dialog.accept()
+    })
+    await choose(other)
+    expect(warnings[0]).toMatch(/暂存.*放弃/)
+    expect(warnings[0]).not.toContain("保留在当前窗口")
+    await expect(page.getByRole("alert").filter({ hasText: "暂存" })).toBeVisible()
+    await append("续写")
+    expect(await cached()).toBe(old ? "原文旧稿" : null)
+    if (old) await restore.evaluate(reset => reset())
+    await choose(other)
+    await choose(title)
+    await open()
+    await expect(editor).toHaveText(old ? "原文旧稿最新续写" : "原文")
+    expect(warnings[1]).toContain(old ? "保留在当前窗口" : "放弃")
+    expect((await (await request.get(path)).json())[0].markdown).toBe("原文")
+  })
+}
+
 for(const width of [1440,1180,390])for(const theme of ["light","dark"])
 test("笔记分栏与草稿 "+width+" "+theme,async({page,baseURL,request},info)=>{
   const phone=width===390

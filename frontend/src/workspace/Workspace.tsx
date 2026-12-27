@@ -12,6 +12,7 @@ import {actions,commands,chord,Shortcuts} from "./Shortcuts"
 import "./polish.css"
 import "./desktop21.css"
 import { ConnectionSettings } from "../cloud/Access"
+import { ensureNoteDraft } from "../cloud/drafts"
 import { account, isPersonalCloud, remote, supports, apiFetch as fetch, storage as bookStorage } from "../cloud/client"
 import { useChatViewport } from "./journal/useChatViewport"
 import {
@@ -759,11 +760,15 @@ export function Workspace({
     })
     return () => { Reflect.deleteProperty(window, key) }
   }, [])
-  const confirmLeavingCourse = useCallback((id: string | null, action: string) => {
+  const confirmLeavingCourse = useCallback((id: string | null, action: string, notesOnly = false) => {
     if (!id) return true
     const notes = dirtyNotesNotebook.current === id
-    const sources = dirtySources.current.get(id)?.size
+    const sources = !notesOnly && dirtySources.current.get(id)?.size
     if (!notes && !sources) return true
+    if (notes && !ensureNoteDraft(id)) {
+      return window.confirm(`本课最新笔记改动未能暂存。${sources ? "资料改动也会放弃。" : ""}取消可返回保存。确定放弃未暂存的改动并${action}？`)
+    }
+    if (notesOnly) return window.confirm("笔记有未保存的改动，确定关闭笔记？")
     const label = notes ? (sources ? "笔记和资料" : "笔记") : "资料"
     return window.confirm(`${label}有未保存的改动，${notes?"笔记草稿保留在当前窗口。":""}${sources?"资料改动会放弃。":""}确定${action}？`)
   }, [])
@@ -3218,8 +3223,7 @@ export function Workspace({
     (tabId: string) => {
       if (!selectedNotebook || selectedNotebook.archived) return
       const nbId = selectedNotebook.id
-      if (tabId === "notes" && dirtyNotesNotebook.current === nbId &&
-        !window.confirm("笔记有未保存的改动，确定关闭笔记？")) return
+      if (tabId === "notes" && !confirmLeavingCourse(nbId, "关闭笔记", true)) return
       if (tabId.startsWith("source:")) {
         const sourceId = tabId.slice("source:".length)
         if (dirtySources.current.get(nbId)?.has(sourceId) &&
@@ -3243,7 +3247,7 @@ export function Workspace({
         }
       })
     },
-    [applyTabMutation, clearSourceCitationNav, selectedNotebook, tabsByNotebook],
+    [applyTabMutation, clearSourceCitationNav, confirmLeavingCourse, selectedNotebook, tabsByNotebook],
   )
 
   const openTabMenuAt = useCallback(
@@ -3998,7 +4002,10 @@ export function Workspace({
             ...prev.filter((item) => item.id !== updated.id),
           ]),
         )
-        setSelectedNotebookId(updated.id)
+        if (selectedIdRef.current !== updated.id &&
+          confirmLeavingCourse(selectedIdRef.current, "切换课程")) {
+          setSelectedNotebookId(updated.id)
+        }
         setSwitcherFilter("active")
         setSwitcherOpen(false)
         setStatusNotice(`已恢复课程「${updated.title}」`)
@@ -4012,7 +4019,7 @@ export function Workspace({
         setRestoringId(null)
       }
     },
-    [restoringId],
+    [confirmLeavingCourse, restoringId],
   )
 
   const handleStorageChanged = useCallback((_settings: StorageSettingsData) => {
