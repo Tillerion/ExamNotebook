@@ -422,6 +422,16 @@ def test_failed_generation_can_retry_original_model(scoped_course, monkeypatch, 
         payload["quality_mode"] = "deep"
     job = _finished_job(client, path, client.post(path, headers=WRITE, json={"kind": kind, "payload": payload}))
     assert job["state"] == "failed"
+    for override in ({"source_ids": []}, {"payload": {"conversation_ids": ["chat"]}},
+                     {"shared_config": {"allow_free_generation": True}}):
+        rejected = client.post(f"{path}/{job['id']}/retry", headers=WRITE, json=override)
+        assert rejected.status_code == 422
+    assert client.get(path).json() == [job]
+    saved = app.state.forge_jobs._jobs[job["id"]].retry_request
+    saved.payload["shared_config"] = {"source_ids": []}
+    assert client.post(f"{path}/{job['id']}/retry", headers=WRITE).status_code == 422
+    assert client.get(path).json() == [job]
+    del saved.payload["shared_config"]
     again = _finished_job(client, path, client.post(f"{path}/{job['id']}/retry", headers=WRITE))
     assert again["state"] == "failed" and again["id"] != job["id"]
     assert seen == [("initial-model", [sid], "initial-critic" if deep else None)] * 2

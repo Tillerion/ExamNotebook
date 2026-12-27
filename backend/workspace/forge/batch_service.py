@@ -41,6 +41,7 @@ from .models import (
     ForgeBatchScopeSuggestionsResponse,
     QuizCreateRequest,
     ReportCreateRequest,
+    misplaced_scope,
 )
 from .quiz_service import create_quiz_session
 
@@ -222,7 +223,8 @@ def _validate_retry_scope(raw_payload: str, *, allow_free: bool, split_mode: str
     payload = _safe_json_loads(raw_payload)
     ids = payload.get("source_ids")
     if (
-        _batch_free_generation(payload) != allow_free
+        misplaced_scope(payload, {"source_ids", "conversation_ids", "allow_free_generation"})
+        or _batch_free_generation(payload) != allow_free
         or not isinstance(ids, list)
         or any(not isinstance(sid, str) or not sid.strip() for sid in ids)
         or (not ids and not allow_free)
@@ -1018,6 +1020,8 @@ class ForgeBatchManager:
                         reserved_active = True
 
                     shared = _safe_json_loads(row["shared_payload_json"])
+                    if misplaced_scope(shared, {"allow_free_generation"}):
+                        raise WorkspaceError(422, "invalid_input", "保存的批量共享设置包含错位选源，请重新选源并创建批次。")
                     allow_free = _batch_free_generation(shared)
                     channel_key = str(shared.get("channel_key") or "default:default")
 

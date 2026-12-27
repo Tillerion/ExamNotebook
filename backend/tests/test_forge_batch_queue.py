@@ -216,23 +216,75 @@ def test_batch_rejects_non_boolean_before_scope_expansion(isolated_client, kind,
                 assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
 
 
-def test_misplaced_scope_never_defaults_to_whole_course(isolated_client):
+@pytest.mark.parametrize("route, body", [
+    ("batches", {"kind": "report", "split_mode": "per_scope", "scopes": ["第一章"]}),
+    ("jobs", {"kind": "report"}), ("reports", {}), ("evidence-coverage", {}),
+])
+def test_scope_suggestion_query_is_not_a_generation_selection(isolated_client, route, body):
     client, _ = isolated_client
+    with (
+        patch.object(batch_service, "resolve_forge_provider_runtime", return_value=_fake_runtime()),
+        patch.object(batch_service.ForgeBatchManager, "_spawn_batch_runner") as spawn,
+    ):
+        result = client.post(f"/api/v1/notebooks/nb-a/forge/{route}?source_ids=src-a-1",
+                             headers=ACTION_HEADERS, json=body)
+        assert result.status_code == 422 and "source_ids" in result.text
+        spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["report", "quiz", "flashcards", "exam_paper"])
+def test_misplaced_scope_never_defaults_to_whole_course(isolated_client, kind):
+    client, ws = isolated_client
     forge = "/api/v1/notebooks/nb-a/forge"
     with (
         patch.object(batch_service, "resolve_forge_provider_runtime", return_value=_fake_runtime()),
         patch.object(batch_service.ForgeBatchManager, "_spawn_batch_runner") as spawn,
-        patch.object(jobs.ForgeJobManager, "start_job", side_effect=AssertionError("unexpected job")),
+        patch.object(batch_service, "ready_forge_sources", wraps=batch_service.ready_forge_sources) as sources,
+        patch.object(jobs.ForgeJobManager, "start_job") as start,
     ):
-        for misplaced in ({"allow_free_generation": True}, {"shared_config": {"source_ids": []}}):
+        for misplaced in (
+            {"payload": {"source_ids": []}}, {"payload": {"source_ids": ["src-a-1"]}},
+            {"allow_free_generation": True}, {"shared_config": {"source_ids": []}},
+            {"conversation_ids": []}, {"shared_config": {"conversation_ids": ["chat"]}},
+            {"payload": {"allow_free_generation": True}}, {"selected_source_ids": []}, {"pin_source_ids": []},
+            {"source_ids": ["src-a-1"], "payload": {"source_ids": ["src-a-2"]}},
+            {"source_ids": ["src-a-1"], "shared_config": {"payload": {"source_ids": []}}},
+        ):
             result = client.post(f"{forge}/batches", headers=ACTION_HEADERS, json={
-                "kind": "report", "split_mode": "per_scope", "scopes": ["第一章"], **misplaced,
+                "kind": kind, "split_mode": "per_scope", "scopes": ["第一章"], **misplaced,
             })
             assert result.status_code == 422
         spawn.assert_not_called()
-        for misplaced in ({"allow_free_generation": True}, {"source_ids": []}):
-            result = client.post(f"{forge}/jobs", headers=ACTION_HEADERS, json={"kind": "report", **misplaced})
+        sources.assert_not_called()
+        for misplaced in (
+            {"allow_free_generation": True}, {"source_ids": []}, {"shared_config": {"source_ids": []}},
+            {"payload": {"shared_config": {"source_ids": ["src-a-1"]}}},
+            {"payload": {"source_ids": ["src-a-1"], "payload": {"conversation_ids": []}}},
+        ):
+            result = client.post(f"{forge}/jobs", headers=ACTION_HEADERS, json={"kind": kind, **misplaced})
             assert result.status_code == 422
+        start.assert_not_called()
+        with ws.lease() as store, store.transaction() as conn:
+            for table in ("forge_batch_jobs", "forge_batch_items", "forge_assets"):
+                assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("kind", [
+    "report", "quiz", "flashcards", "exam_paper", "interactive_html", "mindmap",
+    "presentation", "audio_overview", "study_book_outline",
+])
+def test_single_and_saved_job_reject_misplaced_scope_only(kind):
+    options = {"payload": {"client_version": 2}, "shared_config": {"extra": True}}
+    request = jobs._parse_job_payload(kind, options)
+    assert "source_ids" not in request.model_fields_set
+    for key, value in (("source_ids", []), ("conversation_ids", ["chat"]), ("allow_free_generation", True)):
+        for envelope in ("payload", "shared_config"):
+            wrong = {envelope: {key: value}, "source_ids": ["src-a-1"]}
+            with pytest.raises(WorkspaceError) as exc:
+                jobs._parse_job_payload(kind, wrong)
+            assert exc.value.status == 422 and key in exc.value.message
+            with pytest.raises(ValidationError, match=key):
+                ForgeEvidenceCoverageRequest.model_validate(wrong)
 
 
 @pytest.mark.parametrize("kind", [
@@ -328,7 +380,8 @@ def test_batch_retry_checks_saved_scope_before_requeue(isolated_client, single, 
                 conn.execute("UPDATE forge_batch_items SET payload_json=? WHERE batch_id=?", (json.dumps(child), bid))
 
         with patch.object(runner, "_spawn_batch_runner") as spawn:
-            for override in ({"source_ids": []}, {"shared_config": {"allow_free_generation": True}}):
+            for override in ({"source_ids": []}, {"shared_config": {"allow_free_generation": True}},
+                             {"payload": {"source_ids": []}}):
                 response = client.post(f"{url}/{bid}/retry", headers=ACTION_HEADERS, json={**body, **override})
                 assert response.status_code == 422
             for flag in ("true", 1):
@@ -336,8 +389,12 @@ def test_batch_retry_checks_saved_scope_before_requeue(isolated_client, single, 
                 save({**shared, "allow_free_generation": flag},
                      {**payload, "allow_free_generation": True, "source_ids": ["src-a-1", "src-a-2"]})
                 assert client.post(f"{url}/{bid}/retry", headers=ACTION_HEADERS, json=body).status_code == 422
-            for invalid in ({"allow_free_generation": 1}, {"allow_free_generation": not free}, {"source_ids": None}):
+            for invalid in ({"allow_free_generation": 1}, {"allow_free_generation": not free}, {"source_ids": None},
+                            {"payload": {"source_ids": []}}, {"shared_config": {"conversation_ids": ["chat"]}}):
                 save(shared, {**payload, **invalid})
+                assert client.post(f"{url}/{bid}/retry", headers=ACTION_HEADERS, json=body).status_code == 422
+            for invalid in ({"source_ids": []}, {"conversation_ids": []}, {"payload": {"source_ids": []}}):
+                save({**shared, **invalid}, payload)
                 assert client.post(f"{url}/{bid}/retry", headers=ACTION_HEADERS, json=body).status_code == 422
             spawn.assert_not_called()
             save(shared, payload)

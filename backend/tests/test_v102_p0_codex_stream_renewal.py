@@ -1065,7 +1065,7 @@ def test_403_and_model_restricted_never_clear_local_codex_token_and_never_swallo
 
 def test_blueprint_never_swallows_401_into_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Blueprint planning propagates 401 auth errors instead of falling back to skeleton."""
-    from backend.workspace.forge.grounding import CourseEvidenceBundle
+    from backend.workspace.forge.grounding import CourseEvidenceBundle, GroundedChunk
 
     async def boom_401(*_a, **_kw):
         raise WorkspaceError(401, "provider_authorization_required", "请重新登录 Codex。")
@@ -1076,10 +1076,10 @@ def test_blueprint_never_swallows_401_into_fallback(monkeypatch: pytest.MonkeyPa
         notebook_title="数学",
         effective_difficulty="medium",
         flashcard_daily_new_limit=20,
-        source_ids=[],
-        source_filenames={},
+        source_ids=["s1"],
+        source_filenames=["数学.md"],
         conversation_ids=[],
-        chunks=[],
+        chunks=[GroundedChunk("s1", "数学.md", "第一节", "一次函数的斜率表示变化率。")],
         conversation_excerpts=[],
         has_past_exam_hint=False,
         past_exam_excerpt="",

@@ -52,7 +52,40 @@ class StudyQuestionSelection(BaseModel):
 TutorQuestionSelection = ExamQuestionSelection | StudyQuestionSelection
 
 
-class ForgeModelSelectionMixin(BaseModel):
+_SCOPE_KEYS = {
+    "source_ids", "conversation_ids", "allow_free_generation",
+    # The chat API and the UI use different names for the same selection.
+    "selected_source_ids", "pin_source_ids", "sourceIds", "conversationIds", "allowFreeGeneration", "selectedSourceIds",
+}
+
+
+def misplaced_scope(data: Any, allowed: set[str]) -> str | None:
+    """Inspect only request envelopes, never arbitrary content such as a blueprint."""
+    pending = [("", data)]
+    while pending:
+        prefix, obj = pending.pop()
+        if not isinstance(obj, dict):
+            continue
+        for key, value in obj.items():
+            if key in _SCOPE_KEYS and prefix + key not in allowed:
+                return prefix + key
+            if key in ("payload", "shared_config"):
+                pending.append((prefix + key + ".", value))
+    return None
+
+
+class _ForgeScopeRequest(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def check_scope_location(cls, data: Any) -> Any:
+        allowed = _SCOPE_KEYS.intersection(cls.model_fields)
+        if wrong := misplaced_scope(data, allowed):
+            hint = f"生成参数仅支持直接指定 {', '.join(sorted(allowed))}。" if allowed else "此操作不支持更改资料范围。"
+            raise ValueError(f"选源字段 {wrong} 无效。{hint}")
+        return data
+
+
+class ForgeModelSelectionMixin(_ForgeScopeRequest):
     provider_kind: ForgeProviderKind | None = None
     provider_id: str | None = None
     model: str | None = None
@@ -569,7 +602,7 @@ InteractiveHtmlVisualStyle = Literal["lab", "editorial", "studio"]
 InteractiveHtmlFeature = Literal["math", "interactive_charts", "sliders", "animation", "quiz"]
 
 
-class InteractiveHtmlCreateRequest(BaseModel):
+class InteractiveHtmlCreateRequest(_ForgeScopeRequest):
     title: str | None = Field(default=None, max_length=120)
     prompt: str = Field(default="", max_length=2400)
     page_type: InteractiveHtmlPageType = "auto"
@@ -586,7 +619,7 @@ class InteractiveHtmlCreateRequest(BaseModel):
     reasoning_effort: str | None = None
 
 
-class InteractiveHtmlRefineRequest(BaseModel):
+class InteractiveHtmlRefineRequest(_ForgeScopeRequest):
     instruction: str = Field(min_length=2, max_length=2000)
     base_revision: int | None = Field(default=None, ge=1)
     auto_verify: bool = True
@@ -642,9 +675,16 @@ class ForgeJobCreateRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def check_scope_location(cls, data: Any) -> Any:
-        if isinstance(data, dict) and {"allow_free_generation", "source_ids", "conversation_ids"} & data.keys():
-            raise ValueError("请在 payload 内指定 allow_free_generation、source_ids 和 conversation_ids。")
+        allowed = {"payload.source_ids", "payload.conversation_ids", "payload.allow_free_generation"}
+        if wrong := misplaced_scope(data, allowed):
+            raise ValueError(
+                f"选源字段 {wrong} 无效。请在 payload 内指定 source_ids、conversation_ids 和 allow_free_generation。"
+            )
         return data
+
+
+class ForgeJobRetryRequest(_ForgeScopeRequest):
+    """A retry reuses the saved request and cannot override its scope."""
 
 
 class ForgeEvidenceCoverageRequest(ForgeModelSelectionMixin):
@@ -732,12 +772,10 @@ class ForgeBatchCreateRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def check_scope_location(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            if "allow_free_generation" in data:
-                raise ValueError("请在 shared_config 内指定 allow_free_generation。")
-            shared = data.get("shared_config")
-            if isinstance(shared, dict) and "source_ids" in shared:
-                raise ValueError("请在批量请求顶层指定 source_ids。")
+        if wrong := misplaced_scope(data, {"source_ids", "shared_config.allow_free_generation"}):
+            raise ValueError(
+                f"选源字段 {wrong} 无效。批量仅支持顶层 source_ids 和 shared_config.allow_free_generation，不支持对话。"
+            )
         return data
 
 

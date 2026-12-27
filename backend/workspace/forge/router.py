@@ -171,6 +171,7 @@ from .models import (
     ForgeEvidenceCoverageResponse,
     ForgeFeedItem,
     ForgeJobCreateRequest,
+    ForgeJobRetryRequest,
     ForgeJobResponse,
     ForgeModelsResponse,
     ForgeRenameRequest,
@@ -193,6 +194,7 @@ from .models import (
     QuizSessionResponse,
     ReportCreateRequest,
     ReportRefineRequest,
+    misplaced_scope,
 )
 from .ppt_exporter import (
     export_presentation_markdown,
@@ -238,14 +240,21 @@ from .source_snapshots import ForgeSourcePublishRequest, build_forge_source_snap
 router = APIRouter(tags=["forge"])
 
 
+async def _reject_scope_query(request: Request) -> None:
+    # Only the GET scope-suggestions API accepts source_ids in the query.
+    if wrong := misplaced_scope(dict(request.query_params), set()):
+        raise WorkspaceError(422, "invalid_input", f"不支持查询参数 {wrong}。生成时请在请求正文中选源，重试沿用原范围。")
+
+
 @router.post(
     "/notebooks/{notebook_id}/forge/jobs/{job_id}/retry",
     response_model=ForgeJobResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_retry_forge_job(
     notebook_id: str,
     job_id: str,
+    payload: ForgeJobRetryRequest | None = None,
     manager: WorkspaceManager = Depends(get_workspace_manager),
     jobs: ForgeJobManager = Depends(get_forge_job_manager),
 ) -> ForgeJobResponse:
@@ -459,7 +468,7 @@ def api_list_forge_jobs(
 @router.post(
     "/notebooks/{notebook_id}/forge/jobs",
     response_model=ForgeJobResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_start_forge_job(
     notebook_id: str,
@@ -551,7 +560,7 @@ def api_list_forge_batches(
     "/notebooks/{notebook_id}/forge/batches",
     status_code=201,
     response_model=ForgeBatchJobResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_forge_batch(
     notebook_id: str,
@@ -596,7 +605,7 @@ async def api_cancel_forge_batch(
 @router.post(
     "/notebooks/{notebook_id}/forge/batches/{batch_id}/retry",
     response_model=ForgeBatchJobResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_retry_forge_batch(
     notebook_id: str,
@@ -749,7 +758,7 @@ def api_exam_references(
 @router.post(
     "/notebooks/{notebook_id}/forge/evidence-coverage",
     response_model=ForgeEvidenceCoverageResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 def api_estimate_forge_evidence_coverage(
     notebook_id: str,
@@ -813,7 +822,7 @@ def api_estimate_forge_evidence_coverage(
 @router.post(
     "/notebooks/{notebook_id}/forge/exams/blueprint",
     response_model=PropositionBlueprint,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_preview_exam_blueprint(
     notebook_id: str,
@@ -826,7 +835,7 @@ async def api_preview_exam_blueprint(
 @router.post(
     "/notebooks/{notebook_id}/forge/exams",
     response_model=ForgeAssetResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_exam(
     notebook_id: str,
@@ -1026,7 +1035,7 @@ def api_list_quizzes(
 @router.post(
     "/notebooks/{notebook_id}/forge/quizzes/blueprint",
     response_model=PropositionBlueprint,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_preview_quiz_blueprint(
     notebook_id: str,
@@ -1039,7 +1048,7 @@ async def api_preview_quiz_blueprint(
 @router.post(
     "/notebooks/{notebook_id}/forge/quizzes",
     response_model=QuizSessionResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_quiz(
     notebook_id: str,
@@ -1297,7 +1306,7 @@ def api_create_flashcard(
 @router.post(
     "/notebooks/{notebook_id}/forge/flashcards/generate",
     response_model=list[FlashcardResponse],
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_generate_flashcards(
     notebook_id: str,
@@ -1370,7 +1379,7 @@ def api_list_reports(
 @router.post(
     "/notebooks/{notebook_id}/forge/reports",
     response_model=ForgeAssetResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_report(
     notebook_id: str,
@@ -1454,7 +1463,7 @@ def api_list_mindmaps(
 @router.post(
     "/notebooks/{notebook_id}/forge/mindmaps",
     response_model=ForgeAssetResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_mindmap(
     notebook_id: str,
@@ -1568,7 +1577,7 @@ def api_list_html_artifacts(
 @router.post(
     "/notebooks/{notebook_id}/forge/html-artifacts",
     response_model=InteractiveHtmlArtifactResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_html_artifact(
     notebook_id: str,
@@ -1730,7 +1739,7 @@ def api_get_presentation(
 @router.post(
     "/notebooks/{notebook_id}/forge/presentations/outline",
     response_model=PresentationOutlineResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_preview_presentation_outline(
     notebook_id: str,
@@ -1743,7 +1752,7 @@ async def api_preview_presentation_outline(
 @router.post(
     "/notebooks/{notebook_id}/forge/presentations",
     response_model=PresentationResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_presentation(
     notebook_id: str,
@@ -1945,7 +1954,7 @@ def api_get_audio_overview(
 @router.post(
     "/notebooks/{notebook_id}/forge/audio-overviews/script",
     response_model=AudioScriptPreviewResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_preview_audio_script(
     notebook_id: str,
@@ -1958,7 +1967,7 @@ async def api_preview_audio_script(
 @router.post(
     "/notebooks/{notebook_id}/forge/audio-overviews",
     response_model=AudioOverviewResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_audio_overview(
     notebook_id: str,
@@ -2034,7 +2043,7 @@ def api_get_study_book(
 @router.post(
     "/notebooks/{notebook_id}/forge/books/outline",
     response_model=BookDetailResponse,
-    dependencies=[Depends(verify_workspace_action)],
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_study_book_outline(
     notebook_id: str,

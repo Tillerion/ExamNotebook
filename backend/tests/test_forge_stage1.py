@@ -210,13 +210,14 @@ def test_printable_single_choice_requires_one_available_key(mode, answer):
 def test_custom_paper_prompt_uses_global_ranges_and_duplicate_keys_still_fail():
     from backend.workspace.common import WorkspaceError
     from backend.workspace.forge.exam_service import _build_exam_user_prompt, _check_exam_content
-    from backend.workspace.forge.grounding import CourseEvidenceBundle
+    from backend.workspace.forge.grounding import CourseEvidenceBundle, GroundedChunk
     from backend.workspace.forge.models import ExamPaperCreateRequest, ExamSectionSpec
 
-    bundle = CourseEvidenceBundle("nb", "统计", "default", 10, [], [], [], [], [], False, "")
+    chunk = GroundedChunk("s1", "统计.md", "第一节", "样本均值是所有观测值的算术平均数。")
+    bundle = CourseEvidenceBundle("nb", "统计", "default", 10, ["s1"], ["统计.md"], [], [chunk], [], False, "")
     sections = [ExamSectionSpec(type="single_choice", count=3, points_each=10),
                 ExamSectionSpec(type="calculation", count=1, points_each=70)]
-    req = ExamPaperCreateRequest(structure_mode="custom", sections=sections)
+    req = ExamPaperCreateRequest(structure_mode="custom", sections=sections, source_ids=["s1"])
     prompt = _build_exam_user_prompt(bundle, req, sections, "期末")
     assert "主问题号 1–3" in prompt and "主问题号 4，" in prompt
     with pytest.raises(WorkspaceError, match="题号"):
