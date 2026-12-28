@@ -671,13 +671,14 @@ def test_same_sql_value_without_same_projection_and_source_is_not_proof(response
         assert not responses
 
 
-@pytest.mark.parametrize("neighbor_method", ["math", "sql"])
-def test_sql_correction_does_not_grant_sql_to_arithmetic_neighbor(responses, monkeypatch, neighbor_method):
+@pytest.mark.parametrize("scenario", ["math", "sql", "missing", "both", "conflict", "reopen"])
+def test_sql_correction_does_not_grant_sql_to_arithmetic_neighbor(responses, monkeypatch, scenario):
     q, _, fail, _, correct = _calculation_cases("sql")
     neighbor = dict(OUTPUT, stem="计算题，求 6+4 的值。")
     step = dict(kind="sql", question_number=1, code="SELECT 1+1;", expected_rows_json="[[2]]")
-    check = (dict(kind="sql", question_number=2, code="SELECT 6+4;", expected_rows_json="[[10]]")
-             if neighbor_method == "sql" else _check("assert 6+4 == 10", 2, "math")["checks"][0])
+    denied = dict(kind="sql", question_number=2, code="SELECT 6+4;", expected_rows_json="[[10]]")
+    allowed = _check("assert 6+4 == 10", 2, "math")["checks"][0]
+
     seen = []
     original = verifier_service.run_sql_memory_sandbox
 
@@ -686,21 +687,79 @@ def test_sql_correction_does_not_grant_sql_to_arithmetic_neighbor(responses, mon
         return original(sql, **kwargs)
 
     monkeypatch.setattr(verifier_service, "run_sql_memory_sandbox", observe)
-    with TestClient(app, base_url=WRITE["Origin"]) as client:
-        path, payload = _request(client)
-        payload.update(quality_mode="standard", counts={"single_choice": 2})
-        responses.extend([{"questions": [q, neighbor]},
-                          {"checks": [*fail["checks"], step, check]}, FIX_OUTPUT,
-                          {"checks": [step, check, *correct["checks"]]}])
-        if neighbor_method == "sql":
-            _reject(client, path, payload)
-        else:
+
+    def attempt(client, *checks, after_repair=None, publish=False):
+        second = checks if after_repair is None else after_repair
+        responses.extend([{"checks": [*fail["checks"], step, *checks]}, FIX_OUTPUT,
+                          {"checks": [step, *second, *correct["checks"]]}])
+        if publish:
             result = client.post(path, headers=WRITE, json=payload)
             assert result.status_code == 200, result.text
             assert [item["answer"] for item in result.json()["questions"]] == ["B", "A"]
+        else:
+            _reject(client, path, payload)
         assert "SELECT 6+4;" not in seen
         assert "SELECT 22/2 FROM (SELECT 1);" in seen
         assert not responses
+
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload.update(quality_mode="standard", counts={"single_choice": 2})
+        responses.append({"questions": [q, neighbor]})
+        if scenario == "reopen":
+            # A repair pass in the original request cannot hide a denied proposal.
+            attempt(client, denied, after_repair=[allowed])
+        elif scenario != "math":
+            attempt(client, denied)
+        if scenario == "missing":
+            attempt(client)  # Only question 1 has evidence.
+        if scenario == "both":
+            attempt(client, allowed, denied)
+        elif scenario == "conflict":
+            attempt(client, dict(allowed, code="assert 7+3 == 11"))
+            attempt(client, allowed)
+        elif scenario != "reopen":
+            attempt(client, allowed, publish=True)
+    if scenario == "reopen":
+        with TestClient(app, base_url=WRITE["Origin"]) as client:
+            attempt(client, allowed, publish=True)
+
+
+@pytest.mark.parametrize("stem,kind,code,valid", [
+    ("计算题，求 (6+4)+1 的值？", "math", "assert (6+4)+1 == 11", True),
+    ("计算题，求 (6+4)*1 的值？", "math", "assert (6+4)+1 == 11", False),
+    ("新题二。" + OUTPUT["stem"], "python", "assert 8+3 == 11", True),
+    ("新题二。先将结果翻倍。" + OUTPUT["stem"], "python", "assert 8+3 == 11", False),
+    ("SQL 计算题，SELECT 22 / 2 FROM (SELECT 1) 的唯一值是多少？", "sql",
+     "SELECT (22/2) FROM (SELECT 1);", True),
+    ("SQL 计算题，SELECT 22 / 2 FROM (SELECT 1) 的唯一值是多少？", "sql",
+     "SELECT (22/2) FROM (SELECT 2);", False),
+    ("SQL 计算题，SELECT (20+2)/2 FROM (SELECT 1) 的唯一值是多少？", "sql",
+     "SELECT 20+(2/2) FROM (SELECT 1);", False),
+    ("SQL 计算题，SELECT (6+4)+1 FROM (SELECT 1) 的唯一值是多少？", "sql",
+     "SELECT 6+(4+1) FROM (SELECT 1);", False),
+    ("SQL 计算题，SELECT (6+4)+(2-1) FROM (SELECT 1) 的唯一值是多少？", "sql",
+     "SELECT ((6+4)+(2-1)) FROM (SELECT 1);", True),
+    ("SQL 计算题，SELECT (6+4)+(2-1) FROM (SELECT 1) 的唯一值是多少？", "sql",
+     "SELECT 6+4+2-1 FROM (SELECT 1);", False),
+    # The empty blueprint does not authorize SQL on a bare SELECT without FROM.
+    ("SQL 计算题，SELECT (6+4)+(2-1) 的唯一值是多少？", "sql", "SELECT ((6+4)+(2-1));", False),
+])
+def test_whole_target_allows_only_cosmetic_changes(responses, stem, kind, code, valid):
+    script = _check(code, kind=kind)
+    if kind == "sql":
+        script["checks"][0]["expected_rows_json"] = "[[11]]"
+    with TestClient(app, base_url=WRITE["Origin"]) as client:
+        path, payload = _request(client)
+        payload["quality_mode"] = "standard"
+        responses.extend([{"questions": [dict(OUTPUT, stem=stem, answer="B")]}, script])
+        if valid:
+            result = client.post(path, headers=WRITE, json=payload)
+            assert result.status_code == 200, result.text
+            assert result.json()["questions"][0]["answer"] == "B"
+        else:
+            responses.append({"repaired": []})
+            _reject(client, path, payload)
 
 
 def test_unrelated_invalid_checks_do_not_require_a_concept_question_to_be_calculated(responses):

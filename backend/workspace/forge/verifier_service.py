@@ -133,6 +133,7 @@ class VerificationOutcome:
     # Empty value means requested but not verified. A positive result is
     # reusable only for the identical item, never for a disputed check.
     _quiz_checks: dict[tuple[int, str], str] = field(default_factory=dict, repr=False)
+    _quiz_proposed: set[tuple[int, str]] = field(default_factory=set, init=False, repr=False)
     _quiz_expected: set[int] = field(default_factory=set, init=False, repr=False)
 
     _on_conflicts: Callable[[set[tuple[int, str]]], None] | None = field(default=None, repr=False)
@@ -508,6 +509,23 @@ def _quiz_sql_digest(query: str) -> str:
     # comments, identifiers and multi-statement scripts byte-for-byte.
     if (re.fullmatch(r"select\b(?:\b(?:select|from)\b|[0-9+*/(),\s-])+", query, re.I | re.ASCII)
             and "--" not in query and "/*" not in query):
+        # Peel only parentheses enclosing the entire arithmetic projection.
+        # Keep internal grouping, operator order and the full source intact.
+        parts = re.fullmatch(
+            r"select\s+([0-9()+*/ \t-]{1,80})(\s+from\s+\(\s*select\s+1\s*\))?", query, re.I | re.ASCII,
+        )
+        if parts:
+            expr = parts[1].strip()
+            while expr.startswith("(") and expr.endswith(")"):
+                depth = 0
+                for char in expr[:-1]:
+                    depth += (char == "(") - (char == ")")
+                    if depth == 0:
+                        break
+                if depth != 1:
+                    break
+                expr = expr[1:-1].strip()
+            query = "select " + expr + (parts[2] or "")
         query = " ".join(re.findall(r"\w+|\S", query.lower()))
     return hashlib.sha256(query.encode()).hexdigest()
 
@@ -531,7 +549,7 @@ def _quiz_target(question: dict[str, Any], kind: str) -> tuple[str, str] | None:
     """Read a whole, context-free arithmetic question. Never search for an expression inside prose."""
     if question["type"] != "single_choice":
         return None
-    stem = question["stem"].strip()
+    stem = re.sub(r"^新题[一二三四五六七八九十百零\d]+。\s*", "", question["stem"].strip())
     if kind == "sql":
         # Isolate the entire projection and source before comparing the SQL.
         # Only the per-row question permits omitting a table-independent source.
@@ -560,9 +578,9 @@ def _quiz_target(question: dict[str, Any], kind: str) -> tuple[str, str] | None:
         r"(?:时会输出哪个整数|输出多少|的输出是多少)？", stem,
     )
     if not match and kind == "math":
-        match = re.fullmatch(r"计算题，求\s*([0-9()+* \t-]{1,80})\s*的(?:值|结果)。", stem)
+        match = re.fullmatch(r"计算题，求\s*([0-9()+* \t-]{1,80})\s*的(?:值|结果)[。？?]", stem)
         if not match:
-            match = re.fullmatch(r"计算题，求\s*([0-9]+\s*减去\s*[0-9]+)\s*的差。", stem)
+            match = re.fullmatch(r"计算题，求\s*([0-9]+\s*减去\s*[0-9]+)\s*的差[。？?]", stem)
     if not match or "**" in stem:
         return None
     code = "__VERIFY_RESULT__['computed'] = " + match[1].replace("减去", "-").strip()
@@ -728,6 +746,7 @@ async def _run_l2_sandbox_verification(
             if type(number) is not int or number not in numbers or method not in ("math", "python", "sql"):
                 continue
             key = (number, method)
+            outcome._quiz_proposed.add(key)
             outcome._quiz_checks[key] = ""
             if (index >= max_checks or method not in modalities
                     or (quiz_methods is not None and method not in quiz_methods[number])
@@ -1596,6 +1615,14 @@ async def verify_and_repair_quiz_questions(
             found = await _run_l2_sandbox_verification(
                 serialized, modalities, gen_target, outcome, max_checks=max_checks, quiz_methods=methods,
             )
+        # A forbidden suggestion from an earlier request cannot be fulfilled.
+        # Replace only that empty obligation, with fresh whole-item evidence.
+        # Proposals from any pass of this request and real disputes still bind.
+        verified = {n for n, _ in outcome._checked}
+        for key in outcome._quiz_checks.keys() - outcome._quiz_proposed - outcome._required_checks:
+            n, kind = key
+            if n in verified and kind not in methods[n] and not outcome._quiz_checks[key]:
+                del outcome._quiz_checks[key]
         for key, stamp in outcome._quiz_checks.items():
             n, kind = key
             if key in outcome._checked:
