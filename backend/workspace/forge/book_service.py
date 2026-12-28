@@ -2105,8 +2105,9 @@ async def compile_book_chapter(
         prev_status = chapter.status
         had_blocks = bool(chapter.blocks)
         target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=False)
+        instruction = req.extra_instruction.strip() or str(book.config.get("extra_prompt") or "").strip()
         query_hint = " ".join(
-            p for p in (chapter.title, chapter.goal, " ".join(chapter.key_concepts), req.extra_instruction.strip()) if p
+            p for p in (chapter.title, chapter.goal, " ".join(chapter.key_concepts), instruction) if p
         )
         ch_budget = resolve_target_grounding_budget(target, 20, 12000)
         bundle = collect_course_evidence(
@@ -2216,7 +2217,7 @@ async def compile_book_chapter(
         f"【当前编写目标】第 {chapter.chapter_index} 章：{chapter.title}\n"
         f"本章学习目标：{chapter.goal}\n"
         f"本章核心概念：{', '.join(chapter.key_concepts) if chapter.key_concepts else '由资料提炼'}\n"
-        + (f"用户补充要求：{req.extra_instruction.strip() or book.config.get('extra_prompt', '')}\n" if (req.extra_instruction.strip() or book.config.get("extra_prompt")) else "")
+        + (f"用户补充要求：{instruction}\n" if instruction else "")
         + "\n"
         + bundle.render_prompt_context(max_chars=ch_budget.max_chars)
     )

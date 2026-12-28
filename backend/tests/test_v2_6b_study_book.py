@@ -1624,3 +1624,48 @@ def test_handout_untrusted_content_is_literal_and_linked_svg_degrades(monkeypatc
     dark = report_pdf.HandoutStyle("theme", "#111111", "#111111")
     assert dark.palette()[2] == "#f5f5f5"
     assert report_pdf.HandoutStyle("standard", "#111111", "#111111").palette() == report_pdf.HandoutStyle().palette()
+
+
+def test_chapter_retrieval_uses_same_instruction_as_prompt(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
+    queries, prompts = [], []
+    collect = book_service.collect_course_evidence
+
+    def observe(*args, **kwargs):
+        queries.append(kwargs["query_hint"])
+        return collect(*args, **kwargs)
+
+    async def generate(target, *, schema_name, user_prompt, **kwargs):
+        if schema_name == "forge_book_outline":
+            payload = {"title": "操作实训", "chapters": [
+                {"title": "上线手续", "goal": "识别签字人", "key_concepts": ["审批"]},
+                {"title": "异常处置", "goal": "恢复服务", "key_concepts": ["回滚"]},
+            ]}
+        else:
+            prompts.append(user_prompt)
+            payload = _mock_chapter_payload("操作实训")
+        return ForgeLLMResult(text=json.dumps(payload), generation_mode="llm",
+                              provider_name="Synthetic", model=target.model_id)
+
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", generate)
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        ws = app.state.workspace
+        assert Path(ws.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
+        nb = client.post("/api/v1/notebooks", json={"title": "课程"}, headers=WRITE).json()["id"]
+        _configure_mock_provider(ws)
+        sid = _seed_source(ws, nb, "讲义.md", "南北两区迁移流程")
+        base = f"/api/v1/notebooks/{nb}/forge/books"
+        outline = client.post(f"{base}/outline", json={"source_ids": [sid], "extra_prompt": "以南区为准"}, headers=WRITE)
+        assert outline.status_code == 200, outline.text
+        book = outline.json()
+        monkeypatch.setattr(book_service, "collect_course_evidence", observe)
+        for chapter, instruction in zip(book["chapters"], ["  ", "以北区为准"], strict=True):
+            result = client.post(
+                f"{base}/{book['id']}/chapters/{chapter['id']}/compile",
+                json={"extra_instruction": instruction}, headers=WRITE,
+            )
+            assert result.status_code == 200, result.text
+    assert queries == ["上线手续 识别签字人 审批 以南区为准", "异常处置 恢复服务 回滚 以北区为准"]
+    assert "用户补充要求：以南区为准" in prompts[0]
+    assert "用户补充要求：以北区为准" in prompts[1] and "以南区为准" not in prompts[1]
