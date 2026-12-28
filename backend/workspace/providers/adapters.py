@@ -17,7 +17,7 @@ from ..common import WorkspaceError
 from ..web_citations import WebCitation
 from .web_search import snapshots
 from ..knowledge.contracts import ProviderVisualAttachment
-from .public_network import PublicAsyncTransport, public_egress_enabled, service_options
+from .public_network import PublicAsyncTransport, model_dispatch_check, public_egress_enabled, service_options
 from .registry import (
     DIRECT_SEARCH_MODELS,
     requires_reasoning,
@@ -234,6 +234,17 @@ def _build_client(
             kwargs.update(service_options(PublicAsyncTransport))
     elif public_egress_enabled():
         kwargs.update(service_options(PublicAsyncTransport))
+    check = model_dispatch_check.get()
+    if check is not None:
+        async def trace(event, _info):
+            if event.endswith(".send_request_headers.started"):
+                check()
+
+        async def attach(request):
+            check()
+            request.extensions["trace"] = trace
+
+        kwargs["event_hooks"] = {"request": [attach]}
     return httpx.AsyncClient(**kwargs)
 
 

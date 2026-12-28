@@ -48,6 +48,7 @@ import {
   deleteCourseMemoryFact,
   enrichCourseConceptNodes,
   extractCourseLearningProfile,
+  previewMemoryExtraction,
   fetchCourseConceptGraph,
   fetchCourseLearningProfile,
   fetchCourseStudyPath,
@@ -168,6 +169,7 @@ export function CourseMemoriesView({
   const [rawOpen, setRawOpen] = useState(false)
   const [rawQuery, setRawQuery] = useState("")
   const [confirmClearRaw, setConfirmClearRaw] = useState(false)
+  const [preview, setPreview] = useState<{ recipient: string; revision: string } | null>(null)
 
   const [loading, setLoading] = useState(true)
   const [busyMessage, setBusyMessage] = useState<string | null>(null)
@@ -314,6 +316,7 @@ export function CourseMemoriesView({
   }, [notebookId])
 
   useEffect(() => {
+    setPreview(null)
     void loadAll()
   }, [loadAll])
 
@@ -386,17 +389,26 @@ export function CourseMemoriesView({
     }
   }
 
-  const handleExtractNow = async () => {
-    setBusyMessage("正在调用模型增量提炼本课盲区并刷新学情简报…")
+  const handleExtractNow = async (revision?: string) => {
+    const seq = loadSeqRef.current
+    setPreview(null)
+    setBusyMessage(revision ? "正在整理本课历史记录并刷新学情简报…" : "正在核对接收方…")
     setError(null)
     setNotice(null)
     try {
-      const res = await extractCourseLearningProfile(notebookId, true)
+      if (!revision) {
+        const next = await previewMemoryExtraction(notebookId)
+        if (seq === loadSeqRef.current) setPreview(next)
+        return
+      }
+      const res = await extractCourseLearningProfile(notebookId, revision)
+      if (seq !== loadSeqRef.current) return
       setProfile(res.profile)
       const [gRes, pathRes] = await Promise.all([
         fetchCourseConceptGraph(notebookId),
         fetchCourseStudyPath(notebookId),
       ])
+      if (seq !== loadSeqRef.current) return
       setGraph(gRes)
       setStudyPath(pathRes)
       if (res.skipped_reason) {
@@ -407,7 +419,7 @@ export function CourseMemoriesView({
         )
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "整理学情失败。")
+      if (seq === loadSeqRef.current) setError(err instanceof Error ? err.message : "整理学情失败。")
     } finally {
       setBusyMessage(null)
     }
@@ -1429,13 +1441,19 @@ export function CourseMemoriesView({
               data-testid="v25-extract-now-btn"
             >
               立即整理本课学情
-              {profile && profile.pending_new_turns > 0
-                ? `（+${profile.pending_new_turns} 轮）`
-                : ""}
             </button>
           </div>
         </header>
 
+        {preview && (
+          <section className="sn-lp-banner is-warn" aria-label="确认整理本课历史" style={{ overflowWrap: "anywhere" }}>
+            <strong>将本课历史发送给 {preview.recipient}？</strong>
+            <span>本次从最近 40 条完整消息中选取最多 16 轮问答片段，另含最多 10 道错题（含错因和笔记）及 20 条活跃或置顶学情。可能包括关闭期间、其他模型平台和已整理过的记录。</span>
+            <button type="button" className="sn-btn sn-btn-sm" onClick={() => setPreview(null)}>取消</button>
+            <button type="button" className="sn-btn sn-btn-sm sn-btn-primary" disabled={Boolean(busyMessage)}
+              onClick={() => void handleExtractNow(preview.revision)}>确认发送并整理</button>
+          </section>
+        )}
         <nav className="sn-lp-tabs" role="tablist" aria-label="学情与路径视图切换">
           <button
             type="button"
@@ -1883,7 +1901,7 @@ export function CourseMemoriesView({
 
               {filteredFacts.length === 0 ? (
                 <p className="sn-lp-subtitle">
-                  当前筛选下暂无盲区条目。满 4 轮新问答会自动后台提炼（测试库/杂项课默认不自动跑），也可以随时手动添加或点击「立即整理本课学情」。
+                  当前筛选下暂无盲区条目。可手动添加。允许自动提炼的课程满 4 轮新问答后会尝试整理，手动整理历史需先确认接收方。
                 </p>
               ) : (
                 <div className="sn-lp-fact-list">

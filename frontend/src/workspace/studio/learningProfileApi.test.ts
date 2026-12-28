@@ -3,6 +3,7 @@ import { FORGE_STUDY_TOOLS } from "../forge/forgeLaunchIntent"
 import {
   enrichCourseConceptNodes,
   extractCourseLearningProfile,
+  previewMemoryExtraction,
   fetchCourseLearningProfile,
   generateCourseConceptGraph,
   patchConceptNode,
@@ -39,17 +40,20 @@ describe("learningProfileApi CSRF/workspace action header regression", () => {
       model: "glm-5",
     })
     await patchConceptNode("nb-1", "node-1", { priority_tier: "yellow", chapter_label: "第 3 章" })
-    await extractCourseLearningProfile("nb-1", true)
+    await previewMemoryExtraction("nb-1")
+    await extractCourseLearningProfile("nb-1", "a".repeat(64))
     await updateCourseStudyPath("nb-1", { mode: "chapter", view_layout: "quadrant" })
 
-    expect(fetchMock).toHaveBeenCalledTimes(6)
+    expect(fetchMock).toHaveBeenCalledTimes(7)
+    expect(fetchMock.mock.calls[4][0]).toMatch(/extract\/preview$/)
+    expect(JSON.parse(String(fetchMock.mock.calls[5][1]?.body))).toEqual({ revision: "a".repeat(64) })
 
     // GET omits write header
     const getHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>
     expect(getHeaders["X-ExamNotebook-Action"]).toBeUndefined()
 
     // POST / PATCH / PUT include exact X-ExamNotebook-Action: workspace
-    for (const idx of [1, 2, 3, 4, 5]) {
+    for (const idx of [1, 2, 3, 4, 5, 6]) {
       const init = fetchMock.mock.calls[idx]?.[1]
       const headers = init?.headers as Record<string, string>
       expect(headers["X-ExamNotebook-Action"]).toBe("workspace")

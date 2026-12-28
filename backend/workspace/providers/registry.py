@@ -1814,6 +1814,13 @@ def delete_provider(conn: sqlite3.Connection, provider_id: str) -> None:
         "SELECT 1 FROM provider_configs WHERE id=? AND protocol IN ('codex_siwc','local_cli')", (provider_id,)
     ).fetchone():
         policy.forbidden()
+    # Preserve a provider-only memory selection as unavailable after ON DELETE SET NULL.
+    # Only clearing the slot explicitly may make it follow chat again.
+    conn.execute(
+        "UPDATE capability_slots SET config_json = ?, updated_at = ? "
+        "WHERE slot = 'memory' AND provider_id = ? AND model_id = ''",
+        (json.dumps({"unavailable": True}), utc_now(), provider_id),
+    )
     cur = conn.execute("DELETE FROM provider_configs WHERE id = ?", (provider_id,))
     if cur.rowcount == 0:
         raise WorkspaceError(404, "provider_not_found", "未找到指定的模型厂商配置。")
@@ -1862,10 +1869,10 @@ def list_capability_slots(conn: sqlite3.Connection) -> list[SlotBinding]:
                 or row["protocol"] == "codex_siwc"
                 or (row["protocol"] == "local_cli" and not agy_slot_ok)
             ):
-                out.append(SlotBinding(slot=slot))
+                out.append(SlotBinding(slot=slot, config={"unavailable": True} if slot == "memory" else {}))
                 continue
             if CLOUD and slot != "web_search":
-                config = {}
+                config = {"unavailable": True} if slot == "memory" and config.get("unavailable") is True else {}
             out.append(
                 SlotBinding(
                     slot=slot,

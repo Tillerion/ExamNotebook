@@ -2000,6 +2000,8 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
 
           const currentProvider = codexSelected ? "codex_siwc" : slotItem.provider_id
           const currentVal = currentProvider ? `${currentProvider}::${slotItem.model_id}` : ""
+          const unavailableMemory = slotKey === "memory" && Boolean(currentProvider || slotItem.model_id || slotItem.config?.unavailable)
+            && !candidates.some(c => c.value === currentVal)
           const emptyLabel =
             slotKey === "chat_backup"
               ? "未设置（不启用自动切换）"
@@ -2019,7 +2021,9 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             <div key={slotKey} className="sn-v2-slot-row" data-slot={slotKey}>
               <div className="sn-v2-slot-info">
                 <strong>{meta.label}</strong>
-                <span>{meta.description}</span>
+                <span>{slotKey === "memory"
+                  ? "自动与手动整理会发送本课问答片段、错题和盲区。留空跟随默认主模型，接收方不可用时暂停。"
+                  : meta.description}</span>
               </div>
               <Choice
                 decorate={value=>{
@@ -2031,7 +2035,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                 }}
                 aria-label={meta.label}
                 disabled={savingSlots}
-                value={candidates.some((c) => c.value === currentVal) ? currentVal : ""}
+                value={unavailableMemory ? "unavailable" : candidates.some((c) => c.value === currentVal) ? currentVal : ""}
                 onChange={(e) => {
                   const candidate = candidates.find((item) => item.value === e.target.value)
                   void handleSlotChange(
@@ -2043,6 +2047,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                 }}
               >
                 <option value="">{emptyLabel}</option>
+                {unavailableMemory && <option disabled value="unavailable">原选择不可用，已暂停整理（{slotItem.model_id || "请重选"}）</option>}
                 {groupedCandidates.map((group) => (
                   <optgroup key={group.groupLabel} label={group.groupLabel}>
                     {group.items.map((c) => (

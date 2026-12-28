@@ -229,7 +229,11 @@ if __name__ == "__main__":
             assert cfg.api_key == "synthetic-alice"
             record("forge")
             await asyncio.sleep(0.3)
-            if "Biology interactive_html" in user_prompt:
+            if schema_name == "course_memory_fact_extraction":
+                turns = json.loads(user_prompt)["recent_turns"]
+                record(f"memory:{model}:{len(turns)}")
+                result = json.dumps({"facts": [], "resolved_fact_ids": []})
+            elif "Biology interactive_html" in user_prompt:
                 result = (
                     "<!doctype html><html><head><title>Biology lab</title></head>"
                     '\n<body><h1>Biology demo</h1>\n<p class="result">Photosynthesis produces oxygen.</p>'

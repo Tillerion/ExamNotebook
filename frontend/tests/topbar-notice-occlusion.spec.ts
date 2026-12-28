@@ -135,7 +135,7 @@ test.describe("Topbar notification occlusion & dismissible banner regression", (
 
     try {
       await page.addInitScript(() => {
-        localStorage.setItem("examnotebook.workspace.prefs.v1", JSON.stringify({ themeMode: "system" }))
+        localStorage.setItem("examnotebook.workspace.prefs.v1:mobile", JSON.stringify({ themeMode: "system" }))
         localStorage.setItem(
           "examnotebook.studyBook.readerPrefs.v1",
           JSON.stringify({ layout: "scroll", effect: "slide", speed: "standard" }),
@@ -177,6 +177,8 @@ test.describe("Topbar notification occlusion & dismissible banner regression", (
       })
 
       // Intercept CourseMemories extract and hold it open to verify busyMessage minimize
+      await page.route(`**/api/v1/notebooks/${notebookId}/learning-profile/extract/preview`, route =>
+        route.fulfill({ json: { recipient: "本地模拟模型", revision: "a".repeat(64) } }))
       await page.route(`**/api/v1/notebooks/${notebookId}/learning-profile/extract*`, async (route) => {
         await new Promise<void>((resolve) => {
           releaseExtract = resolve
@@ -287,6 +289,8 @@ test.describe("Topbar notification occlusion & dismissible banner regression", (
       )
 
       await page.getByTestId("v25-extract-now-btn").tap()
+      await expect(page.getByText(/将本课历史发送给 本地模拟模型/)).toBeVisible()
+      await page.getByRole("button", { name: "确认发送并整理" }).tap()
       const busyBanner = page.getByTestId("v25-busy-banner")
       await assertBannerClearOfTopbarAndClickable(page, busyBanner, "CourseMemoriesView-busy", {
         expectTouchTarget: true,
