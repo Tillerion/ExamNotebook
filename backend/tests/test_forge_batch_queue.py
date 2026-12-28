@@ -1884,6 +1884,33 @@ def test_flashcard_queue_resumes_committed_chunks(card_queue, interrupt):
     assert [n for source, n in calls if source == "2"] == [25, 5]
 
 
+def test_confirmed_flashcard_retry_resumes_only_unsaved_cards(card_queue):
+    client, ws, base, calls, actions, _, _ = card_queue
+    actions[2] = "fail"
+    response = client.post(base + "/batches", headers=ACTION_HEADERS, json={
+        "kind": "flashcards", "split_mode": "per_scope", "scopes": ["范围1", "范围2"],
+        "source_ids": ["src-a-1", "src-a-2"], "shared_config": {"count": 30},
+    })
+    assert response.status_code == 201
+    batch = response.json()["id"]
+    url = f"{base}/batches/{batch}"
+    stopped = _poll_batch_until_settled(client, "nb-a", batch)
+    assert [item["result_count"] for item in stopped["items"]] == [25, 30]
+    # A saved checkpoint can coexist with a batch requiring explicit source confirmation.
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        conn.execute("UPDATE forge_batch_jobs SET shared_payload_json='{}' WHERE id=?", (batch,))
+    assert client.post(url + "/retry", headers=ACTION_HEADERS, json={}).status_code == 409
+    preview = client.get(url, params={"preview_retry": True}).json()["retry_preview"]
+    assert [item["id"] for item in preview["items"]] == [stopped["items"][0]["id"]]
+    before = len(calls)
+    assert client.post(url + "/retry", headers=ACTION_HEADERS,
+                       json={"confirmation": preview["confirmation"]}).is_success
+    done = _poll_batch_until_settled(client, "nb-a", batch)
+    assert done["status"] == "completed"
+    assert calls[before:] == [("1", 5)]
+    assert len(client.get(base + "/flashcards").json()["cards"]) == 60
+
+
 def test_flashcard_item_retry_preserves_review_deletion_and_order(card_queue):
     client, ws, base, calls, actions, waiting, start = card_queue
     actions.update({2: "hold", 3: "hold", 4: "duplicate"})
