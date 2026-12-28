@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 import json
 import logging
 import re
+import unicodedata
 from typing import Any, Callable, Literal
 
 from ..common import WorkspaceError
@@ -124,12 +127,35 @@ class VerificationOutcome:
     # Per-pass coverage, not part of persisted counters or public metadata.
     _checked: set[tuple[int, str]] = field(default_factory=set, init=False, repr=False)
     _reviewed: set[int] = field(default_factory=set, init=False, repr=False)
+    _required_checks: set[tuple[int, str]] = field(default_factory=set, repr=False)
+    _failed_calculations: dict[tuple[int, str], str] = field(default_factory=dict, repr=False)
+    _quiz_proofs: dict[tuple[int, str], tuple[str, str] | None] = field(default_factory=dict, init=False, repr=False)
+    # Empty value means requested but not verified. A positive result is
+    # reusable only for the identical item, never for a disputed check.
+    _quiz_checks: dict[tuple[int, str], str] = field(default_factory=dict, repr=False)
+    _quiz_proposed: set[tuple[int, str]] = field(default_factory=set, init=False, repr=False)
+    _quiz_expected: set[int] = field(default_factory=set, init=False, repr=False)
 
-    def require_no_conflicts(self) -> None:
+    _on_conflicts: Callable[[set[tuple[int, str]]], None] | None = field(default=None, repr=False)
+
+    def require_no_conflicts(self, required_checks: set[tuple[int, str]] | None = None) -> None:
         # A missing check is distinct from an explicit unresolved contradiction.
-        if any(issue.get("layer") in {"L2_sandbox", "L3_blind_critic"} for issue in self.remaining_issues):
+        required_checks = self._required_checks.union(required_checks or ())
+        covered = self._checked | {(number, "blind") for number in self._reviewed}
+        if (required_checks and not required_checks <= covered) or any(
+            issue.get("layer") in {"L2_sandbox", "L3_blind_critic"} for issue in self.remaining_issues
+        ):
+            if required_checks and any(
+                kind in {"python", "math", "sql"} and (number, kind) not in self._failed_calculations
+                for number, kind in required_checks - covered
+            ):
+                raise WorkspaceError(502, "forge_verification_conflict",
+                                     "验算依据不明确，无法确认答案，未保存此次结果。请修改补充提示词后重新生成。")
             raise WorkspaceError(502, "forge_verification_conflict",
                                  "纠偏后仍有题目或答案存在冲突，未保存此次结果，请重新生成。")
+        if self._quiz_expected - {n for n, _ in self._checked} or self._quiz_checks.keys() - self._checked:
+            raise WorkspaceError(502, "forge_verification_conflict",
+                                 "部分题目未完成必要验算，未保存此次结果。请重试，仍无法确认时请修改补充提示词重新生成。")
 
     def to_meta_dict(self) -> dict[str, Any]:
         return {
@@ -420,6 +446,177 @@ def audit_quiz_structure(questions: list[QuizQuestion]) -> list[VerificationIssu
 # -------------------- L2: Deterministic SymPy / Python / SQL Sandbox Verification --------------------
 
 
+def _quiz_comparison_value(question: dict[str, Any]) -> Any:
+    """Resolve the displayed answer, not the choice letter or an LLM's claim_summary."""
+    from .quiz_service import _option_indices
+
+    answer = question["answer"]
+    kind = question["type"]
+    if kind not in ("single_choice", "multiple_choice"):
+        return answer
+    options = question["options"]
+    indices = _option_indices(kind, options, answer)
+    values = [re.sub(r"^\s*[A-F]\s*[.、．:：）)]\s*", "", options[i], flags=re.I).strip()
+              for i in sorted(indices)]
+    if kind == "single_choice":
+        return values[0] if len(values) == 1 else None
+    return values if isinstance(answer, list) and len(values) == len(answer) else None
+
+
+def _quiz_calculation(code: str) -> tuple[str, Any] | None:
+    """Identify a calculation separately from its claimed value. Never run code in the host."""
+    try:
+        body = ast.parse(code).body
+        match body:
+            case [*setup, ast.Assert(test=ast.Compare(
+                left=expr, ops=[ast.Eq()], comparators=[ast.Constant(value=claim)]
+            ))]:
+                pass
+            case [*setup, ast.Assign(targets=[ast.Subscript(
+                value=ast.Name(id="__VERIFY_RESULT__"), slice=ast.Constant(value="computed")
+            )], value=expr)]:
+                claim = None
+                # The copied stem is metadata, never evidence of the calculation.
+                for i, stmt in enumerate(setup):
+                    match stmt:
+                        case ast.Assign(targets=[ast.Subscript(
+                            value=ast.Name(id="__VERIFY_RESULT__"), slice=ast.Constant(value="stem")
+                        )], value=ast.Constant()):
+                            setup.pop(i)
+                            break
+            case _:
+                return None
+        # Accept one unambiguous temporary. Hash its defining expression,
+        # never the name, which a neighboring question could reuse.
+        if setup:
+            match setup, expr:
+                case [ast.Assign(targets=[ast.Name(id=name)], value=value)], ast.Name(id=ref) if ref == name:
+                    expr = value
+                case _:
+                    return None
+        if not isinstance(expr, ast.BinOp) or any(
+            not isinstance(node, (ast.BinOp, ast.operator, ast.UnaryOp, ast.unaryop, ast.Constant))
+            for node in ast.walk(expr)
+        ):
+            return None
+        return hashlib.sha256(ast.dump(expr).encode()).hexdigest(), claim
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def _quiz_sql_digest(query: str) -> str:
+    # Normalize only simple arithmetic SELECTs. Preserve quoted text,
+    # comments, identifiers and multi-statement scripts byte-for-byte.
+    if (re.fullmatch(r"select\b(?:\b(?:select|from)\b|[0-9+*/(),\s-])+", query, re.I | re.ASCII)
+            and "--" not in query and "/*" not in query):
+        # Peel only parentheses enclosing the entire arithmetic projection.
+        # Keep internal grouping, operator order and the full source intact.
+        parts = re.fullmatch(
+            r"select\s+([0-9()+*/ \t-]{1,80})(\s+from\s+\(\s*select\s+1\s*\))?", query, re.I | re.ASCII,
+        )
+        if parts:
+            expr = parts[1].strip()
+            while expr.startswith("(") and expr.endswith(")"):
+                depth = 0
+                for char in expr[:-1]:
+                    depth += (char == "(") - (char == ")")
+                    if depth == 0:
+                        break
+                if depth != 1:
+                    break
+                expr = expr[1:-1].strip()
+            query = "select " + expr + (parts[2] or "")
+        query = " ".join(re.findall(r"\w+|\S", query.lower()))
+    return hashlib.sha256(query.encode()).hexdigest()
+
+
+def _quiz_result_matches(question: dict[str, Any], actual: Any) -> bool:
+    expected = _quiz_comparison_value(question)
+    if isinstance(expected, bool):
+        return actual is expected
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and all(isinstance(v, str) for v in actual)
+                and sorted(actual) == sorted(expected))
+    if type(actual) is int and isinstance(expected, str) and len(expected) == 1:
+        # A scalar SQL result may be displayed as a Chinese numeral.
+        if "\u4e00" <= expected <= "\u9fff":
+            return unicodedata.numeric(expected, None) == actual
+    return (isinstance(expected, str) and bool(expected.strip())
+            and type(actual) in (str, int, float) and str(actual) == expected.strip())
+
+
+def _quiz_target(question: dict[str, Any], kind: str) -> tuple[str, str] | None:
+    """Read a whole, context-free arithmetic question. Never search for an expression inside prose."""
+    if question["type"] != "single_choice":
+        return None
+    stem = re.sub(r"^新题[一二三四五六七八九十百零\d]+。\s*", "", question["stem"].strip())
+    if kind == "sql":
+        # Isolate the entire projection and source before comparing the SQL.
+        # Only the per-row question permits omitting a table-independent source.
+        start = re.search(r"(?<![A-Za-z0-9_])SELECT\s+", stem, re.I)
+        if not start or not re.fullmatch(
+            r"(?:SQL|计算题|中|执行|查询|[：:，,\s])*", stem[:start.start()], re.I
+        ):
+            return None
+        suffix = re.search(r"(的唯一(?:返回)?值是多少|返回什么值|对每一行返回几)？$", stem)
+        if not suffix:
+            return None
+        sql = stem[start.end():suffix.start()].strip()
+        if "--" in sql or "/*" in sql:
+            return None
+        if suffix[1] == "对每一行返回几":
+            row = re.fullmatch(r"([0-9()+*/ \t-]{1,80})\s+FROM\s+[a-z_]\w*", sql, re.I | re.ASCII)
+            if not row:
+                return None
+            sql = row[1].strip()
+        elif not re.fullmatch(r"[0-9()+*/ \t-]{1,80}(?:\s+FROM\s+\(\s*SELECT\s+1\s*\))?", sql, re.I):
+            return None
+        query = "SELECT " + sql
+        return _quiz_sql_digest(query), query
+    match = re.fullmatch(
+        r"Python\s*(?:计算题，)?执行\s*print\(([0-9()+* \t-]{1,80})\)\s*"
+        r"(?:时会输出哪个整数|输出多少|的输出是多少)？", stem,
+    )
+    if not match and kind == "math":
+        match = re.fullmatch(r"计算题，求\s*([0-9()+* \t-]{1,80})\s*的(?:值|结果)[。？?]", stem)
+        if not match:
+            match = re.fullmatch(r"计算题，求\s*([0-9]+\s*减去\s*[0-9]+)\s*的差[。？?]", stem)
+    if not match or "**" in stem:
+        return None
+    code = "__VERIFY_RESULT__['computed'] = " + match[1].replace("减去", "-").strip()
+    calculation = _quiz_calculation(code)
+    return (calculation[0], code) if calculation else None
+
+
+def _quiz_proof(question: dict[str, Any], kind: str) -> tuple[str, str] | None:
+    """Bind a server-derived target to its sandbox result and one unambiguous option."""
+    target = _quiz_target(question, kind)
+    if not target:
+        return None
+    digest, code = target
+    if kind == "sql":
+        result = run_sql_memory_sandbox(code, timeout_seconds=4.0)
+        rows = result.payload.get("rows")
+        if not result.ok or not rows or len(rows) != 1 or len(rows[0]) != 1:
+            return None
+        actual = rows[0][0]
+    else:
+        result = run_python_sandbox(code, timeout_seconds=5.0)
+        if not result.ok:
+            return None
+        actual = result.payload.get("computed")
+    if type(actual) is not int:
+        return None
+    labels = []
+    for label in "ABCD":
+        value = _quiz_comparison_value(dict(question, answer=label))
+        if not value or not re.fullmatch(r"-?[0-9]{1,80}|[零一二三四五六七八九十]", value):
+            return None
+        if (unicodedata.numeric(value, None) if len(value) == 1 else int(value)) == actual:
+            labels.append(label)
+    return (digest, labels[0]) if len(labels) == 1 else None
+
+
 def _detect_verifiable_modalities(
     text: str,
     blueprint: PropositionBlueprint | None = None,
@@ -446,12 +643,14 @@ async def _run_l2_sandbox_verification(
     outcome: VerificationOutcome,
     *,
     max_checks: int = 12,
+    quiz_methods: dict[int, set[str]] | None = None,
 ) -> list[VerificationIssue]:
     """Generate compact deterministic verification scripts for math/python/sql items & run in isolated sandbox."""
     if not modalities:
         return []
 
     outcome._checked.clear()
+    outcome._quiz_proofs.clear()
     outcome.l2_status = "incomplete"
     from ...cloud import policy
     if policy.CLOUD and not policy.PERSONAL:
@@ -468,9 +667,30 @@ async def _run_l2_sandbox_verification(
         "4. kind='sql'：code 直接写标准 SQLite DDL + INSERT 示例数据 + 查询 SELECT 语句（无需 Python 包装），expected_rows_json 填原答案声称的查询结果二维数组的 JSON 字符串，不能用自行计算结果替代。只核对确定顺序或已排序的结果，无法确定则填空字符串。\n"
         f"5. 最多输出 {max_checks} 条高价值验算脚本；禁止任何文件读写或网络调用。"
     )
+    rechecks = {(n, kind) for n, kind in outcome._required_checks if kind in ("python", "math")}
+    quiz = None
+    if content_for_check.lstrip().startswith("["):
+        try:
+            quiz = json.loads(content_for_check)
+        except ValueError:
+            pass
+    prompt_content = content_for_check
+    if rechecks and isinstance(quiz, list):
+        disputed = {n for n, _ in rechecks}
+        prompt_content = json.dumps([
+            {k: v for k, v in row.items() if k not in ("answer", "explanation")} if n in disputed else row
+            for n, row in enumerate(quiz, 1)
+        ], ensure_ascii=False)
+        sys_prompt += (
+            "\n以下测验题有未解决的验算冲突，请优先按指定方式独立复算："
+            + "、".join(f"第{n}题 {kind}" for n, kind in sorted(rechecks))
+            + "。这些题已隐藏参考答案，请独立求解，按顺序写入 __VERIFY_RESULT__['stem'] = 原题干全文，"
+            "__VERIFY_RESULT__['computed'] = 实际计算表达式。简单算式只写这两行，直接代入原式，不得填常量或只打印。"
+            "单选返回选项内容而非字母，多选返回所选内容的字符串列表，判断返回布尔值，其他返回答案文本。"
+        )
     user_prompt = (
         f"本套试题检测到的可验算模态：{mod_list}\n\n"
-        f"## 完整试题与参考答案\n{content_for_check[:24_000]}"
+        f"## 完整试题与参考答案\n{prompt_content[:24_000]}"
     )
 
     try:
@@ -509,18 +729,53 @@ async def _run_l2_sandbox_verification(
     issues: list[VerificationIssue] = []
     loop = asyncio.get_running_loop()
     completed = 0
-    quiz = None
-    if content_for_check.lstrip().startswith("["):
-        try:
-            quiz = json.loads(content_for_check)
-        except ValueError:
-            pass
     if isinstance(quiz, list):
         numbers = set(range(1, len(quiz) + 1))
     else:
         body, _ = split_exam_body_and_answers(content_for_check)
         numbers = set(_extract_numbered_blocks_outside_fences(body)) or {1}
     selected_checks = checks[:max_checks]
+    unavailable: set[tuple[int, str]] = set()
+    if isinstance(quiz, list):
+        # Count obligations before filtering, including the part over budget.
+        # A proposed method cannot grant itself permission to execute.
+        for index, item in enumerate(checks):
+            if not isinstance(item, dict):
+                continue
+            number, method = item.get("question_number"), item.get("kind")
+            if type(number) is not int or number not in numbers or method not in ("math", "python", "sql"):
+                continue
+            key = (number, method)
+            outcome._quiz_proposed.add(key)
+            outcome._quiz_checks[key] = ""
+            if (index >= max_checks or method not in modalities
+                    or (quiz_methods is not None and method not in quiz_methods[number])
+                    or not isinstance(item.get("code"), str) or not item["code"].strip()):
+                unavailable.add(key)
+        if outcome._on_conflicts and outcome._quiz_checks:
+            outcome._on_conflicts(set())
+
+    def record_conflict(number: int, method: str, digest: str | None) -> None:
+        key = (number, method)
+        if isinstance(quiz, list):
+            # Merge each failure, whether in one batch, a repair or a later retry.
+            # A required check without a digest is permanently ambiguous for
+            # this candidate. Repetition cannot turn it back into a unique one.
+            outcome._checked.discard(key)
+            proof = outcome._quiz_proofs.get(key)
+            if not proof or proof[0] != digest:
+                digest = None
+            if key not in outcome._required_checks:
+                outcome._required_checks.add(key)
+                if digest:
+                    outcome._failed_calculations[key] = digest
+            elif key in outcome._failed_calculations and outcome._failed_calculations[key] != digest:
+                del outcome._failed_calculations[key]
+            else:
+                return
+        if outcome._on_conflicts:
+            outcome._on_conflicts({key})
+
     for item in selected_checks:
         if not isinstance(item, dict):
             continue
@@ -529,10 +784,16 @@ async def _run_l2_sandbox_verification(
         qnum = item.get("question_number")
         if kind not in ("math", "python", "sql") or not isinstance(code, str) or not code.strip():
             continue
-        if type(qnum) is not int or qnum not in numbers or kind not in modalities:
+        if (type(qnum) is not int or qnum not in numbers or kind not in modalities
+                or (quiz_methods is not None and kind not in quiz_methods[qnum])):
             continue
         code = code.strip()
         claim = str(item.get("claim_summary") or "").strip()[:200]
+        key = (qnum, kind)
+        if isinstance(quiz, list) and key not in outcome._quiz_proofs:
+            outcome._quiz_proofs[key] = await loop.run_in_executor(
+                _L2_EXECUTOR, _quiz_proof, quiz[qnum - 1], kind,
+            )
 
         outcome.l2_checks_run += 1
         if kind == "math":
@@ -551,35 +812,95 @@ async def _run_l2_sandbox_verification(
             "SyntaxError", "SandboxOutputError", "SandboxRuntimeError", "PermissionError",
             "SandboxIsolationError", "MemoryError",
         }:
+            unavailable.add(key)
             continue
 
+        calculation = None
         if kind == "sql" and run_res.ok:
             # A successful SELECT alone says nothing about the claimed result.
             try:
                 expected = json.loads(item.get("expected_rows_json") or "")
             except (TypeError, ValueError):
+                unavailable.add(key)
                 continue
             rows = run_res.payload.get("rows")
             if (not isinstance(expected, list) or not all(isinstance(row, list) for row in expected)
                     or not run_res.payload.get("columns") or not isinstance(rows, list) or len(rows) >= 100):
+                unavailable.add(key)
                 continue
+            query = code.rstrip(";").strip()
+            sql_digest = _quiz_sql_digest(query)
             if rows != expected:
                 completed += 1
                 outcome.l2_failures += 1
+                record_conflict(qnum, kind, sql_digest)
                 issues.append(VerificationIssue(
                     qnum, "L2_sandbox", "SQL 查询结果与原答案不一致。",
                     f"声称 {str(expected)[:180]}，实际 {str(rows)[:180]}", "sql",
                 ))
                 continue
+            if isinstance(quiz, list):
+                value = (rows[0][0] if len(rows) == 1 and len(rows[0]) == 1
+                         else json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+                calculation = sql_digest, value
         if not run_res.ok and run_res.exception_type != "AssertionError":
+            unavailable.add(key)
             continue
-        completed += 1
         stdout_fail = "FAIL:" in (run_res.stdout or "")
-        if run_res.ok and not stdout_fail:
+        mismatch = False
+        if run_res.ok and not stdout_fail and isinstance(quiz, list):
+            # Examine successful results from the very first check. The set
+            # used to build the prompt predates all evidence in this batch.
+            question = quiz[qnum - 1]
+            proof = outcome._quiz_proofs[key]
+            explicit = False
+            if kind != "sql":
+                comparison = _quiz_calculation(code)
+                if run_res.payload.get("stem") == question["stem"] and "computed" in run_res.payload:
+                    value = run_res.payload["computed"]
+                    if _valid_blind_answer(value) or type(value) in (int, float):
+                        calculation = (comparison[0] if comparison else None), value
+                        explicit = True
+                elif comparison and not run_res.payload and comparison[1] is not None:
+                    calculation = comparison
+            if calculation:
+                digest, actual = calculation
+                matches = _quiz_result_matches(question, actual)
+                full = proof and digest == proof[0]
+                if not full:
+                    # A successful step cannot disprove the independently
+                    # verified final answer, even if a distractor equals it.
+                    competing = question["type"] == "single_choice" and any(
+                        _quiz_result_matches(dict(question, answer=label), actual) for label in "ABCD"
+                    )
+                    if not matches and (explicit or (competing and not proof)):
+                        record_conflict(qnum, kind, None)
+                    elif key not in outcome._required_checks and proof and proof[1] != question["answer"]:
+                        record_conflict(qnum, kind, proof[0])
+                    completed += 1
+                    continue
+                if not matches or proof[1] != question["answer"]:
+                    if key in outcome._required_checks and (
+                        not explicit or outcome._failed_calculations.get(key) != digest
+                    ):
+                        record_conflict(qnum, kind, digest)
+                        continue
+                    mismatch = True
+                elif key in outcome._required_checks and outcome._failed_calculations.get(key) != digest:
+                    continue
+            else:
+                unavailable.add(key)
+                continue
+        if run_res.ok and not stdout_fail and not mismatch:
             outcome._checked.add((qnum, kind))
         else:
             outcome.l2_failures += 1
+            if isinstance(quiz, list) and run_res.exception_type == "AssertionError":
+                calculation = _quiz_calculation(code)
+            record_conflict(qnum, kind, calculation[0] if calculation else None)
             ev_parts = []
+            if mismatch:
+                ev_parts.append(f"独立复算结果：{str(actual)[:180]}，与当前答案不一致。")
             if run_res.exception_type:
                 ev_parts.append(f"{run_res.exception_type}: {run_res.exception_message}")
             if run_res.stdout.strip():
@@ -594,6 +915,9 @@ async def _run_l2_sandbox_verification(
                     evidence=evidence,
                 )
             )
+        completed += 1
+    if isinstance(quiz, list):
+        outcome._checked.difference_update(unavailable)
     if completed == len(selected_checks) == len(checks) and len(content_for_check) <= 24_000:
         outcome.l2_status = "completed"
     return issues
@@ -904,6 +1228,8 @@ async def _run_l3_blind_critic_quiz(
             )
         else:
             outcome._reviewed.add(qnum)
+    if issues and outcome._on_conflicts:
+        outcome._on_conflicts({(issue.question_number, "blind") for issue in issues})
     if complete:
         outcome.l3_status = "completed"
     return issues
@@ -1239,11 +1565,19 @@ async def verify_and_repair_quiz_questions(
     gen_target: ForgeRuntimeTarget,
     critic_target: ForgeRuntimeTarget | None = None,
     on_stage: Callable[[str, str, int, str | None], None] | None = None,
+    required_checks: set[tuple[int, str]] | None = None,
+    failed_calculations: dict[tuple[int, str], str] | None = None,
+    quiz_checks: dict[tuple[int, str], str] | None = None,
+    on_conflicts: Callable[[set[tuple[int, str]]], None] | None = None,
 ) -> tuple[list[QuizQuestion], VerificationOutcome]:
     """Run L1 (+ L2 sandbox for standard/deep, + L3 blind critic for deep) and local repair on QuizQuestion list."""
     outcome = VerificationOutcome(
         quality_mode=quality_mode,
         blueprint_used=blueprint is not None,
+        _required_checks=set(required_checks or ()),
+        _failed_calculations=failed_calculations if failed_calculations is not None else {},
+        _quiz_checks=quiz_checks if quiz_checks is not None else {},
+        _on_conflicts=on_conflicts,
     )
     if quality_mode == "fast" or not questions:
         return questions, outcome
@@ -1257,24 +1591,50 @@ async def verify_and_repair_quiz_questions(
     issues = audit_quiz_structure(current_qs)
     outcome.l1_issues_found = len(issues)
 
-    serialized = json.dumps(
-        [
-            {
-                "question_number": idx + 1,
-                "type": q.type,
-                "stem": q.stem,
-                "options": q.options,
-                "answer": q.answer,
-                "explanation": q.explanation,
-            }
-            for idx, q in enumerate(current_qs)
-        ],
-        ensure_ascii=False,
-    )
-    modalities = _detect_verifiable_modalities(serialized, blueprint)
-    if modalities:
-        l2_issues = await _run_l2_sandbox_verification(serialized, modalities, gen_target, outcome)
-        issues.extend(l2_issues)
+    async def verify_current(max_checks: int) -> list[VerificationIssue]:
+        rows = [dict(question_number=n, type=q.type, stem=q.stem, options=q.options,
+                     answer=q.answer, explanation=q.explanation) for n, q in enumerate(current_qs, 1)]
+        serialized = json.dumps(rows, ensure_ascii=False)
+        modalities = _detect_verifiable_modalities(serialized, blueprint)
+        methods = {n: _detect_verifiable_modalities(q.stem) for n, q in enumerate(current_qs, 1)}
+        if blueprint:
+            for item in blueprint.items:
+                if item.number in methods and item.verify_kind in ("python", "math", "sql"):
+                    methods[item.number].add(item.verify_kind)
+                    outcome._quiz_checks.setdefault((item.number, item.verify_kind), "")
+        stamps = {}
+        for n, row in enumerate(rows, 1):
+            stamps[n] = hashlib.sha256(json.dumps(row, ensure_ascii=False).encode()).hexdigest()
+            if ("计算题" in row["stem"] or methods[n] & {"python", "sql"}
+                    or any(_quiz_target(row, k) for k in ("python", "math", "sql"))):
+                outcome._quiz_expected.add(n)
+        outcome._checked.clear()
+        outcome._quiz_proofs.clear()
+        found = []
+        if modalities:
+            found = await _run_l2_sandbox_verification(
+                serialized, modalities, gen_target, outcome, max_checks=max_checks, quiz_methods=methods,
+            )
+        # A forbidden suggestion from an earlier request cannot be fulfilled.
+        # Replace only that empty obligation, with fresh whole-item evidence.
+        # Proposals from any pass of this request and real disputes still bind.
+        verified = {n for n, _ in outcome._checked}
+        for key in outcome._quiz_checks.keys() - outcome._quiz_proposed - outcome._required_checks:
+            n, kind = key
+            if n in verified and kind not in methods[n] and not outcome._quiz_checks[key]:
+                del outcome._quiz_checks[key]
+        for key, stamp in outcome._quiz_checks.items():
+            n, kind = key
+            if key in outcome._checked:
+                outcome._quiz_checks[key] = stamps[n]
+            elif (key not in outcome._required_checks and stamp and stamp == stamps.get(n)
+                  and kind in methods[n] and kind in modalities):
+                outcome._checked.add(key)
+        if outcome._on_conflicts and outcome._quiz_checks:
+            outcome._on_conflicts(set())
+        return found
+
+    issues.extend(await verify_current(12))
 
     if quality_mode == "deep":
         if on_stage:
@@ -1285,6 +1645,9 @@ async def verify_and_repair_quiz_questions(
     max_repairs = 2 if quality_mode == "deep" else 1
     round_idx = 0
     while issues and round_idx < max_repairs:
+        outcome._required_checks.update(
+            (i.question_number, i.verify_kind) for i in issues if i.layer == "L2_sandbox"
+        )
         round_idx += 1
         if on_stage:
             on_stage(
@@ -1294,6 +1657,21 @@ async def verify_and_repair_quiz_questions(
                 gen_target.display_label,
             )
         repaired_qs, repaired_nums = await _repair_quiz_questions(current_qs, issues, gen_target)
+        # A repair request is only a proposal. Each disputed calculation
+        # must independently authorize the proposed answer on the original item.
+        disputed = outcome._required_checks.union(outcome._quiz_checks)
+        for number in list(repaired_nums):
+            old, new = current_qs[number - 1], repaired_qs[number - 1]
+            keys = [key for key in disputed if key[0] == number and key[1] != "blind"]
+            if not keys and number not in outcome._quiz_expected:
+                continue
+            if (not keys or new.stem != old.stem or new.options != old.options or any(
+                not (proof := outcome._quiz_proofs.get(key)) or new.answer != proof[1]
+                or (key in outcome._required_checks and outcome._failed_calculations.get(key) != proof[0])
+                for key in keys
+            )):
+                repaired_qs[number - 1] = old
+                repaired_nums.remove(number)
         if not repaired_nums:
             break
         current_qs = repaired_qs
@@ -1302,27 +1680,7 @@ async def verify_and_repair_quiz_questions(
 
         outcome._checked.clear()
         new_issues = audit_quiz_structure(current_qs)
-        re_serialized = json.dumps(
-            [
-                {
-                    "question_number": idx + 1,
-                    "type": q.type,
-                    "stem": q.stem,
-                    "options": q.options,
-                    "answer": q.answer,
-                    "explanation": q.explanation,
-                }
-                for idx, q in enumerate(current_qs)
-            ],
-            ensure_ascii=False,
-        )
-        modalities = _detect_verifiable_modalities(re_serialized, blueprint)
-        if modalities:
-            new_issues.extend(
-                await _run_l2_sandbox_verification(
-                    re_serialized, modalities, gen_target, outcome, max_checks=6
-                )
-            )
+        new_issues.extend(await verify_current(6))
         if quality_mode == "deep":
             new_issues.extend(await _run_l3_blind_critic_quiz(current_qs, effective_critic, outcome))
         pending = _unrechecked_conflicts(issues, new_issues, outcome)
