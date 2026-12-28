@@ -1143,3 +1143,24 @@ def test_topic_evidence_keeps_complementary_pages_before_reading_order(tmp_path:
         selected = [c for c in bundle.chunks if c.source_id == sid and "rollback" in c.text]
         assert [c.locator_label for c in selected] == ["第 23 页", "第 24 页"]
         assert all(f"{sid} p{page} " in c.text for page, c in enumerate(selected, 23))
+
+
+def test_semantic_head_survives_repeated_lexical_matches_within_existing_limit() -> None:
+    from backend.workspace.forge.grounding import _select_source_chunks
+
+    rows = [
+        {"id": str(i), "ordinal": i, "locator_json": "{}", "text": "课堂练习" * 25 + " 操作记录"}
+        for i in range(1, 13)
+    ]
+    rows[-1]["text"] = "系统重启后重放已提交的事务。"
+    scores = {row["id"]: 0.41 for row in rows}
+    scores["12"] = 0.62
+    selected = _select_source_chunks(
+        rows, limit=4, query_hint="怎样补写操作记录", semantic_scores=scores, prioritize=True,
+    )
+    assert len({row["id"] for row in selected}) == len(selected) == 4
+    assert selected[0] is rows[0]
+    assert rows[-1] in selected
+    assert _select_source_chunks(
+        rows, limit=4, query_hint="怎样补写操作记录", prioritize=True,
+    ) == rows[:4]

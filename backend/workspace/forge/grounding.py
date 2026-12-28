@@ -696,6 +696,23 @@ def _select_source_chunks(
                 scored.append((sc, idx, row))
         if scored:
             scored.sort(key=lambda item: (-item[0], item[1]))
+            if prioritize and sem and not chapter_hints:
+                # Repeated wording can swamp cosine differences. Keep the first
+                # two hybrid hits, then interleave the semantic leaders within
+                # the same source quota. Each row retains its better position.
+                similarities = {
+                    idx: sem[str(row["id"])] for _, idx, row in scored
+                    if "id" in row.keys() and str(row["id"]) in sem
+                }
+                leaders = sorted(similarities, key=similarities.get, reverse=True)
+                if leaders:
+                    median = similarities[leaders[len(leaders) // 2]]
+                    positions = {
+                        idx: 2 * rank + 3 for rank, idx in enumerate(leaders[:limit // 4])
+                        if similarities[idx] > median
+                    }
+                    hybrid = {idx: 2 * rank for rank, (_, idx, _) in enumerate(scored)}
+                    scored.sort(key=lambda item: min(hybrid[item[1]], positions.get(item[1], 2 * len(hybrid))))
             picked = scored[:limit]
             if prioritize:
                 return [row for _, _, row in picked]
