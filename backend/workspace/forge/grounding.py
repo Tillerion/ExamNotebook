@@ -532,7 +532,9 @@ def _score_chunk_relevance(
             score += w + (1.4 if gram in text[:140] else 0.0) + min(1.5, text.count(gram) * 0.25)
 
     for ch in chapter_hints:
-        if f"第{ch}章" in text or f"第 {ch} 章" in text or f"第{ch}节" in text or ch in locator_label:
+        # A page or line number containing 9 is not a reference to chapter 9.
+        if (f"第{ch}章" in text or f"第 {ch} 章" in text or f"第{ch}节" in text
+                or any(ch in match.groups() for match in _CHAPTER_NUM_RE.finditer(locator_label))):
             score += 5.0
 
     if distinct_hits >= 3:
@@ -649,12 +651,13 @@ def _select_source_chunks(
     query_hint: str | None,
     outline_nodes: list[dict[str, Any]] | None = None,
     semantic_scores: dict[str, float] | None = None,
+    prioritize: bool = False,
 ) -> list[Any]:
     """Select topic-relevant chunks via lexical + BGE hybrid + outline boost when query_hint is given,
     else stratify evenly across real chapter buckets from source_outlines (falling back to non-TOC stride)."""
     if not all_rows or limit <= 0:
         return []
-    if len(all_rows) <= limit:
+    if len(all_rows) <= limit and not prioritize:
         return all_rows
 
     ascii_terms, cjk_terms, chapter_hints = _extract_query_terms(query_hint or "")
@@ -694,9 +697,13 @@ def _select_source_chunks(
         if scored:
             scored.sort(key=lambda item: (-item[0], item[1]))
             picked = scored[:limit]
+            if prioritize:
+                return [row for _, _, row in picked]
             picked.sort(key=lambda item: item[1])
             return [row for _, _, row in picked]
 
+    if len(all_rows) <= limit:
+        return all_rows
     # No query_hint (or zero hits): prefer chapter-bucket stratified sampling over real outline chapters
     body_rows = [r for r in all_rows if not _TOC_NOISE_RE.search(str(r["text"] or ""))]
     pool = body_rows if len(body_rows) >= limit else all_rows
@@ -1343,6 +1350,7 @@ def collect_course_evidence(
         is_short_doc = bool(entry["is_short_doc"])
         is_exam_file = bool(entry["is_exam_file"])
         is_answer_key = bool(entry["is_answer_key"])
+        source_char_limit = chunk_char_budget_total
 
         # Answer-key PDFs (even if filename contains '期末'/'真题') must NOT pollute exam_source_ids
         # or past_exam_excerpt, avoiding false truncation and duplicate injection of a full short exam.
@@ -1379,9 +1387,8 @@ def collect_course_evidence(
                 fits_all = len(all_chunk_rows) <= per_this_large and (
                     not enforce_char_budget or full_entry_render_cost <= per_this_char_budget
                 )
-                if fits_all:
-                    chunk_rows = list(all_chunk_rows)
-                elif is_answer_key and (paired_exam_q_nums or paired_exam_sections):
+                paired_rows = None
+                if not fits_all and is_answer_key and (paired_exam_q_nums or paired_exam_sections):
                     paired_rows = _select_paired_answer_chunks(
                         all_chunk_rows,
                         exam_q_nums=paired_exam_q_nums,
@@ -1392,31 +1399,46 @@ def collect_course_evidence(
                         chunk_char_cap=1800,
                     )
                     if paired_rows is not None:
-                        chunk_rows = paired_rows
                         pairing_note = (
                             "【原卷与答案解析对齐提示】答案/解析资料超出当前模型单次输入预算，"
                             "系统已按原卷题号与大题锚点优先提取对应连续解析片段（每段均标注来源文件名与页码）。"
                             "请严格按原卷题号逐题对齐答案与解析，切勿错位。"
                         )
-                    else:
-                        chunk_rows = _select_source_chunks(
-                            all_chunk_rows,
-                            limit=per_this_large,
-                            query_hint=query_hint,
-                            outline_nodes=outlines_by_source.get(sid),
-                            semantic_scores=semantic_scores,
-                        )
+                if fits_all:
+                    chunk_rows = list(all_chunk_rows)
+                elif paired_rows is not None:
+                    chunk_rows = paired_rows
                 elif follow_source and len(source_entries) <= 3 and not query_hint:
                     # Follow-source mode: preserve sequential order from the beginning rather than scattered stride
                     chunk_rows = list(all_chunk_rows[:per_this_large])
                 else:
+                    prioritize = enforce_char_budget and bool(query_hint)
                     chunk_rows = _select_source_chunks(
                         all_chunk_rows,
                         limit=per_this_large,
                         query_hint=query_hint,
                         outline_nodes=outlines_by_source.get(sid),
                         semantic_scores=semantic_scores,
+                        prioritize=prioritize,
                     )
+                    if prioritize:
+                        # Reserve later sources' shares. Fit complete hits by relevance
+                        # before restoring reading order and assigning citation numbers.
+                        source_char_limit = used_render_chars + per_this_char_budget
+                        available = per_this_char_budget
+                        retained = []
+                        for row in chunk_rows:
+                            loc = _format_locator(row["locator_json"])
+                            size = len(str(row["text"] or "").strip()[:1800])
+                            cost = len(f"[S{len(chunks) + len(retained) + 1}] {fname} ({loc}):\n") + size + 2
+                            if cost <= available:
+                                retained.append(row)
+                                available -= cost
+                            elif not retained:
+                                # The existing clipping path can still use the best hit.
+                                retained.append(row)
+                                break
+                        chunk_rows = sorted(retained, key=lambda row: int(row["ordinal"]))
             remaining_large_sources = max(0, remaining_large_sources - 1)
             chunk_char_cap = 1800
 
@@ -1436,12 +1458,12 @@ def collect_course_evidence(
             # Honest budget accounting for ALL documents (including multiple short documents):
             # never report 100% coverage when render_prompt_context would truncate them.
             if enforce_char_budget:
-                if used_render_chars + entry_render_len > chunk_char_budget_total:
-                    if chunk_char_budget_total - used_render_chars >= 260 and (
+                if used_render_chars + entry_render_len > source_char_limit:
+                    if source_char_limit - used_render_chars >= 260 and (
                         included_chunks_by_src[sid] == 0 or is_short_doc
                     ):
                         prefix_len = len(f"[S{len(chunks) + 1}] {fname} ({loc}):\n") + 4
-                        allow_len = max(0, chunk_char_budget_total - used_render_chars - prefix_len)
+                        allow_len = max(0, source_char_limit - used_render_chars - prefix_len)
                         clipped = clipped[:allow_len].rstrip()
                         if not clipped:
                             break

@@ -1113,3 +1113,33 @@ def test_quiz_give_up_single_choice_and_short_answer_zero_llm_mistake_and_idempo
         mistakes = client.get(f"/api/v1/notebooks/{nb_id}/forge/mistakes").json()
         assert len(mistakes) == 2
         assert all(m["wrong_count"] == 1 for m in mistakes)
+
+
+@pytest.mark.parametrize(("limit", "hint"), [(10, "migration rollback approval"), (30, "migration 第9章")])
+def test_topic_evidence_keeps_complementary_pages_before_reading_order(tmp_path: Path, limit: int, hint: str) -> None:
+    store, nb_id = _make_store_and_notebook(tmp_path)
+    for sid in ("alpha", "beta"):
+        chunks = []
+        for page in range(1, 25):
+            topic = {23: "rollback", 24: "rollback approval"}.get(page, "")
+            text = f"migration {topic} {sid} p{page} " + "背景" * 210
+            chunks.append((page, text, {"kind": "pdf", "page": page}))
+        _seed_source_with_chunks(store, nb_id, source_id=sid, filename=f"{sid}.pdf", kind="pdf", chunks=chunks)
+        if "第9章" in hint:
+            outline = [{"title": "第9章 故障处理", "chunk_start": 23, "chunk_end": 24}]
+            with store.transaction(write=True) as conn:
+                conn.execute(
+                    "INSERT INTO source_outlines (source_id, notebook_id, source_version, index_version, "
+                    "outline_json, updated_at, toc_source) VALUES (?, ?, 1, 1, ?, ?, 'pdf_bookmarks')",
+                    (sid, nb_id, json.dumps(outline), utc_now()),
+                )
+    with store.transaction() as conn:
+        bundle = collect_course_evidence(
+            conn, nb_id, source_ids=["alpha", "beta"], conversation_ids=[],
+            query_hint=hint, max_chunks=limit * 2, max_chars=2600,
+        )
+    assert len(bundle.render_prompt_context()) <= 2600
+    for sid in ("alpha", "beta"):
+        selected = [c for c in bundle.chunks if c.source_id == sid and "rollback" in c.text]
+        assert [c.locator_label for c in selected] == ["第 23 页", "第 24 页"]
+        assert all(f"{sid} p{page} " in c.text for page, c in enumerate(selected, 23))
