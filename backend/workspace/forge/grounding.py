@@ -644,6 +644,33 @@ def _compute_optional_semantic_scores(
         return {}
 
 
+def _prioritize_clause_matches(scored: list[tuple[float, int, Any]], hint: str) -> None:
+    """Keep complementary chapter requirements ahead of repeated hits in one source."""
+    parts = [part.strip().lower() for part in re.split(r"[，,。；;、！？!?\n]+", hint) if part.strip()]
+    if len(parts) < 2:
+        return
+    # Use only the existing bounded term set and the text that can actually
+    # reach the prompt. Repeated occurrences do not count as extra coverage.
+    ascii_terms, cjk_terms, _ = _extract_query_terms(hint)
+    terms = set(ascii_terms + cjk_terms)
+    clauses = {frozenset(t for t in terms if t in part) for part in parts}
+    clauses.discard(frozenset())
+    if len(clauses) < 2:
+        return
+    best: dict[frozenset[str], tuple[int, int]] = {}
+    for _, idx, row in scored:
+        text = str(row["text"] or "").strip()[:1800].lower()
+        hits = {t for t in terms if t in text}
+        for clause in clauses:
+            count = len(hits & clause)
+            if count and (clause not in best or count > best[clause][0]):
+                best[clause] = (count, idx)
+    # Stable order breaks ties using the original hybrid ranking.
+    protected = {idx for _, idx in best.values()}
+    protected.add(scored[0][1])
+    scored.sort(key=lambda item: item[1] not in protected)
+
+
 def _select_source_chunks(
     all_rows: list[Any],
     *,
@@ -652,6 +679,7 @@ def _select_source_chunks(
     outline_nodes: list[dict[str, Any]] | None = None,
     semantic_scores: dict[str, float] | None = None,
     prioritize: bool = False,
+    coverage_hint: str = "",
 ) -> list[Any]:
     """Select topic-relevant chunks via lexical + BGE hybrid + outline boost when query_hint is given,
     else stratify evenly across real chapter buckets from source_outlines (falling back to non-TOC stride)."""
@@ -713,6 +741,8 @@ def _select_source_chunks(
                     }
                     hybrid = {idx: 2 * rank for rank, (_, idx, _) in enumerate(scored)}
                     scored.sort(key=lambda item: min(hybrid[item[1]], positions.get(item[1], 2 * len(hybrid))))
+            if prioritize and coverage_hint:
+                _prioritize_clause_matches(scored, coverage_hint)
             picked = scored[:limit]
             if prioritize:
                 return [row for _, _, row in picked]
@@ -1111,6 +1141,7 @@ def collect_course_evidence(
     max_chunks: int = 36,
     max_messages: int = 24,
     query_hint: str | None = None,
+    coverage_hint: str = "",
     max_chars: int | None = None,
     context_window: int | None = None,
     follow_source: bool = False,
@@ -1437,6 +1468,7 @@ def collect_course_evidence(
                         outline_nodes=outlines_by_source.get(sid),
                         semantic_scores=semantic_scores,
                         prioritize=prioritize,
+                        coverage_hint=coverage_hint,
                     )
                     if prioritize:
                         # Reserve later sources' shares. Fit complete hits by relevance

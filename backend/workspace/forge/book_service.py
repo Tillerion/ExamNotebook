@@ -2118,6 +2118,7 @@ async def compile_book_chapter(
             allow_empty_evidence=book.config.get("allow_free_generation") is True,
             budget=ch_budget,
             query_hint=query_hint or book.title,
+            coverage_hint=instruction,
         )
         effective_style = _normalize_writing_style(req.writing_style or book.config.get("writing_style"))
         effective_custom_note = (

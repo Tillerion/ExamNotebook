@@ -1164,3 +1164,27 @@ def test_semantic_head_survives_repeated_lexical_matches_within_existing_limit()
     assert _select_source_chunks(
         rows, limit=4, query_hint="怎样补写操作记录", prioritize=True,
     ) == rows[:4]
+
+
+@pytest.mark.parametrize("limit", [6, 32])
+def test_chapter_clause_coverage_precedes_chunk_and_character_limits(tmp_path: Path, limit: int) -> None:
+    store, nb_id = _make_store_and_notebook(tmp_path)
+    hint = "核对到货日期和数量，并注明保管期限"
+    chunks = [
+        (i, ("保管期限为三个月" if i == 20 else "到货日期和数量核对，到货日期和数量确认")
+         + "交接记录" * 120, {"kind": "parsed", "page": i})
+        for i in range(1, 21)
+    ]
+    _seed_source_with_chunks(store, nb_id, source_id="manual", filename="仓库.pdf", kind="pdf", chunks=chunks)
+    with store.transaction() as conn:
+        def render(coverage_hint: str) -> str:
+            return collect_course_evidence(
+                conn, nb_id, source_ids=["manual"], conversation_ids=[], query_hint=hint,
+                coverage_hint=coverage_hint, max_chunks=limit, max_chars=1600,
+            ).render_prompt_context()
+
+        assert "保管期限为三个月" not in render("")
+        text = render(hint)
+        assert len(text) <= 1600
+        assert "到货日期和数量" in text
+        assert "仓库.pdf (第 20 页)" in text and "保管期限为三个月" in text
