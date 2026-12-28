@@ -54,6 +54,50 @@ test("两个窗口编辑同一笔记，保留先保存的正文并允许另存�
   expect(await read()).toBe("课堂记录已保存甲")
 })
 
+test("笔记冲突后刷新取最新读取另一窗口的第二次保存并按该版本续写", async ({page, context, request, baseURL}) => {
+  const headers = { Origin: baseURL!, "X-ExamNotebook-Action": "workspace" }
+  const title = "冲突后再次更新"
+  const course = await (await request.post("/api/v1/notebooks", { headers, data: { title } })).json()
+  const notes = "/api/v1/notebooks/" + course.id + "/notes"
+  const note = await (await request.post(notes, { headers, data: { title: "实验", markdown: "课堂记录" } })).json()
+  const other = await context.newPage()
+  const a = await openNote(page, title)
+  const b = await openNote(other, title)
+  const append = async (target: Page, text: string, status: number) => {
+    const editor = target === page ? a : b
+    await editor.press("Control+End")
+    await target.keyboard.insertText(text)
+    const saved = target.waitForResponse(r => r.url().endsWith(notes + "/" + note.id) && r.request().method() === "PATCH")
+    await editor.press("Control+s")
+    const response = await saved
+    expect(response.status()).toBe(status)
+    return response
+  }
+  await append(other, "第一版", 200)
+  const listing = page.waitForResponse(r => r.url().endsWith(notes) && r.request().method() === "GET")
+  await append(page, "本地草稿", 409)
+  expect((await (await listing).json())[0].markdown).toBe("课堂记录第一版")
+  const refresh = page.getByRole("button", { name: "刷新取最新" })
+  await expect(refresh).toBeEnabled()
+  const latest = await (await append(other, "第二版", 200)).json()
+  page.once("dialog", dialog => dialog.dismiss())
+  await refresh.click()
+  await expect(a).toHaveText("课堂记录本地草稿")
+
+  await page.route("**" + notes + "/" + note.id, route => route.fulfill({ status: 503 }), { times: 1 })
+  page.once("dialog", dialog => dialog.accept())
+  await refresh.click()
+  await expect(page.getByRole("alert").filter({ hasText: "读取最新笔记失败" })).toBeVisible()
+  await expect(a).toHaveText("课堂记录本地草稿")
+
+  page.once("dialog", dialog => dialog.accept())
+  await refresh.click()
+  await expect(a).toHaveText("课堂记录第一版第二版")
+  const saved = await append(page, "续写", 200)
+  expect(saved.request().postDataJSON().expected_updated_at).toBe(latest.updated_at)
+  expect((await saved.json()).markdown).toBe("课堂记录第一版第二版续写")
+})
+
 const study = testWithMockChat("自主学习验证", [], (_attempt, body) => {
   const citation = citationForEvidence(body, "实验水深为七米")
   return { chunks: [citation ? `水深七米。[${citation}]` : "缺少实验资料"] }
