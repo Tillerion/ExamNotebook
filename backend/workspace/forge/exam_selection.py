@@ -19,10 +19,10 @@ import typst
 
 from ..common import WorkspaceError, utc_now
 from ..db import WorkspaceStore
-from .exam_blocks import _ANSWER, _EXPLANATION, _OPTION, _QUESTION, numbered_exam_blocks, split_exam_answer
+from .exam_blocks import _ANSWER, _EXPLANATION, _OPTION, _QUESTION, choice_key, numbered_exam_blocks, split_exam_answer
 from .exam_service import compile_exam_paper_asset_pdf, get_exam_paper_asset
 from .models import ExamQuestionSelection, ExamSmartWhitespace, ForgeAssetResponse
-from .quiz_service import _normalize_bool
+from .quiz_service import _normalize_bool, canonical_retry_answer
 from .typst_compiler import _strip_math_delimiters_plain, build_exam_typst_source, exam_student_markdown
 
 _MARK_QUERY = '''
@@ -64,9 +64,10 @@ class ExamQuestion:
 
 def _grade(section: str, stem: str, letters: list[str], answer: str) -> tuple[str, Any]:
     if letters and len(set(letters)) == len(letters):
+        answer = choice_key(answer)
         if re.fullmatch(r"[A-F](?:[、,， /\t]*[A-F])*[。.]?", answer):
-            picked = list(dict.fromkeys(re.findall(r"[A-F]", answer)))
-            if all(letter in letters for letter in picked):
+            picked = re.findall(r"[A-F]", answer)
+            if len(set(picked)) == len(picked) and all(letter in letters for letter in picked):
                 if len(picked) >= 2 or re.search(r"多[项选]|不定项", section):
                     return "multiple_choice", picked
                 return "single_choice", picked[0]
@@ -108,13 +109,15 @@ def extract_exam_questions(markdown: str) -> list[ExamQuestion]:
         if option_marks and re.search(r"选择|单选|多选|不定项", block.section):
             options = tuple(question[item.start():option_marks[i + 1].start() if i + 1 < len(option_marks) else len(question)].strip()
                             for i, item in enumerate(option_marks))
-            letters = [item[1] for item in option_marks]
+            letters = [choice_key(item["label"]) for item in option_marks]
             question = question[:option_marks[0].start()].strip()
         else:
             options = ()
             letters = []
         occurrences[block.number] += 1
         kind, expected = _grade(block.section, question, letters, answer)
+        if letters and canonical_retry_answer(kind, list(options), expected) is None:
+            kind, expected = "review_only", None
         questions.append(ExamQuestion(f"q{block.number}-{occurrences[block.number]}", block.number, block.section,
                                       question, options, answer, explanation, kind, expected))
     return questions

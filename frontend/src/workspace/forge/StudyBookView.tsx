@@ -116,6 +116,7 @@ import {
   type ForgeModelSelection,
 } from "./forgeApi"
 import { ForgeNoticeBanner, ForgeNoticeStack } from "./ForgeNoticeBanner"
+import { bookAnswerIndex } from "./choiceOptions"
 import "./forge.css"
 
 const bookSummaryCache = new Map<string, BookSummaryItem[]>()
@@ -134,24 +135,6 @@ interface OutlineDraftRow {
   skipped: boolean
   estimated_minutes: number
   key_concepts: string[]
-}
-
-function bookAnswerIndex(options: string[], answer: string, kind: string): number {
-  const key = String(answer ?? "").trim()
-  if (!key) return -1
-  const labelPattern = /^([A-F])\s*[.、．:：）)]\s*/i
-  const label = /^([A-F])$/i.exec(key)?.[1] ?? labelPattern.exec(key)?.[1]
-  const truth = (s: string) => /^(正确|对|是|true|t|yes|√|1)$/i.test(s) ? true
-    : /^(错误|错|否|false|f|no|×|0)$/i.test(s) ? false : undefined
-  const matches = options.map((raw, i) => {
-    const opt = raw.trim()
-    const prefix = labelPattern.exec(opt)
-    const text = opt.replace(labelPattern, "").trim()
-    if (label) return label.toUpperCase() === (prefix?.[1].toUpperCase() ?? String.fromCharCode(65 + i))
-    if (kind === "true_false" && truth(key) !== undefined) return truth(key) === truth(text)
-    return opt === key || text === key
-  })
-  return matches.filter(Boolean).length === 1 ? matches.indexOf(true) : -1
 }
 
 function shouldUseTwoColQuizOptions(options: string[]): boolean {

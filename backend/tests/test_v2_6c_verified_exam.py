@@ -899,6 +899,40 @@ def test_inconclusive_critic_not_treated_as_single_choice_pass(monkeypatch, answ
     assert outcome.l3_status == "incomplete"
 
 
+@pytest.mark.parametrize("key,blind", [("mW", "MW"), ("MW", "mW"), ("X", "x"), ("x", "X"),
+                                       ("mA", "MA"), ("MA", "mA"), ("blue", "Blue")])
+def test_blind_fill_keeps_symbol_case(monkeypatch, key, blind):
+    async def respond(*args, **kwargs):
+        return _reply(json.dumps({"solved": [{"question_number": 1, "blind_answer": blind}]}))
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", respond)
+    q = QuizQuestion(index=0, type="fill_blank", stem="填写符号" if key != "blue" else "英文单词，忽略大小写", answer=key)
+    outcome = VerificationOutcome(quality_mode="deep")
+    issues = asyncio.run(verifier_service._run_l3_blind_critic_quiz([q], _dummy_target(), outcome))
+    assert len(issues) == outcome.l3_conflicts == int(key != "blue")
+
+
+@pytest.mark.parametrize("stem,key,blind,conflicts", [
+    ("电池容量为三千____，填毫安时的缩写", "mAh", "MAh", 1),
+    ("网络速率每秒兆字节，写作____", "MBps", "Mbps", 1),
+    ("填写", "mWh", "MWh", 1), ("填写", "kWh", "kwh", 1),
+    ("英文介词，不区分大小写", "as", "AS", 0),
+    ("英文代词，不区分大小写", "us", "US", 0),
+    ("请填入单词，忽略大小写", "a", "A", 0),
+    ("填入英文介词，大小写需区分", "as", "AS", 1),
+    ("Fill in the preposition (case sensitive)", "as", "AS", 1),
+    ("Fill in the preposition (case insensitive)", "as", "AS", 0),
+    ("填入英文介词，大小写无需区分", "as", "AS", 0),
+])
+def test_blind_fill_compound_units_and_words(monkeypatch, stem, key, blind, conflicts):
+    async def respond(*args, **kwargs):
+        return _reply(json.dumps({"solved": [{"question_number": 1, "blind_answer": blind}]}))
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", respond)
+    q = QuizQuestion(index=0, type="fill_blank", stem=stem, answer=key)
+    outcome = VerificationOutcome(quality_mode="deep")
+    issues = asyncio.run(verifier_service._run_l3_blind_critic_quiz([q], _dummy_target(), outcome))
+    assert len(issues) == outcome.l3_conflicts == conflicts
+
+
 def test_reconciliation_includes_question_and_distractors_after_blind_step(monkeypatch):
     calls = []
     async def respond(*args, **kwargs):

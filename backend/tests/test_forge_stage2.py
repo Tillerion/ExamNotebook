@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import permutations
 import json
 from pathlib import Path
 import uuid
@@ -343,6 +344,152 @@ def test_mock_quiz_and_fsrs_flashcards_lifecycle(isolated_client) -> None:
 def test_grade_fill_blank_requires_a_complete_answer(answer, attempt, correct):
     q = quiz_service.QuizQuestion(index=0, type="fill_blank", stem="填空", answer=answer)
     assert quiz_service.grade_answer(q, attempt) is correct
+
+
+@pytest.mark.parametrize("key,attempt,correct", [
+    ("MW", "mW", False), ("mW", "MW", False), ("mA", "MA", False), ("MA", "mA", False),
+    ("X", "x", False), ("x", "X", False), ("10 mW", "10 MW", False),
+    (r"$\mathrm{mA}$", "MA", False), ("$X+y$", "x+y", False),
+    ("−2", "-2", True), ("x+y", "x-y", False), ("π", r"\pi", True),
+    ("ＭＷ", "MW", True), ("blue", " BLUE ", True), ("New York", "new york", True),
+    ("r^{2}", "r^2", True), ("r^{23}", "r^23", False),
+])
+def test_fill_symbol_case(key, attempt, correct):
+    q = quiz_service.QuizQuestion(index=0, type="fill_blank", stem="填空", answer=key)
+    assert quiz_service.grade_answer(q, attempt) is correct
+
+
+@pytest.mark.parametrize("style", ["{}.", "**{}.**", "- {}.", "- **{}.**", "{}）", "**{}**："])
+def test_permuted_choice_labels(style):
+    from backend.workspace.forge.exam_selection import extract_exam_questions
+
+    for order in permutations("ABCD"):
+        options = [f"{style.format(letter)} {ord(letter) - 64}" for letter in order]
+        for kind, key in (("single_choice", "C"), ("multiple_choice", ["B", "D"])):
+            section = "单项选择题" if kind == "single_choice" else "多项选择题"
+            paper = f"## 一、{section}\n\n1. 选数\n\n" + "\n".join(options) + "\n\n## 参考答案\n\n1. " + "、".join(key)
+            item, = extract_exam_questions(paper)
+            assert (item.kind, list(item.options), item.grade_answer) == (kind, options, key)
+            q = quiz_service.QuizQuestion(index=0, type=kind, stem="选数", options=options,
+                                          answer=key, explanation="按数值选择")
+            assert quiz_service._valid_generated_question(q)
+            assert quiz_service.canonical_retry_answer(kind, options, key) == key
+            assert quiz_service._option_indices(kind, options, key) == {order.index(k) for k in key}
+            assert quiz_service._wrong_option_indices(kind, options, key, ["A"]) == {order.index("A")}
+        assert quiz_service.canonical_retry_answer("single_choice", options, "3") == "C"
+
+
+@pytest.mark.parametrize("options,key", [
+    (["**C.** 七", "A. 八", "- C. 九", "B. 十"], "A"),
+    (["**C.** 七", "八", "九", "十"], "C"),
+    (["A. 七", "B. 八", "C. 九", "D. 十"], "C. 七"),
+    (["A. 七", "B. 七", "C. 九", "D. 十"], "七"),
+    (["七", "八", "九", "十"], ["A", "E"]),
+    (["七", "八", "九", "十"], ["A", "A"]),
+    (["C", "D", "B", "A"], "C"),
+    (["A. **七**", "B. 七", "C. 九", "D. 十"], "A"),
+    (["A. *七*", "B. 七", "C. 九", "D. 十"], "A"),
+    (["**C**. 蓝色", "**A**. 黄色\nC) 红色", "**D**. 绿色"], "C"),
+])
+def test_mistake_key_must_be_unambiguous(options, key):
+    kind = "multiple_choice" if isinstance(key, list) else "single_choice"
+    assert quiz_service.canonical_retry_answer(kind, options, key) is None
+
+
+@pytest.mark.parametrize("mark", [
+    "C)", "C）", "Ｃ．", "c:", "• **C：**", "Ｃ、", "C .", "C.", "（Ｃ）", "(C)", "*C*.",
+    "\u3000C)", "C\u3000)", "（**C**）", "（ __Ｃ__ ）", "•\u00a0(*c*)", "\u2002**（Ｃ）**",
+])
+def test_exam_mixed_duplicate_labels_are_review_only(mark):
+    from backend.workspace.forge.exam_selection import extract_exam_questions
+
+    paper = f"## 一、单项选择题\n\n1. 找出红色\n\n**C**. 蓝色\n**A**. 黄色\n{mark}红色\n**D**. 绿色\n\n## 参考答案\n\n1. C"
+    item, = extract_exam_questions(paper)
+    assert item.kind == "review_only" and item.grade_answer is None
+    assert len(item.options) == 4
+    merged = ["**C**. 蓝色", f"**A**. 黄色\n{mark}红色", "**D**. 绿色"]
+    assert quiz_service.canonical_retry_answer("single_choice", merged, "C") is None
+
+
+def test_exam_mixed_width_labels_retain_identity():
+    from backend.workspace.forge.exam_selection import extract_exam_questions
+
+    paper = "## 一、多项选择题\n\n1. 偶数\n\n（**Ｃ**） 3\nA）1\n-\u3000Ｂ：2\nD\u3000) 4\n\n## 参考答案\n\n1. Ｄ、Ｂ"
+    item, = extract_exam_questions(paper)
+    assert item.kind == "multiple_choice" and item.grade_answer == ["D", "B"]
+    assert quiz_service._option_indices(item.kind, list(item.options), item.grade_answer) == {2, 3}
+
+
+def test_old_merged_choices_are_excluded_before_paging_and_retry_limit(isolated_client):
+    client, ws = isolated_client
+    nb = client.post("/api/v1/notebooks", json={"title": "重练"}, headers=WRITE).json()["id"]
+    path = f"/api/v1/notebooks/{nb}/forge"
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        for i in range(21):
+            options = ["C. 蓝", "A. 黄\n　C) 红" if i else "A. 黄", "D. 绿"]
+            conn.execute("""INSERT INTO forge_mistakes
+                (id, notebook_id, question_fingerprint, question_type, stem, options_json, answer_json, created_at, updated_at)
+                VALUES (?, ?, ?, 'single_choice', ?, ?, ?, ?, ?)""",
+                (str(i), nb, str(i), f"颜色 {i}", json.dumps(options), json.dumps("C"), utc_now(), utc_now()))
+    def browse(**filters):
+        return client.post(path + "/mistakes/browse", json=filters, headers=WRITE).json()
+    page = browse(limit=1)
+    assert page["items"][0]["question_type"] == "review_only"
+    assert page["retry_ids"] == ["0"] and page["default_retryable"] == 1
+    assert browse(retryable=True)["total"] == 1
+    assert browse(retryable=False)["total"] == browse(types=["review_only"])["total"] == 20
+    retry = client.post(path + "/quizzes", json={"mode": "mistake_retry"}, headers=WRITE).json()
+    assert [q["mistake_id"] for q in retry["questions"]] == ["0"]
+
+
+@pytest.mark.parametrize("stem,key,attempt,correct", [
+    ("电池容量为三千____，填毫安时的缩写", "mAh", "MAh", False),
+    ("网络速率每秒兆字节，写作____", "MBps", "Mbps", False),
+    ("填写", "mWh", "MWh", False), ("填写", "kWh", "kwh", False),
+    ("填写", "Mbps", "MBps", False), ("填写", "ＭＢｐｓ", "MBps", True),
+    ("英文介词，不区分大小写", "as", "AS", True),
+    ("英文代词，不区分大小写", "us", "US", True),
+    ("请填入单词，忽略大小写", "a", "A", True),
+    ("填入英文介词", "as", "AS", True), ("填写英文冠词", "a", "A", True),
+    ("填写变量名", "a", "A", False), ("填写时间单位符号", "as", "AS", False),
+    ("英文介词，不区分大小写", "as", "us", False),
+    ("填入英文介词，大小写需区分", "as", "AS", False),
+    ("Fill in the preposition (case sensitive)", "as", "AS", False),
+    ("填写单词，大小写必须区分", "blue", "BLUE", False),
+    ("填写单词，需要区分 大小写", "blue", "BLUE", False),
+    ("Fill in the word (CASE–SENSITIVE)", "blue", "BLUE", False),
+    ("填空，大小写无需区分", "as", "AS", True),
+    ("填空，无需区分大小写", "as", "AS", True),
+    ("Fill in the blank (not case sensitive)", "as", "AS", True),
+    ("填空，大小写不敏感", "as", "AS", True),
+])
+def test_compound_units_and_plain_words(stem, key, attempt, correct):
+    q = quiz_service.QuizQuestion(index=0, type="fill_blank", stem=stem, answer=key)
+    assert quiz_service.grade_answer(q, attempt) is correct
+
+
+@pytest.mark.parametrize("mode", ["instant", "mock"])
+def test_legacy_ambiguous_session_cannot_record_attempts(isolated_client, mode):
+    client, ws = isolated_client
+    nb = client.post("/api/v1/notebooks", json={"title": "旧题"}, headers=WRITE).json()["id"]
+    path = f"/api/v1/notebooks/{nb}/forge/quizzes"
+    session = client.post(path, json={"mode": mode, "source_ids": [_seed_source(ws, nb)],
+                                      "counts": {"single_choice": 2}}, headers=WRITE).json()
+    sid = session["id"]
+    with ws.lease() as store, store.transaction(write=True) as conn:
+        questions = json.loads(conn.execute("SELECT questions_json FROM forge_quiz_sessions WHERE id=?", (sid,)).fetchone()[0])
+        questions[1]["options"] = ["**C.** 七", "A. 八", "- C. 九", "B. 十"]
+        raw = json.dumps(questions)
+        conn.execute("UPDATE forge_quiz_sessions SET questions_json=? WHERE id=?", (raw, sid))
+    if mode == "mock":
+        result = client.post(f"{path}/{sid}/submit", json={"answers": {"0": "A", "1": "A"}}, headers=WRITE)
+    else:
+        result = client.post(f"{path}/{sid}/answer", json={"question_index": 1, "user_answer": "A"}, headers=WRITE)
+    assert result.status_code == 409
+    assert client.get(f"/api/v1/notebooks/{nb}/forge/mistakes").json() == []
+    with ws.lease() as store, store.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM forge_quiz_attempts WHERE session_id=?", (sid,)).fetchone()[0] == 0
+        assert conn.execute("SELECT questions_json FROM forge_quiz_sessions WHERE id=?", (sid,)).fetchone()[0] == raw
 
 
 def test_batch_submit_cannot_regrade_an_instant_session(isolated_client):

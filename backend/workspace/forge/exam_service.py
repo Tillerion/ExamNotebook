@@ -17,7 +17,7 @@ from .blueprint_service import (
     generate_exam_blueprint,
     render_blueprint_prompt_block,
 )
-from .exam_blocks import _ANSWER, _EXPLANATION, _OPTION, _QUESTION, ExamBlock, numbered_exam_blocks, split_exam_answer
+from .exam_blocks import _ANSWER, _EXPLANATION, _OPTION, _QUESTION, ExamBlock, choice_key, numbered_exam_blocks, split_exam_answer
 from .grounding import (
     ConfirmedSources,
     CONDENSED_TYPESETTING_RULES,
@@ -268,7 +268,8 @@ def _check_exam_content(
         # Only check explicit letter keys against a recognizable vertical choice list.
         if not re.search(r"选择|单选|多选|不定项", section):
             return
-        labels = _OPTION.findall(stem)
+        labels = [choice_key(mark["label"]) for mark in _OPTION.finditer(stem)]
+        answer = choice_key(answer)
         if len(labels) < 4 or not re.fullmatch(r"(?:[A-Z]|[A-F](?:[、,， /\t]*[A-F])+)[。.]?", answer):
             return
         picked = re.findall("[A-Z]", answer)

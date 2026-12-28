@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { InteractiveQuizView } from "./InteractiveQuizView"
 import { QuizReader } from "./QuizReader"
+import { bookAnswerIndex, restoreChoiceDraft } from "./choiceOptions"
 import type { ForgeEvidenceCoverageResponse, QuizSession } from "./forgeApi"
 
 vi.mock("./ForgeModelPicker", () => ({
@@ -377,6 +378,57 @@ describe("QuizReader & InteractiveQuizView give-up ('我不会') button", () => 
     expect(explanation).not.toBeNull()
     expect(explanation?.textContent).toContain("未作答（我不会）")
     expect(explanation?.textContent).toContain("FIFO 不满足栈性质")
+  })
+
+  it("keeps legacy drafts and book keys attached to their original content", () => {
+    const options = ["**C.** 七", "- **A.** 八", "**D**. 九", "**B. 十**"]
+    expect(restoreChoiceDraft(options, ["A", "D"])).toEqual(["C", "B"])
+    expect(bookAnswerIndex(options, "C", "single_choice")).toBe(0)
+    expect(bookAnswerIndex(options, "十", "single_choice")).toBe(3)
+    expect(bookAnswerIndex(options, "C. 九", "single_choice")).toBe(-1)
+    expect(bookAnswerIndex(["C", "D", "B", "A"], "C", "single_choice")).toBe(-1)
+    expect(restoreChoiceDraft(["**C.** 七", "A. 八"], "A")).toBeUndefined()
+  })
+
+  it("refuses a merged label in old snapshots and matches full-width labels", () => {
+    const merged = ["**C**. 蓝色", "**A**. 黄色\nC) 红色", "**D**. 绿色"]
+    expect(bookAnswerIndex(merged, "C", "single_choice")).toBe(-1)
+    expect(restoreChoiceDraft(merged, "A")).toBeUndefined()
+    expect(bookAnswerIndex(["Ｃ．红", "Ａ）黄", "Ｂ：蓝"], "Ｃ", "single_choice")).toBe(0)
+    expect(bookAnswerIndex(["（Ｃ）红", "*A*. 黄", "Ｂ：蓝"], "Ｃ", "single_choice")).toBe(0)
+    expect(bookAnswerIndex(["（Ｃ）红", "*A*. Ｃ", "Ｂ：蓝"], "C", "single_choice")).toBe(-1)
+    expect(bookAnswerIndex(["C. 红", "A. *红*"], "C", "single_choice")).toBe(-1)
+  })
+
+  it.each(["　C)", "C　)", "（**C**）", "（ __Ｃ__ ）", "•\u00a0(*c*)"])("decodes nested and indented labels %s", mark => {
+    const merged = ["C. 蓝", "A. 黄\n" + mark + " 红", "D. 绿"]
+    expect(bookAnswerIndex(merged, "C", "single_choice")).toBe(-1)
+    expect(restoreChoiceDraft(merged, "A")).toBeUndefined()
+    expect(bookAnswerIndex(["A. 黄", mark + " 红", "D. 绿"], "C", "single_choice")).toBe(1)
+  })
+
+  it.each([false, true])("uses the displayed letter when shuffled (multi=%s)", multi => {
+    const session = makeSession("instant")
+    const question = session.questions[0]
+    question.options = ["**C.** 七", "- A. **八**", "* **D.** 九", "B. 十"]
+    question.type = multi ? "multiple_choice" : "single_choice"
+    question.answer = multi ? ["C", "D"] : "C"
+    const onGrade = vi.fn()
+    const render = () => act(() => root.render(
+      <QuizReader session={session} sources={[]} busy={false} collecting={false}
+        onReference={vi.fn()} onGrade={onGrade} onCollect={vi.fn()} onSubmit={vi.fn()} onDelete={vi.fn()} />,
+    ))
+    render()
+    const options = Array.from(container.querySelectorAll<HTMLButtonElement>(".sn-study-option"))
+    expect(options.map(o => o.textContent)).toEqual(["C七", "A八", "D九", "B十"])
+    act(() => options[0].click())
+    if (multi) act(() => options[2].click())
+    const confirm = Array.from(container.querySelectorAll("button")).find(b => b.textContent?.startsWith("确认"))
+    if (confirm) act(() => confirm.click())
+    expect(onGrade).toHaveBeenCalledWith(0, question.answer)
+    session.answers = { 0: { user_answer: question.answer, is_correct: true, answered_at: session.created_at } }
+    render()
+    expect(options.map(o => o.dataset.state)).toEqual(["correct", "", multi ? "correct" : "", ""])
   })
 
   it("does NOT render '我不会' button in mock quiz mode", () => {
