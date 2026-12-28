@@ -2070,7 +2070,7 @@ class WorkspaceStore:
         self.db_path: Path = self.root / "workspace.sqlite3"
         self.max_upload_bytes: int | None = max_upload_bytes
 
-    def initialize(self) -> None:
+    def initialize(self, *, create: bool = True) -> None:
         """Create workspace directories and apply pending numbered SQLite migrations."""
         self.root.mkdir(parents=True, exist_ok=True)
         self.originals.mkdir(parents=True, exist_ok=True)
@@ -2078,7 +2078,8 @@ class WorkspaceStore:
         self.staging.mkdir(parents=True, exist_ok=True)
 
         conn = sqlite3.connect(
-            self.db_path, timeout=30.0, isolation_level=None, check_same_thread=False
+            self.db_path.as_uri() + ("?mode=rwc" if create else "?mode=rw"),
+            uri=True, timeout=30.0, isolation_level=None, check_same_thread=False
         )
         try:
             conn.execute("PRAGMA foreign_keys = ON")
@@ -2231,7 +2232,7 @@ class WorkspaceManager:
                 )
 
     def _start(self, data_root: Path | None) -> None:
-        from .existing import instance_lock
+        from .existing import instance_lock, is_new_workspace
 
         active_root = self._resolve_initial_root(data_root)
         self._enforce_test_isolation_guard(active_root)
@@ -2244,7 +2245,8 @@ class WorkspaceManager:
         self._migrating = False
         self._migration_waiters = 0
 
-        if self.location_file.exists():
+        configured = self.location_file.exists()
+        if configured:
             db_file = active_root / "workspace.sqlite3"
             if not active_root.is_dir() or not db_file.is_file():
                 raise WorkspaceError(
@@ -2262,23 +2264,15 @@ class WorkspaceManager:
             if directories() != (self.config_root, active_root):
                 raise RuntimeError("personal workspace path mismatch")
             pin_personal_key(check_pair(self.config_root, active_root))
+        self._store = WorkspaceStore(active_root, max_upload_bytes=self._max_upload_bytes)
         if self._pending_file.exists():
-            self._store = WorkspaceStore(active_root, max_upload_bytes=self._max_upload_bytes)
             self.new_workspace = False
             if self._resume_switch():
                 return
             if not self._store.db_path.is_file():
                 raise WorkspaceError(503, "workspace_missing", "原工作区已不可用，请先恢复原目录。")
-        self.new_workspace = not (active_root / "workspace.sqlite3").exists()
-        self._store = WorkspaceStore(active_root, max_upload_bytes=self._max_upload_bytes)
-        if not self.new_workspace and self.location_file.exists():
-            from .existing import reserved_database, validate_schema
-
-            if not self._store.db_path.stat().st_size or self._store.db_path.resolve() != self._store.db_path:
-                raise WorkspaceError(422, "invalid_workspace", "已配置的数据库为空或路径异常，请先恢复。")
-            with reserved_database(self._store.db_path) as conn:
-                validate_schema(conn, allow_upgrade=True, full=False)
-        self._store.initialize()
+        self.new_workspace = is_new_workspace(self._store, configured=configured)
+        self._store.initialize(create=self.new_workspace)
         if self.new_workspace:
             # Opt into sending images separately from binding a chat/vision model.
             # Existing workspaces (including legacy implicit defaults) are untouched.
@@ -2413,8 +2407,8 @@ class WorkspaceManager:
         """Atomically migrate SQLite data and originals to an empty validated target."""
         from .existing import reserved_database
 
-        with self._exclusive(), reserved_database(self._store.db_path):
-            return self._perform_migrate(target, expected_current_path=expected_current_path)
+        with self._exclusive(), reserved_database(self._store.db_path) as conn:
+            return self._perform_migrate(target, conn, expected_current_path=expected_current_path)
 
     @contextmanager
     def _exclusive(self, *, cancel: bool = False):
@@ -2455,16 +2449,16 @@ class WorkspaceManager:
 
         try:
             with self._exclusive() if confirmation else self.lease():
-                with inspect_workspace(self, source, target) as (store, destination, summary, _):
+                with inspect_workspace(self, source, target) as (store, destination, summary, _, manifest):
                     if confirmation is None:
                         return summary
                     if confirmation != summary["confirmation"]:
                         raise WorkspaceError(409, "storage_root_changed", "工作区或确认内容已变化，请重新检查。")
-                    with reserved_database(self._store.db_path):
+                    with reserved_database(self._store.db_path) as conn:
                         if target is None:
                             self._schedule_switch(destination)
                         else:
-                            self._perform_migrate(destination, source=store)
+                            self._perform_migrate(destination, conn, source=(store, manifest))
                     return self.settings()
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             raise WorkspaceError(500, "switch_failed", "操作失败，请检查目录权限和空间。仍使用原工作区。") from None
@@ -2501,7 +2495,7 @@ class WorkspaceManager:
             raw_target = request.get("path")
             if isinstance(raw_target, str) and raw_target.strip():
                 self._enforce_test_isolation_guard(_resolve_path(Path(raw_target)))
-            with inspect_workspace(self, raw_target, None) as (store, path, _, lock):
+            with inspect_workspace(self, raw_target, None) as (store, path, _, lock, _):
                 self._enforce_test_isolation_guard(path)
                 if str(path) != raw_target or identity(store.db_path) != request.get("identity"):
                     raise ValueError()
@@ -2945,12 +2939,16 @@ class WorkspaceManager:
                 pass
 
     def _perform_migrate(
-        self, target: Path, *, expected_current_path: Path | None = None,
-        source: WorkspaceStore | None = None,
+        self, target: Path, current_db: sqlite3.Connection, *,
+        expected_current_path: Path | None = None, source: tuple[WorkspaceStore, str] | None = None,
     ) -> WorkspaceStore:
-        from .existing import instance_lock
+        from .existing import instance_lock, reserved_database, validate_originals, validate_schema
 
-        origin = source or self._store
+        if source is None:
+            origin = self._store
+        else:
+            # Keep the manifest captured under the same reservation as the backup.
+            origin, manifest = source
         if expected_current_path is not None:
             expected_resolved = _parse_target_path(expected_current_path)
             if expected_resolved != self._store.root:
@@ -2972,6 +2970,9 @@ class WorkspaceManager:
         created_files: list[Path] = []
 
         try:
+            if source is None:
+                version = validate_schema(current_db, allow_upgrade=False, full=False)
+                manifest = validate_originals(current_db, origin, version)
             staging_root = Path(
                 tempfile.mkdtemp(dir=staging_parent, prefix=".examnotebook-migrate-")
             )
@@ -2988,12 +2989,11 @@ class WorkspaceManager:
             staged_store = WorkspaceStore(
                 staging_root, max_upload_bytes=self._max_upload_bytes
             )
-            staged_store.initialize()
+            staged_store.initialize(create=False)
             # Ensure WAL frames are folded into the single database file before publishing.
             conn = sqlite3.connect(staged_db, timeout=30.0, check_same_thread=False)
             try:
                 if source:
-                    from .existing import validate_schema
                     validate_schema(conn, allow_upgrade=False)
                 if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
                     raise WorkspaceError(409, "workspace_busy", "副本数据库仍在使用，请重试。")
@@ -3016,6 +3016,13 @@ class WorkspaceManager:
             new_store = WorkspaceStore(
                 target_resolved, max_upload_bytes=self._max_upload_bytes
             )
+            # Publication may omit or change a file even after staging verified it.
+            # Reopen the actual destination before committing either location file.
+            with reserved_database(new_store.db_path) as conn:
+                version = validate_schema(conn, allow_upgrade=False, full=False)
+                published = validate_originals(conn, new_store, version)
+                if published != manifest:
+                    raise WorkspaceError(422, "damaged_original", "目标原件清单与源库不符，未切换目录。")
             if source:
                 self._schedule_switch(target_resolved)
             else:

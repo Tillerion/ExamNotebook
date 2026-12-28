@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import tempfile
 from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -65,6 +67,62 @@ def _invalid() -> WorkspaceError:
     return WorkspaceError(422, "invalid_workspace", "请选择完整的 ExamNotebook 工作区，需包含原件目录和有效数据库。")
 
 
+@contextmanager
+def _startup_reader(path: Path) -> Iterator[sqlite3.Connection]:
+    # Even mode=ro can create or rewrite -shm. Rebuild the WAL index only on
+    # a private copy, then recheck the real database under its writer lock.
+    wal = Path(f"{path}-wal")
+    if wal.exists():
+        def stamp(file: Path) -> tuple[int, int, int, int]:
+            info = file.stat()
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+        with tempfile.TemporaryDirectory(prefix="examnotebook-startup-") as directory:
+            snapshot = Path(directory) / path.name
+            before = stamp(path), stamp(wal)
+            shutil.copyfile(path, snapshot)
+            shutil.copyfile(wal, Path(directory) / wal.name)
+            if before != (stamp(path), stamp(wal)):
+                raise WorkspaceError(409, "workspace_busy", "数据库正在变化，请关闭其他应用后重试。")
+            with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True, timeout=0)) as conn:
+                yield conn
+        return
+
+    query = "?mode=ro" if Path(f"{path}-journal").exists() else "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(path.as_uri() + query, uri=True, timeout=0)) as conn:
+        yield conn
+
+
+def is_new_workspace(store: db.WorkspaceStore, *, configured: bool) -> bool:
+    """Reject invalid roots before initialization. Only a blank, unregistered root is new."""
+    path = store.db_path
+    try:
+        if not path.is_file():
+            blank = not store.root.exists() or (
+                store.root.is_dir() and next(store.root.iterdir(), None) is None
+            )
+            if not configured and blank:
+                return True
+            raise WorkspaceError(
+                503, "workspace_missing",
+                "工作区目录或数据库文件缺失。请保留现有文件，检查存储位置或从完整备份恢复。",
+            )
+        if not path.stat().st_size or path.resolve() != path:
+            raise WorkspaceError(422, "invalid_workspace", "工作区数据库为空或路径异常，请从完整备份恢复。")
+        with _startup_reader(path) as conn:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("BEGIN")
+            validate_schema(conn, allow_upgrade=True, full=False)
+    except (OSError, sqlite3.Error) as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise WorkspaceError(409, "workspace_busy", "数据库正在使用，请关闭其他应用后重试。") from None
+        raise WorkspaceError(422, "invalid_workspace", "无法校验工作区，请检查目录权限或从完整备份恢复。") from None
+    # Keep the fail-fast writer check, but only after recognizing the database.
+    with reserved_database(path) as conn:
+        validate_schema(conn, allow_upgrade=True, full=False)
+    return False
+
+
 def validate_schema(conn: sqlite3.Connection, *, allow_upgrade: bool, full: bool = True) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     latest = db.MIGRATIONS[-1][0]
@@ -92,9 +150,26 @@ def identity(path: Path) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
 
-def _inspect(conn: sqlite3.Connection, store: db.WorkspaceStore, version: int):
+def validate_originals(conn: sqlite3.Connection, store: db.WorkspaceStore, version: int) -> str:
+    """Verify every registered original and fingerprint the ordered manifest."""
     from .sources import _note_source_hash, source_path
 
+    digest = hashlib.sha256()
+    note_column = "note_id" if version >= 6 else "NULL"
+    for source_id, key, size, sha, note_id in conn.execute(
+        f"SELECT id,storage_key,size,sha256,{note_column} FROM sources ORDER BY id"
+    ):
+        original = source_path(store, {"storage_key": key})
+        if original != store.originals / key or not original.is_file() or original.stat().st_size != size:
+            raise WorkspaceError(422, "missing_original", "来源原件缺失或大小不符，请核对并同步外部修改或恢复完整的工作区。")
+        raw_hash, actual_size = db._sha256_file(original)
+        if actual_size != size or (_note_source_hash(note_id, raw_hash) if note_id else raw_hash) != sha:
+            raise WorkspaceError(422, "damaged_original", "来源原件内容不符，请核对并同步外部修改或恢复完整的工作区。")
+        digest.update(json.dumps([source_id, key, size, sha, note_id]).encode())
+    return digest.hexdigest()
+
+
+def _inspect(conn: sqlite3.Connection, store: db.WorkspaceStore, version: int):
     courses = conn.execute("SELECT id,title,updated_at FROM notebooks ORDER BY id").fetchall()
     providers = conn.execute("SELECT api_key_encrypted FROM provider_configs ORDER BY id").fetchall() if version >= 9 else []
     readable = locked = 0
@@ -105,19 +180,10 @@ def _inspect(conn: sqlite3.Connection, store: db.WorkspaceStore, version: int):
             else:
                 locked += 1
     digest = hashlib.sha256(json.dumps([courses, providers]).encode())
-    note_column = "note_id" if version >= 6 else "NULL"
-    for key, size, sha, note_id in conn.execute(
-        f"SELECT storage_key,size,sha256,{note_column} FROM sources ORDER BY id"
-    ):
-        original = source_path(store, {"storage_key": key})
-        if original != store.originals / key or not original.is_file() or original.stat().st_size != size:
-            raise WorkspaceError(422, "missing_original", "来源原件缺失，请先恢复完整的工作区。")
-        raw_hash = db._sha256_file(original)[0]
-        if (_note_source_hash(note_id, raw_hash) if note_id else raw_hash) != sha:
-            raise WorkspaceError(422, "damaged_original", "来源原件内容不符，请先恢复完整的工作区。")
-        digest.update(json.dumps([key, sha]).encode())
+    manifest = validate_originals(conn, store, version)
+    digest.update(manifest.encode())
     return dict(version=version, courses=len(courses), providers=len(providers),
-                keys_readable=readable, keys_locked=locked), digest.hexdigest()
+                keys_readable=readable, keys_locked=locked), digest.hexdigest(), manifest
 
 
 @contextmanager
@@ -153,11 +219,11 @@ def inspect_workspace(manager, source: str, target: str | None):
     try:
         with reserved_database(store.db_path) as conn:
             version = validate_schema(conn, allow_upgrade=target is not None)
-            summary, digest = _inspect(conn, store, version)
+            summary, digest, manifest = _inspect(conn, store, version)
             summary.update(current_path=str(current), source=str(root), path=str(destination))
             proof = [identity(store.db_path), digest, summary]
             summary["confirmation"] = hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
-            yield store, destination, summary, lock
+            yield store, destination, summary, lock, manifest
     finally:
         if manager._root_lock is not lock:
             lock.release()
