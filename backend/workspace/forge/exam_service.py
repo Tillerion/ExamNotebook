@@ -267,7 +267,7 @@ def _check_exam_content(
         # Only check explicit letter keys against a recognizable vertical choice list.
         if not re.search(r"选择|单选|多选|不定项", section):
             return
-        labels = [choice_key(mark[2]) for mark in _OPTION.finditer(stem)]
+        labels = [choice_key(mark["label"]) for mark in _OPTION.finditer(stem)]
         answer = choice_key(answer)
         if len(labels) < 4 or not re.fullmatch(r"(?:[A-Z]|[A-F](?:[、,， /\t]*[A-F])+)[。.]?", answer):
             return

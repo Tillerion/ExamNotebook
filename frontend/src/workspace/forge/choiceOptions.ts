@@ -1,19 +1,22 @@
 // Keep in sync with exam_blocks._OPTION. Only unlabeled sets use array positions.
-const choiceMark = /^[ \t]*(?:[-*+•][ \t]+)?(\*{1,2}|_{1,2})?(?:[（(](?=[A-FＡ-Ｆ][)）]))?([A-FＡ-Ｆ])(\*{1,2}|_{1,2})?[ \t]*[.、．:：）)]/i
+const choiceMark = /^[^\S\r\n]*(?:[-*+•][^\S\r\n]+)?(?<outer>\*{1,2}|_{1,2})?(?:(?<paren>[（(])[^\S\r\n]*(?<inner>\*{1,2}|_{1,2})?)?(?<label>[A-FＡ-Ｆ])(?<close>\*{1,2}|_{1,2})?[^\S\r\n]*[.、．:：）)]/i
 
 function choiceParts(raw: string) {
   const value = raw.trim()
   if (value.split("\n").slice(1).some(line => choiceMark.test(line))) return { letter: undefined, text: "" }
   const prefix = choiceMark.exec(value)
-  let text = value.slice(prefix?.[0].length ?? 0).trim()
-  const wrapper = prefix?.[1]
-  if (prefix?.[3] && prefix[3] !== wrapper) return { letter: undefined, text: "" }
-  if (wrapper && !prefix?.[3]) {
+  if (!prefix?.groups) return { letter: undefined, text: value }
+  let text = value.slice(prefix[0].length).trim()
+  const { outer, inner, close, label, paren } = prefix.groups
+  if (paren && !/[）)]$/.test(prefix[0])) return { letter: undefined, text: "" }
+  const wrapper = outer || inner
+  if ((outer && inner) || (close && close !== wrapper)) return { letter: undefined, text: "" }
+  if (wrapper && !close) {
     if (text.startsWith(wrapper)) text = text.slice(wrapper.length).trim()
     else if (text.endsWith(wrapper)) text = wrapper + text
     else text = ""
   }
-  return { letter: prefix?.[2].normalize("NFKC").toUpperCase(), text }
+  return { letter: label.normalize("NFKC").toUpperCase(), text }
 }
 
 function choiceBody(text: string) {

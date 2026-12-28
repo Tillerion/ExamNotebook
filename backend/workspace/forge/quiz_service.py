@@ -266,17 +266,19 @@ def _choice_parts(raw: str) -> tuple[str, str]:
     if not mark:
         return "", raw
     text = raw[mark.end():].strip()
-    wrapper = mark[1]
-    if mark[3] and mark[3] != wrapper:
+    if mark["paren"] and not mark[0].endswith((")", "）")):
         return "", ""
-    if wrapper and not mark[3]:
+    wrapper = mark["outer"] or mark["inner"]
+    if (mark["outer"] and mark["inner"]) or (mark["close"] and mark["close"] != wrapper):
+        return "", ""
+    if wrapper and not mark["close"]:
         if text.startswith(wrapper):  # **C.** body
             text = text[len(wrapper):].strip()
         elif text.endswith(wrapper):  # **C. body**
             text = wrapper + text
         else:
             return "", ""
-    return choice_key(mark[2]), text
+    return choice_key(mark["label"]), text
 
 
 def _choice_body(text: str) -> str:

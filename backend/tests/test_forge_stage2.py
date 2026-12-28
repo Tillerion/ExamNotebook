@@ -396,7 +396,10 @@ def test_mistake_key_must_be_unambiguous(options, key):
     assert quiz_service.canonical_retry_answer(kind, options, key) is None
 
 
-@pytest.mark.parametrize("mark", ["C)", "C）", "Ｃ．", "c:", "• **C：**", "Ｃ、", "C .", "C.", "（Ｃ）", "(C)", "*C*."])
+@pytest.mark.parametrize("mark", [
+    "C)", "C）", "Ｃ．", "c:", "• **C：**", "Ｃ、", "C .", "C.", "（Ｃ）", "(C)", "*C*.",
+    "\u3000C)", "C\u3000)", "（**C**）", "（ __Ｃ__ ）", "•\u00a0(*c*)", "\u2002**（Ｃ）**",
+])
 def test_exam_mixed_duplicate_labels_are_review_only(mark):
     from backend.workspace.forge.exam_selection import extract_exam_questions
 
@@ -404,12 +407,14 @@ def test_exam_mixed_duplicate_labels_are_review_only(mark):
     item, = extract_exam_questions(paper)
     assert item.kind == "review_only" and item.grade_answer is None
     assert len(item.options) == 4
+    merged = ["**C**. 蓝色", f"**A**. 黄色\n{mark}红色", "**D**. 绿色"]
+    assert quiz_service.canonical_retry_answer("single_choice", merged, "C") is None
 
 
 def test_exam_mixed_width_labels_retain_identity():
     from backend.workspace.forge.exam_selection import extract_exam_questions
 
-    paper = "## 一、多项选择题\n\n1. 偶数\n\n**Ｃ**. 3\nA）1\n- Ｂ：2\nD) 4\n\n## 参考答案\n\n1. Ｄ、Ｂ"
+    paper = "## 一、多项选择题\n\n1. 偶数\n\n（**Ｃ**） 3\nA）1\n-\u3000Ｂ：2\nD\u3000) 4\n\n## 参考答案\n\n1. Ｄ、Ｂ"
     item, = extract_exam_questions(paper)
     assert item.kind == "multiple_choice" and item.grade_answer == ["D", "B"]
     assert quiz_service._option_indices(item.kind, list(item.options), item.grade_answer) == {2, 3}
@@ -421,7 +426,7 @@ def test_old_merged_choices_are_excluded_before_paging_and_retry_limit(isolated_
     path = f"/api/v1/notebooks/{nb}/forge"
     with ws.lease() as store, store.transaction(write=True) as conn:
         for i in range(21):
-            options = ["C. 蓝", "A. 黄\nC) 红" if i else "A. 黄", "D. 绿"]
+            options = ["C. 蓝", "A. 黄\n　C) 红" if i else "A. 黄", "D. 绿"]
             conn.execute("""INSERT INTO forge_mistakes
                 (id, notebook_id, question_fingerprint, question_type, stem, options_json, answer_json, created_at, updated_at)
                 VALUES (?, ?, ?, 'single_choice', ?, ?, ?, ?, ?)""",

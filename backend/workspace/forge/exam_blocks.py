@@ -8,8 +8,10 @@ import re
 # Splitting the paper and decoding a stored choice must recognize the same labels.
 # Never consume a newline here: it may start a second (possibly duplicate) option.
 _OPTION = re.compile(
-    r"^[ \t]*(?:[-*+•][ \t]+)?(\*{1,2}|_{1,2})?(?:[（(](?=[A-FＡ-Ｆ][)）]))?"
-    r"([A-FＡ-Ｆ])(\*{1,2}|_{1,2})?[ \t]*[.．、:：）)]", re.M | re.I
+    r"^[^\S\r\n]*(?:[-*+•][^\S\r\n]+)?"
+    r"(?P<outer>\*{1,2}|_{1,2})?(?:(?P<paren>[（(])[^\S\r\n]*(?P<inner>\*{1,2}|_{1,2})?)?"
+    r"(?P<label>[A-FＡ-Ｆ])(?P<close>\*{1,2}|_{1,2})?[^\S\r\n]*[.．、:：）)]",
+    re.M | re.I,
 )
 _LABEL_WIDTH = str.maketrans("ＡＢＣＤＥＦａｂｃｄｅｆ", "ABCDEFabcdef")
 

@@ -400,6 +400,13 @@ describe("QuizReader & InteractiveQuizView give-up ('我不会') button", () => 
     expect(bookAnswerIndex(["C. 红", "A. *红*"], "C", "single_choice")).toBe(-1)
   })
 
+  it.each(["　C)", "C　)", "（**C**）", "（ __Ｃ__ ）", "•\u00a0(*c*)"])("decodes nested and indented labels %s", mark => {
+    const merged = ["C. 蓝", "A. 黄\n" + mark + " 红", "D. 绿"]
+    expect(bookAnswerIndex(merged, "C", "single_choice")).toBe(-1)
+    expect(restoreChoiceDraft(merged, "A")).toBeUndefined()
+    expect(bookAnswerIndex(["A. 黄", mark + " 红", "D. 绿"], "C", "single_choice")).toBe(1)
+  })
+
   it.each([false, true])("uses the displayed letter when shuffled (multi=%s)", multi => {
     const session = makeSession("instant")
     const question = session.questions[0]

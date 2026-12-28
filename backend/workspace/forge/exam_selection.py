@@ -109,7 +109,7 @@ def extract_exam_questions(markdown: str) -> list[ExamQuestion]:
         if option_marks and re.search(r"选择|单选|多选|不定项", block.section):
             options = tuple(question[item.start():option_marks[i + 1].start() if i + 1 < len(option_marks) else len(question)].strip()
                             for i, item in enumerate(option_marks))
-            letters = [choice_key(item[2]) for item in option_marks]
+            letters = [choice_key(item["label"]) for item in option_marks]
             question = question[:option_marks[0].start()].strip()
         else:
             options = ()
