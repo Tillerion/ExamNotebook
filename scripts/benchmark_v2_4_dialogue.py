@@ -5,7 +5,8 @@ Hub credentials (Zhipu GLM Coding Plan / DeepSeek) without touching user workspa
 
 Usage:
   1. Start isolated server (see scratch/start_v247_live_server.py or pass --state-file).
-  2. Run A/B efficiency comparison:
+  2. For A/B, include recipient_revisions in state.json, mapping each selected provider ID
+     to its recipient_revision at selection time. Run A/B efficiency comparison:
        python -X utf8 scripts/benchmark_v2_4_dialogue.py --phase ab --state-file <state.json> --out-dir <dir>
   3. Run 24-scenario Orca browser live suite:
        python -X utf8 scripts/benchmark_v2_4_dialogue.py --phase browser --state-file <state.json> --page <orca_page_id> --out-dir <dir>
@@ -339,6 +340,10 @@ def run_ab_efficiency_benchmark(state: dict[str, Any], out_dir: Path) -> list[di
         },
     ]
 
+    # The state file records the user's choices. Never refresh these bindings at send time.
+    revisions = state.get("recipient_revisions", {})
+    if any(case["provider_id"] and not revisions.get(case["provider_id"]) for case in cases):
+        raise SystemExit("缺少选择时的接收方摘要，请重新选择平台并将 provider_id 到 recipient_revision 的映射保存到 recipient_revisions。")
     results: list[dict[str, Any]] = []
     with httpx.Client(base_url=base, trust_env=False, timeout=180.0) as client:
         for case in cases:
@@ -367,6 +372,7 @@ def run_ab_efficiency_benchmark(state: dict[str, Any], out_dir: Path) -> list[di
                 "selected_source_ids": [] if case["mode"] == "free" else source_ids,
                 "provider": "hub",
                 "provider_id": case["provider_id"],
+                "recipients": dict(primary=revisions[case["provider_id"]], backup=None, vision=None),
                 "model": case["model"],
                 "reasoning_effort": case["effort"],
                 "response_format": "v4",
@@ -378,6 +384,9 @@ def run_ab_efficiency_benchmark(state: dict[str, Any], out_dir: Path) -> list[di
                 headers=hdr,
                 json=payload,
             ) as resp:
+                if resp.status_code in (409, 422):
+                    raise SystemExit(f"请求被拒绝（HTTP {resp.status_code}），请检查参数并重新选择平台。")
+                resp.raise_for_status()
                 for line in resp.iter_lines():
                     if line.startswith("event:"):
                         cur_ev = line[6:].strip()

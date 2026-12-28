@@ -85,7 +85,8 @@ def create(c, capability="optional", preset="deepseek"):
     course = f"/api/v1/notebooks/{nb}"
     chat = c.post(course + "/conversations", headers=WRITE, json={"title": "隔离测试"}).json()["id"]
     turn = {"question": "测试 公式", "mode": "free", "provider": "hub", "provider_id": platform["id"],
-            "model": MODEL, "response_format": "v4", "selected_source_ids": []}
+            "model": MODEL, "response_format": "v4", "selected_source_ids": [],
+            "recipients": dict(primary=platform["recipient_revision"], backup=None, vision=None)}
     return course, course + "/conversations/" + chat, turn, platform["recipient_revision"]
 
 
@@ -601,6 +602,8 @@ def test_changes_and_backup_never_reroute(setup):
         _, chat, turn, recipient = create(c)
         _, _, other, _ = create(c)
         rev = enable(c, turn, recipient)
+        # Legacy controlled search binds the exact endpoint and model in web_search_target.
+        del turn["recipients"]
         assert ask(c, chat, turn, provider_id=other["provider_id"]).status_code == 409
         rev = enable(c, {}, recipient, revision=rev, endpoint="https://replacement.test")
         assert ask(c, chat, turn).status_code == 409 and not calls

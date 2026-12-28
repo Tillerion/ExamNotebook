@@ -44,7 +44,8 @@ def bind(client, **targets):
 
 
 @pytest.mark.parametrize("browser", [True, False])
-def test_missing_confirmation_cannot_use_new_backup(workspace, monkeypatch, browser):
+@pytest.mark.parametrize("change", ["none", "backup", "address"])
+def test_unverified_hub_cannot_route_by_id_alone(workspace, monkeypatch, browser, change):
     client, url, pid = workspace
     calls = []
 
@@ -53,14 +54,47 @@ def test_missing_confirmation_cannot_use_new_backup(workspace, monkeypatch, brow
         return httpx.Response(401)
 
     monkeypatch.setattr(adapters, "DEFAULT_HUB_TRANSPORT", httpx.MockTransport(receive))
-    if not browser:
+    if change == "backup":
         bind(client, chat_backup=(pid, "beta"))
+    elif change == "address":
+        assert client.patch("/api/v1/providers/" + pid, json={"base_url": "https://other.invalid/v1"}).is_success
     cid = client.post(url + "/conversations", json={}).json()["id"]
     result = client.post(f"{url}/conversations/{cid}/turns", json={
         "run_id": str(uuid.uuid4()), "question": "保留合成题", "mode": "free",
         "provider": "hub", "provider_id": pid, "model": "alpha", "selected_source_ids": [],
     }, headers={"Sec-Fetch-Mode": "cors"} if browser else {})
     assert result.status_code == 409 and "刷新" in result.text and not calls
+    assert client.get(f"{url}/conversations/{cid}/messages").json() == []
+
+
+def test_direct_hub_requires_reselection_after_address_change(workspace, monkeypatch):
+    client, url, pid = workspace
+    calls = []
+
+    async def hub(cfg, *, model, **kwargs):
+        calls.append((cfg.base_url, model))
+        return adapters.HubCompletionResult(provider_id=cfg.id, provider_name=cfg.name, model=model,
+                                            output_text="合成回答", elapsed_ms=1, input_tokens=1, output_tokens=1)
+
+    monkeypatch.setattr(adapters, "run_hub_completion", hub)
+    cid = client.post(url + "/conversations", json={}).json()["id"]
+    conv = f"{url}/conversations/{cid}"
+    revision = client.get("/api/v1/providers").json()["providers"][0]["recipient_revision"]
+    payload = dict(run_id=str(uuid.uuid4()), question="合成题", mode="free", selected_source_ids=[],
+                   provider="hub", provider_id=pid, model="alpha", response_format="v4",
+                   recipients=dict(primary=revision, vision=None, backup=None))
+    changed = client.patch("/api/v1/providers/" + pid, json={"base_url": "https://other.invalid/v1"}).json()
+    assert client.post(conv + "/turns", json=payload).status_code == 422
+    assert not calls and client.get(conv + "/messages").json() == []
+    payload["recipients"]["primary"] = changed["recipient_revision"]
+    assert "event: completed" in client.post(conv + "/turns", json=payload).text
+    history = client.get(conv + "/messages").json()
+    regen = client.post(conv + "/messages/" + history[-1]["id"] + "/regenerate", json={
+        "run_id": str(uuid.uuid4()), "provider": "hub", "provider_id": pid, "model": "alpha",
+    })
+    assert regen.status_code == 409 and "刷新" in regen.text
+    assert client.get(conv + "/messages").json() == history
+    assert calls == [("https://other.invalid/v1", "alpha")]
 
 
 @pytest.mark.parametrize("route", ["jobs", "reports"])

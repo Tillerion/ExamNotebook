@@ -403,6 +403,8 @@ def test_api_pin_source_ids_validation_and_v4_retrieval_trace_e2e(
                 "pin_source_ids": [src2["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )
@@ -419,6 +421,8 @@ def test_api_pin_source_ids_validation_and_v4_retrieval_trace_e2e(
                 "selected_source_ids": [src1["id"], src2["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )
@@ -437,6 +441,8 @@ def test_api_pin_source_ids_validation_and_v4_retrieval_trace_e2e(
                 "pin_source_ids": [src2["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )
@@ -693,6 +699,8 @@ def test_turn_service_v4_retrieval_calls_embed_query_with_spec_correctly(
                 "selected_source_ids": [src["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )

@@ -1052,9 +1052,11 @@ def _check_displayed_recipients(
     shown = payload.recipients
     allow_backup = not payload.web_search and _model_search_mode(primary, model) != "native"
     if shown is None:
-        # A legacy API call can still target a single primary. It cannot consent
-        # to another recipient on the user's behalf. Keep the old tab's 409 receipt.
-        if require_recipients or (allow_backup and backup) or (attachments and helper):
+        # A Hub ID can be repointed. Only a controlled search carries a separate
+        # binding to the provider revision and model, checked by _resolve_search_target
+        # before acceptance. Never infer that binding from transport headers.
+        unbound_hub = primary is not None and not (payload.web_search and payload.web_search_target)
+        if unbound_hub or require_recipients or (allow_backup and backup) or (attachments and helper):
             raise WorkspaceError(409, "model_selection_invalid", "无法确认模型接收方，未发送。请刷新页面并重新选择模型。")
         return
     if (
