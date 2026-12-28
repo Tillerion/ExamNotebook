@@ -219,17 +219,26 @@ _UNIT_SYMBOL = re.compile(
     r"(?:m|g|s|A|K|mol|cd|Hz|N|Pa|J|W|C|V|F|Ω|S|Wb|T|H|Bq|Gy|Sv|kat|rad|sr|L|l|eV"
     r"|[AW]h|i?[Bb](?:ps)?)"
 )
+_IGNORE_CASE = re.compile(
+    r"(?:不|无需|不必|不用|不需要)区分大小写|忽略大小写|大小写(?:不限|不敏感|(?:不|无需|不必|不用|不需要)区分)"
+    r"|notcasesensitive|caseinsensitive|ignorecase"
+)
+_REQUIRE_CASE = re.compile(r"区分大小写|大小写(?:需要?|必须|应当?|须|要)?(?:严格)?(?:区分|敏感)|casesensitive")
 
 
 def _plain_words(stem: str, expected: str) -> bool:
     """Limit case folding to prose. A formula, symbol or unit must match exactly."""
     if not re.fullmatch(r"[a-zA-Z\u4e00-\u9fff\s'-]+", expected):
         return False
-    if re.search(r"变量|符号|单位|(?<!不)区分大小写|大小写敏感|\b(?:variable|symbol|unit|case-sensitive)\b", stem, re.I):
+    if re.search(r"变量|符号|单位|\b(?:variable|symbol|unit)\b", stem, re.I):
         return False
-    # Short words (as, us, a) can also be symbols. Respect an explicit language exercise.
-    if re.search(r"不区分大小写|忽略大小写|大小写不限|case[- ]insensitive|ignore case", stem, re.I):
+    # Explicit instructions override word heuristics. Resolve negation before
+    # matching the positive instruction contained in e.g. "not case sensitive".
+    instruction = re.sub(r"[-\s‐–‑]+", "", stem.lower())
+    if _IGNORE_CASE.search(instruction):
         return True
+    if _REQUIRE_CASE.search(instruction):
+        return False
     if re.search(r"单词|介词|代词|冠词|\b(?:word|pronoun|preposition|article)\b", stem, re.I):
         return True
     return all(len(word) > 1 and not _UNIT_SYMBOL.fullmatch(word)

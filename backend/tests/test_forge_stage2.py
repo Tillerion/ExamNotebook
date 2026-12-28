@@ -448,6 +448,15 @@ def test_old_merged_choices_are_excluded_before_paging_and_retry_limit(isolated_
     ("填入英文介词", "as", "AS", True), ("填写英文冠词", "a", "A", True),
     ("填写变量名", "a", "A", False), ("填写时间单位符号", "as", "AS", False),
     ("英文介词，不区分大小写", "as", "us", False),
+    ("填入英文介词，大小写需区分", "as", "AS", False),
+    ("Fill in the preposition (case sensitive)", "as", "AS", False),
+    ("填写单词，大小写必须区分", "blue", "BLUE", False),
+    ("填写单词，需要区分 大小写", "blue", "BLUE", False),
+    ("Fill in the word (CASE–SENSITIVE)", "blue", "BLUE", False),
+    ("填空，大小写无需区分", "as", "AS", True),
+    ("填空，无需区分大小写", "as", "AS", True),
+    ("Fill in the blank (not case sensitive)", "as", "AS", True),
+    ("填空，大小写不敏感", "as", "AS", True),
 ])
 def test_compound_units_and_plain_words(stem, key, attempt, correct):
     q = quiz_service.QuizQuestion(index=0, type="fill_blank", stem=stem, answer=key)

@@ -918,6 +918,10 @@ def test_blind_fill_keeps_symbol_case(monkeypatch, key, blind):
     ("英文介词，不区分大小写", "as", "AS", 0),
     ("英文代词，不区分大小写", "us", "US", 0),
     ("请填入单词，忽略大小写", "a", "A", 0),
+    ("填入英文介词，大小写需区分", "as", "AS", 1),
+    ("Fill in the preposition (case sensitive)", "as", "AS", 1),
+    ("Fill in the preposition (case insensitive)", "as", "AS", 0),
+    ("填入英文介词，大小写无需区分", "as", "AS", 0),
 ])
 def test_blind_fill_compound_units_and_words(monkeypatch, stem, key, blind, conflicts):
     async def respond(*args, **kwargs):
