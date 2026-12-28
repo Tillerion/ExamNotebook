@@ -17,6 +17,7 @@ vi.mock("./forgeApi", async (importOriginal) => {
     updateStudyBookOutline: vi.fn(),
     suggestStudyBookChapterGoals: vi.fn(),
     rewriteStudyBookBlock: vi.fn(),
+    updateStudyBookBlockManual: vi.fn(),
     generateStudyBookWidget: vi.fn(),
     askStudyBookCompanion: vi.fn(),
     createBookmark: vi.fn(),
@@ -239,6 +240,66 @@ afterEach(() => {
 })
 
 describe("StudyBookView editorial redesign & entry-bug regressions", () => {
+  it("refreshes jobs when a manual save discovers a compile started in another window", async () => {
+    const refresh = vi.fn()
+    vi.mocked(forgeApi.updateStudyBookBlockManual).mockResolvedValue({
+      ...mockDetail,
+      chapters: [{ ...mockDetail.chapters[0], status: "compiling" }],
+    })
+    await act(async () => {
+      root.render(
+        <StudyBookView notebookId="nb-1" notebookTitle="数据库原理" focusMode="view"
+          focusAssetId="book-1" focusNonce={1} onForgeDataChanged={refresh} />,
+      )
+    })
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="book-section-menu-toggle-blk-sec-1"]')!.click()
+    })
+    for (const label of ["手动编辑", "保存修改"]) {
+      await act(async () => {
+        Array.from(container.querySelectorAll("button")).find((b) => b.textContent === label)!.click()
+      })
+    }
+    expect(forgeApi.updateStudyBookBlockManual).toHaveBeenCalledOnce()
+    const original = mockDetail.chapters[0].blocks[1]
+    expect(vi.mocked(forgeApi.updateStudyBookBlockManual).mock.calls[0][4]).toEqual({
+      title: original.title, content: { markdown: original.content.markdown },
+      base_revision: original.revision, base_title: original.title, base_markdown: original.content.markdown,
+    })
+    expect(refresh).toHaveBeenCalledOnce()
+  })
+
+  it("keeps the draft and its original revision when a newer block arrives while editing", async () => {
+    const original = mockDetail.chapters[0].blocks[1]
+    const renderBook = (refreshNonce: number) => root.render(
+      <StudyBookView notebookId="nb-1" notebookTitle="数据库原理" focusMode="view"
+        focusAssetId="book-1" focusNonce={1} refreshNonce={refreshNonce} />,
+    )
+    await act(async () => { renderBook(1) })
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="book-section-menu-toggle-blk-sec-1"]')!.click()
+    })
+    const click = async (label: string) => act(async () => {
+      Array.from(container.querySelectorAll("button")).find((b) => b.textContent === label)!.click()
+    })
+    await click("手动编辑")
+    const newer = { ...original, title: "另一窗口", revision: 2, content: { markdown: "新手稿" } }
+    vi.mocked(forgeApi.getStudyBook).mockResolvedValue({
+      ...mockDetail, chapters: [{ ...mockDetail.chapters[0], blocks: [newer] }],
+    })
+    await act(async () => { renderBook(2) })
+    vi.mocked(forgeApi.updateStudyBookBlockManual).mockRejectedValueOnce(
+      Object.assign(new Error("本节已有新版本，本次未保存。"), { status: 409 }),
+    )
+    await click("保存修改")
+    expect(vi.mocked(forgeApi.updateStudyBookBlockManual).mock.calls[0][4]).toMatchObject({
+      base_revision: 1, base_title: original.title, base_markdown: original.content.markdown,
+    })
+    expect(container.querySelector<HTMLTextAreaElement>("textarea.sn-mono")?.value).toBe(original.content.markdown)
+    expect(container.textContent).toContain("本次未保存")
+    expect(container.textContent).not.toContain("已保存你的手动修改")
+  })
+
   it("never falls back to Create form while detail is loading after summary cache is populated", async () => {
     // Step 1: Prime summary cache by mounting once in create mode (simulates user clicking Studio tile first)
     await act(async () => {

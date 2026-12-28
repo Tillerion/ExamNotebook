@@ -432,7 +432,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore json parse error
     }
-    throw new Error(msg)
+    throw Object.assign(new Error(msg), { status: res.status })
   }
   return (await res.json()) as T
 }
@@ -2776,7 +2776,13 @@ export function updateStudyBookBlockManual(
   bookId: string,
   chapterId: string,
   blockId: string,
-  payload: { title?: string; content: Record<string, unknown> },
+  payload: {
+    title?: string
+    content: Record<string, unknown>
+    base_revision: number
+    base_title: string
+    base_markdown: string
+  },
 ): Promise<BookDetailItem> {
   return requestJson<BookDetailItem>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/books/${encodeURIComponent(bookId)}/chapters/${encodeURIComponent(chapterId)}/blocks/${encodeURIComponent(blockId)}`,

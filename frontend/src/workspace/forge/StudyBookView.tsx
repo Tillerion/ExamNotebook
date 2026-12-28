@@ -450,7 +450,13 @@ export function StudyBookView({
   const [publication, setPublication] = useState(false)
   const [quizFailure, setQuizFailure] = useState<string | null>(null)
   const [flippedCardMap, setFlippedCardMap] = useState<Record<string, boolean>>({})
-  const [editingBlock, setEditingBlock] = useState<{ id: string; title: string; markdown: string } | null>(null)
+  const [editingBlock, setEditingBlock] = useState<{
+    id: string
+    title: string
+    markdown: string
+    base: { base_revision: number; base_title: string; base_markdown: string }
+    conflict?: boolean
+  } | null>(null)
   const [noteOpenMap, setNoteOpenMap] = useState<Record<string, boolean>>({})
   const [noteDraftMap, setNoteDraftMap] = useState<Record<string, string>>({})
   const [savingMistakeKey, setSavingMistakeKey] = useState<string | null>(null)
@@ -794,6 +800,10 @@ export function StudyBookView({
       latest.state === "cancelled"
     ) {
       setCompilingChapterId(null)
+      // The feed may have counted this chapter while its saved draft was hidden.
+      if (latest.state !== "completed" && activeBook.chapters.some((ch) => ch.status === "compiling" && ch.blocks.length)) {
+        onForgeDataChanged?.()
+      }
       if (latest.state === "completed") {
         setError(null)
       } else if (
@@ -1438,6 +1448,9 @@ export function StudyBookView({
       )
     } catch (err) {
       setError(err instanceof Error ? err.message : "整节改写失败")
+      if (err instanceof Error && "status" in err && err.status === 409) {
+        await openBookById(activeBook.id, { silent: true })
+      }
     } finally {
       setRewritingBlockId(null)
     }
@@ -1449,27 +1462,33 @@ export function StudyBookView({
     if (!targetBlock) return
     setRewritingBlockId(editingBlock.id)
     setError(null)
+    setNotice(null)
     try {
-      const nextContent: Record<string, unknown> = { ...targetBlock.content }
-      if (targetBlock.block_type === "intro") {
-        nextContent.summary_markdown = editingBlock.markdown
-      } else if (targetBlock.block_type === "worked_example") {
-        nextContent.problem_markdown = editingBlock.markdown
-      } else {
-        nextContent.markdown = editingBlock.markdown
-      }
+      const field = targetBlock.block_type === "worked_example" ? "problem_markdown" : "markdown"
       const updated = await updateStudyBookBlockManual(
         notebookId,
         activeBook.id,
         activeChapter.id,
         editingBlock.id,
-        { title: editingBlock.title.trim() || targetBlock.title, content: nextContent },
+        {
+          ...editingBlock.base,
+          title: editingBlock.title.trim() || editingBlock.base.base_title,
+          content: { [field]: editingBlock.markdown },
+        },
       )
       applyBookDetail(updated)
       setEditingBlock(null)
       setNotice("已保存你的手动修改。")
+      // Another window may have started a recompile since we opened the editor.
+      // Discover its job so this reader also refreshes when it finishes.
+      if (updated.chapters.some((ch) => ch.id === activeChapter.id && ch.status === "compiling")) {
+        onForgeDataChanged?.()
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存修改失败")
+      if (err instanceof Error && "status" in err && err.status === 409) {
+        setEditingBlock((draft) => draft?.id === editingBlock.id ? { ...draft, conflict: true } : draft)
+      }
     } finally {
       setRewritingBlockId(null)
     }
@@ -3728,7 +3747,10 @@ export function StudyBookView({
                                         block.block_type === "worked_example"
                                           ? String(c.problem_markdown || "")
                                           : String(c.markdown || "")
-                                      setEditingBlock({ id: block.id, title: block.title, markdown: rawMd })
+                                      setEditingBlock({
+                                        id: block.id, title: block.title, markdown: rawMd,
+                                        base: { base_revision: block.revision, base_title: block.title, base_markdown: rawMd },
+                                      })
                                       setOpenSectionMenuId(null)
                                     }}
                                   >
@@ -3804,7 +3826,14 @@ export function StudyBookView({
                                       type="button"
                                       size="sm"
                                       variant="outline"
-                                      onClick={() => setEditingBlock(null)}
+                                      disabled={isRewriting}
+                                      onClick={() => {
+                                        setEditingBlock(null)
+                                        if (editingBlock.conflict) {
+                                          setError(null)
+                                          void openBookById(activeBook.id, { silent: true })
+                                        }
+                                      }}
                                     >
                                       取消
                                     </Button>
