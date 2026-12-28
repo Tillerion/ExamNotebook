@@ -55,8 +55,13 @@ TutorQuestionSelection = ExamQuestionSelection | StudyQuestionSelection
 class ForgeModelSelectionMixin(BaseModel):
     provider_kind: ForgeProviderKind | None = None
     provider_id: str | None = None
+    recipient_revision: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
+
+    @property
+    def selected_revision(self) -> str | None:
+        return (self.recipient_revision or "") if self.provider_id else None
 
 
 class ForgeVerificationMixin(BaseModel):
@@ -64,8 +69,13 @@ class ForgeVerificationMixin(BaseModel):
     blueprint: dict[str, Any] | None = None
     critic_provider_kind: ForgeProviderKind | None = None
     critic_provider_id: str | None = None
+    critic_recipient_revision: str | None = None
     critic_model: str | None = None
     critic_reasoning_effort: str | None = None
+
+    @property
+    def selected_critic_revision(self) -> str | None:
+        return (self.critic_recipient_revision or "") if self.critic_provider_id else None
 
 
 class ExamSectionSpec(BaseModel):
@@ -480,6 +490,7 @@ class ForgeModelOption(BaseModel):
     key: str
     provider_kind: ForgeProviderKind
     provider_id: str | None = None
+    recipient_revision: str | None = None
     preset_id: str = ""
     provider_name: str
     provider_category: Literal["agent_or_plan", "api"] = "api"
@@ -569,7 +580,7 @@ InteractiveHtmlVisualStyle = Literal["lab", "editorial", "studio"]
 InteractiveHtmlFeature = Literal["math", "interactive_charts", "sliders", "animation", "quiz"]
 
 
-class InteractiveHtmlCreateRequest(BaseModel):
+class InteractiveHtmlCreateRequest(ForgeModelSelectionMixin):
     title: str | None = Field(default=None, max_length=120)
     prompt: str = Field(default="", max_length=2400)
     page_type: InteractiveHtmlPageType = "auto"
@@ -580,20 +591,12 @@ class InteractiveHtmlCreateRequest(BaseModel):
     conversation_ids: list[str] = Field(default_factory=list, max_length=200)
     allow_free_generation: bool = False
     auto_verify: bool = True
-    provider_kind: ForgeProviderKind | None = None
-    provider_id: str | None = None
-    model: str | None = None
-    reasoning_effort: str | None = None
 
 
-class InteractiveHtmlRefineRequest(BaseModel):
+class InteractiveHtmlRefineRequest(ForgeModelSelectionMixin):
     instruction: str = Field(min_length=2, max_length=2000)
     base_revision: int | None = Field(default=None, ge=1)
     auto_verify: bool = True
-    provider_kind: ForgeProviderKind | None = None
-    provider_id: str | None = None
-    model: str | None = None
-    reasoning_effort: str | None = None
 
 
 class InteractiveHtmlRestoreRequest(BaseModel):

@@ -1047,11 +1047,16 @@ def _describe_recipient(target: tuple[Any, str] | None) -> AttachmentModelRecipi
 def _check_displayed_recipients(
     payload: TurnInput | RegenerateTurnInput, primary: Any, model: str | None,
     backup: tuple[Any, str] | None, helper: tuple[Any, str] | None, attachments: bool,
+    *, require_recipients: bool,
 ) -> None:
     shown = payload.recipients
-    if shown is None:  # Older API callers use the current slots at acceptance.
-        return
     allow_backup = not payload.web_search and _model_search_mode(primary, model) != "native"
+    if shown is None:
+        # A legacy API call can still target a single primary. It cannot consent
+        # to another recipient on the user's behalf. Keep the old tab's 409 receipt.
+        if require_recipients or (allow_backup and backup) or (attachments and helper):
+            raise WorkspaceError(409, "model_selection_invalid", "无法确认模型接收方，未发送。请刷新页面并重新选择模型。")
+        return
     if (
         shown.primary != (primary.recipient_revision if primary else "responses")
         or not payload.model or model != payload.model
@@ -1311,6 +1316,7 @@ class TurnService:
         notebook_id: str,
         conversation_id: str,
         payload: TurnInput,
+        *, require_recipients: bool = False,
     ) -> PreparedReplay | PreparedRun:
         """Validate turn pre-flight checks, handle idempotent replays, and start active runs."""
         t_prepare_start = time.perf_counter()
@@ -1484,7 +1490,10 @@ class TurnService:
                     backup_unavailable = has_slot_binding(conn, "chat_backup")
                 if attachment_ids:
                     vision_helper = _chat_auxiliary(conn, "vision")
-                _check_displayed_recipients(payload, hub_runtime, selected_model, backup, vision_helper, bool(attachment_ids))
+                _check_displayed_recipients(
+                    payload, hub_runtime, selected_model, backup, vision_helper, bool(attachment_ids),
+                    require_recipients=require_recipients,
+                )
 
         capability = _model_search_mode(hub_runtime, selected_model)
         if policy.CLOUD and hub_runtime:
@@ -1692,6 +1701,7 @@ class TurnService:
         conversation_id: str,
         assistant_message_id: str,
         payload: RegenerateTurnInput,
+        *, require_recipients: bool = False,
     ) -> PreparedReplay | PreparedRun:
         """Prepare an in-place regeneration of an existing assistant message with a style preset."""
         t_prepare_start = time.perf_counter()
@@ -2101,7 +2111,10 @@ class TurnService:
                     backup_unavailable = has_slot_binding(conn, "chat_backup")
                 if attachment_ids:
                     vision_helper = _chat_auxiliary(conn, "vision")
-                _check_displayed_recipients(payload, hub_runtime, selected_model, backup, vision_helper, bool(attachment_ids))
+                _check_displayed_recipients(
+                    payload, hub_runtime, selected_model, backup, vision_helper, bool(attachment_ids),
+                    require_recipients=require_recipients,
+                )
 
         capability = _model_search_mode(hub_runtime, selected_model)
         if policy.CLOUD and hub_runtime:

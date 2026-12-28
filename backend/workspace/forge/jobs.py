@@ -625,6 +625,7 @@ class ForgeJobManager:
                         conn,
                         provider_kind=parsed_req.provider_kind or target_config.get("provider_kind"),
                         provider_id=parsed_req.provider_id or target_config.get("provider_id"),
+                        recipient_revision=parsed_req.selected_revision,
                         model=parsed_req.model or target_config.get("model"),
                         # Match the services' fast defaults before freezing execution and retry.
                         prefer_fast=req.kind == "audio_overview" or (
@@ -643,6 +644,7 @@ class ForgeJobManager:
                         conn, primary_target=runtime,
                         critic_provider_kind=parsed_req.critic_provider_kind,
                         critic_provider_id=parsed_req.critic_provider_id,
+                        critic_recipient_revision=parsed_req.selected_critic_revision,
                         critic_model=parsed_req.critic_model,
                         critic_reasoning_effort=parsed_req.critic_reasoning_effort,
                     )
@@ -678,6 +680,7 @@ class ForgeJobManager:
             binding = {
                 "provider_kind": runtime.kind,
                 "provider_id": getattr(runtime.cfg, "id", None) if runtime.kind == "hub" else None,
+                "recipient_revision": runtime.cfg.recipient_revision if runtime.kind == "hub" else None,
                 "model": runtime.model_id,
                 "reasoning_effort": runtime.reasoning_effort,
             }
@@ -685,6 +688,7 @@ class ForgeJobManager:
                 binding.update({
                     "critic_provider_kind": critic.kind,
                     "critic_provider_id": getattr(critic.cfg, "id", None) if critic.kind == "hub" else None,
+                    "critic_recipient_revision": critic.cfg.recipient_revision if critic.kind == "hub" else None,
                     "critic_model": critic.model_id,
                     "critic_reasoning_effort": critic.reasoning_effort,
                 })

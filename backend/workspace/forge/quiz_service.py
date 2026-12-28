@@ -505,6 +505,7 @@ async def preview_quiz_blueprint(
                 conn,
                 provider_kind=req.provider_kind,
                 provider_id=req.provider_id,
+                recipient_revision=req.selected_revision,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
             )
@@ -768,6 +769,7 @@ async def _create_quiz_session(
                 conn,
                 provider_kind=req.provider_kind,
                 provider_id=req.provider_id,
+                recipient_revision=req.selected_revision,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
             )
@@ -800,6 +802,7 @@ async def _create_quiz_session(
                 primary_target=runtime_target,
                 critic_provider_kind=req.critic_provider_kind,
                 critic_provider_id=req.critic_provider_id,
+                critic_recipient_revision=req.selected_critic_revision,
                 critic_model=req.critic_model,
                 critic_reasoning_effort=req.critic_reasoning_effort,
             )

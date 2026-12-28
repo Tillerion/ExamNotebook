@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from types import SimpleNamespace
 from typing import Any
 
 from backend.workspace.forge import (
@@ -214,6 +215,9 @@ def install_forge_llm_stub(monkeypatch: Any) -> list[dict[str, Any]]:
         *,
         provider_kind: str | None = None,
         provider_id: str | None = None,
+        recipient_revision: str | None = None,
+        prefer_fast: bool = False,
+        strict_slots: bool = False,
         model: str | None = None,
         reasoning_effort: str | None = None,
     ) -> ForgeRuntimeTarget:
@@ -221,7 +225,7 @@ def install_forge_llm_stub(monkeypatch: Any) -> list[dict[str, Any]]:
         resolved_kind = provider_kind or "hub"
         return ForgeRuntimeTarget(
             kind=resolved_kind,  # type: ignore[arg-type]
-            cfg=None,
+            cfg=SimpleNamespace(id=provider_id, recipient_revision=recipient_revision or "stub") if resolved_kind == "hub" else None,
             model_id=resolved_model,
             reasoning_effort=reasoning_effort,
             display_label=f"Stub AI · {resolved_model}",

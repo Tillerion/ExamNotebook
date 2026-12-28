@@ -643,7 +643,8 @@ def test_book_unavailable_target_requires_explicit_reselection(
         assert not calls, (calls, default.cfg.id)
         assert blocked.status_code in (422, 503), blocked.text
         assert "模型" in blocked.text
-        selected = {"provider_kind": "hub", "provider_id": default.cfg.id, "model": default.model_id}
+        selected = {"provider_kind": "hub", "provider_id": default.cfg.id, "model": default.model_id,
+                    "recipient_revision": default.cfg.recipient_revision}
         allowed = client.post(path, json={**payload, **selected}, headers=WRITE)
         assert allowed.status_code == 200, allowed.text
         assert calls == [(default.cfg.id, "mock-book-llm", True)]
@@ -1296,6 +1297,7 @@ def test_v2_6b3_jobs_model_effort_inheritance_selective_chapters_ai_goals_and_ca
                     "depth_preset": "standard",
                     "provider_kind": "hub",
                     "provider_id": prov_b.id,
+                    "recipient_revision": prov_b.recipient_revision,
                     "model": "custom-pro-b",
                     "reasoning_effort": "high",
                 },

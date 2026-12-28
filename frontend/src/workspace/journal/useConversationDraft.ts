@@ -44,9 +44,17 @@ export type DraftRecipient =
 // A tab can hold a different unsent draft from another tab of the same conversation.
 export function loadDraftRecipient(notebookId: string, conversationId: string): DraftRecipient | null {
   try {
+    const suffix = notebookId + ":" + conversationId
+    const legacy = legacySubmission(suffix)
     if (!readDraft(`sn.draft:${notebookId}:${conversationId}`) &&
-        !readDraft(`sn.pending:${notebookId}:${conversationId}`)) return null
+        !readDraft(`sn.pending:${notebookId}:${conversationId}`) && !legacy?.attachment_ids?.length) return null
     const data = JSON.parse(readDraft(`sn.recipient:${notebookId}:${conversationId}`) || "null")
+    // An old tab could show a subscription primary without disclosing a backup.
+    // Require a fresh choice after upgrading, even if it saved a concrete slug.
+    if (legacy?.provider === "responses") return { provider: "responses" }
+    if (legacy?.provider === "hub" && typeof legacy.provider_id === "string") {
+      return { provider: "hub", providerId: legacy.provider_id, model: legacy.model ?? "" }
+    }
     if (data?.provider === "responses") return {
       provider: "responses", model: typeof data.model === "string" && data.model || undefined,
     }
@@ -102,6 +110,29 @@ export function useConversationDraft(notebookId: string | null, conversationId: 
   return [value, setValue] as const
 }
 
+// Earlier tabs cleared sn.pending before POST. A 409 leaves the unresolved
+// receipt in this tab. Only offer IDs still pending in this conversation,
+// through the same explicit confirmation as an ordinary restored draft.
+function legacySubmission(suffix: string) {
+  try {
+    const raw = readDraft("sn.turn:" + suffix)
+    if (!raw) return null
+    const receipt = JSON.parse(raw)
+    const input = JSON.parse(receipt.signature)
+    const draft = readDraft("sn.draft:" + suffix).trim()
+    if (input.recipients || (draft && draft !== input.question)) return null
+    return {
+      provider: input.provider,
+      provider_id: input.provider_id,
+      model: typeof input.model === "string" ? input.model : undefined,
+      attachment_ids: Array.isArray(input.attachment_ids) ? input.attachment_ids.filter((id: unknown) =>
+        typeof id === "string" && /^[a-f0-9-]{36}$/i.test(id)) : [],
+    }
+  } catch {
+    return null
+  }
+}
+
 type AttachmentRecovery = "ready" | "loading" | "confirm" | "missing" | "error"
 
 // Use the existing tab lifetime. Only opaque IDs go into scopedStorage("sessionStorage"), never filenames or bytes.
@@ -113,7 +144,7 @@ export function useDraftAttachments(notebookId: string, conversationId: string) 
 
   useEffect(() => {
     setItems([])
-    const stored = readDraft(key)
+    const stored = readDraft(key) || legacySubmission(notebookId + ":" + conversationId)?.attachment_ids.join(",")
     if (!stored) {
       setRecovery("ready")
       return

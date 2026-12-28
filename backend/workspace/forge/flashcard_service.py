@@ -457,6 +457,7 @@ async def generate_flashcards_batch(
                 conn,
                 provider_kind=req.provider_kind,
                 provider_id=req.provider_id,
+                recipient_revision=req.selected_revision,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
             )

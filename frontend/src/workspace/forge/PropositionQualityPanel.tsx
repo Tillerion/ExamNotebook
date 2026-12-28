@@ -21,9 +21,12 @@ import { getCachedForgeModels, getSharedForgeModels } from "./forgeModelCatalog"
 export interface CriticModelOverride {
   critic_provider_kind?: ForgeProviderKind
   critic_provider_id?: string
+  critic_recipient_revision?: string
   critic_model?: string
   critic_reasoning_effort?: string
 }
+
+type CriticCatalog = ForgeModelsResponse & { automaticChanged?: boolean }
 
 export interface PropositionQualityPanelProps {
   targetKind: "exam_paper" | "quiz"
@@ -31,7 +34,7 @@ export interface PropositionQualityPanelProps {
   onQualityModeChange: (mode: QualityMode) => void
   confirmBlueprintFirst: boolean
   onConfirmBlueprintFirstChange: (val: boolean) => void
-  criticCatalog: ForgeModelsResponse | null
+  criticCatalog: CriticCatalog | null
   criticOverride: CriticModelOverride
   onCriticOverrideChange: (val: CriticModelOverride) => void
   blueprintDraft: PropositionBlueprint | null
@@ -54,15 +57,26 @@ const VERIFY_KIND_LABELS: Record<BlueprintVerifyKind, string> = {
 const DIFFICULTY_TAGS: readonly BlueprintDifficultyTag[] = ["基础", "中等", "压轴"]
 
 export function useCriticCatalog(qualityMode: QualityMode) {
-  const [catalog, setCatalog] = useState(getCachedForgeModels)
+  const [catalog, setCatalog] = useState<CriticCatalog | null>(null)
   useEffect(() => {
-    if (qualityMode !== "deep") return
+    if (qualityMode !== "deep") {
+      setCatalog(null)
+      return
+    }
     let revision = 0
+    let initial: string | undefined
+    const display = (result: ForgeModelsResponse | null) => {
+      if (!result) return setCatalog(null)
+      const slot = automaticCritic(result)
+      const identity = JSON.stringify([slot?.key, slot?.recipient_revision])
+      initial ??= identity
+      setCatalog({ ...result, automaticChanged: initial !== identity })
+    }
     const load = () => {
       const current = ++revision
-      setCatalog(getCachedForgeModels())
+      display(getCachedForgeModels())
       void getSharedForgeModels().then(
-        result => { if (revision === current) setCatalog(result) },
+        result => { if (revision === current) display(result) },
         () => { if (revision === current) setCatalog(null) },
       )
     }
@@ -93,13 +107,15 @@ function criticKey(criticOverride: CriticModelOverride): string {
 
 export function isCriticReady(
   mode: QualityMode,
-  catalog: ForgeModelsResponse | null,
+  catalog: CriticCatalog | null,
   override: CriticModelOverride,
 ): boolean {
   if (mode !== "deep") return true
   if (!catalog?.available) return false
   const key = criticKey(override)
-  return !key || catalog.models.some(option => option.key === key)
+  if (!key) return !catalog.automaticChanged
+  return catalog.models.some(option => option.key === key &&
+    (option.recipient_revision ?? undefined) === override.critic_recipient_revision)
 }
 
 export function buildCriticSelectionPayload(
@@ -113,12 +129,14 @@ export function buildCriticSelectionPayload(
     if (slot) return {
       critic_provider_kind: slot.provider_kind,
       critic_provider_id: slot.provider_id ?? undefined,
+      critic_recipient_revision: slot.recipient_revision ?? undefined,
       critic_model: slot.model_id,
     }
     if (!primary) return {}
     return {
       critic_provider_kind: primary.provider_kind,
       critic_provider_id: primary.provider_id,
+      critic_recipient_revision: primary.recipient_revision ?? undefined,
       critic_model: primary.model,
       critic_reasoning_effort: primary.reasoning_effort,
     }
@@ -126,6 +144,7 @@ export function buildCriticSelectionPayload(
   return {
     critic_provider_kind: override.critic_provider_kind,
     critic_provider_id: override.critic_provider_id,
+    critic_recipient_revision: override.critic_recipient_revision ?? undefined,
     critic_model: override.critic_model,
   }
 }
@@ -150,7 +169,8 @@ export function PropositionQualityPanel({
 }: PropositionQualityPanelProps) {
   const models = criticCatalog?.models ?? []
   const criticSlotLabel = automaticCritic(criticCatalog) ? criticCatalog?.critic_slot_label : null
-  const selectedCriticKey = criticKey(criticOverride)
+  const staleCritic = Boolean(criticCatalog) && !isCriticReady(qualityMode, criticCatalog, criticOverride)
+  const selectedCriticKey = staleCritic ? "unavailable" : criticKey(criticOverride)
 
   const currentQualityMeta = FORGE_QUALITY_OPTIONS.find((opt) => opt.mode === qualityMode)
 
@@ -243,17 +263,18 @@ export function PropositionQualityPanel({
               onCriticOverrideChange({
                 critic_provider_kind: matched.provider_kind,
                 critic_provider_id: matched.provider_id ?? undefined,
+                critic_recipient_revision: matched.recipient_revision ?? undefined,
                 critic_model: matched.model_id,
               })
             }}
             data-testid={`${testIdPrefix}-critic-model-select`}
           >
-            <option value="">
+            <option value="" disabled={criticCatalog?.automaticChanged}>
               {criticSlotLabel
                 ? `自动 · 独立审题槽位（${criticSlotLabel}）`
                 : "自动 · 复用当前命题模型（无答案独立上下文盲解）"}
             </option>
-            {selectedCriticKey && !models.some(m => m.key === selectedCriticKey) && (
+            {staleCritic && (
               <option value={selectedCriticKey} disabled>原审题模型不可用，请重新选择</option>
             )}
             {models.map((m) => (

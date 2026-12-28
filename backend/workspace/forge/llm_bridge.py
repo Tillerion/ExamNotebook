@@ -475,6 +475,7 @@ async def _assemble_forge_models_response(
                     key=key,
                     provider_kind="hub",
                     provider_id=prov.id,
+                    recipient_revision=prov.recipient_revision,
                     preset_id=prov.preset_id,
                     provider_name=prov.name,
                     provider_category=prov_cat,  # type: ignore[arg-type]
@@ -569,6 +570,7 @@ def resolve_forge_provider_runtime(
     *,
     provider_kind: ForgeProviderKind | None = None,
     provider_id: str | None = None,
+    recipient_revision: str | None = None,
     model: str | None = None,
     reasoning_effort: str | None = None,
     prefer_fast: bool = False,
@@ -617,6 +619,10 @@ def resolve_forge_provider_runtime(
                 "forge_model_required",
                 "所选模型厂商不存在或已被禁用，请重新选择模型或在「设置 → 模型与厂商」中检查。",
             ) from exc
+        # None denotes an internal/default lookup. An explicit Hub selection
+        # must carry the revision seen in the picker, including on direct routes.
+        if recipient_revision is not None and (not recipient_revision or recipient_revision != cfg.recipient_revision):
+            raise WorkspaceError(422, "model_selection_invalid", "无法确认原模型接收方，未发送。请刷新列表并重新选择模型。")
         if cfg.protocol == "codex_siwc":
             if not is_responses_available():
                 raise WorkspaceError(
@@ -734,6 +740,7 @@ def resolve_critic_provider_runtime(
     primary_target: ForgeRuntimeTarget,
     critic_provider_kind: ForgeProviderKind | None = None,
     critic_provider_id: str | None = None,
+    critic_recipient_revision: str | None = None,
     critic_model: str | None = None,
     critic_reasoning_effort: str | None = None,
 ) -> ForgeRuntimeTarget:
@@ -756,6 +763,7 @@ def resolve_critic_provider_runtime(
             conn,
             provider_kind=eff_kind,
             provider_id=eff_pid,
+            recipient_revision=critic_recipient_revision,
             model=clean_model or None,
             reasoning_effort=clean_effort,
         )

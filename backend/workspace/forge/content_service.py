@@ -74,6 +74,7 @@ async def create_report(
                 conn,
                 provider_kind=req.provider_kind,
                 provider_id=req.provider_id,
+                recipient_revision=req.selected_revision,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
             )
@@ -225,6 +226,7 @@ async def refine_report(
                 conn,
                 provider_kind=req.provider_kind or current.config.get("provider_kind"),
                 provider_id=req.provider_id or current.config.get("provider_id"),
+                recipient_revision=req.selected_revision,
                 model=req.model or current.config.get("model"),
                 reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
             )
@@ -366,6 +368,7 @@ async def create_mindmap(
                 conn,
                 provider_kind=req.provider_kind,
                 provider_id=req.provider_id,
+                recipient_revision=req.selected_revision,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
             )
@@ -526,6 +529,7 @@ async def refine_mindmap(
                 conn,
                 provider_kind=req.provider_kind or current.config.get("provider_kind"),
                 provider_id=req.provider_id or current.config.get("provider_id"),
+                recipient_revision=req.selected_revision,
                 model=req.model or current.config.get("model"),
                 reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
             )

@@ -43,6 +43,47 @@ def bind(client, **targets):
     assert client.put("/api/v1/providers/slots", json={"slots": rows}).is_success
 
 
+@pytest.mark.parametrize("browser", [True, False])
+def test_missing_confirmation_cannot_use_new_backup(workspace, monkeypatch, browser):
+    client, url, pid = workspace
+    calls = []
+
+    def receive(request):
+        calls.append(request.url)
+        return httpx.Response(401)
+
+    monkeypatch.setattr(adapters, "DEFAULT_HUB_TRANSPORT", httpx.MockTransport(receive))
+    if not browser:
+        bind(client, chat_backup=(pid, "beta"))
+    cid = client.post(url + "/conversations", json={}).json()["id"]
+    result = client.post(f"{url}/conversations/{cid}/turns", json={
+        "run_id": str(uuid.uuid4()), "question": "保留合成题", "mode": "free",
+        "provider": "hub", "provider_id": pid, "model": "alpha", "selected_source_ids": [],
+    }, headers={"Sec-Fetch-Mode": "cors"} if browser else {})
+    assert result.status_code == 409 and "刷新" in result.text and not calls
+
+
+@pytest.mark.parametrize("route", ["jobs", "reports"])
+def test_forge_checks_displayed_address_before_acceptance(workspace, monkeypatch, route):
+    client, url, pid = workspace
+    calls = []
+
+    def receive(request):
+        calls.append(request.url)
+        return httpx.Response(401)
+
+    monkeypatch.setattr(adapters, "DEFAULT_HUB_TRANSPORT", httpx.MockTransport(receive))
+    old = next(m for m in client.get("/api/v1/forge/models").json()["models"] if m["model_id"] == "beta")
+    assert client.patch(f"/api/v1/providers/{pid}", json={"base_url": "https://other.invalid/v1"}).is_success
+    for revision in [old.get("recipient_revision"), None]:
+        data = dict(provider_kind="hub", provider_id=pid, model="beta", recipient_revision=revision,
+                    source_ids=[], extra_prompt="合成报告", allow_free_generation=True)
+        result = client.post(url + "/forge/" + route,
+                             json=dict(kind="report", payload=data) if route == "jobs" else data)
+        assert result.status_code == 422 and "重新选择" in result.text and not calls
+    assert old["recipient_revision"] and "synthetic-only" not in str(old)
+
+
 @pytest.mark.parametrize("scenario,expected", [
     ("sub_limit", ["first", "second"]), ("sub_timeout", ["first", "alpha"]),
     ("sub_denied", ["first"]), ("changed_backup", []), ("changed_image", []),
@@ -91,9 +132,11 @@ def test_chat_slot_recipients(workspace, monkeypatch, scenario, expected):
 
     monkeypatch.setattr("backend.workspace.knowledge.provider.get_model_catalog_response", catalog)
     sub = (None, "second")
-    bind(client, chat=(pid, "disabled") if scenario == "stale_chat" else sub,
-         chat_backup=(pid, "disabled") if scenario == "disabled_backup" else sub,
-         vision={"disabled_image": (pid, "disabled"), "stale_image": (None, "gone")}.get(scenario, sub))
+    targets = dict(chat=(pid, "disabled") if scenario == "stale_chat" else sub,
+                   vision={"disabled_image": (pid, "disabled"), "stale_image": (None, "gone")}.get(scenario, sub))
+    if scenario != "default":
+        targets["chat_backup"] = (pid, "disabled") if scenario == "disabled_backup" else sub
+    bind(client, **targets)
     cid = client.post(url + "/conversations", json={}).json()["id"]
     payload = dict(run_id=str(uuid.uuid4()), question="解释合成题", mode="free", response_format="v4",
                    selected_source_ids=[], provider="responses")
@@ -119,11 +162,13 @@ def test_chat_slot_recipients(workspace, monkeypatch, scenario, expected):
         upload = client.post(url + "/chat-attachments", data={"conversation_id": cid},
                              files={"files": ("fixture.png", buf.getvalue(), "image/png")})
         payload.update(attachment_ids=[upload.json()[0]["id"]])
-    if scenario.startswith("changed_"):
+    if payload.get("model"):
         cap = client.get("/api/v1/knowledge/provider").json()
         revision = client.get("/api/v1/providers").json()["providers"][0]["recipient_revision"]
-        payload.update(recipients=dict(primary=revision, vision=cap["attachment_vision_helper"],
+        payload.update(recipients=dict(primary=revision if payload["provider"] == "hub" else "responses",
+                                       vision=cap["attachment_vision_helper"],
                                        backup=cap["attachment_chat_backup"]))
+    if scenario.startswith("changed_"):
         bind(client, **({"vision": (pid, "eye")} if scenario == "changed_image" else {"chat_backup": (pid, "alpha")}))
     result = client.post(f"{url}/conversations/{cid}/turns", json=payload)
     if scenario == "sub_denied":
@@ -203,7 +248,10 @@ def test_hub_rejected_request_never_triggers_backup(workspace, monkeypatch, stat
     monkeypatch.setattr(adapters, "DEFAULT_HUB_TRANSPORT", httpx.MockTransport(reject))
     bind(client, chat=(pid, "alpha"), chat_backup=(pid, "beta"))
     cid = client.post(url + "/conversations", json={}).json()["id"]
+    cap = client.get("/api/v1/knowledge/provider").json()
+    revision = client.get("/api/v1/providers").json()["providers"][0]["recipient_revision"]
     result = client.post(f"{url}/conversations/{cid}/turns", json={
+        "recipients": dict(primary=revision, vision=None, backup=cap["attachment_chat_backup"]), "model": "alpha",
         "run_id": str(uuid.uuid4()), "question": "解释合成题", "mode": "free",
         "response_format": "v4", "selected_source_ids": [], "provider": "hub",
     })

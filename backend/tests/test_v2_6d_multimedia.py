@@ -174,7 +174,8 @@ def test_presentation_retry_reuses_reviewed_plan_and_original_model(audio_worksp
 
     def resolve(conn, *, provider_id, model, **kwargs):
         default = "new" if attempts else "initial"
-        return ForgeRuntimeTarget(kind="hub", cfg=SimpleNamespace(id=provider_id or default), model_id=model or default)
+        cfg = SimpleNamespace(id=provider_id or default, recipient_revision=provider_id or default)
+        return ForgeRuntimeTarget(kind="hub", cfg=cfg, model_id=model or default)
 
     async def generate(target, *, user_prompt, **kwargs):
         assert "手改标题2" in user_prompt

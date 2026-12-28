@@ -106,6 +106,7 @@ export const FORGE_QUALITY_OPTIONS: readonly {
 export interface ForgeModelSelection {
   provider_kind?: ForgeProviderKind
   provider_id?: string
+  recipient_revision?: string
   model?: string
   reasoning_effort?: string
 }
@@ -115,6 +116,7 @@ export interface ForgeVerificationSelection {
   blueprint?: PropositionBlueprint | null
   critic_provider_kind?: ForgeProviderKind
   critic_provider_id?: string
+  critic_recipient_revision?: string
   critic_model?: string
   critic_reasoning_effort?: string
 }
@@ -123,6 +125,7 @@ export interface ForgeModelOption {
   key: string
   provider_kind: ForgeProviderKind
   provider_id: string | null
+  recipient_revision?: string | null
   provider_name: string
   preset_id?: string
   provider_category?: "agent_or_plan" | "api"

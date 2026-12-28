@@ -238,7 +238,9 @@ async def create_turn(
             normalized_header = TurnInput.check_turn_intent(raw_header_intent)
             if normalized_header is not None:
                 payload = payload.model_copy(update={"turn_intent": normalized_header})  # type: ignore[arg-type]
-    prepared = await service.prepare_turn(manager, nb_id, conv_id, payload)
+    prepared = await service.prepare_turn(
+        manager, nb_id, conv_id, payload, require_recipients="sec-fetch-mode" in request.headers,
+    )
     headers = {
         "Cache-Control": "no-store",
         "X-Accel-Buffering": "no",
@@ -285,7 +287,9 @@ async def regenerate_message_turn(
     keys = request.headers.getlist("Idempotency-Key")
     if keys and keys != [str(payload.run_id)]:
         raise WorkspaceError(409, "turn_id_mismatch", "请求编号与本次重新生成不一致。")
-    prepared = await service.prepare_regenerate_turn(manager, nb_id, conv_id, msg_id, payload)
+    prepared = await service.prepare_regenerate_turn(
+        manager, nb_id, conv_id, msg_id, payload, require_recipients="sec-fetch-mode" in request.headers,
+    )
     headers = {
         "Cache-Control": "no-store",
         "X-Accel-Buffering": "no",

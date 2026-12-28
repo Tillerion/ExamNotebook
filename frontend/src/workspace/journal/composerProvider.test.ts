@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client"
 import { afterEach, expect, it, vi } from "vitest"
 import { apiFetch } from "../../cloud/client"
 import { loadConversationComposerState, saveConversationComposerState, saveGlobalComposerLocalPref } from "../settings/learningPersonalizationApi"
-import { loadDraftRecipient, saveDraftRecipient } from "./useConversationDraft"
+import { loadDraftRecipient, saveDraftRecipient, useDraftAttachments } from "./useConversationDraft"
 import { ConversationThreadView } from "./ConversationThreadView"
 
 vi.mock("../../cloud/client", async importOriginal => ({
@@ -19,6 +19,42 @@ afterEach(() => {
   sessionStorage.clear()
   vi.resetAllMocks()
   vi.unstubAllGlobals()
+})
+
+it("requires a new choice after an old tab submitted without disclosing its backup", () => {
+  sessionStorage.setItem("sn.draft:nb:chat", "旧提问")
+  saveDraftRecipient("nb", "chat", {provider: "responses", model: "first"})
+  sessionStorage.setItem("sn.turn:nb:chat", JSON.stringify({
+    signature: JSON.stringify({question: "旧提问", provider: "responses", model: "first"}),
+  }))
+  expect(loadDraftRecipient("nb", "chat")).toEqual({provider: "responses"})
+})
+
+it("offers a legacy tab's pending image for confirmation without overwriting another draft", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  const root = createRoot(document.createElement("div"))
+  const id = "ccd6f15f-3261-4e36-bc3f-35c1a1dc4380"
+  const receipt = JSON.stringify({signature: JSON.stringify({question: "旧提问", attachment_ids: [id]})})
+  sessionStorage.setItem("sn.turn:nb:chat", receipt)
+  sessionStorage.setItem("sn.draft:nb:chat", "旧提问")
+  sessionStorage.setItem("sn.turn:nb:other", receipt)
+  sessionStorage.setItem("sn.draft:nb:other", "已修改")
+  vi.mocked(apiFetch).mockResolvedValue(Response.json([{ id }]))
+  let state: ReturnType<typeof useDraftAttachments>
+  function Probe({ chat }: { chat: string }) {
+    state = useDraftAttachments("nb", chat)
+    return null
+  }
+  try {
+    await act(async () => root.render(createElement(Probe, { chat: "chat" })))
+    expect(state!).toMatchObject({recovery: "confirm", items: [{id}]})
+    expect(sessionStorage.getItem("sn.turn:nb:chat")).toBe(receipt)
+    await act(async () => root.render(createElement(Probe, { chat: "other" })))
+    expect(state!).toMatchObject({recovery: "ready", items: []})
+    expect(apiFetch).toHaveBeenCalledTimes(1)
+  } finally {
+    await act(async () => root.unmount())
+  }
 })
 
 async function checkProvider(expected: "hub" | "responses", delayed: "providers" | "knowledge/provider", orphan = false) {

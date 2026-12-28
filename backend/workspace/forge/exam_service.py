@@ -497,6 +497,7 @@ async def preview_exam_blueprint(
                 conn,
                 provider_kind=req.provider_kind,
                 provider_id=req.provider_id,
+                recipient_revision=req.selected_revision,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
             )
@@ -551,6 +552,7 @@ async def create_exam_paper(
                 conn,
                 provider_kind=req.provider_kind,
                 provider_id=req.provider_id,
+                recipient_revision=req.selected_revision,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
             )
@@ -579,6 +581,7 @@ async def create_exam_paper(
                 primary_target=runtime_target,
                 critic_provider_kind=req.critic_provider_kind,
                 critic_provider_id=req.critic_provider_id,
+                critic_recipient_revision=req.selected_critic_revision,
                 critic_model=req.critic_model,
                 critic_reasoning_effort=req.critic_reasoning_effort,
             )
@@ -817,6 +820,7 @@ async def refine_exam_paper(
                 conn,
                 provider_kind=req.provider_kind or current.config.get("provider_kind"),
                 provider_id=req.provider_id or current.config.get("provider_id"),
+                recipient_revision=req.selected_revision,
                 model=req.model or current.config.get("model"),
                 reasoning_effort=req.reasoning_effort or current.config.get("reasoning_effort"),
             )
