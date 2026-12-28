@@ -67,8 +67,10 @@ def test_desktop_reset(tmp_path):
         assert a.post("/auth/reset-password", headers={"Origin": "https://outside.invalid"}).status_code == 403
         nb = NB + "/" + ok(a.get(NB))[0]["id"]
         chat = nb + "/conversations/" + ok(a.post(nb + "/conversations", json={"title": "stream"}))["id"]
+        provider = ok(a.get(PRO))["providers"][0]
         body = dict(question="quiet-stream-fixture", provider="hub", mode="free", model=MODEL,
-                    provider_id=ok(a.get(PRO))["providers"][0]["id"], response_format="v4",
+                    provider_id=provider["id"], response_format="v4",
+                    recipients=dict(primary=provider["recipient_revision"], backup=None, vision=None),
                     selected_source_ids=[], run_id=str(uuid.uuid4()))
         with a.stream("POST", chat + "/turns", json=body) as response:
             assert response.status_code == 200

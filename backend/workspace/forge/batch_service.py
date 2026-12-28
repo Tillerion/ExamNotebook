@@ -70,6 +70,7 @@ _COMMON_MODEL_KEYS: frozenset[str] = frozenset(
     {
         "provider_kind",
         "provider_id",
+        "recipient_revision",
         "model",
         "reasoning_effort",
     }
@@ -79,6 +80,7 @@ _VERIFICATION_KEYS: frozenset[str] = frozenset(
         "quality_mode",
         "critic_provider_kind",
         "critic_provider_id",
+        "critic_recipient_revision",
         "critic_model",
         "critic_reasoning_effort",
     }
@@ -897,6 +899,7 @@ class ForgeBatchManager:
                     conn,
                     provider_kind=shared_clean.get("provider_kind"),
                     provider_id=shared_clean.get("provider_id"),
+                    recipient_revision=shared_clean.get("recipient_revision") or "",
                     model=shared_clean.get("model"),
                     reasoning_effort=shared_clean.get("reasoning_effort"),
                 )
@@ -907,6 +910,7 @@ class ForgeBatchManager:
                         primary_target=runtime,
                         critic_provider_kind=shared_clean.get("critic_provider_kind"),
                         critic_provider_id=shared_clean.get("critic_provider_id"),
+                        critic_recipient_revision=shared_clean.get("critic_recipient_revision") or "",
                         critic_model=shared_clean.get("critic_model"),
                         critic_reasoning_effort=shared_clean.get("critic_reasoning_effort"),
                     )
@@ -914,6 +918,7 @@ class ForgeBatchManager:
             binding: dict[str, Any] = {
                 "provider_kind": runtime.kind,
                 "provider_id": getattr(runtime.cfg, "id", None) if runtime.kind == "hub" else None,
+                "recipient_revision": getattr(runtime.cfg, "recipient_revision", None),
                 "model": runtime.model_id,
                 "reasoning_effort": runtime.reasoning_effort,
             }
@@ -922,6 +927,7 @@ class ForgeBatchManager:
                     {
                         "critic_provider_kind": critic.kind,
                         "critic_provider_id": getattr(critic.cfg, "id", None) if critic.kind == "hub" else None,
+                        "critic_recipient_revision": getattr(critic.cfg, "recipient_revision", None),
                         "critic_model": critic.model_id,
                         "critic_reasoning_effort": critic.reasoning_effort,
                     }

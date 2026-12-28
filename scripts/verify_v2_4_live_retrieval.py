@@ -190,6 +190,7 @@ def _run_turn(
     conv_id: str,
     *,
     provider_id: str,
+    recipient_revision: str,
     model_id: str,
     question: str,
     mode: str,
@@ -205,6 +206,7 @@ def _run_turn(
         "selected_source_ids": selected_source_ids,
         "provider": "hub",
         "provider_id": provider_id,
+        "recipients": dict(primary=recipient_revision, backup=None, vision=None),
         "model": model_id,
         "response_format": "v4",
     }
@@ -284,6 +286,7 @@ def main() -> int:
 
         with TestClient(fastapi_app, base_url="http://127.0.0.1") as client:
             prov_ids: dict[str, str] = {}
+            revisions: dict[str, str] = {}
             for key, cred in creds.items():
                 r = client.post(
                     "/api/v1/providers",
@@ -299,6 +302,7 @@ def main() -> int:
                 )
                 assert r.status_code in (200, 201), f"Failed creating isolated provider {key}: {r.text}"
                 prov_ids[key] = r.json()["id"]
+                revisions[key] = r.json()["recipient_revision"]
 
             nb_db = client.post("/api/v1/notebooks", headers=WRITE_HEADERS, json={"title": "数据库系统_V24实测"}).json()
             nb_os = client.post("/api/v1/notebooks", headers=WRITE_HEADERS, json={"title": "操作系统_隔离对照"}).json()
@@ -394,7 +398,7 @@ def main() -> int:
             c1 = _new_conv("S1_考纲二跳")
             asst, err, ms = _run_turn(
                 client, nb_db["id"], c1,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="这门课是数据库系统，我上传了一些课件、教材和期末题型说明。期末不考的一些章节，具体是哪些内容？请逐条列出对应章节标题。",
                 mode="sources_only", selected_source_ids=all_db_ids,
             )
@@ -412,7 +416,7 @@ def main() -> int:
             c2 = _new_conv("S2_后半本三级小节")
             asst, err, ms = _run_turn(
                 client, nb_db["id"], c2,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="教材后半本 11.6.3 封锁粒度与意向锁、12.2.4 分布式两阶段提交 2PC 具体讲了什么？",
                 mode="sources_only", selected_source_ids=[src_ids["book"], src_ids["syllabus"], src_ids["ppt6"]],
             )
@@ -427,7 +431,7 @@ def main() -> int:
             c3 = _new_conv("S3_无标题短文件与表格")
             asst, err, ms = _run_turn(
                 client, nb_db["id"], c3,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="手写课堂速记和分值分布表里强调了哪些必考点和分值？",
                 mode="sources_only", selected_source_ids=[src_ids["book"], src_ids["note"], src_ids["csv"]],
             )
@@ -443,7 +447,7 @@ def main() -> int:
             c4 = _new_conv("S4_多源概念对比")
             asst, err, ms = _run_turn(
                 client, nb_db["id"], c4,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="请对比教材、第6章规范化课件和历年真题中对 BCNF 与 3NF 区别的讲法。",
                 mode="sources_only", selected_source_ids=[src_ids["book"], src_ids["ppt6"], src_ids["exam"]],
             )
@@ -459,7 +463,7 @@ def main() -> int:
             c5 = _new_conv("S5_口语化语义提问")
             asst, err, ms = _run_turn(
                 client, nb_db["id"], c5,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="两个人同时改数据库里同一行账单记录，怎么防止互相覆盖把数据改乱了？",
                 mode="mixed", selected_source_ids=[src_ids["book"], src_ids["ppt4"], src_ids["ppt5"]],
             )
@@ -474,7 +478,7 @@ def main() -> int:
             c6 = _new_conv("S6_点名文件定向检索")
             asst, err, ms = _run_turn(
                 client, nb_db["id"], c6,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="第4章数据库安全性.md 这份课件里关于 GRANT 级联回收和角色权限怎么讲的？",
                 mode="sources_only", selected_source_ids=all_db_ids,
             )
@@ -491,7 +495,7 @@ def main() -> int:
             c7 = _new_conv("S7_整课总览")
             asst, err, ms = _run_turn(
                 client, nb_db["id"], c7,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="帮我总览这门数据库系统课的所有已选资料框架，以及期末主要题型和分值分布。",
                 mode="sources_only", selected_source_ids=all_db_ids,
             )
@@ -507,13 +511,13 @@ def main() -> int:
             c8 = _new_conv("S8_追问换选源")
             a8_1, err8_1, ms1 = _run_turn(
                 client, nb_db["id"], c8,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="先简要说明第4章数据库安全性里的 DAC 存取控制。",
                 mode="sources_only", selected_source_ids=[src_ids["ppt4"]],
             )
             a8_2, err8_2, ms2 = _run_turn(
                 client, nb_db["id"], c8,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="那现在换成这份新选的资料，继续讲讲它里面的触发器 ECA 规则。",
                 mode="sources_only", selected_source_ids=[src_ids["ppt5"]],
             )
@@ -529,13 +533,13 @@ def main() -> int:
             c9 = _new_conv("S9_严格负例")
             a9_s, err9_s, ms9_s = _run_turn(
                 client, nb_db["id"], c9,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="请推导量子力学薛定谔方程的波函数坍缩过程。",
                 mode="sources_only", selected_source_ids=[src_ids["book"]],
             )
             a9_m, err9_m, ms9_m = _run_turn(
                 client, nb_db["id"], c9,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="请简述量子力学薛定谔方程的物理含义。",
                 mode="mixed", selected_source_ids=[src_ids["book"]],
             )
@@ -563,6 +567,7 @@ def main() -> int:
                     "selected_source_ids": [src_ids["syllabus"]],
                     "provider": "hub",
                     "provider_id": p_id,
+                    "recipients": dict(primary=revisions[primary_key], backup=None, vision=None),
                     "model": p_model,
                     "response_format": "v4",
                 },
@@ -577,7 +582,7 @@ def main() -> int:
             c10 = _new_conv("S10_重索引置顶重答")
             a10, err10, ms10 = _run_turn(
                 client, nb_db["id"], c10,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question="最新修订速记里新增了什么必考点？",
                 mode="sources_only",
                 selected_source_ids=[src_ids["book"], src_ids["note"]],
@@ -599,7 +604,7 @@ def main() -> int:
             c_ped = _new_conv("教学内核实测")
             a_diag, err_d, ms_d = _run_turn(
                 client, nb_db["id"], c_ped,
-                provider_id=p_id, model_id=p_model,
+                provider_id=p_id, recipient_revision=revisions[primary_key], model_id=p_model,
                 question=(
                     "请帮我检查我的解题过程错在哪一步：\n"
                     "题目：求关系模式 R(A,B,C), F={A->B, B->C} 是否满足 3NF。\n"
@@ -631,6 +636,7 @@ def main() -> int:
                     a_lat, err_lat, _ = _run_turn(
                         client, nb_db["id"], c_lat,
                         provider_id=prov_ids[key],
+                        recipient_revision=revisions[key],
                         model_id=creds[key].model_id,
                         question=f"请用两句话简明解释数据库事务的原子性（第{trial + 1}次）。",
                         mode="free",
@@ -669,6 +675,7 @@ def main() -> int:
                 a_ds, err_ds, ms_ds = _run_turn(
                     client, nb_db["id"], c_ds,
                     provider_id=prov_ids[secondary_key],
+                    recipient_revision=revisions[secondary_key],
                     model_id=creds[secondary_key].model_id,
                     question="这门课是数据库系统，请根据期末题型说明和教材，逐条列出第1-7章期末不考的小节号及对应标题。",
                     mode="sources_only",

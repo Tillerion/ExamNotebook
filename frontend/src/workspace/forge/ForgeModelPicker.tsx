@@ -30,6 +30,7 @@ import {
 
 interface SavedForgeModelPref {
   key?: string
+  recipient_revision?: string
   reasoning_effort?: string
   fast_reasoning_effort?: string
 }
@@ -131,10 +132,12 @@ function resolveInitialModel(
     return models.find(option =>
       (!kind || option.provider_kind === kind) &&
       (kind === "codex_siwc" || option.provider_id === provider) &&
+      (!preferred?.recipient_revision || option.recipient_revision === preferred.recipient_revision) &&
       (!model || option.model_id === model)
     ) ?? null
   }
-  if (saved.key) return models.find(m => m.key === saved.key) ?? null
+  if (saved.key) return models.find(m => m.key === saved.key &&
+    (!saved.recipient_revision || m.recipient_revision === saved.recipient_revision)) ?? null
   return models.find(m => m.key === default_key) ?? models[0] ?? null
 }
 
@@ -173,11 +176,15 @@ export function ForgeModelPicker({
   const menuRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
 
-  const [selectedKey, setSelectedKey] = useState<string>(() => {
-    const cachedForgeModels = getCachedForgeModels()
-    if (!cachedForgeModels) return ""
-    return resolveInitialModel(cachedForgeModels, preferredSelection, loadSavedPref())?.key ?? ""
+  // The option key survives a provider URL change. Keep the revision the user
+  // saw, so background refreshes cannot renew consent to a different endpoint.
+  const [selection, setSelection] = useState<Pick<ForgeModelOption, "key" | "recipient_revision">>(() => {
+    if (!catalog) return { key: "" }
+    const saved = loadSavedPref()
+    return resolveInitialModel(catalog, preferredSelection, saved) ??
+      { key: preferredSelection ? "" : saved.key ?? "", recipient_revision: saved.recipient_revision }
   })
+  const selectedKey = selection.key
   const currentKey = useRef(selectedKey)
   currentKey.current = selectedKey
   const [selectedEffort, setSelectedEffort] = useState<string>(() => {
@@ -203,10 +210,10 @@ export function ForgeModelPicker({
       const prefSel = preferredSelectionRef.current
       const matched = resolveInitialModel(res, prefSel, saved)
       if (matched) {
-        setSelectedKey(matched.key)
+        setSelection(matched)
         setSelectedEffort(resolvePreferredEffort(matched, prefSel, saved, preferFastEffort))
       } else {
-        setSelectedKey(prefSel ? "" : saved.key ?? "")
+        setSelection({ key: prefSel ? "" : saved.key ?? "", recipient_revision: saved.recipient_revision })
         setSelectedEffort("")
       }
     } catch {
@@ -248,7 +255,7 @@ export function ForgeModelPicker({
     appliedPreferredRef.current = sig
     const saved = loadSavedPref()
     const matched = resolveInitialModel(catalog, preferredSelection, saved)
-    setSelectedKey(matched?.key ?? "")
+    setSelection(matched ?? { key: "" })
     setSelectedEffort(matched ? resolvePreferredEffort(matched, preferredSelection, saved, preferFastEffort) : "")
   }, [catalog, preferredKey, preferredSelection, preferFastEffort])
 
@@ -310,8 +317,8 @@ export function ForgeModelPicker({
 
   const activeOption: ForgeModelOption | null = useMemo(() => {
     if (!catalog || catalog.models.length === 0) return null
-    return catalog.models.find((m) => m.key === selectedKey) ?? null
-  }, [catalog, selectedKey])
+    return catalog.models.find(m => m.key === selection.key && m.recipient_revision === selection.recipient_revision) ?? null
+  }, [catalog, selection])
 
   const groupedSections = useMemo(() => {
     const models = catalog?.models ?? []
@@ -370,6 +377,7 @@ export function ForgeModelPicker({
       {
         provider_kind: activeOption.provider_kind,
         provider_id: activeOption.provider_id ?? undefined,
+        recipient_revision: activeOption.recipient_revision ?? undefined,
         model: activeOption.model_id,
         reasoning_effort: effectiveEffort,
       },
@@ -385,7 +393,10 @@ export function ForgeModelPicker({
       if ((event as CustomEvent).detail !== "forgeModel" || !catalog || preferredSelectionRef.current) return
       const saved = loadSavedPref()
       const match = resolveInitialModel(catalog, null, saved)
-      setSelectedKey(match?.key ?? saved.key ?? "")
+      // Synced preferences carry a key only. Replaying it cannot authorize
+      // a changed address for the selection already in this editor.
+      setSelection(current => current.key && current.key === saved.key ? current :
+        match ?? { key: saved.key ?? "", recipient_revision: saved.recipient_revision })
       setSelectedEffort(match ? resolveOptionEffort(match, saved, preferFastEffort) : "")
     }
     window.addEventListener("exam:model-restored", restored)
@@ -393,14 +404,16 @@ export function ForgeModelPicker({
   }, [catalog, preferFastEffort])
 
   function handleSelectModel(nextKey: string) {
-    setSelectedKey(nextKey)
     const opt = catalog?.models.find((m) => m.key === nextKey)
+    if (!opt) return
+    setSelection(opt)
     const saved = loadSavedPref()
-    const nextEffort = opt?.reasoning_efforts.length ? "auto" : ""
+    const nextEffort = opt.reasoning_efforts.length ? "auto" : ""
     setSelectedEffort(nextEffort)
     savePref({
       ...saved,
       key: nextKey,
+      recipient_revision: opt.recipient_revision ?? undefined,
       ...(preferFastEffort
         ? { fast_reasoning_effort: nextEffort || undefined }
         : { reasoning_effort: nextEffort || undefined }),
@@ -415,6 +428,7 @@ export function ForgeModelPicker({
     savePref({
       ...saved,
       key: selectedKey,
+      recipient_revision: selection.recipient_revision ?? undefined,
       ...(preferFastEffort
         ? { fast_reasoning_effort: nextEffort || undefined }
         : { reasoning_effort: nextEffort || undefined }),

@@ -35,6 +35,15 @@ from backend.workspace.providers.registry import (
 WRITE = {"Origin": "http://127.0.0.1", "X-ExamNotebook-Action": "workspace"}
 
 
+def _shown_recipients(client, primary_id):
+    cap = client.get("/api/v1/knowledge/provider").json()
+    providers = client.get("/api/v1/providers").json()["providers"]
+    revision = next(item["recipient_revision"] for item in providers if item["id"] == primary_id)
+    return dict(primary=revision, backup=cap["attachment_chat_backup"], vision=cap["attachment_vision_helper"])
+
+
+
+
 def _make_png_bytes(label: str = "Q1", size: tuple[int, int] = (240, 120)) -> bytes:
     img = Image.new("RGB", size, (255, 255, 255))
     draw = ImageDraw.Draw(img)
@@ -242,6 +251,7 @@ def test_course_review_memory_respects_origin_platform_and_backup(v248_client, m
         res = client.post(f"{base}/conversations/{chat}/turns", headers=WRITE, json={
             "run_id": str(uuid.uuid4()), "question": question, "mode": "free", "selected_source_ids": [],
             "provider": "hub", "provider_id": platform, "model": model, "response_format": "v4",
+            "recipients": _shown_recipients(client, platform),
         })
         frames = _parse_sse(res.text)
         assert frames[-1][0] == "completed", frames[-1]
@@ -387,6 +397,7 @@ def test_backup_model_auto_failover_and_notice_persistence(
             "selected_source_ids": [],
             "provider": "hub",
             "provider_id": p1["id"],
+            "recipients": _shown_recipients(client, p1["id"]),
             "model": "glm-5.3-flashx",
             "response_format": "v4",
         },
@@ -452,6 +463,7 @@ def test_image_turn_failover_requires_equivalent_input(v248_client, monkeypatch,
     result = client.post(f"{url}/turns", headers=WRITE, json={
         "run_id": str(uuid.uuid4()), "question": "请回答图片里的合成题目。",
         "mode": "free", "selected_source_ids": [], "provider": "hub", "provider_id": primary,
+        "recipients": _shown_recipients(client, primary),
         "model": "fixture-primary", "response_format": "v4",
         "attachment_ids": [upload.json()[0]["id"]],
     })
@@ -520,7 +532,7 @@ def test_chat_attachments_9_images_vision_relay_archive_and_mistake_import(
     capability = client.get("/api/v1/knowledge/provider")
     assert capability.status_code == 200, capability.text
     assert capability.json()["attachment_vision_helper"] == {
-        "provider_name": "智谱视觉", "model": "glm-4.6v",
+        "provider_name": "智谱视觉", "model": "glm-4.6v", "revision": vis["recipient_revision"],
     }
     assert capability.json()["attachment_chat_backup"] is None
     assert "sk-vis" not in capability.text
@@ -553,6 +565,7 @@ def test_chat_attachments_9_images_vision_relay_archive_and_mistake_import(
             "provider_id": ds["id"],
             "model": "deepseek-chat",
             "response_format": "v4",
+            "recipients": _shown_recipients(client, ds["id"]),
             "attachment_ids": uploaded_ids,
         },
     )
@@ -632,6 +645,7 @@ def test_chat_attachments_9_images_vision_relay_archive_and_mistake_import(
             "selected_source_ids": [],
             "provider": "hub",
             "provider_id": ds["id"],
+            "recipients": _shown_recipients(client, ds["id"]),
             "model": "deepseek-chat",
             "response_format": "v4",
             "attachment_ids": uploaded_ids[:2],
@@ -662,6 +676,7 @@ def test_chat_attachments_9_images_vision_relay_archive_and_mistake_import(
             "selected_source_ids": [],
             "provider": "hub",
             "provider_id": ds["id"],
+            "recipients": _shown_recipients(client, ds["id"]),
             "model": "deepseek-chat",
             "response_format": "v4",
             "attachment_ids": uploaded_ids[2:3],

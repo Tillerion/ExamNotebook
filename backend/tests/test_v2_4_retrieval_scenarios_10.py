@@ -637,6 +637,8 @@ def test_s8_s9_s10_api_followup_scope_negative_and_cross_course_isolation(
                 "selected_source_ids": [src_a1["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )
@@ -654,6 +656,8 @@ def test_s8_s9_s10_api_followup_scope_negative_and_cross_course_isolation(
                 "selected_source_ids": [src_a2["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )
@@ -673,6 +677,8 @@ def test_s8_s9_s10_api_followup_scope_negative_and_cross_course_isolation(
                 "selected_source_ids": [src_a1["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )
@@ -688,6 +694,8 @@ def test_s8_s9_s10_api_followup_scope_negative_and_cross_course_isolation(
                 "selected_source_ids": [src_a1["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )
@@ -712,6 +720,8 @@ def test_s8_s9_s10_api_followup_scope_negative_and_cross_course_isolation(
                 "selected_source_ids": [src_a1["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )
@@ -744,6 +754,8 @@ def test_s8_s9_s10_api_followup_scope_negative_and_cross_course_isolation(
                 "pin_source_ids": [syl["id"]],
                 "provider": "hub",
                 "provider_id": prov["id"],
+                "model": prov["models"][0]["id"],
+                "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
                 "response_format": "v4",
             },
         )

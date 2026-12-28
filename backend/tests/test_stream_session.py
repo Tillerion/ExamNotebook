@@ -29,8 +29,10 @@ def start(c, question, ttl=300):
     headers["cookie"] = COOKIE + "=" + login.cookies[COOKIE]
     nb = NB + "/" + ok(a.get(NB))[0]["id"]
     chat = nb + "/conversations/" + ok(a.post(nb + "/conversations", json={"title": "stream"}))["id"]
+    provider = ok(a.get(PRO))["providers"][0]
     body = dict(question=question, provider="hub", mode="free", model=MODEL,
-                provider_id=ok(a.get(PRO))["providers"][0]["id"], response_format="v4",
+                provider_id=provider["id"], response_format="v4",
+                recipients=dict(primary=provider["recipient_revision"], backup=None, vision=None),
                 selected_source_ids=[], run_id=str(uuid.uuid4()))
     with closing(sqlite3.connect(c.root / "auth/auth.sqlite3")) as db:
         sid, = db.execute("SELECT sid FROM sessions WHERE sid LIKE 'web-%'").fetchone()

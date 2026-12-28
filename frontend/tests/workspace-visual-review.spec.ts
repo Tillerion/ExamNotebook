@@ -643,7 +643,8 @@ test("Hub 课件原图按当前模型判断，独立图片提示随选源改变"
       },
     })
     expect(created.status()).toBe(201)
-    provider = (await created.json()).id
+    const selected = await created.json()
+    provider = selected.id
     const slots = async (includeVision: boolean) => {
       const res = await request.put("/api/v1/providers/slots", {
         headers, data: { slots: (includeVision ? ["chat", "vision"] : ["chat"]).map(slot => ({
@@ -730,6 +731,7 @@ test("Hub 课件原图按当前模型判断，独立图片提示随选源改变"
     const stale = await request.post(course + "/conversations/" + conv.id + "/turns", {
       headers, data: {
         provider: "hub", provider_id: provider, model: "fixture-text", mode: "sources_only",
+        recipients: { primary: selected.recipient_revision, backup: null, vision: null },
         question: "季度营收折线走势截图是上升还是下降趋势？", run_id: randomUUID(),
         selected_source_ids: [sourceIds[0]], response_format: "v4", visual_review: true,
       },

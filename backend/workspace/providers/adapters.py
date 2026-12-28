@@ -6,6 +6,8 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +34,27 @@ from .registry import (
 )
 
 DEFAULT_HUB_TRANSPORT: httpx.AsyncBaseTransport | None = None
+_RECIPIENT_CHECK: ContextVar[Callable[[ProviderRuntimeConfig, str], None] | None] = ContextVar(
+    "hub_recipient_check", default=None
+)
+
+
+@contextmanager
+def bind_recipient_check(check: Callable[[ProviderRuntimeConfig, str], None]):
+    """Validate the captured config again at dispatch, including protocol-level retries."""
+    token = _RECIPIENT_CHECK.set(check)
+    try:
+        yield
+    finally:
+        _RECIPIENT_CHECK.reset(token)
+
+
+def _before_send(cfg: ProviderRuntimeConfig, model: str) -> None:
+    check = _RECIPIENT_CHECK.get()
+    if check:
+        check(cfg, model)
+
+
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 45.0
 DEFAULT_OVERALL_TIMEOUT_SECONDS = 120.0
 MAX_SSE_BYTES = 32_000_000
@@ -239,11 +262,11 @@ def _map_http_error(status: int, provider_name: str) -> WorkspaceError:
             "model_selection_invalid",
             f"模型厂商「{provider_name}」未找到对应接口或模型（HTTP 404）。",
         )
-    if status == 400:
+    if status in (400, 422):
         return WorkspaceError(
             422,
             "model_selection_invalid",
-            f"模型厂商「{provider_name}」拒绝了本次请求参数（HTTP 400）。",
+            f"模型厂商「{provider_name}」拒绝了本次请求参数（HTTP {status}），请检查参数并重新选择模型。",
         )
     if status == 504:
         return WorkspaceError(504, "turn_timeout", f"模型厂商「{provider_name}」响应超时。")
@@ -755,6 +778,7 @@ async def _run_openai_compat(
             transport=transport,
             allow_local_ollama=_is_personal_local_ollama(cfg),
         ) as client:
+            _before_send(cfg, model)
             async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code != 200:
                     if optional_search and resp.status_code in (400, 403, 422):
@@ -1108,6 +1132,7 @@ async def _run_anthropic(
         out_tok: int | None = None
         total_b = 0
         async with _build_client(timeout_seconds=timeout_seconds, transport=transport) as client:
+            _before_send(cfg, model)
             async with client.stream("POST", url, headers=headers, json=req_body) as resp:
                 if resp.status_code != 200:
                     return resp.status_code, "", None, None
@@ -1401,6 +1426,7 @@ async def _run_gemini(
         out_tok: int | None = None
         total_b = 0
         async with _build_client(timeout_seconds=timeout_seconds, transport=transport) as client:
+            _before_send(cfg, model)
             async with client.stream("POST", url, headers=headers, json=req_body) as resp:
                 if resp.status_code != 200:
                     return resp.status_code, "", None, None
@@ -1651,6 +1677,7 @@ async def run_hub_completion(
     if cfg.protocol == "local_cli":
         from .local_cli import run_local_cli_completion
 
+        _before_send(cfg, model)
         cli_res = await run_local_cli_completion(
             cfg,
             model=model,

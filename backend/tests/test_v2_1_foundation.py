@@ -605,6 +605,8 @@ def test_multi_provider_streaming_rich_reply_across_openai_anthropic_gemini(
         assert t.json()["ok"] is True
 
     # Run turns sequentially across DeepSeek, Claude, Gemini, and Offline in the same conversation
+    # The connectivity checks above synchronized the catalogs before selection.
+    revisions = {p["id"]: p["recipient_revision"] for p in client.get("/api/v1/providers").json()["providers"]}
     for prov_id, model_slug in [
         (p_openai["id"], "deepseek-chat"),
         (p_anth["id"], "claude-sonnet-4-20250514"),
@@ -620,6 +622,7 @@ def test_multi_provider_streaming_rich_reply_across_openai_anthropic_gemini(
                 "selected_source_ids": [src["id"]],
                 "provider": "hub",
                 "provider_id": prov_id,
+                "recipients": dict(primary=revisions[prov_id], backup=None, vision=None),
                 "model": model_slug,
                 "response_format": "v3",
             },
@@ -868,6 +871,7 @@ def test_supplementary_quick_ingest_standalone_image_and_spreadsheet_indexing(
             "selected_source_ids": [img_src["id"]],
             "provider": "hub",
             "provider_id": prov["id"],
+            "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
             "model": "gpt-4o",
             "response_format": "v3",
         },
@@ -1019,6 +1023,7 @@ def test_pageindex_outline_tree_and_cloud_embedding_slot(
             "selected_source_ids": [book["id"]],
             "provider": "hub",
             "provider_id": prov["id"],
+            "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
             "model": "gpt-4.1-mini",
             "response_format": "v3",
             "retrieval_strategy": "pageindex",
@@ -1043,6 +1048,7 @@ def test_pageindex_outline_tree_and_cloud_embedding_slot(
             "selected_source_ids": [book["id"]],
             "provider": "hub",
             "provider_id": prov["id"],
+            "recipients": dict(primary=prov["recipient_revision"], backup=None, vision=None),
             "model": "gpt-4.1-mini",
             "response_format": "v3",
             "retrieval_strategy": "hybrid",
@@ -1227,6 +1233,7 @@ def test_local_cli_detection_enable_and_sandboxed_turn(
             "selected_source_ids": [],
             "provider": "hub",
             "provider_id": claude_prov["id"],
+            "recipients": dict(primary=claude_prov["recipient_revision"], backup=None, vision=None),
             "model": "sonnet",
             "response_format": "v3",
         },

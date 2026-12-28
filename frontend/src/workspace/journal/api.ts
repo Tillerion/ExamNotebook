@@ -818,6 +818,7 @@ export function startConversationTurn(params: {
     (params.input.learning_aids.requested.length > 0 ||
       params.input.learning_aids.auto.length > 0)
   const payload: TurnInput = {
+    ...(params.input.recipients ? { recipients: params.input.recipients } : {}),
     run_id: params.input.run_id,
     question: params.input.question,
     ...(params.input.web_search === true

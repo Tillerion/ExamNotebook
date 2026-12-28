@@ -25,12 +25,13 @@ from ..knowledge.provider import (
     is_responses_available,
     is_workspace_responses_enabled,
 )
-from ..providers.adapters import _extract_json_payload, run_hub_completion, strictify_json_schema
+from ..providers.adapters import _extract_json_payload, bind_recipient_check, run_hub_completion, strictify_json_schema
 from ..providers.registry import (
     PRESET_BY_ID,
     ProviderRuntimeConfig,
     get_codex_slot_model,
     get_provider_runtime,
+    has_slot_binding,
     has_text_chat_capability,
     infer_model_vendor,
     is_text_chat_capable,
@@ -310,6 +311,45 @@ class ForgeRuntimeTarget:
     display_label: str = ""
 
 
+# Keep only opaque revisions in job history, never the runtime's decrypted credentials.
+ForgeRecipients = tuple[tuple[str, str], ...]
+_JOB_RECIPIENTS: ContextVar[ForgeRecipients] = ContextVar("forge_job_recipients", default=())
+
+
+def forge_recipient(target: ForgeRuntimeTarget) -> tuple[str, str]:
+    return (target.cfg.recipient_revision if target.kind == "hub" else "codex_siwc", target.model_id)
+
+
+@contextmanager
+def bind_forge_recipients(store: WorkspaceStore, recipients: ForgeRecipients) -> Iterator[None]:
+    if not recipients:
+        yield
+        return
+
+    def check(cfg: ProviderRuntimeConfig, model: str) -> None:
+        changed = WorkspaceError(422, "model_selection_invalid", "原模型配置已变更或不可用，请重新选择模型。")
+        try:
+            with store.transaction(write=False) as conn:
+                current = get_provider_runtime(conn, cfg.id)
+        except WorkspaceError as exc:
+            raise changed from exc
+        if current.recipient_revision != cfg.recipient_revision or (cfg.recipient_revision, model) not in recipients:
+            raise changed
+
+    token = _JOB_RECIPIENTS.set(recipients)
+    try:
+        with bind_recipient_check(check):
+            yield
+    finally:
+        _JOB_RECIPIENTS.reset(token)
+
+
+def _check_job_recipient(target: ForgeRuntimeTarget) -> None:
+    recipients = _JOB_RECIPIENTS.get()
+    if recipients and forge_recipient(target) not in recipients:
+        raise WorkspaceError(422, "model_selection_invalid", "原模型配置已变更，请重新选择模型。")
+
+
 def _read_db_model_snapshot(
     conn: sqlite3.Connection,
 ) -> tuple[tuple[str, str | None, str] | None, tuple[str, str | None, str] | None, list[Any]]:
@@ -435,6 +475,7 @@ async def _assemble_forge_models_response(
                     key=key,
                     provider_kind="hub",
                     provider_id=prov.id,
+                    recipient_revision=prov.recipient_revision,
                     preset_id=prov.preset_id,
                     provider_name=prov.name,
                     provider_category=prov_cat,  # type: ignore[arg-type]
@@ -529,9 +570,11 @@ def resolve_forge_provider_runtime(
     *,
     provider_kind: ForgeProviderKind | None = None,
     provider_id: str | None = None,
+    recipient_revision: str | None = None,
     model: str | None = None,
     reasoning_effort: str | None = None,
     prefer_fast: bool = False,
+    strict_slots: bool = False,
 ) -> ForgeRuntimeTarget:
     """Resolve the explicit or default real AI model runtime.
 
@@ -576,6 +619,10 @@ def resolve_forge_provider_runtime(
                 "forge_model_required",
                 "所选模型厂商不存在或已被禁用，请重新选择模型或在「设置 → 模型与厂商」中检查。",
             ) from exc
+        # None denotes an internal/default lookup. An explicit Hub selection
+        # must carry the revision seen in the picker, including on direct routes.
+        if recipient_revision is not None and (not recipient_revision or recipient_revision != cfg.recipient_revision):
+            raise WorkspaceError(422, "model_selection_invalid", "无法确认原模型接收方，未发送。请刷新列表并重新选择模型。")
         if cfg.protocol == "codex_siwc":
             if not is_responses_available():
                 raise WorkspaceError(
@@ -635,6 +682,8 @@ def resolve_forge_provider_runtime(
                         reasoning_effort=clean_effort,
                         display_label=f"Codex · {use_model or '默认模型'}",
                     )
+                if strict_slots:
+                    raise WorkspaceError(422, "model_selection_invalid", "订阅已不可用，请重新选择模型。")
                 continue
             use_model = _select_chat_model(cfg, clean_model or slot_model)
             if use_model:
@@ -645,6 +694,9 @@ def resolve_forge_provider_runtime(
                     reasoning_effort=clean_effort,
                     display_label=f"{cfg.name} · {use_model}",
                 )
+
+        if strict_slots and has_slot_binding(conn, slot_name):
+            raise WorkspaceError(422, "model_selection_invalid", "默认模型已不可用，请重新选择模型或更新默认槽位。")
 
     # 3. Official Codex SIWC when authorized
     if not policy.CLOUD and is_responses_available():
@@ -688,6 +740,7 @@ def resolve_critic_provider_runtime(
     primary_target: ForgeRuntimeTarget,
     critic_provider_kind: ForgeProviderKind | None = None,
     critic_provider_id: str | None = None,
+    critic_recipient_revision: str | None = None,
     critic_model: str | None = None,
     critic_reasoning_effort: str | None = None,
 ) -> ForgeRuntimeTarget:
@@ -710,6 +763,7 @@ def resolve_critic_provider_runtime(
             conn,
             provider_kind=eff_kind,
             provider_id=eff_pid,
+            recipient_revision=critic_recipient_revision,
             model=clean_model or None,
             reasoning_effort=clean_effort,
         )
@@ -1007,6 +1061,7 @@ async def call_forge_llm_with_runtime(
         )
         effective_schema_name = schema_name if wire_schema is not None else None
         for attempt_idx in range(resolved_max_retries + 1):
+            _check_job_recipient(target)
             elapsed_s = max(0.0, time.monotonic() - started_at)
             attempt_timeout = max(1.0, effective_timeout - elapsed_s)
             # Allow deep reasoning models up to 5 min silent thinking per chunk and up to 20 min total
@@ -1094,6 +1149,7 @@ async def call_forge_llm_with_runtime(
     )
 
     for attempt_idx in range(resolved_max_retries + 1):
+        _check_job_recipient(target)
         elapsed_s = max(0.0, time.monotonic() - started_at)
         attempt_timeout = max(1.0, effective_timeout - elapsed_s)
         on_text_delta, on_thinking_delta, _on_activity = _build_stage_stream_callbacks(

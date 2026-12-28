@@ -1962,6 +1962,15 @@ def get_codex_slot_model(conn: sqlite3.Connection, slot: CapabilitySlot) -> str 
     return None
 
 
+def has_slot_binding(conn: sqlite3.Connection, slot: CapabilitySlot) -> bool:
+    """An unavailable or orphaned binding is not permission to try another provider."""
+    row = conn.execute(
+        "SELECT provider_id, model_id, config_json FROM capability_slots WHERE slot = ?", (slot,)
+    ).fetchone()
+    return bool(row and (row["provider_id"] or row["model_id"]
+                         or _parse_extra_json(row["config_json"]).get("provider_kind")))
+
+
 def resolve_slot_runtime(
     conn: sqlite3.Connection, slot: CapabilitySlot
 ) -> tuple[ProviderRuntimeConfig, str, dict[str, Any]] | None:

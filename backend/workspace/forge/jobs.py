@@ -36,7 +36,10 @@ from .html_service import (
     create_interactive_html_artifact,
     refine_interactive_html_artifact,
 )
-from .llm_bridge import bind_forge_stream_progress, resolve_critic_provider_runtime, resolve_forge_provider_runtime
+from .llm_bridge import (
+    ForgeRecipients, bind_forge_recipients, bind_forge_stream_progress, forge_recipient,
+    resolve_critic_provider_runtime, resolve_forge_provider_runtime,
+)
 from .ppt_service import (
     PPT_THEME_META,
     PresentationCreateRequest,
@@ -87,6 +90,11 @@ _JOB_KIND_LABELS: dict[ForgeJobKind, str] = {
     "interactive_html_refine": "迭代交互网页",
     "presentation_refine": "修订教学 PPT",
 }
+
+_BOUND_GENERATION_KINDS = (
+    "presentation", "flashcards", "report", "mindmap", "quiz", "exam_paper", "interactive_html",
+    "study_book_outline", "audio_overview",
+)
 
 _REFINE_KINDS = {
     "exam_refine": "exam_paper",
@@ -412,6 +420,7 @@ class _JobRecord:
     evidence_coverage: dict[str, Any] | None = None
     retry_request: ForgeJobCreateRequest | None = None
     manuscript_versions: dict[str, dict[str, int]] | None = None
+    recipients: ForgeRecipients = ()
     saved_fronts: frozenset[str] = frozenset()
     saved_papers: tuple[str, ...] = ()
 
@@ -511,6 +520,7 @@ class ForgeJobManager:
         saved_fronts: frozenset[str] = frozenset(),
         saved_papers: tuple[str, ...] = (),
         manuscript_versions: dict[str, dict[str, int]] | None = None,
+        expected_recipients: ForgeRecipients = (),
     ) -> ForgeJobResponse:
         parsed_req = _parse_job_payload(req.kind, req.payload)
         target_kind = _REFINE_KINDS.get(req.kind)
@@ -640,7 +650,16 @@ class ForgeJobManager:
                         conn,
                         provider_kind=parsed_req.provider_kind or target_config.get("provider_kind"),
                         provider_id=parsed_req.provider_id or target_config.get("provider_id"),
+                        recipient_revision=parsed_req.selected_revision,
                         model=parsed_req.model or target_config.get("model"),
+                        # Match the services' fast defaults before freezing execution and retry.
+                        prefer_fast=req.kind == "audio_overview" or (
+                            req.kind == "study_book_outline" and not (
+                                parsed_req.provider_kind or parsed_req.provider_id
+                                or parsed_req.model or parsed_req.reasoning_effort
+                            )
+                        ),
+                        strict_slots=req.kind in _BOUND_GENERATION_KINDS,
                         reasoning_effort=parsed_req.reasoning_effort or target_config.get("reasoning_effort"),
                     )
 
@@ -650,6 +669,7 @@ class ForgeJobManager:
                         conn, primary_target=runtime,
                         critic_provider_kind=parsed_req.critic_provider_kind,
                         critic_provider_id=parsed_req.critic_provider_id,
+                        critic_recipient_revision=parsed_req.selected_critic_revision,
                         critic_model=parsed_req.critic_model,
                         critic_reasoning_effort=parsed_req.critic_reasoning_effort,
                     )
@@ -674,13 +694,18 @@ class ForgeJobManager:
             tts_cfg = getattr(parsed_req, "tts", None)
             model_label = getattr(tts_cfg, "model_id", None) or "语音合成"
 
-        if runtime is not None and req.kind in (
-            "presentation", "flashcards", "report", "mindmap", "quiz", "exam_paper", "interactive_html",
-        ):
+        recipients: ForgeRecipients = ()
+        if runtime is not None and req.kind in _BOUND_GENERATION_KINDS:
+            recipients = tuple(forge_recipient(t) for t in (runtime, critic) if t is not None)
+            if expected_recipients and recipients != expected_recipients:
+                raise WorkspaceError(422, "model_selection_invalid", "原模型配置已变更，请重新选择模型后生成。")
+            if not runtime.model_id:
+                raise WorkspaceError(422, "model_selection_invalid", "无法确认任务型号，请重新选择具体模型。")
             # Keep the reviewed plan on the same model even if default slots change during a retry.
             binding = {
                 "provider_kind": runtime.kind,
                 "provider_id": getattr(runtime.cfg, "id", None) if runtime.kind == "hub" else None,
+                "recipient_revision": runtime.cfg.recipient_revision if runtime.kind == "hub" else None,
                 "model": runtime.model_id,
                 "reasoning_effort": runtime.reasoning_effort,
             }
@@ -688,6 +713,7 @@ class ForgeJobManager:
                 binding.update({
                     "critic_provider_kind": critic.kind,
                     "critic_provider_id": getattr(critic.cfg, "id", None) if critic.kind == "hub" else None,
+                    "critic_recipient_revision": critic.cfg.recipient_revision if critic.kind == "hub" else None,
                     "critic_model": critic.model_id,
                     "critic_reasoning_effort": critic.reasoning_effort,
                 })
@@ -715,6 +741,7 @@ class ForgeJobManager:
             saved_papers=saved_papers,
             retry_request=req,
             manuscript_versions=manuscript_versions,
+            recipients=recipients,
         )
         with self._lock:
             self._jobs[job_id] = record
@@ -753,6 +780,7 @@ class ForgeJobManager:
             manager, notebook_id, retry_req,
             saved_fronts=saved_fronts, saved_papers=saved_papers,
             manuscript_versions=rec.manuscript_versions,
+            expected_recipients=rec.recipients,
         )
         self.dismiss_job(notebook_id, job_id)
         return result
@@ -829,7 +857,11 @@ class ForgeJobManager:
                 rec.updated_at = utc_now()
 
         try:
-            with manager.lease() as store, bind_forge_stream_progress(on_stage):
+            with (
+                manager.lease() as store,
+                bind_forge_stream_progress(on_stage),
+                bind_forge_recipients(store, rec.recipients),
+            ):
                 if rec.kind in _REFINE_KINDS and rec.target_asset_id:
                     if rec.kind == "interactive_html_refine":
                         art = await refine_interactive_html_artifact(

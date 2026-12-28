@@ -359,6 +359,7 @@ export function InteractiveHtmlView({
       auto_verify: autoVerify,
       provider_kind: modelSelection.provider_kind ?? undefined,
       provider_id: modelSelection.provider_id ?? undefined,
+      recipient_revision: modelSelection.recipient_revision,
       model: modelSelection.model ?? undefined,
       reasoning_effort: modelSelection.reasoning_effort ?? undefined,
     }
@@ -409,6 +410,7 @@ export function InteractiveHtmlView({
       auto_verify: activeArtifact.config.auto_verify !== false,
       provider_kind: modelSelection.provider_kind ?? undefined,
       provider_id: modelSelection.provider_id ?? undefined,
+      recipient_revision: modelSelection.recipient_revision,
       model: modelSelection.model ?? undefined,
       reasoning_effort: modelSelection.reasoning_effort ?? undefined,
     }

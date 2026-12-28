@@ -514,6 +514,7 @@ def seed(c, u):
         "mode": "free",
         "provider": "hub",
         "provider_id": pid,
+        "recipients": dict(primary=provider["recipient_revision"], backup=None, vision=None),
         "model": MODEL,
         "response_format": "v4",
         "selected_source_ids": [],
@@ -931,6 +932,7 @@ def test_real_bge(cluster):
             json={
                 "provider": "hub",
                 "provider_id": provider["id"],
+                "recipients": dict(primary=provider["recipient_revision"], backup=None, vision=None),
                 "model": MODEL,
                 "response_format": "v4",
                 "run_id": str(uuid.uuid4()),

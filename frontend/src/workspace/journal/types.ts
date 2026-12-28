@@ -208,6 +208,7 @@ export interface HistoryMessage {
 }
 
 export interface RegenerateTurnInput {
+  recipients?: TurnRecipients
   run_id: string
   style: RegenerateStyle
   mode?: TurnMode
@@ -229,6 +230,7 @@ export interface RegenerateTurnInput {
 }
 
 export interface TurnInput {
+  recipients?: TurnRecipients
   web_search?: boolean
   web_search_target?: string
   run_id: string
@@ -255,6 +257,13 @@ export interface TurnInput {
 export interface AttachmentModelRecipient {
   provider_name: string
   model: string
+  revision: string
+}
+
+export interface TurnRecipients {
+  primary: string
+  vision: AttachmentModelRecipient | null
+  backup: AttachmentModelRecipient | null
 }
 
 export interface KnowledgeProviderCapability {

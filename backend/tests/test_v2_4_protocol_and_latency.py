@@ -69,7 +69,7 @@ def _create_nb_and_conv(client: TestClient) -> tuple[str, str]:
     return nb["id"], conv["id"]
 
 
-def _seed_hub_provider(client: TestClient) -> str:
+def _seed_hub_provider(client: TestClient) -> dict:
     res = client.post(
         "/api/v1/providers",
         headers=WRITE_HEADERS,
@@ -81,7 +81,11 @@ def _seed_hub_provider(client: TestClient) -> str:
         },
     )
     assert res.status_code in (200, 201), res.text
-    return res.json()["id"]
+    created = res.json()
+    return {
+        "provider_id": created["id"], "model": created["models"][0]["id"],
+        "recipients": dict(primary=created["recipient_revision"], backup=None, vision=None),
+    }
 
 
 def _parse_sse_frames(body: str) -> list[tuple[str, dict]]:
@@ -294,7 +298,7 @@ def test_switch_hub_keeps_old_turns_readable_and_respects_course_policy(
         res = client.post(
             f"{base}/turns", headers=WRITE_HEADERS,
             json={"run_id": str(uuid.uuid4()), "question": question, "mode": "free",
-                  "selected_source_ids": [], "provider": "hub", "provider_id": platform,
+                  "selected_source_ids": [], "provider": "hub", **platform,
                   "response_format": fmt},
         )
         assert res.status_code == 200, res.text
@@ -337,7 +341,7 @@ def test_switch_hub_keeps_old_turns_readable_and_respects_course_policy(
 def test_hub_v4_diagnose_pedagogy_mixed_spec_and_v1_v2_v3_v4_coexistence(tmp_path, monkeypatch):
     _, mgr, client = _build_isolated_app(tmp_path)
     nb_id, conv_id = _create_nb_and_conv(client)
-    provider_id = _seed_hub_provider(client)
+    target = _seed_hub_provider(client)
 
     # Seed legacy v1 / v2 / v3 messages in same conversation before running v4 turn
     with mgr.lease() as store:
@@ -440,7 +444,7 @@ def test_hub_v4_diagnose_pedagogy_mixed_spec_and_v1_v2_v3_v4_coexistence(tmp_pat
             "mode": "free",
             "selected_source_ids": [],
             "provider": "hub",
-            "provider_id": provider_id,
+            **target,
             "response_format": "v4",
             "turn_intent": "diagnose",
         },
@@ -473,7 +477,7 @@ def test_hub_v4_diagnose_pedagogy_mixed_spec_and_v1_v2_v3_v4_coexistence(tmp_pat
 def test_hot_pure_text_first_token_overhead_p95_under_300ms(tmp_path, monkeypatch):
     _, _, client = _build_isolated_app(tmp_path)
     nb_id, conv_id = _create_nb_and_conv(client)
-    provider_id = _seed_hub_provider(client)
+    target = _seed_hub_provider(client)
 
     upstream_emit_ts: list[float] = []
 
@@ -510,7 +514,7 @@ def test_hot_pure_text_first_token_overhead_p95_under_300ms(tmp_path, monkeypatc
             "mode": "free",
             "selected_source_ids": [],
             "provider": "hub",
-            "provider_id": provider_id,
+            **target,
             "response_format": "v4",
         },
     )
@@ -531,7 +535,7 @@ def test_hot_pure_text_first_token_overhead_p95_under_300ms(tmp_path, monkeypatc
                 "mode": "free",
                 "selected_source_ids": [],
                 "provider": "hub",
-                "provider_id": provider_id,
+                **target,
                 "response_format": "v4",
             },
         ) as resp:
@@ -749,7 +753,7 @@ def test_v247_adaptive_reasoning_router_and_live_thinking_sse(tmp_path, monkeypa
     # 4. End-to-end SSE emits live `thinking` events from reasoning_content without polluting answer text
     _, _, client = _build_isolated_app(tmp_path)
     nb_id, conv_id = _create_nb_and_conv(client)
-    provider_id = _seed_hub_provider(client)
+    target = _seed_hub_provider(client)
 
     def _thinking_handler(request: httpx.Request) -> httpx.Response:
         frames = [
@@ -771,7 +775,7 @@ def test_v247_adaptive_reasoning_router_and_live_thinking_sse(tmp_path, monkeypa
             "mode": "free",
             "selected_source_ids": [],
             "provider": "hub",
-            "provider_id": provider_id,
+            **target,
             "response_format": "v4",
             "reasoning_effort": "auto",
         },
