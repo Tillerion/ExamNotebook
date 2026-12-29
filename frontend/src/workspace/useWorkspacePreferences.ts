@@ -31,7 +31,7 @@ function endpointForProfile(profile: DeviceProfile): string {
 
 const keys = [
   "composerModel", "forgeModel", "themeMode", "accentColor", "customAccentHex", "readingWidth", "readingSize",
-  "shortcuts", "readingSpacing", "readingPaper", "pdfFlowSize", "readingZhFont", "readingLatinFont", "uiZhFont", "uiLatinFont",
+  "shortcuts", "readingSpacing", "readingPaper", "pdfFlowSize", "readingZhFont", "readingLatinFont", "readingWeight", "uiZhFont", "uiLatinFont",
   "instantGrade", "uiScale", "courseArt", "forgeNewTab",
   "leftWidth", "rightWidth", "leftCollapsed", "rightCollapsed",
 ] as const
@@ -54,11 +54,25 @@ function cachedVersion(profile: DeviceProfile): (RecordVersion & { pending: bool
 
 async function send(write: Write) {
   const { scope, revision, preferences, profile } = write
-  const response = await fetch(endpointForProfile(profile), {
-    method: "PUT", keepalive: true,
-    headers: { "Content-Type": "application/json", "X-ExamNotebook-Action": "workspace" },
-    body: JSON.stringify({ scope, revision, preferences }),
-  })
+  const payloadPrefs: Record<string, unknown> = {
+    ...preferences,
+    readingWeight: preferences.readingWeight ?? null,
+  }
+  const putOnce = (prefsBody: Record<string, unknown>) =>
+    fetch(endpointForProfile(profile), {
+      method: "PUT", keepalive: true,
+      headers: { "Content-Type": "application/json", "X-ExamNotebook-Action": "workspace" },
+      body: JSON.stringify({ scope, revision, preferences: prefsBody }),
+    })
+
+  let response = await putOnce(payloadPrefs)
+  // Backward compatibility: if an older backend rejects unknown readingWeight with 422,
+  // isolate & strip only readingWeight and retry once so other preferences still persist.
+  if (response.status === 422 && "readingWeight" in payloadPrefs) {
+    const legacyPrefs = { ...payloadPrefs }
+    delete legacyPrefs.readingWeight
+    response = await putOnce(legacyPrefs)
+  }
   if (response.status === 409) return null
   if (!response.ok) throw new Error("Preference write failed")
   const receipt: RecordVersion = await response.json()
@@ -299,7 +313,7 @@ export function useWorkspacePreferences() {
         // Another tab may have replaced localStorage while this tab was offline.
         const submitted = retry ? submittedBeforePending.current : cache?.submitted
         const receivedFirst = replay?.revision === revision && submitted && preferences &&
-          keys.every(key => JSON.stringify(submitted[key]) === JSON.stringify(preferences[key]))
+          keys.every(key => JSON.stringify(submitted[key] ?? null) === JSON.stringify(preferences[key] ?? null))
         const unsaved = replay && (replay.revision === revision + 1 || receivedFirst) ? replay : null
         // Only an unclaimed WebView desktop profile may seed a legacy browser value.
         const legacy = legacyProfile.current && activeProfile === "desktop" && !preferences && !cache && !pending.current

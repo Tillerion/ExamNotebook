@@ -2,11 +2,11 @@ import { documentPinch } from "../documentPinch"
 import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate, Settings2 } from "lucide-react"
-import {ReaderDelete, ReaderSlot, ReaderSubpage, useTouchWorkspace} from "../ReaderBar"
+import {ReaderSlot, ReaderSubpage, useTouchWorkspace} from "../ReaderBar"
 import { hasActiveTextSelection, useSwipePager } from "../useSwipePager"
 import { useTabWork } from "../tabs/tabProtection"
 import { usePaneActive } from "./paneActive"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch } from "../components"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreviewDraft } from "./usePreviewDraft"
@@ -46,6 +46,7 @@ import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import { ForgeActionDialog } from "./ForgeActionDialog"
 import { ForgeModelPicker } from "./ForgeModelPicker"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
+import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { NumberStepper } from "./NumberStepper"
 import {
   convertPresentationOutline,
@@ -171,6 +172,7 @@ function isDecoupledSvgPlaceholder(slide: SlideItem): boolean {
   return (
     slide.visual_kind === "svg" &&
     !slide.visual_code.trim() &&
+    slide.visual_status !== "ready" &&
     (slide.visual_status === "placeholder" ||
       slide.visual_status === "failed" ||
       Boolean(slide.visual_brief?.trim()) ||
@@ -838,6 +840,7 @@ export function PresentationView({
   const [savingOutline, setSavingOutline] = useState(false)
   const [convertingDeck, setConvertingDeck] = useState(false)
   const [convertDialogOpen, setConvertDialogOpen] = useState(false)
+  const [deleteTarget, setDeleteTarget] = useState<PresentationItem | null>(null)
   const [convertTheme, setConvertTheme] = useState<PptTheme>("academic_blue")
 
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
@@ -851,6 +854,7 @@ export function PresentationView({
   )
 
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
+  const selectedReadySources = sources.filter((source) => selectedSourceIds.includes(source.id))
 
   // Native PPT Builder Form State (NO exam-paper difficulty slider!)
   const [outputMode, setOutputMode] = useState<PptOutputMode>("full_deck")
@@ -967,8 +971,8 @@ export function PresentationView({
     setOutlineEditText(activeDeck?.outline_markdown || "")
   }, [activeDeck?.id, activeDeck?.revision, activeDeck?.outline_markdown])
 
-  const activeSlide =
-    activeDeck?.slides[Math.min(currentSlideIdx, Math.max(0, (activeDeck?.slides.length ?? 1) - 1))] ?? null
+  const activeSlidePosition = Math.min(currentSlideIdx, Math.max(0, (activeDeck?.slides.length ?? 1) - 1))
+  const activeSlide = activeDeck?.slides[activeSlidePosition] ?? null
   const activeMaxSteps = activeSlide ? countRevealSteps(activeSlide) : 1
 
   useEffect(() => {
@@ -1179,6 +1183,7 @@ export function PresentationView({
         presCache.set(notebookId, next)
         return next
       })
+      onForgeDataChanged?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : "切换主题失败")
     }
@@ -1273,9 +1278,14 @@ export function PresentationView({
     }
   }
 
-  const handleDelete = async (presId: string) => {
+  const handleDelete = async (confirmed: PresentationItem) => {
+    setDeleteTarget(null)
+    const presId = confirmed.id
     try {
-      await deletePresentation(notebookId, presId)
+      if (confirmed.notebook_id !== notebookId || confirmed.id !== activeDeck?.id) {
+        throw new Error("当前文稿已切换，请刷新后重新确认。")
+      }
+      await deletePresentation(notebookId, confirmed)
       setDecks((prev) => {
         const next = prev.filter((d) => d.id !== presId)
         presCache.set(notebookId, next)
@@ -1307,7 +1317,12 @@ export function PresentationView({
         format === "md"
           ? `${activeDeck.title || "presentation"}_PPT大纲.md`
           : `${activeDeck.title || "presentation"}.${format}`
-      await downloadForgeFileBlob(presentationExportUrl(notebookId, activeDeck.id, format), fallback)
+      const warning = await downloadForgeFileBlob(presentationExportUrl(notebookId, activeDeck.id, format), fallback)
+      if (warning) {
+        setNotice(null)
+        setError(warning)
+        return
+      }
       setNotice(
         format === "md"
           ? "已发起保存深度 Markdown 大纲（.md），可直接上传给 AiPPT / Gamma / Kimi 或交给专业 PPT Agent。"
@@ -1451,6 +1466,17 @@ export function PresentationView({
                 selectedSourceIds={selectedSourceIds}
                 onChange={setSelectedSourceIds}
               />
+            {selectedReadySources.length === selectedSourceIds.length && (
+              <EvidenceCoverageNotice
+                key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
+                notebookId={notebookId}
+                toolKind="presentation"
+                sourceIds={selectedSourceIds}
+                allowFreeGeneration={allowFreeGen}
+                queryHint={[title.trim(), extraPrompt.trim()].filter(Boolean).join(" ")}
+                modelSelection={modelSelection}
+              />
+            )}
             <section className="sn-core-option">
             <h3><LayoutTemplate size={17} aria-hidden="true"/>输出模式</h3>
               <div className="sn-ppt-mode-cards" role="radiogroup" aria-label="PPT 输出模式" data-testid="ppt-output-mode-selector">
@@ -1561,6 +1587,7 @@ export function PresentationView({
                   <span>信息密度</span>
                   <NotchSlider
                     showHint
+                    mode="track"
                     ariaLabel="信息密度"
                     value={density}
                     options={PPT_DENSITY_OPTIONS}
@@ -1621,9 +1648,12 @@ export function PresentationView({
                 <h3 className="sn-forge-group-title">资料依据与个性化要求</h3>
               </div>
 
-              <label className="sn-forge-free-toggle">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row">
+                <span className="sn-forge-switch-copy">
+                  <strong>自由制作（不限课程资料）</strong>
+                  <small>无需课程资料，按主题与要求直接生成演示内容</small>
+                </span>
+                <SettingSwitch
                   checked={allowFreeGen}
                   onChange={(e) => {
                     const next = e.target.checked
@@ -1631,28 +1661,21 @@ export function PresentationView({
                     if (next) setSelectedSourceIds([])
                   }}
                 />
-                <span>
-                  <strong>自由制作（不限课程资料）</strong>
-                  <small>无需课程资料即可按主题与补充提示词生成演示内容</small>
-                </span>
               </label>
 
-
-
               {outputMode === "full_deck" && (
-                <label className="sn-forge-free-toggle" data-testid="ppt-outline-first-toggle">
-                  <input
-                    type="checkbox"
+                <label className="sn-forge-switch-row" data-testid="ppt-outline-first-toggle">
+                  <span className="sn-forge-switch-copy">
+                    <strong>先确认页序草案再展开完整 PPT</strong>
+                    <small>先预览每页标题与版式，微调后再正式生成</small>
+                  </span>
+                  <SettingSwitch
                     checked={confirmOutlineFirst}
                     onChange={(e) => {
                       setConfirmOutlineFirst(e.target.checked)
                       if (!e.target.checked) setOutlineDraft(null)
                     }}
                   />
-                  <span>
-                    <strong>先确认页序草案再展开完整 PPT</strong>
-                    <small>先快速预览每页标题与版式结构，微调后再正式生成完整幻灯片</small>
-                  </span>
                 </label>
               )}
 
@@ -1732,16 +1755,15 @@ export function PresentationView({
                 />
               </label>
             </div>
-              <label className="sn-forge-free-toggle">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row">
+                <span className="sn-forge-switch-copy">
+                  <strong>突出本课薄弱考点与易错盲区</strong>
+                  <small>自动加大未掌握知识点的讲授与对比篇幅</small>
+                </span>
+                <SettingSwitch
                   checked={focusWeakPoints}
                   onChange={(e) => setFocusWeakPoints(e.target.checked)}
                 />
-                <span>
-                  <strong>突出本课薄弱考点与易错盲区</strong>
-                  <small>自动加大本课未掌握知识点的讲授与对比篇幅</small>
-                </span>
               </label>
             </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
@@ -1867,16 +1889,15 @@ export function PresentationView({
                 <span>{convertingDeck ? "转换中…" : "转为完整 PPT"}</span>
               </Button>
 
-              <ReaderSlot group="manage"><ReaderDelete key={activeDeck.id} title={activeDeck.title} remove={() => void handleDelete(activeDeck.id)}>{request=>(
-<button
+              <ReaderSlot group="manage"><button
                 type="button"
                 aria-label="删除大纲"
                 className="sn-forge-icon-btn is-danger"
-                onClick={request}
+                onClick={() => setDeleteTarget(activeDeck)}
               >
                 <Trash2 size={14} />
               </button>
-)}</ReaderDelete></ReaderSlot>
+              </ReaderSlot>
             </div>
           </div></ReaderSlot>
 
@@ -1943,18 +1964,18 @@ export function PresentationView({
               <Badge variant="secondary" className="sn-mono">
                 {activeDeck.slide_count} 页 · v{activeDeck.revision}
               </Badge>
-              <Choice
-                aria-label="切换 PPT 配色主题"
-                className="sn-forge-select sn-forge-select-sm sn-ppt-theme-select"
+              <SelectDropdown<PptTheme>
+                ariaLabel="切换 PPT 配色主题"
+                size="compact"
+                width="auto"
+                className="sn-ppt-theme-select"
+                options={PPT_THEME_OPTIONS.map((t) => ({
+                  value: t.value,
+                  label: `主题：${t.label}`,
+                }))}
                 value={activeDeck.theme}
-                onChange={(e) => void handleSwitchTheme(e.target.value as PptTheme)}
-              >
-                {PPT_THEME_OPTIONS.map((t) => (
-                  <option key={t.value} value={t.value}>
-                    主题：{t.label}
-                  </option>
-                ))}
-              </Choice>
+                onChange={(val) => void handleSwitchTheme(val)}
+              />
             </div>
 
             <div className="sn-forge-paper-ops">
@@ -2043,16 +2064,15 @@ export function PresentationView({
                   },
                 ]}
               /></ReaderSlot>
-              <ReaderSlot group="manage"><ReaderDelete key={activeDeck.id} title={activeDeck.title} remove={() => void handleDelete(activeDeck.id)}>{request=>(
-<button
+              <ReaderSlot group="manage"><button
                 type="button"
                 aria-label="删除 PPT"
                 className="sn-forge-icon-btn is-danger"
-                onClick={request}
+                onClick={() => setDeleteTarget(activeDeck)}
               >
                 <Trash2 size={14} />
               </button>
-)}</ReaderDelete></ReaderSlot>
+              </ReaderSlot>
             </div>
           </div></ReaderSlot>
 
@@ -2115,20 +2135,28 @@ export function PresentationView({
                         if (stepMode) setRevealedSteps(activeMaxSteps)
                         else setQuizRevealed(true)
                       }}
-                      generatingSvg={generatingSvgSlide === activeSlide.index}
+                      generatingSvg={generatingSvgSlide === activeSlidePosition + 1}
                       onGenerateSvg={async () => {
                         if (!activeDeck || generatingSvgSlide !== null) return
-                        setGeneratingSvgSlide(activeSlide.index)
+                        const page = activeSlidePosition + 1
+                        setGeneratingSvgSlide(page)
                         setError(null)
                         try {
                           const updated = await generatePresentationSlideVisual(
                             notebookId,
                             activeDeck.id,
-                            activeSlide.index,
-                            modelSelection,
+                            page,
+                            {
+                              ...modelSelection,
+                              intent: "fill",
+                              base_revision: activeDeck.revision,
+                              visual_id: activeSlide.visual_id,
+                              expected_status: activeSlide.visual_status,
+                            },
                           )
                           applySavedDeck(updated)
-                          setNotice(`第 ${activeSlide.index} 页 SVG 矢量图示已独立绘制并挂回。`)
+                          onForgeDataChanged?.()
+                          setNotice(`第 ${page} 页 SVG 矢量图示已独立绘制并挂回。`)
                         } catch (err) {
                           setError(err instanceof Error ? err.message : "生成 SVG 图示失败")
                         } finally {
@@ -2258,6 +2286,15 @@ export function PresentationView({
             </div></ReaderSlot>
           )}
         </div>
+      )}
+      {deleteTarget && (
+        <ForgeActionDialog title="删除成果" onClose={() => setDeleteTarget(null)}>
+          <p>确定删除《{deleteTarget.title}》v{deleteTarget.revision}？删除后无法撤销。</p>
+          <div className="sn-forge-action-buttons">
+            <Button type="button" variant="outline" onClick={() => setDeleteTarget(null)}>取消</Button>
+            <Button type="button" variant="destructive" onClick={() => void handleDelete(deleteTarget)}>确认删除</Button>
+          </div>
+        </ForgeActionDialog>
       )}
       {convertDialogOpen && activeDeck && (
         <ForgeActionDialog

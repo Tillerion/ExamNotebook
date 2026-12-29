@@ -2,10 +2,33 @@
 const root = document.querySelector("main")
 const lock = () => location.reload()
 let revision = 0
+let activeOwner = localStorage.getItem(ownerKey)
+function sameOwner(currentOwner) {
+  if (!activeOwner || !currentOwner) return false
+  if (currentOwner === activeOwner) return true
+  if (activeOwner.startsWith("locked:") && currentOwner === activeOwner.slice(7)) {
+    activeOwner = currentOwner
+    return true
+  }
+  return false
+}
+// Another tab may finish syncing or rate a card while this editor is open or waits for the pack lock.
+// Keep unsaved input available for copying, never write it over the new snapshot.
+function stopEditing(message, allowCopy) {
+  const draft = root.querySelector("textarea[data-unsaved]")
+  root.replaceChildren(message)
+  if (!allowCopy || !draft || !localStorage.getItem(packKey) || !sameOwner(localStorage.getItem(ownerKey))) return
+  add("p","此页的修改尚未保存，请先复制下方正文，再打开最新暂存包核对。")
+  draft.readOnly = true
+  root.append(draft)
+  add("button","锁定").onclick = lock
+}
 window.addEventListener("storage", e => {
   if (!e.key || e.key === ownerKey || e.key === packKey) {
     revision++
-    root.replaceChildren("暂存包已变化，请重新打开。")
+    const allowCopy = (e.key === packKey && e.newValue !== null) ||
+      (e.key === ownerKey && sameOwner(e.newValue))
+    stopEditing("暂存包已变化，请重新打开。", allowCopy)
   }
 })
 window.addEventListener("pageshow", e => { if (e.persisted) lock() })
@@ -15,7 +38,7 @@ function add(tag, label) {
   root.append(node)
   return node
 }
-const packOwner=localStorage.getItem(ownerKey)
+const packOwner = activeOwner
 if (packOwner && !(packOwner.startsWith("locked:") && packOwner.includes("/v2-")) && localStorage.getItem(packKey)) {
   add("h2","离线刷卡/记笔记暂存包")
   const input = add("input","")
@@ -31,15 +54,27 @@ if (packOwner && !(packOwner.startsWith("locked:") && packOwner.includes("/v2-")
       const vault = await unlockPack(input.value,localStorage.getItem(ownerKey))
       input.value = ""
       const {data,save,check} = vault
+      let committing = false
       async function commit(change) {
+        if (committing) return
+        committing = true
+        for (const b of root.querySelectorAll("button")) b.disabled = true
+        const snapshot = JSON.stringify(data)
         try {
           await navigator.locks.request(packKey, async () => {check(); change(); await save()})
+          committing = false
           render()
-        } catch { root.replaceChildren("未写入，请检查剩余空间或重新打开最新版本。") }
+        } catch {
+          committing = false
+          Object.assign(data, JSON.parse(snapshot))
+          stopEditing("未写入，请检查剩余空间或重新打开最新版本。", true)
+        }
       }
       function render() {
         if (revision !== current || root.dataset.activeReader==="true") return
         check()
+        const prevEditor = root.querySelector("textarea")
+        const liveDraft = prevEditor && prevEditor.hasAttribute("data-unsaved") ? prevEditor.value : null
         root.dataset.activePack="true"
         root.replaceChildren()
         add("h1","离线复习")
@@ -60,7 +95,7 @@ if (packOwner && !(packOwner.startsWith("locked:") && packOwner.includes("/v2-")
               button.style.color = ["#b42318","#895400","#147443"][i]
               button.onclick = () => {
                 if (card.rating) return
-                commit(()=>{card.rating=i+1})
+                commit(()=>{card.rating=i+1; card.request_id=crypto.randomUUID()})
               }
               controls.append(button)
             })
@@ -70,14 +105,27 @@ if (packOwner && !(packOwner.startsWith("locked:") && packOwner.includes("/v2-")
         if (note) {
           add("h2",note.title)
           const editor = add("textarea","")
-          editor.value = note.markdown
+          editor.value = liveDraft !== null && liveDraft !== note.markdown ? liveDraft : note.markdown
           editor.setAttribute("aria-label","离线笔记正文")
           editor.rows = 9
           const store = add("button","保存离线笔记")
-          editor.oninput = () => {
-            for (const b of root.querySelectorAll("button")) b.disabled = b !== store
+          const syncDirty = () => {
+            const dirty = editor.value !== note.markdown
+            editor.toggleAttribute("data-unsaved", dirty)
+            if (committing) return
+            for (const b of root.querySelectorAll("button")) b.disabled = dirty && b !== store
           }
-          store.onclick = () => commit(()=>{note.markdown=editor.value; note.dirty=true})
+          editor.oninput = syncDirty
+          syncDirty()
+          store.onclick = () => {
+            const submitted = editor.value
+            commit(()=>{
+              // Leave an older, unconfirmed edit unnumbered for the version check.
+              if (!note.dirty) note.request_id=crypto.randomUUID()
+              note.markdown=submitted
+              note.dirty=true
+            })
+          }
         }
       }
       render()

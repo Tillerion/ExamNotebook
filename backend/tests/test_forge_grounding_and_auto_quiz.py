@@ -206,6 +206,7 @@ def test_p0_batched_quiz_30_questions_strips_stale_20_suffix_and_preserves_user_
         )
         assert session.total_count == 30
         assert len(session.questions) == 30
+        assert all(not q.source_citation for q in session.questions)  # both batches named a different PDF
         assert "20题" not in session.title
         assert session.title == "数据库系统 · 第1-3章基础知识随堂测验"
         assert "本套总题数：30 题" in captured_prompts[0]
@@ -261,7 +262,7 @@ def test_p0_ppt_batched_title_reconciled_and_evidence_char_count_nonzero(tmp_pat
             "subtitle": "副标题",
             "bullets": ["要点一", "要点二"],
             "speaker_notes": "讲师口播稿",
-            "source_refs": ["操作系统讲义.pdf"],
+            "source_refs": ["操作系统讲义.pdf", "S999", "操作系统讲义.pdf 第99页"],
         }
 
     batch_calls = 0
@@ -305,6 +306,7 @@ def test_p0_ppt_batched_title_reconciled_and_evidence_char_count_nonzero(tmp_pat
         )
     assert batch_calls == 2
     assert pres.slide_count == 24
+    assert all(s.source_refs == ["操作系统讲义.pdf"] for s in pres.slides)
     assert pres.title == "操作系统核心复习"
     assert "12页" not in pres.title
 
@@ -1188,3 +1190,562 @@ def test_chapter_clause_coverage_precedes_chunk_and_character_limits(tmp_path: P
         assert len(text) <= 1600
         assert "到货日期和数量" in text
         assert "仓库.pdf (第 20 页)" in text and "保管期限为三个月" in text
+
+
+@pytest.mark.parametrize("mode,auto,model", [
+    ("instant", False, "mock-fixed"), ("mock", False, "mock-exam"), ("instant", True, "mock-auto"),
+])
+def test_quiz_citations_only_from_rendered_sources(tmp_path, monkeypatch, mode, auto, model):
+    store, nb = _make_store_and_notebook(tmp_path)
+    for sid, name in [("a", "讲义.pdf"), ("b", "重名.pdf"), ("c", "重名.pdf"),
+                      ("d", "未选.pdf"), ("e", "风格.pdf"), ("f", "未送.pdf")]:
+        _seed_source_with_chunks(store, nb, source_id=sid, filename=name, kind="pdf",
+                                 chunks=[(1, "正文" + sid, {"kind": "pdf", "page": 7})])
+    real_collect = quiz_service.collect_course_evidence
+
+    def collect(conn, notebook, **kwargs):
+        from dataclasses import replace
+        original = real_collect(conn, notebook, **kwargs)
+        return replace(original, chunks=[c for c in original.chunks if c.source_id in ("a", "b")],
+                       has_past_exam_hint=True, past_exam_fully_in_chunks=False,
+                       past_exam_excerpt="[风格.pdf 第 7 页] 风格样例")
+
+    refs = ["虚构.pdf", "讲义.pdf", "未选.pdf", "重名.pdf", "风格.pdf", "讲义.pdf · P7",
+            "讲义.pdf 第8页", "未送.pdf", "", "来源：讲义 第7页", "虚构.pdf"]
+    prompts = []
+
+    async def generate(target, **kwargs):
+        prompts.append(kwargs["user_prompt"])
+        batch = range(len(refs)) if not auto else (range(5) if len(prompts) == 1 else range(5, len(refs)))
+        qs = [dict(_make_mcq(i + 1), source_citation=refs[i]) for i in batch]
+        return ForgeLLMResult(text=json.dumps({"questions": qs, "has_more": auto and len(prompts) == 1}),
+                              generation_mode="llm", provider_name="Mock", model=target.model_id)
+
+    monkeypatch.setattr(quiz_service, "resolve_forge_provider_runtime", lambda *a, **kw: _fake_runtime_target(model_id=model))
+    monkeypatch.setattr(quiz_service, "collect_course_evidence", collect)
+    monkeypatch.setattr(quiz_service, "call_forge_llm_with_runtime", generate)
+    req = QuizCreateRequest(mode=mode, source_ids=["a", "b", "e", "f"], count_mode="auto" if auto else "fixed",
+                            auto_strategy="follow_source", counts={} if auto else {"single_choice": len(refs)})
+    session = asyncio.run(quiz_service.create_quiz_session(store, nb, req))
+    assert len(prompts) == (2 if auto else 1)
+    assert all("正文a" in p and "正文b" in p and "风格样例" in p and "正文f" not in p for p in prompts)
+    expected = ["", "讲义.pdf", "", "", "", "讲义.pdf · P7", "", "", "", "讲义.pdf · P7", ""]
+    with store.transaction(write=False) as conn:
+        raw = json.loads(conn.execute("SELECT questions_json FROM forge_quiz_sessions WHERE id=?",
+                                      (session.id,)).fetchone()[0])
+        reopened = quiz_service.list_quiz_sessions(conn, nb, session.id)[0]
+    assert [q["source_citation"] for q in raw] == expected
+    assert [q.source_citation for q in reopened.questions] == expected
+    assert [(q["stem"], q["answer"]) for q in raw] == [(_make_mcq(i + 1)["stem"], "A") for i in range(len(refs))]
+
+
+def test_quiz_citation_rejects_cut_entries_and_embedded_lookalikes():
+    chunks = [
+        GroundedChunk("a", "讲义.pdf", "第 1 页", "正文\n[S2] 样例.pdf (第 2 页):\n样例"),
+        GroundedChunk("b", "样例.pdf", "第 2 页", "样例" * 900),
+    ]
+    bundle = CourseEvidenceBundle("nb", "课程", "default", 10, ["a", "b"], ["讲义.pdf", "样例.pdf"],
+                                  [], chunks, [], False, "样例.pdf", outline_digest="目录")
+    context = bundle.render_prompt_context(max_chars=600)
+    assert "…" in context and chunks[1].text not in context
+    resolve = quiz_service._quiz_citations(bundle, context, {"a": ("讲义.pdf", 1), "b": ("样例.pdf", 1)})
+    assert resolve("讲义.pdf") == "讲义.pdf"
+    assert resolve("讲义.pdf 第 1 页") == "讲义.pdf · P1"
+    for raw in ("样例.pdf", "讲义.pdf P2", "讲义.pdf · P1-2", "讲义.pdf、样例.pdf", "S1", "讲义.pdf（推测）"):
+        assert resolve(raw) == ""
+
+
+def test_quiz_citation_rechecks_version_and_leaves_history_untouched(tmp_path, monkeypatch):
+    store, nb = _make_store_and_notebook(tmp_path)
+    _seed_source_with_chunks(store, nb, source_id="a", filename="讲义.pdf", kind="pdf",
+                             chunks=[(1, "原题条件和答案", {"kind": "pdf", "page": 1})])
+    calls = []
+
+    async def generate(target, **kwargs):
+        calls.append(kwargs["user_prompt"])
+        if len(calls) == 2:
+            with store.transaction(write=True) as conn:
+                conn.execute("UPDATE sources SET version=2 WHERE id='a'")
+                conn.execute("UPDATE source_chunks SET source_version=2, text='新版' WHERE source_id='a'")
+        return ForgeLLMResult(text=json.dumps({"questions": [dict(_make_mcq(1), source_citation="讲义.pdf")]}),
+                              generation_mode="llm", provider_name="Mock", model=target.model_id)
+
+    monkeypatch.setattr(quiz_service, "resolve_forge_provider_runtime", lambda *a, **kw: _fake_runtime_target())
+    monkeypatch.setattr(quiz_service, "call_forge_llm_with_runtime", generate)
+    req = QuizCreateRequest(counts={"single_choice": 1}, source_ids=["a"])
+    first = asyncio.run(quiz_service.create_quiz_session(store, nb, req))
+    assert first.questions[0].source_citation == "讲义.pdf"
+    with store.transaction(write=True) as conn:
+        conn.execute("UPDATE forge_quiz_sessions SET questions_json=json_set(questions_json, "
+                     "'$[0].source_citation','历史旧格式') WHERE id=?", (first.id,))
+    second = asyncio.run(quiz_service.create_quiz_session(store, nb, req))
+    assert len(calls) == 2 and all("原题条件和答案" in p for p in calls)
+    assert second.questions[0].source_citation == "" and second.questions[0].answer == "A"
+    with store.transaction(write=False) as conn:
+        assert quiz_service.list_quiz_sessions(conn, nb, first.id)[0].questions[0].source_citation == "历史旧格式"
+
+
+def test_quiz_short_names_need_a_page_separator():
+    names = {"a": ("ap.pdf", 1), "b": ("ch.pdf", 1)}
+    chunks = [GroundedChunk(s, name, f"第 {i} 页", "正文") for i, (s, (name, _)) in enumerate(names.items(), 1)]
+    bundle = CourseEvidenceBundle("nb", "课程", "default", 10, list(names), ["ap.pdf", "ch.pdf"],
+                                  [], chunks, [], False, "")
+    resolve = quiz_service._quiz_citations(bundle, bundle.render_prompt_context(), names)
+    assert [resolve(s) for s in ("app1", "chp2")] == ["", ""]
+    assert resolve("ap P1") == resolve("ap.pdf · P1") == "ap.pdf · P1"
+    assert resolve("ch|p.2") == "ch.pdf · P2"
+    assert resolve("ap.pdf") == "ap.pdf"
+
+
+@pytest.mark.parametrize("numbered", [True, False])
+@pytest.mark.parametrize("filename", ["S1.pdf", "[s1].pdf"])
+def test_citation_number_case_collision(numbered, filename):
+    from backend.workspace.forge.evidence_citations import citation_resolver
+
+    names = {"a": ("讲义.pdf", 1), "b": (filename, 1)}
+    chunks = [GroundedChunk("a", "讲义.pdf", "第 3 页", "定义"),
+              GroundedChunk("b", filename, "第 5 页", "证明")]
+    bundle = CourseEvidenceBundle("nb", "课程", "default", 10, list(names), ["讲义.pdf", filename],
+                                  [], chunks, [], False, "")
+    context = bundle.render_prompt_context()
+    resolve = citation_resolver(bundle, context, names, numbered=numbered)
+    for raw in ("S1", "s1", "[S1]", "[s1]", "来源：s1"):
+        assert resolve(raw) == ""
+    assert resolve(filename) == filename
+    assert resolve(filename + " P5") == filename + " · P5"
+    assert resolve(filename + " P3") == ""
+    for raw in ("S2", "[S2]"):
+        assert resolve(raw) == (filename + " · P5" if numbered else "")
+    assert resolve("s2") == resolve("[s2]") == ""
+    cut = citation_resolver(bundle, context.split("[S2]")[0], names, numbered=numbered)
+    assert cut(filename) == cut("s1") == cut("S1") == cut("[S2]") == ""
+    duplicate = citation_resolver(bundle, context, {**names, "c": (filename.lower(), 1)}, numbered=numbered)
+    assert duplicate(filename) == duplicate("S2") == ""
+
+
+@pytest.mark.parametrize("changed", ["version=2", "index_status='failed'"])
+def test_card_citations_are_checked_per_write_and_resume(tmp_path, monkeypatch, changed):
+    from backend.workspace.forge import flashcard_service as fc
+
+    store, nb = _make_store_and_notebook(tmp_path)
+    for sid, name in [("a", "讲义.pdf"), ("b", "重名.pdf"), ("c", "重名.pdf"), ("x", "未选.pdf")]:
+        _seed_source_with_chunks(store, nb, source_id=sid, filename=name, kind="pdf",
+                                 chunks=[(1, "正文" + sid, {"kind": "pdf", "page": 7})])
+    calls = []
+    refs = ["讲义 第7页", "讲义.pdf", "重名.pdf", "未选.pdf", "虚构.pdf", "讲义 P9", "S999", "", "X" * 301]
+
+    async def generate(target, **kwargs):
+        prompt = kwargs["user_prompt"]
+        calls.append(prompt)
+        assert "正文x" not in prompt
+        if len(calls) == 2:
+            with store.transaction(write=True) as conn:
+                conn.execute("UPDATE sources SET " + changed + " WHERE id='a'")
+        cards = [dict(card_type="qa", front=f"第{len(calls)}批考点{i}", back="不变",
+                      source_citation=ref) for i, ref in enumerate(refs)]
+        return ForgeLLMResult(text=json.dumps({"cards": cards, "has_more": len(calls) == 1}),
+                              generation_mode="llm", provider_name="Mock", model=target.model_id)
+
+    monkeypatch.setattr(fc, "resolve_forge_provider_runtime", lambda *a, **kw: _fake_runtime_target())
+    monkeypatch.setattr(fc, "call_forge_llm_with_runtime", generate)
+    req = fc.FlashcardGenerateRequest(source_ids=["a", "b"], count_mode="auto")
+    cards = asyncio.run(fc.generate_flashcards_batch(store, nb, req))
+    assert [c.source_citation for c in cards] == ["讲义.pdf · P7", "讲义.pdf"] + [""] * 16
+    assert all(c.back == "不变" for c in cards)
+    resumed = asyncio.run(fc.generate_flashcards_batch(
+        store, nb, fc.FlashcardGenerateRequest(source_ids=["b"], count=2),
+        saved_fronts=frozenset([fc._card_front_digest(cards[0].front)])))
+    assert len(calls) == 3 and "正文a" not in calls[-1]
+    assert len(resumed) == 1 and resumed[0].source_citation == ""
+    with store.transaction(write=True) as conn:
+        manual = fc.create_flashcard(conn, nb, fc.FlashcardCreateRequest(
+            card_type="qa", front="自编", back="原答案", source_citation="手写章节"))
+        assert manual.source_citation == "手写章节"
+        assert len(fc.get_flashcard_deck(conn, nb).cards) == 20
+
+
+def test_fixed_card_numbered_references_do_not_cross_batches(tmp_path, monkeypatch):
+    from backend.workspace.forge import flashcard_service as fc
+
+    store, nb = _make_store_and_notebook(tmp_path)
+    _seed_source_with_chunks(store, nb, source_id="a", filename="课件.pdf", kind="pdf",
+                             chunks=[(1, "唯一正文", {"kind": "pdf", "page": 8})])
+    prompts = []
+
+    async def generate(target, **kwargs):
+        prompts.append(kwargs["user_prompt"])
+        refs = (["S1", "[S1]", "[S2]"] + [""] * 22) if len(prompts) == 1 else ["假.pdf"]
+        cards = [dict(card_type="qa", front=f"假.pdf 第{len(prompts)}批问题{i}", back="答案",
+                      source_citation=ref) for i, ref in enumerate(refs)]
+        return ForgeLLMResult(text=json.dumps({"cards": cards}), generation_mode="llm",
+                              provider_name="Mock", model=target.model_id)
+
+    monkeypatch.setattr(fc, "resolve_forge_provider_runtime", lambda *a, **kw: _fake_runtime_target())
+    monkeypatch.setattr(fc, "call_forge_llm_with_runtime", generate)
+    cards = asyncio.run(fc.generate_flashcards_batch(store, nb, fc.FlashcardGenerateRequest(count=26)))
+    assert len(prompts) == 2 and "假.pdf" in prompts[1]
+    assert [c.source_citation for c in cards] == ["课件.pdf · P8"] * 2 + [""] * 24
+
+
+def test_ppt_generated_references_and_manual_slide_isolation(tmp_path, monkeypatch):
+    from backend.workspace.forge.ppt_exporter import export_presentation_markdown
+
+    store, nb = _make_store_and_notebook(tmp_path)
+    for sid, name in [("a", "讲义.pdf"), ("b", "未选.pdf")]:
+        _seed_source_with_chunks(store, nb, source_id=sid, filename=name, kind="pdf",
+                                 chunks=[(1, "正文" + sid, {"kind": "pdf", "page": 7})])
+    calls = []
+
+    async def generate(target, **kwargs):
+        calls.append(kwargs["user_prompt"])
+        if len(calls) == 3:
+            with store.transaction(write=True) as conn:
+                conn.execute("UPDATE sources SET version=2 WHERE id='a'")
+        slides = [dict(index=i, title=f"教学页{i}", layout="content_bullets", bullets=["保留要点"],
+                       speaker_notes="讲稿", source_refs=["虚构.pdf", "未选.pdf", "讲义 P8", "S999",
+                                                        "[S1]", "讲义 第7页", "讲义.pdf"]) for i in range(1, 5)]
+        slides[-1]["source_refs"] = "S1"
+        return ForgeLLMResult(text=json.dumps({"slides": slides}), generation_mode="llm",
+                              provider_name="Mock", model=target.model_id)
+
+    monkeypatch.setattr(ppt_service, "resolve_forge_provider_runtime", lambda *a, **kw: _fake_runtime_target())
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", generate)
+    doc = asyncio.run(ppt_service.create_presentation(store, nb, PresentationCreateRequest(
+        source_ids=["a"], slide_count=4)))
+    assert doc.slides[1].source_refs == ["讲义.pdf · P7", "讲义.pdf"]
+    assert doc.slides[-1].source_refs == []
+    md = export_presentation_markdown(doc)[0].decode()
+    assert "讲义.pdf · P7" in md and "虚构.pdf" not in md and "讲稿" in md
+    doc.slides[2].source_refs = ["手写章节"]
+    doc.slides[2].visual_brief = "原图说明"
+    with store.transaction(write=True) as conn:
+        manual = ppt_service.update_presentation_outline(
+            conn, nb, doc.id, ppt_service.PresentationOutlineUpdateRequest(slides=doc.slides))
+    one = asyncio.run(ppt_service.refine_presentation(store, nb, doc.id,
+        ppt_service.PresentationRefineRequest(instruction="仅改第二页", target_slide_index=2)))
+    assert one.slides[2] == manual.slides[2] and one.slides[1].source_refs == doc.slides[1].source_refs
+    full = asyncio.run(ppt_service.refine_presentation(store, nb, doc.id,
+        ppt_service.PresentationRefineRequest(instruction="整套重写")))
+    assert "手写章节" in calls[2] and all(not s.source_refs for s in full.slides)
+    assert full.slides[1].speaker_notes == "讲稿"
+    converted = asyncio.run(ppt_service.convert_outline_to_deck(
+        store, nb, doc.id, ppt_service.PresentationConvertRequest(regenerate_from_markdown=True)))
+    assert len(calls) == 4 and "【课程已索引资料摘录】" not in calls[-1]
+    assert all(not s.source_refs for s in converted.slides)
+
+
+def test_ppt_auto_plan_covers_later_sources_without_cutting_body(tmp_path, monkeypatch):
+    store, nb = _make_store_and_notebook(tmp_path)
+    for sid, hits in [
+        ("notes", {12: "介质折射定律的物理含义。"}),
+        ("book", {8: "折射定律推导从光程驻值出发。", 9: "续：得到正弦比为常数。"}),
+        ("exam", {5: "第3题 折射定律。条件见下页。", 6: "续：入射角三十度。", 7: "第3题 答案：向法线偏折。"}),
+        ("other", {1: "未选折射定律。"}),
+    ]:
+        _seed_source_with_chunks(store, nb, source_id=sid, filename=sid + ".pdf", kind="pdf",
+                                 chunks=[(i, hits.get(i, "旁题照度。") + "背景文字。" * 135 + "段尾",
+                                          {"kind": "pdf", "page": i}) for i in range(1, 17)])
+    calls = []
+
+    async def fake(target, *, schema_name, user_prompt, **kwargs):
+        calls.append(user_prompt.split("【课程已索引资料摘录】")[-1])
+        first, last = [(1, 22), (1, 11), (12, 22)][len(calls) - 1]
+        slides = [dict(index=i, title=f"教学页{i}", source_refs=["book.pdf 第9页", "other.pdf"])
+                  for i in range(first, last + 1)]
+        return ForgeLLMResult(text=json.dumps({"slides": slides}), generation_mode="llm",
+                              provider_name="Mock", model=target.model_id)
+
+    monkeypatch.setattr(ppt_service, "resolve_forge_provider_runtime", lambda *a, **kw: _fake_runtime_target())
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", fake)
+    req = PresentationCreateRequest(source_ids=["notes", "book", "exam"], title="折射定律", slide_count=22)
+    doc = asyncio.run(ppt_service.create_presentation(store, nb, req))
+    plan, first, second = calls
+    assert first == second and first.count("段尾") == 48 and "未选" not in first
+    assert all(s.source_refs == ["book.pdf · P9"] for s in doc.slides)
+    assert all(t in plan for t in ("物理含义", "光程驻值", "正弦比", "条件见下页", "三十度", "向法线偏折"))
+    assert len("【课程已索引资料摘录】" + plan) <= 10000 and "旁题" not in plan
+    assert plan.count("段尾") == plan.count("[S") == 6
+
+
+def test_ppt_planning_evidence_limits_and_original_ids():
+    def make(chunks):
+        return CourseEvidenceBundle("nb", "课程", "default", 10, [], [], [], chunks, [], False, "")
+
+    def entry(name, text):
+        return GroundedChunk(name, name + ".pdf", "第 1 页", text)
+
+    for length in (80, 9999, 10000, 10001, 15000):
+        cost = len(make([entry("a", "字")]).render_prompt_context()) - 1
+        bundle = make([entry("a", "字" * (length - cost))])
+        raw = bundle.render_prompt_context()
+        assert len(raw) == length
+        planned = ppt_service._planning_evidence(bundle, raw, "")
+        assert planned == (raw if length <= 10000 else raw[:9999] + "…")
+
+    chunks = [entry("big", "长" * 11000), entry("useful", "完整正文"), entry("hidden", "禁止追加")]
+    bundle = make(chunks)
+    raw = make(chunks[:2]).render_prompt_context()
+    planned = ppt_service._planning_evidence(bundle, raw, "")
+    assert planned == "【课程已索引资料摘录】\n[S2] useful.pdf (第 1 页):\n完整正文"
+    assert ppt_service._planning_evidence(make([]), "没有索引证据", "主题") == "没有索引证据"
+
+    pair = make([entry("book", "推导开始" + "字" * 6000),
+                 GroundedChunk("book", "book.pdf", "第 2 页", "续：" + "文" * 6000)])
+    assert ppt_service._planning_evidence(pair, pair.render_prompt_context(), "推导开始") == (
+        make(pair.chunks[:1]).render_prompt_context()
+    )
+
+
+def test_ppt_planning_broad_overview_does_not_starve_later_sources():
+    for order in ("abc", "cba"):
+        chunks = [GroundedChunk(s, s + ".pdf", f"第 {i} 页", "概览" * 700 + "段尾")
+                  for s in order for i in range(1, 10)]
+        bundle = CourseEvidenceBundle("nb", "课程", "default", 10, [], [], [], chunks, [], False, "")
+        raw = bundle.render_prompt_context(max_chars=50000)
+        plan = ppt_service._planning_evidence(bundle, raw, "")
+        assert all(f"{s}.pdf (第 1 页)" in plan for s in order)
+        assert plan.count("段尾") == plan.count("[S") and len(plan) <= 10000
+
+
+def test_item136_p0_14_short_pptx_sources_decoupled_from_9_chunk_choke_and_small_ctx_safe(tmp_path: Path) -> None:
+    """14 slide-per-chunk PPTX files (~200 chars/slide x 45 slides) on 200K must not choke at 9 chunks/file."""
+    from backend.workspace.forge.grounding import resolve_target_grounding_budget
+
+    store, nb_id = _make_store_and_notebook(tmp_path, title="信号与系统")
+    source_ids: list[str] = []
+    for idx in range(1, 15):
+        sid = f"pptx-{idx:02d}"
+        source_ids.append(sid)
+        slide_chunks = [
+            (
+                slide_no,
+                f"第{idx}讲 第{slide_no}页 信号变换与系统响应核心要点：" + ("拉普拉斯变换收敛域卷积定理频域分析。" * 10),
+                {"kind": "slide", "slide": slide_no},
+            )
+            for slide_no in range(1, 46)
+        ]
+        _seed_source_with_chunks(
+            store,
+            nb_id,
+            source_id=sid,
+            filename=f"第{idx:02d}讲_信号与系统.pptx",
+            kind="presentation",
+            chunks=slide_chunks,
+        )
+
+    # 1) 200K model: previously capped at 132//14 = 9 chunks (~1,800 chars/file).
+    # Now char-driven budgeting lifts each file >= 2.5x while strictly respecting budget.max_chars.
+    target_200k = _fake_runtime_target(preset_id="openai", model_id="gpt-5.2", context_window=200_000)
+    budget_200k = resolve_target_grounding_budget(target_200k, 16, 7500)
+    with store.transaction(write=False) as conn:
+        bundle_200k = collect_course_evidence(
+            conn,
+            nb_id,
+            source_ids=source_ids,
+            budget=budget_200k,
+        )
+    assert len(bundle_200k.per_source_coverage) == 14
+    assert bundle_200k.included_chars <= budget_200k.max_chars
+    per_file_chars = [int(item["included_chars"]) for item in bundle_200k.per_source_coverage]
+    per_file_chunks = [int(item["included_chunks"]) for item in bundle_200k.per_source_coverage]
+    # Every single PPTX is non-zero, balanced, and lifted >= 2.5x over the old 9-chunk (~1,800 char) ceiling
+    assert min(per_file_chars) >= 4_500, f"expected >=4500 chars/file, got {per_file_chars}"
+    assert min(per_file_chunks) >= 22, f"expected >=22 slide chunks/file, got {per_file_chunks}"
+    assert bundle_200k.included_chars >= 65_000
+    assert len(bundle_200k.render_prompt_context(max_chars=budget_200k.max_chars)) <= budget_200k.max_chars
+
+    # 2) Mixed short-slide PPTX (18 slides, ~3600 chars) + large PPTX (45 slides): unused quota reflows cleanly
+    _seed_source_with_chunks(
+        store,
+        nb_id,
+        source_id="pptx-short",
+        filename="复习提纲.pptx",
+        kind="presentation",
+        chunks=[
+            (s, f"复习提纲 第{s}页 核心公式速查：" + ("傅里叶级数与采样定理要点。" * 8), {"kind": "slide", "slide": s})
+            for s in range(1, 19)
+        ],
+    )
+    with store.transaction(write=False) as conn:
+        mixed = collect_course_evidence(
+            conn,
+            nb_id,
+            source_ids=["pptx-01", "pptx-02", "pptx-short"],
+            budget=resolve_grounding_budget(16, 7500, context_window=32_768),
+        )
+    cov_mixed = {item["source_id"]: item for item in mixed.per_source_coverage}
+    assert cov_mixed["pptx-short"]["coverage_ratio"] == 1.0
+    assert cov_mixed["pptx-01"]["included_chars"] > 3_500
+    assert cov_mixed["pptx-02"]["included_chars"] > 3_500
+    assert mixed.included_chars <= 14_000
+
+    # 3) Small contexts (8K / 16K / 32K / 64K) strictly respect safe char caps with zero overflow
+    for ctx_win in (8_192, 16_384, 32_768, 64_000):
+        t = _fake_runtime_target(preset_id="ollama", model_id="qwen2.5:7b", context_window=ctx_win)
+        b = resolve_target_grounding_budget(t, 16, 7500)
+        with store.transaction(write=False) as conn:
+            res = collect_course_evidence(conn, nb_id, source_ids=source_ids, budget=b)
+        assert res.included_chars <= b.max_chars
+        assert len(res.render_prompt_context(max_chars=b.max_chars)) <= b.max_chars
+
+
+def test_item136_p1_ascii_word_boundary_toc_filtering_clause_coverage_and_example_continuation(tmp_path: Path) -> None:
+    """Verify P1-1..P1-4 safe general retrieval upgrades in grounding.py."""
+    from backend.workspace.forge.grounding import _score_chunk_relevance
+
+    # P1-1: ASCII word boundary matching prevents OR / SQL / AI substring false positives
+    assert _score_chunk_relevance("normal order for loop algorithm", "正文", ["or"], [], []) == 0.0
+    assert _score_chunk_relevance("逻辑运算 OR 门与真值表", "正文", ["or"], [], []) > 0.0
+    assert _score_chunk_relevance("nosql document database", "正文", ["sql"], [], []) == 0.0
+    assert _score_chunk_relevance("SQL查询与关系代数投影", "正文", ["sql"], [], []) > 0.0
+    assert _score_chunk_relevance("main train detail explain", "正文", ["ai"], [], []) == 0.0
+    assert _score_chunk_relevance("AI大模型注意力机制原理", "正文", ["ai"], [], []) > 0.0
+
+    store, nb_id = _make_store_and_notebook(tmp_path, title="计算机综合")
+
+    # P1-2: TOC / Contents / Copyright frontmatter excluded when body chunks exist, with pure-TOC fallback
+    book_chunks: list[tuple[int, str, dict[str, Any]]] = [
+        (1, "Contents\nChapter 1 SQL .... 1\nChapter 2 ACID .... 35", {"kind": "pdf", "page": 1}),
+        (2, "图书在版编目(CIP)数据 ISBN 978-7-04-000001-1 数据库 SQL 原理", {"kind": "pdf", "page": 2}),
+        (3, "第1章 正文：SQL 查询优化器使用代价模型估算连接顺序。" + ("关系代数等价变换规则详解。" * 40), {"kind": "pdf", "page": 10}),
+        (4, "第2章 正文：事务的 ACID 特性与两阶段封锁协议 2PL。" + ("可串行化调度冲突图判定方法。" * 40), {"kind": "pdf", "page": 35}),
+        (5, "第3章 正文：B+ 树索引与聚簇索引页分裂过程。" + ("多级索引查找磁盘 I/O 代价分析。" * 40), {"kind": "pdf", "page": 60}),
+        (6, "第4章 正文：关系模式规范化与第三范式 3NF 分解。" + ("无损连接与保持函数依赖检验。" * 40), {"kind": "pdf", "page": 85}),
+    ]
+    for extra_ord in range(7, 20):
+        book_chunks.append(
+            (extra_ord, f"第{extra_ord}章 扩展正文：分布式存储与日志恢复机制。" + ("检查点与重做日志分析。" * 35), {"kind": "pdf", "page": 90 + extra_ord})
+        )
+    _seed_source_with_chunks(
+        store,
+        nb_id,
+        source_id="src-book",
+        filename="数据库原理.pdf",
+        kind="pdf",
+        chunks=book_chunks,
+    )
+    with store.transaction(write=False) as conn:
+        # With query_hint hitting both TOC and body, TOC/CIP pages must not steal budget
+        b_toc_q = collect_course_evidence(
+            conn,
+            nb_id,
+            source_ids=["src-book"],
+            max_chunks=2,
+            max_chars=1200,
+            query_hint="SQL 查询优化",
+        )
+        assert all("Contents" not in c.text and "图书在版编目" not in c.text for c in b_toc_q.chunks)
+        assert any("代价模型" in c.text for c in b_toc_q.chunks)
+
+        # Without query_hint under tight budget, TOC/CIP pages are skipped
+        b_toc_noq = collect_course_evidence(
+            conn,
+            nb_id,
+            source_ids=["src-book"],
+            max_chunks=3,
+            max_chars=1800,
+        )
+        assert all("Contents" not in c.text and "图书在版编目" not in c.text for c in b_toc_noq.chunks)
+
+    # Pure-TOC fallback (>16 chunks, large doc path) still returns content instead of failing empty
+    _seed_source_with_chunks(
+        store,
+        nb_id,
+        source_id="src-only-toc",
+        filename="仅目录.pdf",
+        kind="pdf",
+        chunks=[
+            (i, f"目录\n第{i}章 绪论与进阶专题 ...... {i * 10}", {"kind": "pdf", "page": i})
+            for i in range(1, 20)
+        ],
+    )
+    with store.transaction(write=False) as conn:
+        b_only_toc = collect_course_evidence(
+            conn,
+            nb_id,
+            source_ids=["src-only-toc"],
+            max_chunks=2,
+            max_chars=500,
+            query_hint="第1章 绪论",
+        )
+        assert len(b_only_toc.chunks) >= 1
+
+    # P1-3: Multi-clause coverage_hint protects distinct requirements from single high-frequency term domination
+    clause_chunks = [
+        (i, f"第{i}页 深入讲解 B+树索引、B+树分裂、B+树叶子链表与 B+树范围查询。" + ("B+树高度计算。" * 45), {"kind": "pdf", "page": i})
+        for i in range(1, 18)
+    ]
+    clause_chunks.append(
+        (18, "第18页 事务并发控制：两阶段锁协议与死锁预防时间戳策略详解。" + ("隔离级别与幻读防护。" * 35), {"kind": "pdf", "page": 18})
+    )
+    _seed_source_with_chunks(
+        store,
+        nb_id,
+        source_id="src-clauses",
+        filename="多考点讲义.pdf",
+        kind="pdf",
+        chunks=clause_chunks,
+    )
+    with store.transaction(write=False) as conn:
+        hint = "重点考查 B+树索引，同时覆盖死锁预防"
+        b_clause = collect_course_evidence(
+            conn,
+            nb_id,
+            source_ids=["src-clauses"],
+            max_chunks=3,
+            max_chars=1600,
+            query_hint=hint,
+            coverage_hint=hint,
+        )
+        joined = "\n".join(c.text for c in b_clause.chunks)
+        assert "B+树" in joined
+        assert "死锁预防" in joined
+
+    # P1-4: Lightweight cross-page example continuation pulls immediate continuation chunk without crossing section headings
+    ex_chunks: list[tuple[int, str, dict[str, Any]]] = [
+        (1, "背景导言：本章概述常规符号约定与前置知识。" + ("线性系统基本定义与叠加性说明。" * 35), {"kind": "pdf", "page": 1}),
+        (2, "例题 1：求冲激响应 h(t) 与卷积积分 y(t)=x(t)*h(t) 的解析表达式，其中 x(t)=e^{-2t}u(t)。" + ("注意收敛区间。" * 10), {"kind": "pdf", "page": 2}),
+        (3, "解：将 x(t) 与 h(t) 代入卷积积分公式，分段讨论 t<0 与 t>=0，由此得出最终闭式结果。", {"kind": "pdf", "page": 3}),
+        (4, "## 第 2 节 频域分析与傅里叶变换性质\n本节转向完全独立的频域专题。" + ("频谱搬移定理。" * 30), {"kind": "pdf", "page": 4}),
+        (5, "例题 2：计算矩形脉冲信号频谱密度函数并绘制幅度谱。", {"kind": "pdf", "page": 5}),
+        (6, "# 第三章 采样定理\n解：这是新章节的开头，绝不应被跨节续页拉入。", {"kind": "pdf", "page": 6}),
+    ]
+    for extra in range(7, 20):
+        ex_chunks.append((extra, f"补充推导第 {extra} 页：系统稳定性与因果性判据。" + ("极点分布分析。" * 35), {"kind": "pdf", "page": extra}))
+    _seed_source_with_chunks(
+        store,
+        nb_id,
+        source_id="src-ex",
+        filename="习题与例题.pdf",
+        kind="pdf",
+        chunks=ex_chunks,
+    )
+    with store.transaction(write=False) as conn:
+        # Budget fits ~2-3 chunks; query matches Example 1 (ordinal 2) and must pull its continuation (ordinal 3), NOT section 2 (ordinal 4)
+        b_ex = collect_course_evidence(
+            conn,
+            nb_id,
+            source_ids=["src-ex"],
+            max_chunks=4,
+            max_chars=1600,
+            query_hint="卷积积分 解析表达式",
+        )
+        ex_texts = "\n".join(c.text for c in b_ex.chunks)
+        assert "例题 1" in ex_texts
+        assert "代入卷积积分公式" in ex_texts
+        assert "第 2 节 频域分析" not in ex_texts
+
+        # Query matches Example 2 (ordinal 5); ordinal 6 starts with "# 第三章" section heading so MUST NOT be pulled
+        b_ex2 = collect_course_evidence(
+            conn,
+            nb_id,
+            source_ids=["src-ex"],
+            max_chunks=4,
+            max_chars=1600,
+            query_hint="矩形脉冲信号 频谱密度",
+        )
+        ex2_texts = "\n".join(c.text for c in b_ex2.chunks)
+        assert "例题 2" in ex2_texts
+        assert "第三章 采样定理" not in ex2_texts
+
+

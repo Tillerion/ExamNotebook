@@ -191,7 +191,8 @@ test("文渊双区字体体系：按需懒加载、预设切换、度量校准�
   const topbarFontSizeBefore = await page.evaluate(() =>
     parseFloat(getComputedStyle(document.querySelector(".sn-topbar")!).fontSize),
   )
-  await page.getByTestId("font-reading-zh-select").selectOption("system-kaiti")
+  await page.getByTestId("font-reading-zh-select").click()
+  await page.locator('[role="listbox"] [data-option-value="system-kaiti"]').click()
   await expect(page.getByTestId("font-preset-status")).toHaveText("自定义组合")
 
   const kaitiMetrics = await page.evaluate(() => {

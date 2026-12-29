@@ -2000,10 +2000,23 @@ def resolve_slot_runtime(
     if runtime.protocol == "local_cli" and slot not in ("chat", "chat_backup", "memory", "reasoning", "critic"):
         return None
     model_id = str(row["model_id"] or "").strip()
-    if not model_id and runtime.models:
+    if model_id:
+        entry = runtime.find_model(model_id)
+        # Explicit TTS slot binding is a supported opt-in even when the model is
+        # unchecked in the general chat catalog (e.g. OpenRouter audio models).
+        if entry is not None and not entry.enabled and slot != "tts":
+            return None
+        if runtime.models and entry is None and slot in (
+            "chat", "chat_backup", "reasoning", "vision", "memory", "critic",
+        ):
+            return None
+    elif runtime.models:
+        enabled_models = [m for m in runtime.models if m.enabled]
+        if not enabled_models:
+            return None
         target_slot = "chat" if slot in ("chat_backup", "memory", "critic") else slot
-        matching = [m for m in runtime.models if target_slot in m.slots]
-        model_id = matching[0].id if matching else runtime.models[0].id
+        matching = [m for m in enabled_models if target_slot in m.slots]
+        model_id = matching[0].id if matching else enabled_models[0].id
     if not model_id:
         return None
     return runtime, model_id, _parse_extra_json(row["config_json"])

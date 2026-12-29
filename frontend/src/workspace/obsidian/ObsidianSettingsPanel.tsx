@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { BookMarked, FolderOpen, Loader2, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { Button } from "../../components/ui/button"
+import { SettingSection, SettingSwitch } from "../components"
 import { notifyVaultChange } from "../sources/sourceCache"
 import {
   createObsidianVault,
@@ -119,12 +120,11 @@ export function ObsidianSettingsPanel() {
   }
 
   return (
-    <div className="sn-obs-panel" data-testid="obsidian-settings-panel">
+    <div className="sn-obs-panel sn-setting-page" data-testid="obsidian-settings-panel">
       <div className="sn-obs-head">
         <h3>Obsidian 本地笔记库融合</h3>
         <p>
-          无需安装任何 Obsidian 插件。绑定本机笔记库根目录后，可按课程只读挂载笔记参与联合检索与双链扩召回，并将精讲教材、试卷、错题（含
-          .base 视图）、导图/概念图谱（.canvas 白板）与闪卡增量沉淀回笔记库，自动保留你的手写批注区。
+          无需插件即可只读挂载笔记参与检索，并将教材、试卷、错题（.base）、导图（.canvas）与闪卡增量沉淀回库，自动保留手写批注区。
         </p>
       </div>
 
@@ -139,7 +139,10 @@ export function ObsidianSettingsPanel() {
         </div>
       )}
 
-      <section className="sn-obs-card">
+      <SettingSection
+        title="绑定新笔记库"
+        description="选择本机 Obsidian 根目录并设置默认沉淀子目录"
+      >
         <div className="sn-obs-form-grid">
           <label className="sn-obs-field">
             <span>笔记库根目录（本机绝对路径）</span>
@@ -166,7 +169,7 @@ export function ObsidianSettingsPanel() {
             </div>
           </label>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, alignItems: "end" }}>
+          <div className="sn-obs-two-col">
             <label className="sn-obs-field">
               <span>显示名称（与库名一致便于跳转）</span>
               <input
@@ -191,7 +194,7 @@ export function ObsidianSettingsPanel() {
             </label>
           </div>
 
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+          <div className="sn-obs-form-actions">
             <Button
               type="button"
               size="sm"
@@ -205,21 +208,22 @@ export function ObsidianSettingsPanel() {
             </Button>
           </div>
         </div>
-      </section>
+      </SettingSection>
 
-      <section className="sn-obs-card">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <strong style={{ fontSize: 13 }}>已绑定的本地笔记库（{vaults.length}）</strong>
+      <SettingSection
+        title={`已绑定的本地笔记库（${vaults.length}）`}
+        description="启用开关立即生效；解绑不会删除 Obsidian 原文件"
+        action={
           <Button type="button" size="sm" variant="outline" disabled={loading} onClick={() => void load()}>
             <RefreshCw size={12.5} className={loading ? "sn-spin" : ""} />
             <span>刷新</span>
           </Button>
-        </div>
-
+        }
+      >
         {loading ? (
-          <p style={{ margin: 0, fontSize: 12.5, color: "var(--sn-ink-muted)" }}>正在检查本机笔记库…</p>
+          <p className="sn-obs-muted-note">正在检查本机笔记库…</p>
         ) : vaults.length === 0 ? (
-          <p style={{ margin: 0, fontSize: 12.5, color: "var(--sn-ink-muted)" }}>
+          <p className="sn-obs-muted-note">
             还没有绑定任何 Obsidian 笔记库。绑定后即可在左侧「来源」挂载活笔记，或在右侧工作台一键同步课程成果。
           </p>
         ) : (
@@ -242,22 +246,19 @@ export function ObsidianSettingsPanel() {
                   <div className="sn-obs-vault-path sn-mono">{vault.root_path}</div>
                   <div className="sn-obs-vault-meta">
                     <span>Markdown 笔记：{vault.note_count} 篇</span>
-                    <span>·</span>
                     <span>已绑课程：{vault.bound_courses_count} 门</span>
-                    <span>·</span>
                     <span>默认沉淀：{vault.default_sync_subdir}/&lt;课程名&gt;</span>
                   </div>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
+                <div className="sn-obs-vault-ops">
+                  <SettingSwitch
+                    checked={vault.enabled}
                     disabled={saving}
-                    onClick={() => void handleToggleEnabled(vault)}
-                  >
-                    {vault.enabled ? "停用" : "启用"}
-                  </Button>
+                    aria-label={vault.enabled ? `停用笔记库 ${vault.name}` : `启用笔记库 ${vault.name}`}
+                    title={vault.enabled ? "停用该笔记库" : "启用该笔记库"}
+                    testId={`obsidian-vault-switch-${vault.id}`}
+                    onChange={() => void handleToggleEnabled(vault)}
+                  />
                   <Button
                     type="button"
                     size="sm"
@@ -274,7 +275,7 @@ export function ObsidianSettingsPanel() {
             ))}
           </div>
         )}
-      </section>
+      </SettingSection>
     </div>
   )
 }

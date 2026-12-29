@@ -139,6 +139,20 @@ def rasterize_visual_blocks(
                 if p.exists() and p.stat().st_size > 0:
                     out_map[str(item_id)] = p
         return out_map
+    except subprocess.TimeoutExpired as exc:
+        # Recover only acknowledged files from this run, never stale or half-written PNGs.
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        completed = set(output.splitlines())
+        recovered = {
+            it.id: output_dir / f"{it.id}.png"
+            for it in items
+            if "__VIS_DONE__:" + json.dumps(it.id, ensure_ascii=False) in completed
+            and (output_dir / f"{it.id}.png").is_file()
+        }
+        _LOGGER.warning("Visual render timed out, kept %d of %d images", len(recovered), len(items))
+        return recovered
     except Exception as exc:
         _LOGGER.warning("visual_rasterizer failed gracefully: %s", exc)
         return {}

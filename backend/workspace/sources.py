@@ -872,6 +872,10 @@ def run_pending_source_cleanups_for_store(store: WorkspaceStore) -> int:
             if _remove_file_with_retry(path, max_attempts=1):
                 conn.execute("DELETE FROM superseded_source_files WHERE storage_key = ?", (storage_key,))
                 cleaned += 1
+    from .forge.audio_service import cleanup_unreferenced_audio_files
+
+    audio_cleaned, _ = cleanup_unreferenced_audio_files(store)
+    cleaned += audio_cleaned
     return cleaned
 
 

@@ -240,6 +240,10 @@ class IndexQueueService:
                                     )
                     if has_cleanups:
                         run_pending_source_cleanups_for_store(store)
+                    else:
+                        from ..forge.audio_service import cleanup_unreferenced_audio_files
+
+                        cleanup_unreferenced_audio_files(store)
                     self._last_root = root
             except (WorkspaceError, sqlite3.Error):
                 # Workspace may be temporarily migrating or busy; dispatch loop will retry.

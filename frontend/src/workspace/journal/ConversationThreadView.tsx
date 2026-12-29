@@ -13,6 +13,11 @@ import { WorkspaceImage } from "../../cloud/Media"
 import { createPortal } from "react-dom"
 import { ChatSheet } from "./ChatSheet"
 import { WebReferences, WebToggle, searchChoice, webSelection, type WebConsent } from "./WebSearch"
+import {
+  BackupModelPeekButton,
+  BackupNoticeSlot,
+  useBackupNoticeAutoDismiss,
+} from "./BackupModelNotice"
 import type { SearchConfig } from "../settings/providerHubApi"
 import type { KnowledgeProviderCapability } from "./types"
 import {
@@ -4069,6 +4074,26 @@ export function ConversationThreadView({
       "将从「" + reviewSources.map((src) => src.filename).join("、") +
       "」发送与问题匹配的课件原图（最多 2 张，仅本次发送）。"
     : null
+  const hasPendingImageAttachment = pendingAttachments.some((a) => a.kind === "image")
+  const hasBackupNoticeBanner = !recipientUnavailable && Boolean(backup || (needsImageHelper && hasPendingImageAttachment))
+  const isPersistentBackupNotice =
+    (hasPendingImageAttachment && (needsImageHelper || Boolean(backup && imageHelper))) ||
+    Boolean(visualReviewConsentText)
+  const backupNoticeTriggerKey = [
+    conversationId ?? "",
+    provider,
+    provider === "hub"
+      ? `${activeHubProvider?.id ?? ""}:${activeHubModelEntry?.id ?? ""}`
+      : `${activeModelSlug}:${subscriptionModel ?? ""}`,
+    webEnabled ? "web:1" : "web:0",
+    backup ? `${backup.provider_name}:${backup.model}:${backup.revision ?? ""}` : "backup:none",
+  ].join("|")
+  const backupNoticeState = useBackupNoticeAutoDismiss({
+    active: hasBackupNoticeBanner,
+    persistent: isPersistentBackupNotice,
+    triggerKey: backupNoticeTriggerKey,
+  })
+  const showBackupPeekButton = !recipientUnavailable && Boolean(backup) && backupNoticeState.dismissed
 
   useEffect(() => {
     if (openMenu !== "model") {
@@ -6678,17 +6703,23 @@ export function ConversationThreadView({
                 <div className="sn-study-attachment-preview"><SafeMarkdownContent content={examSelection.previewMarkdown} /></div>
               </details>}
             </div>}
-            {!recipientUnavailable && (backup || (needsImageHelper && pendingAttachments.some(a => a.kind === "image"))) && (
-              <div className="sn-journal-visual-consent" role="status">
-                <span>
-                  {pendingAttachments.some(a => a.kind === "image") && needsImageHelper && (imageHelper
-                    ? `图片将交由「${imageHelper.provider_name} · ${imageHelper.model}」识图转写。`
-                    : "未找到可用的看图模型，请重新选择。")}
-                  {imageBackupNotice}
-                  {pendingAttachments.some(a => a.kind === "image") && !needsImageHelper && backup && imageHelper &&
-                    `备用模型无法看图时，可能交由「${imageHelper.provider_name} · ${imageHelper.model}」转写。`}
-                </span>
-              </div>
+            {hasBackupNoticeBanner && (
+              <BackupNoticeSlot
+                visible={backupNoticeState.visible}
+                persistent={isPersistentBackupNotice}
+                paused={backupNoticeState.paused}
+                runId={backupNoticeState.runId}
+                onDismiss={backupNoticeState.dismiss}
+                onPause={backupNoticeState.pause}
+                onResume={backupNoticeState.resume}
+              >
+                {hasPendingImageAttachment && needsImageHelper && (imageHelper
+                  ? `图片将交由「${imageHelper.provider_name} · ${imageHelper.model}」识图转写。`
+                  : "未找到可用的看图模型，请重新选择。")}
+                {imageBackupNotice}
+                {hasPendingImageAttachment && !needsImageHelper && backup && imageHelper &&
+                  `备用模型无法看图时，可能交由「${imageHelper.provider_name} · ${imageHelper.model}」转写。`}
+              </BackupNoticeSlot>
             )}
             {pendingAttachments.length > 0 && (
               <div
@@ -6755,6 +6786,14 @@ export function ConversationThreadView({
 
             {(navigation?.mobile || navigation?.forge) && <div className="fusion-model">
           {navigation?.mobile && modelButton}
+          {navigation?.mobile && showBackupPeekButton && backup && (
+            <BackupModelPeekButton
+              providerName={backup.provider_name}
+              modelName={backup.model}
+              noticeText={imageBackupNotice}
+              disabled={isRunningTurn}
+            />
+          )}
           {navigation?.mobile && <button className="sn-icon-btn" aria-label="更多对话操作" type="button" onClick={()=>setThreadActions(true)}><MoreHorizontal size={19}/></button>}
           {navigation?.forge && <button type="button" className="sn-icon-btn" aria-label="带入当前资料新建 Forge"
             onClick={() => navigation.forge?.(mode === "free" ? [] : selectedSources.map(s => s.id))}><Sparkles size={17}/></button>}
@@ -6900,6 +6939,14 @@ export function ConversationThreadView({
 
               <div className="sn-composer-bar-right">
                 {!navigation?.mobile && modelButton}
+                {!navigation?.mobile && showBackupPeekButton && backup && (
+                  <BackupModelPeekButton
+                    providerName={backup.provider_name}
+                    modelName={backup.model}
+                    noticeText={imageBackupNotice}
+                    disabled={isRunningTurn}
+                  />
+                )}
                 <ContextUsageControl
                   context={contextUsage}
                   compacting={compacting}

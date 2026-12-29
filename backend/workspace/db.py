@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -2741,11 +2741,21 @@ class WorkspaceManager:
             verify_src.close()
 
     def _copy_originals(self, src_originals: Path, dst_originals: Path) -> list[Path]:
+        return self._copy_filtered_directory(src_originals, dst_originals)
+
+    def _copy_filtered_directory(
+        self,
+        src_originals: Path,
+        dst_originals: Path,
+        *,
+        skip_files: set[Path] | None = None,
+    ) -> list[Path]:
         created_files: list[Path] = []
         if src_originals.resolve() != src_originals:
             raise WorkspaceError(403, "storage_redirected", "工作区目录已重定向，无法安全迁移。")
         if not src_originals.exists():
             return created_files
+        skipped = {p.resolve(strict=False) for p in (skip_files or ())}
         for src_file in sorted(src_originals.rglob("*")):
             if src_file.resolve() != src_file:
                 raise WorkspaceError(403, "storage_redirected", "工作区包含重定向的文件或目录，无法安全迁移。")
@@ -2754,6 +2764,8 @@ class WorkspaceManager:
                 (dst_originals / rel_dir).mkdir(parents=True, exist_ok=True)
                 continue
             if not src_file.is_file():
+                continue
+            if skipped and src_file.resolve(strict=False) in skipped:
                 continue
             rel = src_file.relative_to(src_originals)
             dst_file = dst_originals / rel
@@ -2978,13 +2990,28 @@ class WorkspaceManager:
             )
             staged_db = staging_root / "workspace.sqlite3"
             self._backup_and_verify_sqlite(origin.db_path, staged_db)
+            from .forge.audio_service import find_unreferenced_audio_files
+
+            unreferenced_audio: set[Path] = set()
+            with closing(sqlite3.connect(staged_db.as_uri() + "?mode=ro", uri=True)) as snap_conn:
+                snap_version = int(snap_conn.execute("PRAGMA user_version").fetchone()[0])
+                unreferenced_audio = set(
+                    find_unreferenced_audio_files(snap_conn, origin.root, snap_version)
+                )
             (staging_root / "previews").mkdir()
             (staging_root / "staging").mkdir()
             for name in DATA_FOLDERS:
                 directory = origin.root / name
                 if name == "originals" or directory.exists() or directory.is_symlink():
                     (staging_root / name).mkdir()
-                    self._copy_originals(directory, staging_root / name)
+                    if name == "forge_audio" and unreferenced_audio:
+                        self._copy_filtered_directory(
+                            directory,
+                            staging_root / name,
+                            skip_files=unreferenced_audio,
+                        )
+                    else:
+                        self._copy_originals(directory, staging_root / name)
 
             staged_store = WorkspaceStore(
                 staging_root, max_upload_bytes=self._max_upload_bytes

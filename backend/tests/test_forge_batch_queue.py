@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import threading
@@ -352,6 +353,15 @@ def test_batch_scope_preserves_omitted_empty_and_explicit_selection(isolated_cli
         assert spawn.call_count == 7
 
 
+# Capture the real signature before patching the class method. AsyncMock
+# records the explicit arguments without the bound manager instance.
+_EXECUTE_ITEM = inspect.signature(batch_service.ForgeBatchManager._execute_single_item)
+
+
+def _execution_args(call):
+    return _EXECUTE_ITEM.bind(None, *call.args, **call.kwargs).arguments
+
+
 @pytest.mark.parametrize("single", [True, False])
 @pytest.mark.parametrize("free", [True, False])
 def test_batch_retry_checks_saved_scope_before_requeue(isolated_client, single, free):
@@ -406,7 +416,7 @@ def test_batch_retry_checks_saved_scope_before_requeue(isolated_client, single, 
         assert client.post(f"{url}/{bid}/retry", headers=ACTION_HEADERS, json=body).status_code == 200
         assert _poll_batch_until_settled(client, "nb-a", bid)["status"] == "completed"
         assert run.await_count == 2
-        assert run.await_args.args[-1] == payload
+        assert _execution_args(run.await_args)["payload_dict"] == payload
 
 
 @pytest.mark.parametrize("kind", ["report", "quiz", "flashcards", "exam_paper"])
@@ -468,8 +478,12 @@ def test_legacy_retry_confirms_saved_targets_before_requeue(isolated_client, kin
         _poll_batch_until_settled(client, "nb-a", bid)
         assert run.await_count == (1 if single else 2)
         for call in run.await_args_list:
-            assert call.args[-1]["source_ids"] == ["src-a-2", "src-a-1"]
-            assert call.args[-1]["conversation_ids"] == []
+            args = _execution_args(call)
+            assert args["payload_dict"]["source_ids"] == ["src-a-2", "src-a-1"]
+            assert args["payload_dict"]["conversation_ids"] == []
+            assert args["confirmed_sources"] == {
+                "src-a-2": ("训练卷2.pdf", 1), "src-a-1": ("新名称.pdf", 1),
+            }
 
 
 @pytest.mark.parametrize("kind, entry", [

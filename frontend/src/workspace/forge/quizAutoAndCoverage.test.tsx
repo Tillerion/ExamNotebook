@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { InteractiveQuizView } from "./InteractiveQuizView"
-import { QuizReader } from "./QuizReader"
+import { QuizReader, quizAccuracy } from "./QuizReader"
 import { bookAnswerIndex, restoreChoiceDraft } from "./choiceOptions"
 import type { ForgeEvidenceCoverageResponse, QuizSession } from "./forgeApi"
 
@@ -219,6 +219,145 @@ describe("EvidenceCoverageNotice", () => {
     expect(notice?.textContent).toContain("1.7 万字 / 4.0 万字")
     expect(notice?.textContent).toContain("32K 上下文")
     expect(notice?.textContent).toContain("已启用原卷题号锚点配对")
+    expect(container.querySelector('[data-testid="evidence-coverage-advice"]')?.textContent).toContain(
+      "建议切换更大上下文模型",
+    )
+  })
+
+  it("folds 14 truncated files to 0 rows by default on narrow viewports (<600px) and expands into scrollable compact list", () => {
+    const origMatchMedia = window.matchMedia
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("600px"),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+    try {
+      const items = Array.from({ length: 14 }, (_, i) => ({
+        source_id: `p-${i + 1}`,
+        title: `第${String(i + 1).padStart(2, "0")}讲_信号与系统.pptx`,
+        total_chars: 26_000,
+        included_chars: 4_800,
+        total_chunks: 45,
+        included_chunks: 24,
+        coverage_ratio: 0.18,
+        truncated: true,
+      }))
+      const coverage: ForgeEvidenceCoverageResponse = {
+        source_count: 14,
+        total_available_chars: 364_000,
+        included_chars: 67_200,
+        total_available_chunks: 630,
+        included_chunks: 336,
+        budget_chars: 86_000,
+        budget_chunks: 144,
+        model_context_window: 200_000,
+        model_label: "GPT-5.2",
+        coverage_ratio: 0.18,
+        truncated: true,
+        pairing_active: false,
+        per_source_coverage: items,
+      }
+      act(() => {
+        root.render(
+          <EvidenceCoverageNotice
+            notebookId="nb-136"
+            toolKind="quiz"
+            sourceIds={items.map((x) => x.source_id)}
+            coverageOverride={coverage}
+          />,
+        )
+      })
+      // Collapsed by default on narrow screen (0 detail rows), single deduplicated advice footer
+      expect(container.querySelector('[data-testid="evidence-coverage-details"]')).toBeNull()
+      const advice = container.querySelectorAll('[data-testid="evidence-coverage-advice"]')
+      expect(advice.length).toBe(1)
+      const toggle = container.querySelector<HTMLButtonElement>('[data-testid="evidence-coverage-toggle"]')!
+      expect(toggle).not.toBeNull()
+      expect(toggle.textContent).toContain("查看明细 (14)")
+
+      // Click to expand: 14 compact rows inside scrollable container, advice still only once
+      act(() => {
+        toggle.click()
+      })
+      const list = container.querySelector<HTMLElement>('[data-testid="evidence-coverage-details"]')!
+      expect(list).not.toBeNull()
+      expect(list.classList.contains("is-scrollable")).toBe(true)
+      expect(list.querySelectorAll(".sn-evidence-coverage-file-row").length).toBe(14)
+      expect(container.textContent?.match(/建议切换更大上下文模型/g)?.length).toBe(1)
+    } finally {
+      window.matchMedia = origMatchMedia
+    }
+  })
+
+  it("pins 0% blocking files permanently at top while keeping non-0% truncated files separately foldable", () => {
+    const items = [
+      {
+        source_id: "zero-1",
+        title: "零送入超大资料.pdf",
+        total_chars: 120_000,
+        included_chars: 0,
+        total_chunks: 200,
+        included_chunks: 0,
+        coverage_ratio: 0,
+        truncated: true,
+      },
+      ...Array.from({ length: 13 }, (_, i) => ({
+        source_id: `part-${i + 1}`,
+        title: `普通课件${i + 1}.pptx`,
+        total_chars: 20_000,
+        included_chars: 4_000,
+        total_chunks: 40,
+        included_chunks: 18,
+        coverage_ratio: 0.2,
+        truncated: true,
+      })),
+    ]
+    const coverage: ForgeEvidenceCoverageResponse = {
+      source_count: 14,
+      total_available_chars: 380_000,
+      included_chars: 52_000,
+      total_available_chunks: 720,
+      included_chunks: 234,
+      budget_chars: 86_000,
+      budget_chunks: 144,
+      model_context_window: 200_000,
+      model_label: "GPT-5.2",
+      coverage_ratio: 0.14,
+      truncated: true,
+      pairing_active: false,
+      per_source_coverage: items,
+    }
+    act(() => {
+      root.render(
+        <EvidenceCoverageNotice
+          notebookId="nb-136"
+          toolKind="quiz"
+          sourceIds={items.map((x) => x.source_id)}
+          coverageOverride={coverage}
+        />,
+      )
+    })
+    const notice = container.querySelector('[data-testid="evidence-coverage-notice"]')!
+    expect(notice.getAttribute("role")).toBe("alert")
+    expect(notice.getAttribute("data-state")).toBe("blocking")
+    // The 0% file is always directly visible; the 13 partial files are folded behind toggle
+    const blockingList = container.querySelector('[data-testid="evidence-coverage-blocking-list"]')!
+    expect(blockingList.textContent).toContain("零送入超大资料.pdf")
+    expect(blockingList.querySelectorAll(".sn-evidence-coverage-file-row").length).toBe(1)
+    expect(container.querySelector('[data-testid="evidence-coverage-details"]')).toBeNull()
+    const toggle = container.querySelector<HTMLButtonElement>('[data-testid="evidence-coverage-toggle"]')!
+    expect(toggle.textContent).toContain("查看其余截断 (13)")
+    act(() => {
+      toggle.click()
+    })
+    expect(
+      container.querySelectorAll('[data-testid="evidence-coverage-details"] .sn-evidence-coverage-file-row').length,
+    ).toBe(13)
   })
 })
 
@@ -450,5 +589,302 @@ describe("QuizReader & InteractiveQuizView give-up ('我不会') button", () => 
     })
 
     expect(container.querySelector('[data-testid="quiz-give-up-0"]')).toBeNull()
+  })
+
+  it("blocks empty mock quiz submission and requires confirmation on partial submission even on desktop (C13)", () => {
+    const origShowModal = HTMLDialogElement.prototype.showModal
+    const origClose = HTMLDialogElement.prototype.close
+    HTMLDialogElement.prototype.showModal = function () {
+      this.setAttribute("open", "")
+    }
+    HTMLDialogElement.prototype.close = function () {
+      this.removeAttribute("open")
+    }
+    try {
+      const base = makeSession("mock", false)
+      const twoQuestionMock: QuizSession = {
+        ...base,
+        id: "quiz-mock-c13",
+        total_count: 2,
+        questions: [
+          base.questions[0],
+          {
+            index: 1,
+            type: "true_false",
+            stem: "LRU 满足栈属性。",
+            options: ["正确", "错误"],
+            answer: null,
+            explanation: "",
+            hint: "",
+            knowledge_point: "页面置换",
+            source_citation: "OS.pdf",
+          },
+        ],
+      }
+      const onSubmit = vi.fn()
+      act(() => {
+        root.render(
+          <div data-fusion="desktop">
+            <QuizReader
+              session={twoQuestionMock}
+              sources={[]}
+              busy={false}
+              collecting={false}
+              onReference={vi.fn()}
+              onGrade={vi.fn()}
+              onCollect={vi.fn()}
+              onSubmit={onSubmit}
+              onDelete={vi.fn()}
+            />
+          </div>,
+        )
+      })
+
+      // 1. 0 answered: button MUST be disabled and cannot lock empty mock paper
+      const submitBtn = container.querySelector<HTMLButtonElement>('[data-testid="quiz-mock-submit-btn"]')
+      expect(submitBtn).not.toBeNull()
+      expect(submitBtn?.disabled).toBe(true)
+      act(() => submitBtn?.click())
+      expect(onSubmit).not.toHaveBeenCalled()
+
+      // 2. Answer 1 of 2 questions: clicking submit on desktop MUST open confirmation dialog, not submit directly
+      const firstOpt = container.querySelector<HTMLButtonElement>(".sn-study-option")
+      expect(firstOpt).not.toBeNull()
+      act(() => firstOpt!.click())
+      expect(submitBtn?.disabled).toBe(false)
+      act(() => submitBtn!.click())
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(document.body.textContent).toContain("还有 1 题未作答")
+
+      // Clicking "继续检查" cancels without submitting
+      const cancelBtn = Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "继续检查")
+      expect(cancelBtn).toBeDefined()
+      act(() => cancelBtn!.click())
+      expect(onSubmit).not.toHaveBeenCalled()
+
+      // Clicking submit then "确认交卷" calls onSubmit with drafts
+      act(() => submitBtn!.click())
+      const confirmBtn = Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "确认交卷")
+      expect(confirmBtn).toBeDefined()
+      act(() => confirmBtn!.click())
+      expect(onSubmit).toHaveBeenCalledTimes(1)
+    } finally {
+      HTMLDialogElement.prototype.showModal = origShowModal
+      HTMLDialogElement.prototype.close = origClose
+    }
+  })
+
+  it("renders traceable source-key conflict alert and disables blind grading (A03)", () => {
+    const conflicted = makeSession("instant", false)
+    conflicted.questions[0] = {
+      ...conflicted.questions[0],
+      source_key_conflict: true,
+      source_key_conflict_reason: "第 1 题题钥与原文明确结论直接冲突。",
+      source_key_evidence: "原文：InnoDB 默认数据页大小为 16384 字节。",
+    }
+    const onGrade = vi.fn()
+    act(() => {
+      root.render(
+        <QuizReader
+          session={conflicted}
+          sources={[]}
+          busy={false}
+          collecting={false}
+          onReference={vi.fn()}
+          onGrade={onGrade}
+          onCollect={vi.fn()}
+          onSubmit={vi.fn()}
+          onDelete={vi.fn()}
+        />,
+      )
+    })
+
+    const conflictBox = container.querySelector('[data-testid="quiz-source-conflict-0"]')
+    expect(conflictBox).not.toBeNull()
+    expect(conflictBox?.textContent).toContain("题钥与原文明确结论直接冲突")
+    expect(conflictBox?.textContent).toContain("16384 字节")
+    expect(container.querySelectorAll(".sn-study-option").length).toBe(0)
+    expect(onGrade).not.toHaveBeenCalled()
+  })
+
+  it.each(["fill_blank", "short_answer"] as const)(
+    "renders source-key conflict alert BEFORE %s input without dead input or submit button (P1-1)",
+    (qtype) => {
+      const conflicted = makeSession("instant", false)
+      conflicted.questions[0] = {
+        ...conflicted.questions[0],
+        type: qtype,
+        options: [],
+        answer: "4096 字节",
+        source_key_conflict: true,
+        source_key_conflict_reason: "第 1 题题钥与原文明确数值直接冲突。",
+        source_key_evidence: "原文：InnoDB 默认数据页大小为 16384 字节。",
+      }
+      act(() => {
+        root.render(
+          <QuizReader
+            session={conflicted}
+            sources={[]}
+            busy={false}
+            collecting={false}
+            onReference={vi.fn()}
+            onGrade={vi.fn()}
+            onCollect={vi.fn()}
+            onSubmit={vi.fn()}
+            onDelete={vi.fn()}
+          />,
+        )
+      })
+
+      const conflictBox = container.querySelector('[data-testid="quiz-source-conflict-0"]')
+      expect(conflictBox).not.toBeNull()
+      expect(conflictBox?.textContent).toContain("题钥与原文明确数值直接冲突")
+      expect(conflictBox?.textContent).toContain("16384 字节")
+      expect(container.querySelector(".sn-study-fill")).toBeNull()
+      expect(container.querySelector("textarea")).toBeNull()
+      const submitBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("提交判定") || b.textContent?.includes("提交并查看参考答案"),
+      )
+      expect(submitBtn).toBeUndefined()
+    },
+  )
+
+  it("excludes source-conflicted items from mixed mock quiz unanswered count and accuracy (P1-1)", () => {
+    const base = makeSession("mock", false)
+    const mixedPending: QuizSession = {
+      ...base,
+      id: "quiz-mixed-mock-p11",
+      total_count: 2,
+      questions: [
+        {
+          ...base.questions[0],
+          index: 0,
+          source_key_conflict: true,
+          source_key_conflict_reason: "第 1 题题钥与原文冲突。",
+          source_key_evidence: "原文：3 次握手。",
+        },
+        {
+          index: 1,
+          type: "single_choice",
+          stem: "HTTP 404 表示什么？",
+          options: ["A. 成功", "B. 资源未找到", "C. 重定向", "D. 服务端错误"],
+          answer: null,
+          explanation: "",
+          hint: "",
+          knowledge_point: "HTTP状态码",
+          source_citation: "协议.md",
+        },
+      ],
+    }
+    const onSubmit = vi.fn()
+    act(() => {
+      root.render(
+        <div data-fusion="desktop">
+          <QuizReader
+            session={mixedPending}
+            sources={[]}
+            busy={false}
+            collecting={false}
+            onReference={vi.fn()}
+            onGrade={vi.fn()}
+            onCollect={vi.fn()}
+            onSubmit={onSubmit}
+            onDelete={vi.fn()}
+          />
+        </div>,
+      )
+    })
+
+    // Navigate to question 2 and answer it
+    const q2Nav = container.querySelector<HTMLButtonElement>('button[aria-label^="第 2 题"]')
+    expect(q2Nav).not.toBeNull()
+    act(() => q2Nav!.click())
+    const opts = container.querySelectorAll<HTMLButtonElement>(".sn-study-option")
+    expect(opts.length).toBe(4)
+    act(() => opts[1].click())
+
+    // 1 of 1 gradable question answered -> must NOT claim "还有 1 题未作答" and submits cleanly
+    expect(container.textContent).not.toContain("还有 1 题未作答")
+    expect(container.textContent).toContain("全部 1 道可判分题已作答")
+    const submitBtn = container.querySelector<HTMLButtonElement>('[data-testid="quiz-mock-submit-btn"]')
+    expect(submitBtn?.disabled).toBe(false)
+    act(() => submitBtn!.click())
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+
+    // Completed mixed mock: 1 conflicted + 1 correct -> quizAccuracy must be 100% (1/1), NOT 50% (1/2)
+    const mixedCompleted: QuizSession = {
+      ...mixedPending,
+      status: "completed",
+      correct_count: 1,
+      score: 100,
+      questions: [
+        mixedPending.questions[0],
+        { ...mixedPending.questions[1], answer: "B", explanation: "404 表示未找到。" },
+      ],
+      answers: {
+        "0": {
+          user_answer: "",
+          is_correct: null,
+          conflict_excluded: true,
+          conflict_reason: "第 1 题题钥与原文冲突。",
+          answered_at: "2026-12-29T00:00:00Z",
+        },
+        "1": {
+          user_answer: "B",
+          is_correct: true,
+          answered_at: "2026-12-29T00:00:00Z",
+        },
+      },
+    }
+    expect(quizAccuracy(mixedCompleted)).toEqual({ correct: 1, total: 1, percent: 100 })
+    act(() => {
+      root.render(
+        <QuizReader
+          session={mixedCompleted}
+          sources={[]}
+          busy={false}
+          collecting={false}
+          onReference={vi.fn()}
+          onGrade={vi.fn()}
+          onCollect={vi.fn()}
+          onSubmit={vi.fn()}
+          onDelete={vi.fn()}
+        />,
+      )
+    })
+    expect(container.textContent).toContain("正确率 100%（1/1）")
+  })
+
+  it("renders a prominent non-dismissible warning banner when auto extraction is incomplete (P1-5)", () => {
+    const incompleteSession: QuizSession = {
+      ...makeSession("instant", false),
+      id: "quiz-incomplete-p15",
+      config: {
+        incomplete_extraction: true,
+        incomplete_reason: "已提取 7 题，但达到分批上限时仍有未提取题目（has_more=true），试卷不完整。",
+        extracted_count: 7,
+      },
+    }
+    act(() => {
+      root.render(
+        <QuizReader
+          session={incompleteSession}
+          sources={[]}
+          busy={false}
+          collecting={false}
+          onReference={vi.fn()}
+          onGrade={vi.fn()}
+          onCollect={vi.fn()}
+          onSubmit={vi.fn()}
+          onDelete={vi.fn()}
+        />,
+      )
+    })
+
+    const banner = container.querySelector('[data-testid="quiz-incomplete-extraction-banner"]')
+    expect(banner).not.toBeNull()
+    expect(banner?.textContent).toContain("原卷提取未完整")
+    expect(banner?.textContent).toContain("已提取 7 题")
+    expect(banner?.querySelector("button")).toBeNull()
   })
 })

@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+import hashlib
 import json
 import logging
 from pathlib import Path
 import re
 import sqlite3
+import threading
+import time
 from typing import Any, Literal
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..common import WorkspaceError
-from ..db import WorkspaceStore, utc_now
+from ..db import WorkspaceStore, _sha256_file, utc_now
 from ..providers import tts_adapter
 from ..providers.registry import ProviderRuntimeConfig
 from ..providers.tts_adapter import (
@@ -30,6 +33,12 @@ from .llm_bridge import resolve_forge_provider_runtime, try_parse_json_object
 from .models import ForgeModelSelectionMixin
 
 _LOGGER = logging.getLogger(__name__)
+
+_AUDIO_FILE_SUFFIXES = frozenset({".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac"})
+_DELETE_BUSY_RETRIES = 3
+_DELETE_BUSY_RETRY_DELAY_SECONDS = 0.025
+_IN_FLIGHT_AUDIO_LOCK = threading.Lock()
+_IN_FLIGHT_AUDIO_PATHS: set[Path] = set()
 
 AudioFormatMode = Literal["solo_lecture", "duo_podcast"]
 AudioStyleTone = Literal["conversational", "exam_sprint", "deep_story"]
@@ -162,25 +171,172 @@ def _audio_file_path(store: WorkspaceStore, storage_key: str) -> Path:
     return target
 
 
-def _row_to_audio(row: sqlite3.Row) -> AudioOverviewResponse:
+def inspect_audio_file(
+    store_root: Path,
+    storage_key: str,
+    meta: dict[str, Any] | None = None,
+) -> tuple[str | None, str | None, int | None, str | None]:
+    """Verify a persisted audio file on disk.
+
+    Returns ``(issue_code, detail_message, actual_size, actual_sha256)``.
+    ``issue_code`` is ``None`` only when the recording exists, is non-empty,
+    readable, within ``forge_audio``, and matches any recorded size/sha256.
+    """
+    key = (storage_key or "").strip()
+    if not key:
+        return "missing", "音频文件缺失，请重新合成。", None, None
+    resolved_root = store_root.resolve()
+    audio_root = (resolved_root / "forge_audio").resolve()
+    candidate = resolved_root / key
+    resolved_candidate = candidate.resolve(strict=False)
+    if not resolved_candidate.is_relative_to(audio_root):
+        return "invalid_path", "音频存储路径无效。", None, None
+    if candidate.is_symlink():
+        return "invalid_path", "音频文件包含不受支持的符号链接。", None, None
+    if not candidate.exists():
+        return "missing", "音频文件已丢失，请重新合成。", None, None
+    if not candidate.is_file():
+        return "invalid_path", "音频存储目标不是有效文件。", None, None
+    if resolved_candidate != candidate:
+        return "invalid_path", "音频文件路径存在重定向或符号链接。", None, None
+    try:
+        actual_sha, actual_size = _sha256_file(candidate)
+    except OSError:
+        return "unreadable", "音频文件无法读取，请检查磁盘状态或权限。", None, None
+    if actual_size <= 0:
+        return "truncated", "音频文件为空（0 字节），请重新合成。", 0, actual_sha
+    meta_dict = meta if isinstance(meta, dict) else {}
+    expected_bytes = meta_dict.get("bytes")
+    if isinstance(expected_bytes, int) and not isinstance(expected_bytes, bool) and expected_bytes > 0:
+        if actual_size < expected_bytes:
+            return (
+                "truncated",
+                f"音频文件已截短（登记 {expected_bytes} 字节，实际 {actual_size} 字节），请重新合成。",
+                actual_size,
+                actual_sha,
+            )
+        if actual_size != expected_bytes:
+            return (
+                "size_mismatch",
+                f"音频文件大小与登记不符（登记 {expected_bytes} 字节，实际 {actual_size} 字节），请重新合成。",
+                actual_size,
+                actual_sha,
+            )
+    expected_sha = meta_dict.get("sha256")
+    if isinstance(expected_sha, str) and len(expected_sha.strip()) == 64:
+        if actual_sha.lower() != expected_sha.strip().lower():
+            return (
+                "hash_mismatch",
+                "音频文件内容校验不符（可能已损坏），请重新合成。",
+                actual_size,
+                actual_sha,
+            )
+    return None, None, actual_size, actual_sha
+
+
+def validate_audio_recordings(
+    conn: sqlite3.Connection,
+    store_root: Path,
+    version: int,
+) -> tuple[list[tuple[str, str, int, str]], list[dict[str, Any]]]:
+    """Validate all ready audio overview recordings in ``conn`` against ``store_root``.
+
+    Returns ``(verified_entries, issues)`` where each verified entry is
+    ``(audio_id, storage_key, actual_size, actual_sha256)`` and each issue dict
+    describes a missing, empty, truncated, or corrupted recording.
+    """
+    if version < 32:
+        return [], []
+    rows = conn.execute(
+        "SELECT id, title, audio_storage_key, meta_json "
+        "FROM forge_audio_overviews "
+        "WHERE status = 'ready' "
+        "ORDER BY id"
+    ).fetchall()
+    verified: list[tuple[str, str, int, str]] = []
+    issues: list[dict[str, Any]] = []
+    for row in rows:
+        audio_id = str(row[0])
+        title = str(row[1] or "")
+        storage_key = str(row[2] or "")
+        try:
+            meta = json.loads(row[3] or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        # Legacy draft-like rows with no key and no recorded bytes carry no audio file.
+        if not storage_key and not meta.get("bytes") and not meta.get("sha256"):
+            continue
+        code, detail, actual_size, actual_sha = inspect_audio_file(store_root, storage_key, meta)
+        if code is not None:
+            issues.append(
+                {
+                    "id": audio_id,
+                    "title": title,
+                    "storage_key": storage_key,
+                    "code": code,
+                    "detail": detail or "音频文件校验失败。",
+                    "expected_bytes": meta.get("bytes"),
+                    "actual_size": actual_size,
+                }
+            )
+        else:
+            assert actual_size is not None and actual_sha is not None
+            verified.append((audio_id, storage_key, actual_size, actual_sha))
+    return verified, issues
+
+
+def _row_to_audio(row: sqlite3.Row, *, store_root: Path | None = None) -> AudioOverviewResponse:
     turns_raw = json.loads(row["script_json"] or "[]")
     turns = [AudioScriptTurn.model_validate(t) for t in turns_raw if isinstance(t, dict)]
     audio_id = str(row["id"])
     nb_id = str(row["notebook_id"])
-    has_audio = bool(row["audio_storage_key"]) and row["status"] == "ready"
+    raw_status = str(row["status"])
+    storage_key = str(row["audio_storage_key"] or "")
+    try:
+        meta = json.loads(row["meta_json"] or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+
+    effective_status = raw_status
+    has_audio = bool(storage_key) and raw_status == "ready"
+    if raw_status == "ready":
+        if not storage_key:
+            has_audio = False
+            if meta.get("bytes") or meta.get("sha256"):
+                effective_status = "failed"
+                meta = {
+                    **meta,
+                    "audio_integrity_error": "missing",
+                    "audio_integrity_message": "音频文件缺失，请重新合成（文稿已保留）。",
+                }
+        elif store_root is not None:
+            issue_code, detail, _, _ = inspect_audio_file(store_root, storage_key, meta)
+            if issue_code is not None:
+                effective_status = "failed"
+                has_audio = False
+                meta = {
+                    **meta,
+                    "audio_integrity_error": issue_code,
+                    "audio_integrity_message": f"{detail}（同步文稿已保留）",
+                }
+
     return AudioOverviewResponse(
         id=audio_id,
         notebook_id=nb_id,
         title=str(row["title"]),
         format_mode=row["format_mode"],
-        status=row["status"],
+        status=effective_status,
         turns=turns,
         audio_url=f"/api/v1/notebooks/{nb_id}/forge/audio-overviews/{audio_id}/stream" if has_audio else "",
         audio_mime=str(row["audio_mime"] or "audio/mpeg"),
         duration_seconds=float(row["duration_seconds"] or 0.0),
         tts_config=json.loads(row["tts_config_json"] or "{}"),
         config=json.loads(row["config_json"] or "{}"),
-        meta=json.loads(row["meta_json"] or "{}"),
+        meta=meta,
         source_ids=json.loads(row["source_ids_json"] or "[]"),
         conversation_ids=json.loads(row["conversation_ids_json"] or "[]"),
         created_at=str(row["created_at"]),
@@ -188,42 +344,179 @@ def _row_to_audio(row: sqlite3.Row) -> AudioOverviewResponse:
     )
 
 
-def list_audio_overviews(conn: sqlite3.Connection, notebook_id: str) -> list[AudioOverviewResponse]:
+def list_audio_overviews(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    *,
+    store_root: Path | None = None,
+) -> list[AudioOverviewResponse]:
     rows = conn.execute(
         "SELECT * FROM forge_audio_overviews WHERE notebook_id = ? ORDER BY updated_at DESC, id DESC",
         (notebook_id,),
     ).fetchall()
-    return [_row_to_audio(r) for r in rows]
+    return [_row_to_audio(r, store_root=store_root) for r in rows]
 
 
-def get_audio_overview(conn: sqlite3.Connection, notebook_id: str, audio_id: str) -> AudioOverviewResponse:
+def get_audio_overview(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    audio_id: str,
+    *,
+    store_root: Path | None = None,
+) -> AudioOverviewResponse:
     row = conn.execute(
         "SELECT * FROM forge_audio_overviews WHERE id = ? AND notebook_id = ?",
         (audio_id, notebook_id),
     ).fetchone()
     if row is None:
         raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的音频概览。")
-    return _row_to_audio(row)
+    return _row_to_audio(row, store_root=store_root)
 
 
 def get_audio_overview_bytes(store: WorkspaceStore, notebook_id: str, audio_id: str) -> tuple[bytes, str, str]:
     with store.transaction(write=False) as conn:
         row = conn.execute(
-            "SELECT title, audio_storage_key, audio_mime FROM forge_audio_overviews WHERE id = ? AND notebook_id = ?",
+            "SELECT title, audio_storage_key, audio_mime, meta_json FROM forge_audio_overviews WHERE id = ? AND notebook_id = ?",
             (audio_id, notebook_id),
         ).fetchone()
     if row is None or not row["audio_storage_key"]:
         raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的音频文件。")
-    path = _audio_file_path(store, str(row["audio_storage_key"]))
-    if not path.exists():
-        raise WorkspaceError(404, "audio_file_missing", "音频文件已丢失，请重新合成。")
+    storage_key = str(row["audio_storage_key"])
+    try:
+        meta = json.loads(row["meta_json"] or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    issue_code, detail, _, _ = inspect_audio_file(store.root, storage_key, meta)
+    if issue_code == "missing":
+        raise WorkspaceError(404, "audio_file_missing", detail or "音频文件已丢失，请重新合成。")
+    if issue_code == "invalid_path":
+        raise WorkspaceError(400, "invalid_storage_key", detail or "音频存储路径无效。")
+    if issue_code is not None:
+        raise WorkspaceError(422, "audio_file_corrupted", detail or "音频文件已损坏或被截短，请重新合成。")
+    path = _audio_file_path(store, storage_key)
     clean_title = re.sub(r'[\\/:*?"<>|\r\n]+', "_", str(row["title"] or "podcast").strip())[:80]
     return path.read_bytes(), str(row["audio_mime"] or "audio/mpeg"), f"{clean_title or 'podcast'}.mp3"
 
 
+def _is_busy_os_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    return winerror in (5, 32, 33)
+
+
+def _remove_audio_file_with_retry(
+    store: WorkspaceStore,
+    path: Path,
+    *,
+    max_attempts: int = _DELETE_BUSY_RETRIES,
+) -> tuple[bool, OSError | None]:
+    """Attempt to remove an audio file with short retries for transient lock release."""
+    if not path.exists() and not path.is_symlink():
+        return True, None
+    attempts = max(1, int(max_attempts))
+    last_err: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            path.unlink()
+            last_err = None
+            break
+        except FileNotFoundError:
+            last_err = None
+            break
+        except OSError as exc:
+            last_err = exc
+            if _is_busy_os_error(exc) and attempt + 1 < attempts:
+                time.sleep(_DELETE_BUSY_RETRY_DELAY_SECONDS)
+                continue
+            return False, exc
+    if path.exists():
+        return False, last_err or PermissionError("audio file still exists after unlink")
+    audio_root = (store.root / "forge_audio").resolve(strict=False)
+    if path.parent != audio_root:
+        with suppress(OSError):
+            path.parent.rmdir()
+    return True, None
+
+
+def registered_audio_paths(
+    conn: sqlite3.Connection,
+    store_root: Path,
+    version: int,
+) -> set[Path]:
+    """Return resolved disk paths for all audio files still referenced in ``forge_audio_overviews``."""
+    if version < 32:
+        return set()
+    resolved_root = store_root.resolve()
+    audio_root = (resolved_root / "forge_audio").resolve()
+    paths: set[Path] = set()
+    for (storage_key,) in conn.execute(
+        "SELECT audio_storage_key FROM forge_audio_overviews WHERE audio_storage_key != ''"
+    ):
+        key = str(storage_key or "").strip()
+        if not key:
+            continue
+        candidate = (resolved_root / key).resolve(strict=False)
+        if candidate.is_relative_to(audio_root):
+            paths.add(candidate)
+    return paths
+
+
+def find_unreferenced_audio_files(
+    conn: sqlite3.Connection,
+    store_root: Path,
+    version: int,
+) -> list[Path]:
+    """Find orphaned audio files under ``forge_audio`` not referenced by any DB row."""
+    resolved_root = store_root.resolve()
+    audio_root = resolved_root / "forge_audio"
+    if not audio_root.exists() or audio_root.is_symlink() or not audio_root.is_dir():
+        return []
+    registered = registered_audio_paths(conn, resolved_root, version)
+    orphans: list[Path] = []
+    for entry in sorted(audio_root.rglob("*")):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if entry.suffix.lower() not in _AUDIO_FILE_SUFFIXES:
+            continue
+        resolved = entry.resolve(strict=False)
+        if resolved not in registered:
+            orphans.append(resolved)
+    return orphans
+
+
+def cleanup_unreferenced_audio_files(store: WorkspaceStore) -> tuple[int, list[Path]]:
+    """Safely remove unreferenced audio files after rechecking active DB references."""
+    with store.transaction(write=False) as conn:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        candidates = find_unreferenced_audio_files(conn, store.root, version)
+    if not candidates:
+        return 0, []
+    cleaned = 0
+    still_busy: list[Path] = []
+    resolved_root = store.root.resolve()
+    for path in candidates:
+        resolved_path = path.resolve(strict=False)
+        with _IN_FLIGHT_AUDIO_LOCK:
+            if resolved_path in _IN_FLIGHT_AUDIO_PATHS:
+                continue
+        with store.transaction(write=False) as conn:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if resolved_path in registered_audio_paths(conn, resolved_root, version):
+                continue
+        with _IN_FLIGHT_AUDIO_LOCK:
+            if resolved_path in _IN_FLIGHT_AUDIO_PATHS:
+                continue
+            removed, _ = _remove_audio_file_with_retry(store, path, max_attempts=1)
+        if removed:
+            cleaned += 1
+        else:
+            still_busy.append(path)
+    return cleaned, still_busy
+
+
 def delete_audio_overview(store: WorkspaceStore, notebook_id: str, audio_id: str) -> None:
-    storage_key = ""
-    with store.transaction(write=True) as conn:
+    with store.transaction(write=False) as conn:
         row = conn.execute(
             "SELECT audio_storage_key FROM forge_audio_overviews WHERE id = ? AND notebook_id = ?",
             (audio_id, notebook_id),
@@ -231,14 +524,30 @@ def delete_audio_overview(store: WorkspaceStore, notebook_id: str, audio_id: str
         if row is None:
             raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的音频概览。")
         storage_key = str(row["audio_storage_key"] or "")
-        conn.execute("DELETE FROM forge_audio_overviews WHERE id = ? AND notebook_id = ?", (audio_id, notebook_id))
+
     if storage_key:
-        try:
-            p = _audio_file_path(store, storage_key)
-            if p.exists():
-                p.unlink()
-        except Exception:
-            pass
+        target = _audio_file_path(store, storage_key)
+        removed, err = _remove_audio_file_with_retry(store, target)
+        if not removed:
+            if err is not None and _is_busy_os_error(err):
+                raise WorkspaceError(
+                    409,
+                    "audio_file_busy",
+                    "音频文件正被播放或被其他程序占用，暂时无法删除。请停止播放或关闭占用程序后重试。",
+                ) from None
+            raise WorkspaceError(
+                500,
+                "audio_delete_failed",
+                "删除音频文件失败，请检查文件权限后重试。",
+            ) from None
+
+    with store.transaction(write=True) as conn:
+        cursor = conn.execute(
+            "DELETE FROM forge_audio_overviews WHERE id = ? AND notebook_id = ?",
+            (audio_id, notebook_id),
+        )
+        if cursor.rowcount != 1:
+            raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的音频概览。")
 
 
 async def _generate_podcast_script(
@@ -279,6 +588,7 @@ async def _generate_podcast_script(
             allow_empty_evidence=req.allow_free_generation,
             budget=audio_budget,
             query_hint=query_hint or None,
+            coverage_hint=req.extra_prompt.strip(),
         )
         if target_err is not None:
             raise target_err
@@ -376,7 +686,7 @@ async def _generate_podcast_script(
         hooks=[str(h).strip()[:120] for h in (parsed.get("hooks") or []) if str(h).strip()][:5],
         turns=turns,
     )
-    return preview, bundle, target, res.provider_name, res.model
+    return preview, bundle, target, res.provider_name, res.model, res.subscription_login
 
 
 async def preview_audio_script(
@@ -384,24 +694,31 @@ async def preview_audio_script(
     notebook_id: str,
     req: AudioOverviewCreateRequest,
 ) -> AudioScriptPreviewResponse:
-    preview, _bundle, _target, _prov, _model = await _generate_podcast_script(store, notebook_id, req)
+    preview, _bundle, _target, _prov, _model, _sub_login = await _generate_podcast_script(store, notebook_id, req)
     return preview
 
 
 @contextmanager
 def _new_recording(path: Path, content: bytes) -> Iterator[None]:
     """Keep the new file only when both the write and enclosing database commit succeed."""
-    stream = path.open("xb")
+    resolved = path.resolve(strict=False)
+    with _IN_FLIGHT_AUDIO_LOCK:
+        _IN_FLIGHT_AUDIO_PATHS.add(resolved)
     try:
-        with stream:
-            stream.write(content)
-        yield
-    except BaseException:
+        stream = path.open("xb")
         try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            _LOGGER.warning("Failed to remove an uncommitted audio recording")
-        raise
+            with stream:
+                stream.write(content)
+            yield
+        except BaseException:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                _LOGGER.warning("Failed to remove an uncommitted audio recording")
+            raise
+    finally:
+        with _IN_FLIGHT_AUDIO_LOCK:
+            _IN_FLIGHT_AUDIO_PATHS.discard(resolved)
 
 
 async def create_audio_overview(
@@ -417,6 +734,7 @@ async def create_audio_overview(
     conversation_ids: list[str] = list(req.conversation_ids or [])
     script_provider = ""
     script_model = ""
+    script_subscription_login: Any = None
     hooks: list[str] = []
 
     if req.confirmed_turns:
@@ -438,7 +756,7 @@ async def create_audio_overview(
                 raise WorkspaceError(404, "notebook_not_found", "未找到对应活跃课程。")
             final_title = req.title.strip() or f"{nb['title']} · 音频概览"
     else:
-        preview, bundle, _target, script_provider, script_model = await _generate_podcast_script(
+        preview, bundle, _target, script_provider, script_model, script_subscription_login = await _generate_podcast_script(
             store, notebook_id, req, on_stage=on_stage
         )
         turns = preview.turns
@@ -532,7 +850,9 @@ async def create_audio_overview(
         on_stage("saving", "正在保存音频概览与同步文稿…", 94, tts_label)
 
     now = utc_now()
+    llm_bridge.verify_subscription_commit_login(script_subscription_login)
     with _new_recording(out_path, full_mp3), store.transaction(write=True) as conn:
+        llm_bridge.verify_subscription_commit_login(script_subscription_login)
         conn.execute(
             """
             INSERT INTO forge_audio_overviews (
@@ -568,6 +888,7 @@ async def create_audio_overview(
                         "tts_model": req.tts.model_id,
                         "hooks": hooks,
                         "bytes": len(full_mp3),
+                        "sha256": hashlib.sha256(full_mp3).hexdigest(),
                     },
                     ensure_ascii=False,
                 ),
@@ -577,4 +898,4 @@ async def create_audio_overview(
                 now,
             ),
         )
-        return get_audio_overview(conn, notebook_id, audio_id)
+        return get_audio_overview(conn, notebook_id, audio_id, store_root=store.root)

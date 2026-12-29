@@ -140,6 +140,8 @@ try {
   if (items.length > 0 && outputDir) {
     fs.mkdirSync(outputDir, { recursive: true });
     const page = await context.newPage();
+    // A single invisible element must not consume the entire batch deadline.
+    page.setDefaultTimeout(5000);
     await page.setContent(
       `<!doctype html><html><head><meta charset="utf-8"><style>
       * { box-sizing: border-box; }
@@ -259,20 +261,43 @@ try {
           await page.locator("#mermaidBox").screenshot({ path: outPath });
           results[id] = { ok: true, path: outPath };
         } else if (kind === "svg") {
-          const ok = await page.evaluate(async ({ svgMarkup, w, bgColor }) => {
+          await page.evaluate(async ({ svgMarkup, w, h, bgColor }) => {
             const stage = document.getElementById("stage");
             stage.style.background = bgColor;
+            // Chromium can decode a zero-sized viewBox as an empty image with a
+            // fallback size. Inspect the detached XML only, never mount its nodes.
+            const root = new DOMParser().parseFromString(svgMarkup, "image/svg+xml").documentElement;
+            const view = root.viewBox?.baseVal;
+            if (root.localName !== "svg" ||
+                (root.hasAttribute("viewBox") && !(view?.width > 0 && view.height > 0)) ||
+                ["width", "height"].some(key => parseFloat(root.getAttribute(key)) <= 0)) {
+              throw new Error("Invalid SVG viewport");
+            }
             const img = new Image();
             img.id = "svgBox";
-            img.style.maxWidth = w + "px";
+            // A viewBox alone supplies a ratio, but no width for the shrink-to-fit stage.
+            // Keep SVG in image mode and let Chromium resolve its intrinsic ratio.
+            img.style.width = w + "px";
+            img.style.display = "block";
             img.style.background = bgColor;
             img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgMarkup);
             stage.replaceChildren(img);
-            await img.decode();
-            return true;
-          }, { svgMarkup: code, w: width, bgColor: bg });
-          if (!ok) throw new Error("Empty SVG");
-          await page.waitForTimeout(40);
+            const timer = setTimeout(() => img.removeAttribute("src"), 5000);
+            try {
+              await img.decode();
+            } finally {
+              clearTimeout(timer);
+            }
+            const height = img.getBoundingClientRect().height;
+            if (height > h) {
+              img.style.width = (w * h / height) + "px";
+              img.style.height = h + "px";
+            }
+            const box = img.getBoundingClientRect();
+            if (!(box.width >= 1 && box.height >= 1 && box.width <= w && box.height <= h)) {
+              throw new Error("Invalid SVG dimensions");
+            }
+          }, { svgMarkup: code, w: width, h: height, bgColor: bg });
           await page.locator("#svgBox").screenshot({ path: outPath });
           results[id] = { ok: true, path: outPath };
         } else if (kind === "formula") {
@@ -297,6 +322,8 @@ try {
       } catch (err) {
         results[id] = { ok: false, error: String(err && err.message ? err.message : err) };
       }
+      // Only acknowledge complete screenshots, even if a later item stalls.
+      if (results[id].ok) console.log("__VIS_DONE__:" + JSON.stringify(id));
     }
     await page.close();
   }

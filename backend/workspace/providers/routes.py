@@ -495,6 +495,13 @@ async def stream_playground_v4(
     """Direct v4 natural-mixed SSE stream for /playground/genui live model verification."""
     with store.transaction(write=False) as conn:
         runtime = get_provider_runtime(conn, payload.provider_id, require_enabled=True)
+    model_entry = runtime.find_model(payload.model)
+    if runtime.models and (model_entry is None or not model_entry.enabled):
+        raise WorkspaceError(
+            422,
+            "model_selection_invalid",
+            f"模型「{runtime.name} · {payload.model}」已停用或不存在，请重新选择模型。",
+        )
 
     queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
     started = time.perf_counter()

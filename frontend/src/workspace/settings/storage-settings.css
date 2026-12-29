@@ -795,9 +795,42 @@
     max-width: 52%;
   }
 }
-.sn-storage-content-locations { display: grid; gap: .55rem; }
+.sn-storage-content-locations { display: grid; gap: .65rem; padding-top: 8px; border-top: 1px solid var(--s-border); }
 .sn-storage-content-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .sn-storage-content-locations p { margin: 0; overflow-wrap: anywhere; }
+
+/* Item 133 Batch 2C: Flatten storage summary into open 780px hairline rows */
+.sn-storage.sn-setting-page {
+  max-width: 780px;
+}
+
+.sn-storage .sn-storage-summary {
+  border: 0;
+  border-top: 1px solid var(--s-border);
+  border-bottom: 1px solid var(--s-border);
+  border-radius: 0;
+  background: transparent;
+}
+
+.sn-storage .sn-storage-row {
+  padding: 11px 0;
+}
+
+.sn-storage .sn-storage-row dt {
+  font-size: calc(13px * var(--sn-scale, 1));
+  font-weight: 600;
+  color: var(--s-ink);
+}
+
+.sn-storage .sn-storage-row dd {
+  color: var(--s-muted);
+}
+
+.sn-storage .sn-storage-modes {
+  background: var(--s-rail);
+  border: 1px solid var(--s-border);
+  border-radius: 9px;
+}
 .sn-personalize-quiz-defaults {
   display: grid;
   gap: 0.75rem;

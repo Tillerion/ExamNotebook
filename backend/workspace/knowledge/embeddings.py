@@ -116,7 +116,7 @@ def local_model_state() -> str:
     return "unverified"
 
 
-def _get_model(model_name: str = DEFAULT_EMBEDDING_MODEL) -> Any | None:
+def _get_model(model_name: str = DEFAULT_EMBEDDING_MODEL, *, cache_only: bool = False) -> Any | None:
     if embeddings_disabled():
         return None
     cache_dir = default_model_cache_dir()
@@ -137,10 +137,11 @@ def _get_model(model_name: str = DEFAULT_EMBEDDING_MODEL) -> Any | None:
             from fastembed import TextEmbedding
 
             from ...cloud.policy import CLOUD
-            local_only = CLOUD or fp[3]
+            local_only = cache_only or CLOUD or fp[3]
             if local_only and fp[2] == 0:
                 # An unprovisioned offline/cloud cache has no weights. Keep lexical retrieval.
-                _UNAVAILABLE_FINGERPRINTS[model_name] = fp
+                if not cache_only:
+                    _UNAVAILABLE_FINGERPRINTS[model_name] = fp
                 return None
             cache_dir.mkdir(parents=True, exist_ok=True)
             options = {"local_files_only": True} if local_only else {}
@@ -150,6 +151,9 @@ def _get_model(model_name: str = DEFAULT_EMBEDDING_MODEL) -> Any | None:
             _FAILED_MODELS.discard(model_name)
             return model
         except Exception as exc:  # pragma: no cover - depends on offline host state
+            if cache_only:
+                # A preview cache miss must not disable a later regular query.
+                return None
             logger.warning("Failed to initialize local embedding model %s: %s", model_name, exc)
             _FAILED_MODELS.add(model_name)
             _UNAVAILABLE_FINGERPRINTS[model_name] = _model_cache_fingerprint(cache_dir)
@@ -212,12 +216,13 @@ def embed_query(
     query: str,
     *,
     model_name: str = DEFAULT_EMBEDDING_MODEL,
+    cache_only: bool = False,
 ) -> np.ndarray | None:
     """Embed a user query into a normalized float32 vector."""
     cleaned = query.strip()
     if not cleaned or embeddings_disabled():
         return None
-    model = _get_model(model_name)
+    model = _get_model(model_name, cache_only=True) if cache_only else _get_model(model_name)
     if model is None:
         return None
     prompt = (

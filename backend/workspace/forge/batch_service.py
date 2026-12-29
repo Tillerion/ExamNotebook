@@ -25,7 +25,10 @@ from .content_service import create_report
 from .exam_service import create_exam_paper
 from .flashcard_service import generate_flashcards_batch
 from .grounding import ConfirmedSources, ready_forge_sources
+from ..providers.adapters import bind_http_attempt_budget
 from .llm_bridge import (
+    ForgeRecipients,
+    bind_forge_recipients,
     is_fatal_access_or_model_error,
     is_fatal_auth_error,
     resolve_critic_provider_runtime,
@@ -478,16 +481,208 @@ def _recount_batch_stats(conn: sqlite3.Connection, batch_id: str) -> tuple[int, 
     )
 
 
+def _reconcile_persisted_batch_item(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    kind: str,
+    batch_id: str,
+    item_row: sqlite3.Row,
+) -> tuple[str | None, str, str, int] | None:
+    """Check whether a batch item's artifact was already committed to its business table before crash."""
+    item_id = str(item_row["id"])
+    if kind == "report":
+        row = conn.execute(
+            """
+            SELECT id, title FROM forge_assets
+            WHERE notebook_id = ? AND kind = 'report'
+              AND (
+                  (json_extract(meta_json, '$.batch_id') = ? AND json_extract(meta_json, '$.batch_item_id') = ?)
+                  OR json_extract(meta_json, '$.client_request_id') = ?
+              )
+            ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (notebook_id, batch_id, item_id, f"fbatch:{batch_id}:{item_id}"),
+        ).fetchone()
+        if row is not None:
+            return str(row["id"]), "report", str(row["title"]), 1
+        return None
+
+    if kind == "exam_paper":
+        row = conn.execute(
+            """
+            SELECT id, title FROM forge_assets
+            WHERE notebook_id = ? AND kind = 'exam_paper'
+              AND json_extract(meta_json, '$.batch_id') = ?
+              AND json_extract(meta_json, '$.batch_item_id') = ?
+            ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (notebook_id, batch_id, item_id),
+        ).fetchone()
+        if row is not None:
+            return str(row["id"]), "exam_paper", str(row["title"]), 1
+        return None
+
+    if kind == "quiz":
+        row = conn.execute(
+            """
+            SELECT id, title, total_count FROM forge_quiz_sessions
+            WHERE notebook_id = ?
+              AND json_extract(config_json, '$.batch_id') = ?
+              AND json_extract(config_json, '$.batch_item_id') = ?
+            ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (notebook_id, batch_id, item_id),
+        ).fetchone()
+        if row is not None:
+            return str(row["id"]), "quiz", str(row["title"]), int(row["total_count"] or 0)
+        return None
+
+    if kind == "flashcards":
+        payload = _safe_json_loads(item_row["payload_json"])
+        progress = payload.pop(_CARD_PROGRESS, None)
+        saved_count = int(item_row["result_count"] or 0)
+        if not isinstance(progress, dict) or not isinstance(payload.get("source_ids"), list):
+            return None
+        ids, hashes, finished = progress.get("ids"), progress.get("fronts"), progress.get("finished")
+        if (
+            finished is not True
+            or not isinstance(ids, list)
+            or not isinstance(hashes, list)
+            or not all(isinstance(x, str) and x for x in ids + hashes)
+            or len(ids) != saved_count
+            or len(set(ids)) != saved_count
+            or len(set(hashes)) != saved_count
+            or progress != _card_progress(batch_id, item_id, payload, ids, frozenset(hashes), finished)
+        ):
+            return None
+        result_id: str | None = None
+        if ids:
+            ph = ",".join("?" for _ in ids)
+            live = {
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT id FROM forge_flashcards WHERE notebook_id = ? AND id IN ({ph})",
+                    (notebook_id, *ids),
+                )
+            }
+            result_id = next((cid for cid in ids if cid in live), None)
+        label = str(item_row["label"])
+        return result_id, "flashcards", f"{label} · 新增 {len(ids)} 张闪卡", len(ids)
+
+    return None
+
+
+def _apply_reconciled_item(
+    conn: sqlite3.Connection,
+    item_id: str,
+    reconciled: tuple[str | None, str, str, int],
+    *,
+    now: str,
+) -> None:
+    res_id, res_kind, res_title, res_count = reconciled
+    conn.execute(
+        """
+        UPDATE forge_batch_items
+        SET status = 'completed',
+            result_id = ?,
+            result_kind = ?,
+            result_title = ?,
+            result_count = ?,
+            error_message = '',
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            res_id,
+            res_kind,
+            sanitize_batch_text(res_title, max_len=160),
+            int(res_count),
+            now,
+            item_id,
+        ),
+    )
+
+
+def _finalize_recovered_batch_status(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    *,
+    total_items: int,
+    now: str,
+    interrupted_message: str = RESTART_INTERRUPTED_MESSAGE,
+) -> str:
+    """Set the accurate post-recovery batch status, auto-completing if all items are already done."""
+    completed_cnt, failed_cnt, queued_cnt, cancelled_cnt = _recount_batch_stats(conn, batch_id)
+    if (
+        failed_cnt == 0
+        and queued_cnt == 0
+        and cancelled_cnt == 0
+        and completed_cnt > 0
+        and (total_items == 0 or completed_cnt >= total_items)
+    ):
+        conn.execute(
+            """
+            UPDATE forge_batch_jobs
+            SET status = 'completed',
+                completed_items = ?,
+                failed_items = 0,
+                error_message = '',
+                updated_at = ?,
+                finished_at = COALESCE(finished_at, ?)
+            WHERE id = ?
+            """,
+            (completed_cnt, now, now, batch_id),
+        )
+        return "completed"
+    if failed_cnt == 0 and queued_cnt == 0 and cancelled_cnt > 0:
+        cancel_msg = (
+            f"已取消剩余任务（已保留 {completed_cnt} 项已完成成果）"
+            if completed_cnt > 0
+            else "已取消批量任务"
+        )
+        conn.execute(
+            """
+            UPDATE forge_batch_jobs
+            SET status = 'cancelled',
+                completed_items = ?,
+                failed_items = 0,
+                error_message = ?,
+                updated_at = ?,
+                finished_at = COALESCE(finished_at, ?)
+            WHERE id = ?
+            """,
+            (completed_cnt, cancel_msg, now, now, batch_id),
+        )
+        return "cancelled"
+    conn.execute(
+        """
+        UPDATE forge_batch_jobs
+        SET status = 'paused_error',
+            completed_items = ?,
+            failed_items = ?,
+            error_message = ?,
+            updated_at = ?,
+            finished_at = NULL
+        WHERE id = ?
+        """,
+        (completed_cnt, failed_cnt, interrupted_message, now, batch_id),
+    )
+    return "paused_error"
+
+
 def recover_interrupted_forge_batches(
     store: WorkspaceStore,
     *,
     active_batch_ids: Collection[str] = (),
 ) -> int:
-    """Safely transition orphaned running/queued batches after server restart into paused_error."""
+    """Reconcile already-persisted artifacts and recover orphaned batches after server restart."""
     active_set = set(active_batch_ids)
     with store.transaction(write=False) as conn:
         batch_rows = conn.execute(
-            "SELECT id FROM forge_batch_jobs WHERE status IN ('running', 'queued')"
+            """
+            SELECT id FROM forge_batch_jobs
+            WHERE status IN ('running', 'queued', 'paused_error')
+            """
         ).fetchall()
         item_batch_rows = conn.execute(
             "SELECT DISTINCT batch_id FROM forge_batch_items WHERE status = 'running'"
@@ -505,29 +700,62 @@ def recover_interrupted_forge_batches(
             if batch_id in active_set:
                 continue
             row = conn.execute(
-                "SELECT id, status FROM forge_batch_jobs WHERE id = ?",
+                "SELECT id, notebook_id, kind, status, total_items FROM forge_batch_jobs WHERE id = ?",
                 (batch_id,),
             ).fetchone()
             if row is None:
                 continue
-            running_items = conn.execute(
-                "UPDATE forge_batch_items SET status = 'failed', error_message = ?, updated_at = ? "
-                "WHERE batch_id = ? AND status = 'running'",
-                (RESTART_INTERRUPTED_MESSAGE, now, batch_id),
-            ).rowcount
-            if str(row["status"]) in ("running", "queued") or running_items > 0:
-                completed_cnt, failed_cnt, _, _ = _recount_batch_stats(conn, batch_id)
-                conn.execute(
-                    """
-                    UPDATE forge_batch_jobs
-                    SET status = 'paused_error',
-                        completed_items = ?,
-                        failed_items = ?,
-                        error_message = ?,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (completed_cnt, failed_cnt, RESTART_INTERRUPTED_MESSAGE, now, batch_id),
+            notebook_id = str(row["notebook_id"])
+            kind = str(row["kind"])
+            orig_status = str(row["status"])
+            total_items = int(row["total_items"] or 0)
+
+            running_rows = conn.execute(
+                "SELECT * FROM forge_batch_items WHERE batch_id = ? AND status = 'running' ORDER BY item_index ASC",
+                (batch_id,),
+            ).fetchall()
+            reconciled_running = 0
+            interrupted_running = 0
+            for item_row in running_rows:
+                reconciled = _reconcile_persisted_batch_item(conn, notebook_id, kind, batch_id, item_row)
+                if reconciled is not None:
+                    _apply_reconciled_item(conn, str(item_row["id"]), reconciled, now=now)
+                    reconciled_running += 1
+                else:
+                    conn.execute(
+                        "UPDATE forge_batch_items SET status = 'failed', error_message = ?, updated_at = ? "
+                        "WHERE id = ? AND status = 'running'",
+                        (RESTART_INTERRUPTED_MESSAGE, now, str(item_row["id"])),
+                    )
+                    interrupted_running += 1
+
+            # Also reconcile any previously-failed or queued items whose artifact is already persisted.
+            reconcilable_rows = conn.execute(
+                "SELECT * FROM forge_batch_items WHERE batch_id = ? AND status IN ('failed', 'queued') AND result_id IS NULL ORDER BY item_index ASC",
+                (batch_id,),
+            ).fetchall()
+            reconciled_other = 0
+            for item_row in reconcilable_rows:
+                reconciled = _reconcile_persisted_batch_item(conn, notebook_id, kind, batch_id, item_row)
+                if reconciled is not None:
+                    _apply_reconciled_item(conn, str(item_row["id"]), reconciled, now=now)
+                    reconciled_other += 1
+
+            completed_cnt, failed_cnt, queued_cnt, cancelled_cnt = _recount_batch_stats(conn, batch_id)
+            all_done = (
+                failed_cnt == 0
+                and queued_cnt == 0
+                and cancelled_cnt == 0
+                and completed_cnt > 0
+                and (total_items == 0 or completed_cnt >= total_items)
+            )
+            if orig_status in ("running", "queued") or running_rows or reconciled_other > 0 or (orig_status == "paused_error" and all_done):
+                _finalize_recovered_batch_status(
+                    conn,
+                    batch_id,
+                    total_items=total_items,
+                    now=now,
+                    interrupted_message=RESTART_INTERRUPTED_MESSAGE,
                 )
                 recovered += 1
     return recovered
@@ -902,6 +1130,7 @@ class ForgeBatchManager:
                     recipient_revision=shared_clean.get("recipient_revision") or "",
                     model=shared_clean.get("model"),
                     reasoning_effort=shared_clean.get("reasoning_effort"),
+                    strict_slots=True,
                 )
                 critic = None
                 if req.kind in ("exam_paper", "quiz") and shared_clean.get("quality_mode") == "deep":
@@ -1146,6 +1375,28 @@ class ForgeBatchManager:
                         self._cancelled_batches.discard(batch_id)
                         reserved_active = True
 
+                    # Reconcile any persisted items before retrying; if all items are already
+                    # completed, finalize idempotently instead of getting stuck with 409.
+                    if item_id is None:
+                        b_kind = str(row["kind"])
+                        b_total = int(row["total_items"] or 0)
+                        pending_rows = conn.execute(
+                            "SELECT * FROM forge_batch_items WHERE batch_id = ? AND status IN ('failed', 'queued', 'running') ORDER BY item_index ASC",
+                            (batch_id,),
+                        ).fetchall()
+                        for prow in pending_rows:
+                            reconciled = _reconcile_persisted_batch_item(conn, notebook_id, b_kind, batch_id, prow)
+                            if reconciled is not None:
+                                _apply_reconciled_item(conn, str(prow["id"]), reconciled, now=now)
+                        c_cnt, f_cnt, q_cnt, x_cnt = _recount_batch_stats(conn, batch_id)
+                        if f_cnt == 0 and q_cnt == 0 and x_cnt == 0 and c_cnt > 0 and (b_total == 0 or c_cnt >= b_total):
+                            if str(row["status"]) != "completed":
+                                _finalize_recovered_batch_status(conn, batch_id, total_items=b_total, now=now)
+                            done_response = self._load_batch(conn, notebook_id, batch_id)
+                            with self._lock:
+                                self._active_batch_ids.discard(batch_id)
+                            return done_response
+
                     channel_key, retry_targets, preview = _retry_targets(conn, row, item_id, self._confirmation_epoch)
                     if confirmation != (preview.confirmation if preview else None):
                         raise WorkspaceError(
@@ -1234,23 +1485,50 @@ class ForgeBatchManager:
         *,
         confirmed_sources: ConfirmedSources | None = None,
     ) -> tuple[str | None, str, str, int]:
-        if kind == "flashcards":
-            return await _generate_item_cards(store, notebook_id, batch_id, item_id, label, payload_dict, saved_count, confirmed_sources=confirmed_sources)
-        model_cls = _ITEM_REQUEST_MODELS[kind]
-        parsed_req = model_cls.model_validate(payload_dict)
+        rec_pairs: list[tuple[str, str]] = []
+        primary_rev = payload_dict.get("recipient_revision")
+        primary_mod = str(payload_dict.get("model") or "").strip()
+        if isinstance(primary_rev, str) and primary_rev and primary_mod:
+            rec_pairs.append((primary_rev, primary_mod))
+        critic_rev = payload_dict.get("critic_recipient_revision")
+        critic_mod = str(payload_dict.get("critic_model") or "").strip()
+        if isinstance(critic_rev, str) and critic_rev and critic_mod:
+            rec_pairs.append((critic_rev, critic_mod))
+        recipients: ForgeRecipients = tuple(rec_pairs)
 
-        if kind == "quiz":
-            session = await create_quiz_session(store, notebook_id, parsed_req, confirmed_sources=confirmed_sources)
-            return session.id, "quiz", session.title, int(session.total_count)
-        if kind == "report":
-            asset = await create_report(store, notebook_id, parsed_req, confirmed_sources=confirmed_sources)
-            return asset.id, "report", asset.title, 1
-        if kind == "exam_paper":
-            if getattr(parsed_req, "paper_count", 1) != 1:
-                parsed_req = parsed_req.model_copy(update={"paper_count": 1})
-            asset = await create_exam_paper(store, notebook_id, parsed_req, confirmed_sources=confirmed_sources)
-            return asset.id, "exam_paper", asset.title, 1
-        raise WorkspaceError(422, "invalid_input", f"不支持的批量类型：{kind}")
+        with bind_forge_recipients(store, recipients):
+            if kind == "flashcards":
+                return await _generate_item_cards(store, notebook_id, batch_id, item_id, label, payload_dict, saved_count, confirmed_sources=confirmed_sources)
+            with store.transaction(write=False) as conn:
+                item_row = conn.execute(
+                    "SELECT * FROM forge_batch_items WHERE id = ? AND batch_id = ?",
+                    (item_id, batch_id),
+                ).fetchone()
+                if item_row is not None:
+                    reconciled = _reconcile_persisted_batch_item(conn, notebook_id, kind, batch_id, item_row)
+                    if reconciled is not None:
+                        return reconciled
+            model_cls = _ITEM_REQUEST_MODELS[kind]
+            parsed_req = model_cls.model_validate(payload_dict)
+
+            if kind == "quiz":
+                session = await create_quiz_session(
+                    store, notebook_id, parsed_req, confirmed_sources=confirmed_sources, batch_provenance=(batch_id, item_id)
+                )
+                return session.id, "quiz", session.title, int(session.total_count)
+            if kind == "report":
+                asset = await create_report(
+                    store, notebook_id, parsed_req, confirmed_sources=confirmed_sources, batch_provenance=(batch_id, item_id)
+                )
+                return asset.id, "report", asset.title, 1
+            if kind == "exam_paper":
+                if getattr(parsed_req, "paper_count", 1) != 1:
+                    parsed_req = parsed_req.model_copy(update={"paper_count": 1})
+                asset = await create_exam_paper(
+                    store, notebook_id, parsed_req, confirmed_sources=confirmed_sources, batch_provenance=(batch_id, item_id)
+                )
+                return asset.id, "exam_paper", asset.title, 1
+            raise WorkspaceError(422, "invalid_input", f"不支持的批量类型：{kind}")
 
     async def _run_batch(
         self,
@@ -1340,19 +1618,24 @@ class ForgeBatchManager:
                                 (start_now, batch_id),
                             )
 
+                    prior_attempts = attempts
+                    item_http_attempts = 0
                     try:
-                        with manager.lease() as store:
-                            result_id, result_kind, result_title, result_count = await self._execute_single_item(
-                                store,
-                                notebook_id,
-                                kind,
-                                label,
-                                payload_dict,
-                                batch_id,
-                                item_id,
-                                saved_count,
-                                confirmed_sources=retry_targets[item_id] if retry_targets is not None else None,
-                            )
+                        with manager.lease() as store, bind_http_attempt_budget(max_attempts=0) as item_http_tracker:
+                            try:
+                                result_id, result_kind, result_title, result_count = await self._execute_single_item(
+                                    store,
+                                    notebook_id,
+                                    kind,
+                                    label,
+                                    payload_dict,
+                                    batch_id,
+                                    item_id,
+                                    saved_count,
+                                    confirmed_sources=retry_targets[item_id] if retry_targets is not None else None,
+                                )
+                            finally:
+                                item_http_attempts = item_http_tracker.http_attempts
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -1361,6 +1644,13 @@ class ForgeBatchManager:
                         err_msg = sanitize_batch_text(raw_err, max_len=240) or "该子项生成失败，请稍后重试。"
                         if not isinstance(exc, WorkspaceError):
                             _LOGGER.exception("Unexpected error in Forge batch item %s", item_id)
+                        reconciled_attempts = prior_attempts + max(1, item_http_attempts)
+                        _LOGGER.info(
+                            "Forge batch item failed: item_id=%s http_attempts=%d reported_attempts=%d",
+                            item_id,
+                            item_http_attempts,
+                            reconciled_attempts,
+                        )
 
                         fail_now = utc_now()
                         with manager.lease() as store:
@@ -1369,11 +1659,12 @@ class ForgeBatchManager:
                                     """
                                     UPDATE forge_batch_items
                                     SET status = 'failed',
+                                        attempts = ?,
                                         error_message = ?,
                                         updated_at = ?
                                     WHERE id = ?
                                     """,
-                                    (err_msg, fail_now, item_id),
+                                    (reconciled_attempts, err_msg, fail_now, item_id),
                                 )
                                 completed_cnt, failed_cnt, _, _ = _recount_batch_stats(conn, batch_id)
                                 conn.execute(
@@ -1402,6 +1693,7 @@ class ForgeBatchManager:
 
                     # Success path: reset consecutive failures and persist result
                     consecutive_failures = 0
+                    reconciled_attempts = prior_attempts + max(1, item_http_attempts)
                     done_now = utc_now()
                     with manager.lease() as store:
                         with store.transaction(write=True) as conn:
@@ -1409,6 +1701,7 @@ class ForgeBatchManager:
                                 """
                                 UPDATE forge_batch_items
                                 SET status = 'completed',
+                                    attempts = ?,
                                     result_id = ?,
                                     result_kind = ?,
                                     result_title = ?,
@@ -1418,6 +1711,7 @@ class ForgeBatchManager:
                                 WHERE id = ?
                                 """,
                                 (
+                                    reconciled_attempts,
                                     result_id,
                                     result_kind,
                                     sanitize_batch_text(result_title, max_len=160),
@@ -1622,41 +1916,39 @@ class ForgeBatchManager:
                                 (completed_cnt, failed_cnt, cancel_msg, cancel_now, cancel_now, batch_id),
                             )
                         else:
-                            # Graceful shutdown / non-user task cancellation: mark as paused_error for resume
-                            if current_item_id is not None:
-                                conn.execute(
-                                    """
-                                    UPDATE forge_batch_items
-                                    SET status = 'failed',
-                                        error_message = ?,
-                                        updated_at = ?
-                                    WHERE id = ? AND status = 'running'
-                                    """,
-                                    (RESTART_INTERRUPTED_MESSAGE, cancel_now, current_item_id),
-                                )
-                            conn.execute(
-                                """
-                                UPDATE forge_batch_items
-                                SET status = 'failed',
-                                    error_message = ?,
-                                    updated_at = ?
-                                WHERE batch_id = ? AND status = 'running'
-                                """,
-                                (RESTART_INTERRUPTED_MESSAGE, cancel_now, batch_id),
-                            )
-                            completed_cnt, failed_cnt, _, _ = _recount_batch_stats(conn, batch_id)
-                            conn.execute(
-                                """
-                                UPDATE forge_batch_jobs
-                                SET status = 'paused_error',
-                                    completed_items = ?,
-                                    failed_items = ?,
-                                    error_message = ?,
-                                    updated_at = ?,
-                                    finished_at = NULL
-                                WHERE id = ?
-                                """,
-                                (completed_cnt, failed_cnt, RESTART_INTERRUPTED_MESSAGE, cancel_now, batch_id),
+                            # Graceful shutdown / non-user task cancellation: reconcile already-committed
+                            # items first, then either finalize as completed or mark paused_error for resume.
+                            job_row = conn.execute(
+                                "SELECT kind, total_items FROM forge_batch_jobs WHERE id = ?",
+                                (batch_id,),
+                            ).fetchone()
+                            job_kind = str(job_row["kind"]) if job_row else ""
+                            total_items = int(job_row["total_items"] or 0) if job_row else 0
+                            running_rows = conn.execute(
+                                "SELECT * FROM forge_batch_items WHERE batch_id = ? AND status = 'running'",
+                                (batch_id,),
+                            ).fetchall()
+                            for rrow in running_rows:
+                                reconciled = _reconcile_persisted_batch_item(conn, notebook_id, job_kind, batch_id, rrow)
+                                if reconciled is not None:
+                                    _apply_reconciled_item(conn, str(rrow["id"]), reconciled, now=cancel_now)
+                                else:
+                                    conn.execute(
+                                        """
+                                        UPDATE forge_batch_items
+                                        SET status = 'failed',
+                                            error_message = ?,
+                                            updated_at = ?
+                                        WHERE id = ? AND status = 'running'
+                                        """,
+                                        (RESTART_INTERRUPTED_MESSAGE, cancel_now, str(rrow["id"])),
+                                    )
+                            _finalize_recovered_batch_status(
+                                conn,
+                                batch_id,
+                                total_items=total_items,
+                                now=cancel_now,
+                                interrupted_message=RESTART_INTERRUPTED_MESSAGE,
                             )
             except Exception:
                 _LOGGER.debug("Failed to update cancelled batch state on shutdown", exc_info=True)

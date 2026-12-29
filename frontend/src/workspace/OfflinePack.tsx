@@ -5,12 +5,44 @@ import {lockOffline,offlineSignal,recall,remember} from "./offlineKeys"
 import { useEffect,useRef,useState } from "react"
 import { gateway, remote, account, packScope, syncAccount } from "../cloud/client"
 import { bindPack, forgetPack, ownerKey, packKey, unlockPack } from "./vault.js"
-import { reviewFlashcard, type FlashcardItem } from "./forge/forgeApi"
-import { updateNote } from "./journal/api"
+import { fetchFlashcardDeck, syncQueuedReview, type FlashcardItem } from "./forge/forgeApi"
+import { matchesSavedMarkdown } from "./offlineNoteReceipt"
+import { getNote, updateNote } from "./journal/api"
 import { dispatchNotesUpdated } from "./journal/noteEvents"
 import type { Note } from "./journal/types"
 
 type Props = { embedded?:boolean; onBusy?:(value:boolean)=>void; course:string; cards?:FlashcardItem[]; note?:Note; refresh?:()=>void }
+
+// A network-loaded workbench may still open the old worker's editor. Ask the
+// active worker directly, never the waiting update. First installs have no controller.
+async function verifyEditor() {
+  const warning = Error("无法确认离线页版本。请先复制所有离线页未保存的文字，再关闭本应用的所有标签页和窗口。联网重新打开，解锁暂存包，核对并补回文字后再同步。请勿清除缓存或暂存包。")
+  try {
+    const registration = await navigator.serviceWorker.getRegistration()
+    const worker = registration?.active
+    if (!worker) throw warning
+    const check = () => {
+      const controller = navigator.serviceWorker.controller
+      if (registration.active !== worker || (controller && controller !== worker)) throw warning
+    }
+    check()
+    const {port1,port2} = new MessageChannel()
+    let timer: number | undefined
+    try {
+      await new Promise<void>((resolve,reject) => {
+        timer = window.setTimeout(() => reject(warning), 1500)
+        port1.onmessage = e => e.data === "copy-unsaved-v1" ? resolve() : reject(warning)
+        worker.postMessage("exam:offline-editor",[port2])
+      })
+    } finally {
+      window.clearTimeout(timer)
+      port1.close()
+      port2.close()
+    }
+    check()
+    return check
+  } catch { throw warning }
+}
 
 export function OfflinePack({course,cards,note,refresh,embedded,onBusy}:Props) {
   const touch=useTouchWorkspace()
@@ -63,9 +95,11 @@ export function OfflinePack({course,cards,note,refresh,embedded,onBusy}:Props) {
     onBusy?.(true)
     setMessage("")
     try {
-      if (action!=="clear" && !(await navigator.serviceWorker.getRegistration())?.active) throw Error("请安装或更新离线组件后重试")
+      const checkEditor = await verifyEditor()
+      signal.throwIfAborted()
       if (remote) await syncAccount()
       await navigator.locks.request(packKey,{signal},async()=>{
+        checkEditor()
         const scope=packScope()
         const stored=localStorage.getItem(ownerKey)
         if(action==="clear" && stored?.startsWith("locked:") && !stored.includes("/v2-")){
@@ -116,29 +150,77 @@ export function OfflinePack({course,cards,note,refresh,embedded,onBusy}:Props) {
           return
         }
         if (!localStorage.getItem(packKey)) throw Error("本设备没有已保存的暂存包")
+        // Old editors could send without an ID and lose the response. Only
+        // number operations still at their original version, before any write.
+        const pendingErrors:string[] = []
+        const offline = {signal,workspace:session?.workspace}
+        let assigned = false
+        if (data.cards.some(c=>c.rating && !c.request_id)) {
+          const deck = await fetchFlashcardDeck(course,offline).catch(()=>null)
+          check()
+          for (const [index,card] of data.cards.entries()) {
+            if (!card.rating || card.request_id) continue
+            if (!card.updated_at || !Array.isArray(deck?.cards) || !deck.cards.some(c=>
+              c.id===card.id && c.notebook_id===course && c.updated_at===card.updated_at)) {
+              pendingErrors.push("第 "+(index+1)+" 张闪卡：旧版评分无法确认是否已提交，请核对电脑端记录。")
+              continue
+            }
+            card.request_id = crypto.randomUUID()
+            assigned = true
+          }
+        }
+        if (data.note?.dirty && !data.note.request_id) {
+          const note = data.note
+          const current = await getNote(course,note.id,signal,session?.workspace).catch(()=>null)
+          check()
+          if (note.updated_at && current && current.id===note.id && current.notebook_id===course &&
+              current.updated_at===note.updated_at) {
+            note.request_id = crypto.randomUUID()
+            assigned = true
+          } else pendingErrors.push("旧版笔记无法确认是否已提交，请核对电脑端正文。")
+        }
+        checkEditor()
+        if (assigned) await save()
         let count = 0
-        for (const card of [...data.cards]) {
-          if (!card.rating) continue
+        for (const [index,card] of [...data.cards].entries()) {
+          if (!card.rating || !card.request_id) continue
           check()
-          await reviewFlashcard(course,card.id,{rating:card.rating,base_updated_at:card.updated_at},{signal,workspace:session?.workspace})
+          const failure = await syncQueuedReview(course,card.id,card.rating,card.updated_at,card.request_id,offline)
           check()
-          data.cards = data.cards.filter(c=>c.id !== card.id)
+          if (failure) {
+            pendingErrors.push("第 "+(index+1)+" 张闪卡："+failure)
+            continue
+          }
+          data.cards = data.cards.filter(c=>c!==card)
           await save()
           count++
           refresh?.()
         }
-        if (data.note?.dirty) {
-          const {id,markdown,updated_at} = data.note
+        if (data.note?.dirty && data.note.request_id) {
+          const {id,markdown,updated_at,request_id} = data.note
           check()
-          const result = await updateNote(course,id,{markdown,expected_updated_at:updated_at},signal,session?.workspace)
-          check()
-          data.note.updated_at = result.updated_at
-          data.note.dirty = false
-          await save()
-          count++
-          dispatchNotesUpdated(course)
+          try {
+            const result = await updateNote(course,id,{markdown,expected_updated_at:updated_at,request_id},signal,session?.workspace)
+            check()
+            if (result.id!==id || result.notebook_id!==course || typeof result.updated_at!=="string" ||
+                !result.updated_at.trim() || result.updated_at===updated_at ||
+                !matchesSavedMarkdown(course,markdown,result.markdown,result.attachment_rewrites))
+              throw Error("无法核对笔记回执")
+            data.note.markdown = result.markdown
+            data.note.updated_at = result.updated_at
+            data.note.dirty = false
+            delete data.note.request_id
+            await save()
+            count++
+            dispatchNotesUpdated(course)
+          } catch (error) {
+            check()
+            pendingErrors.push("笔记："+(error instanceof TypeError ? "未收到保存确认，请重试。" :
+              error instanceof Error ? error.message : "未能确认保存。"))
+          }
         }
-        setMessage("已同步 "+count+" 项")
+        setMessage("已同步 "+count+" 项"+(pendingErrors.length
+          ? "。另有 "+pendingErrors.length+" 项已停止同步，本地更改已保留，请核对。"+pendingErrors.join(" ") : ""))
       })
     } catch (e) {
       setMessage("已停止，未确认的更改请核对后重试。"+(e instanceof Error && !(e instanceof DOMException) ? e.message : "请检查离线口令或存储空间。忘记口令可清除本机暂存包并重设。"))

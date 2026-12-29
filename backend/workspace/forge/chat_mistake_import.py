@@ -17,6 +17,7 @@ from ..common import WorkspaceError, require_notebook, utc_now
 from ..db import WorkspaceStore
 from ..knowledge.chat_attachments import (
     ChatAttachmentMeta,
+    image_blob_intact,
     list_message_attachments_map,
     resolve_vision_helper_runtime,
 )
@@ -300,15 +301,36 @@ async def extract_mistakes_from_chat_turn(
         if req.provider_id:
             try:
                 rt = get_provider_runtime(conn, req.provider_id, require_enabled=True)
-                cand_model = (req.model or "").strip() or (rt.models[0].id if rt.models else "")
+            except WorkspaceError as exc:
+                if exc.code in ("provider_not_found", "provider_unavailable"):
+                    raise WorkspaceError(
+                        422, "model_selection_invalid", "所选错题整理模型厂商已停用或不存在，请重新选择模型。"
+                    ) from exc
+                raise
+            req_model = (req.model or "").strip()
+            if req_model:
+                entry = rt.find_model(req_model)
+                if rt.models and (entry is None or not entry.enabled):
+                    raise WorkspaceError(
+                        422,
+                        "model_selection_invalid",
+                        f"所选模型「{rt.name} · {req_model}」已停用或不存在，请重新选择模型。",
+                    )
+                cand_model = req_model
+            else:
+                cand_model = next((m.id for m in rt.models if m.enabled), "")
                 entry = rt.find_model(cand_model) if cand_model else None
-                supports_vis = bool(
-                    entry and (entry.supports_vision or "image" in (entry.input_modalities or []))
-                )
-                if not image_visuals or supports_vis:
-                    runtime, model_id = rt, cand_model
-            except WorkspaceError:
-                pass
+                if not cand_model or (entry is not None and not entry.enabled):
+                    raise WorkspaceError(
+                        422,
+                        "model_selection_invalid",
+                        f"所选厂商「{rt.name}」当前没有已启用的可用模型，请重新选择模型。",
+                    )
+            supports_vis = bool(
+                entry and (entry.supports_vision or "image" in (entry.input_modalities or []))
+            )
+            if not image_visuals or supports_vis:
+                runtime, model_id = rt, cand_model
         if runtime is None and image_visuals:
             v_helper = resolve_vision_helper_runtime(conn)
             if v_helper is not None:
@@ -319,9 +341,15 @@ async def extract_mistakes_from_chat_turn(
                 runtime, model_id, _ = chat_slot
             else:
                 enabled = [p for p in list_providers(conn) if p.enabled and p.protocol != "codex_siwc"]
-                if enabled:
-                    runtime = get_provider_runtime(conn, enabled[0].id, require_enabled=True)
-                    model_id = runtime.models[0].id if runtime.models else ""
+                for prov in enabled:
+                    try:
+                        cand_rt = get_provider_runtime(conn, prov.id, require_enabled=True)
+                    except WorkspaceError:
+                        continue
+                    cand_id = next((m.id for m in cand_rt.models if m.enabled), "")
+                    if cand_id:
+                        runtime, model_id = cand_rt, cand_id
+                        break
 
     fallback_explanation = _strip_chat_fences_for_fallback(asst_text)[:6000]
     fallback_draft = ExtractedMistakeDraft(
@@ -420,6 +448,37 @@ def _chat_question_fingerprint(question_type: str, stem: str) -> str:
     return "chat:" + hashlib.sha256(f"{question_type}:{norm}".encode("utf-8")).hexdigest()
 
 
+def _normalize_chat_identity_answer(answer: Any) -> Any:
+    if isinstance(answer, list):
+        return sorted(re.sub(r"\s+", " ", str(a).strip().lower()) for a in answer)
+    if isinstance(answer, bool):
+        return answer
+    return re.sub(r"\s+", " ", str(answer if answer is not None else "").strip().lower())
+
+
+def _normalize_chat_identity_options(options: list[str]) -> list[str]:
+    return [re.sub(r"\s+", " ", str(o).strip().lower()) for o in (options or []) if str(o).strip()]
+
+
+def _chat_question_fingerprint_v2(
+    question_type: str,
+    stem: str,
+    options: list[str],
+    answer: Any,
+    image_hashes: list[str],
+) -> str:
+    norm_stem = re.sub(r"\s+", " ", stem.strip().lower())
+    payload = [
+        question_type,
+        norm_stem,
+        _normalize_chat_identity_options(options),
+        _normalize_chat_identity_answer(answer),
+        sorted(h for h in image_hashes if h),
+    ]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return "chat:v2:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def save_extracted_chat_mistakes(
     store: WorkspaceStore,
     notebook_id: str,
@@ -446,19 +505,45 @@ def save_extracted_chat_mistakes(
             if f_row is not None:
                 folder_id = str(f_row["id"])
 
-        # Preload source attachment blobs once
+        # A text-only import may still carry stale IDs after the user unchecks the images.
         source_blobs: list[sqlite3.Row] = []
-        if req.source_attachment_ids:
+        # Legacy text-only requests omit keep_images (its historical default is True).
+        keep_images = any(
+            item.keep_images and (req.source_attachment_ids or "keep_images" in item.model_fields_set)
+            for item in req.items
+        )
+        if keep_images and req.source_attachment_ids:
             placeholders = ",".join("?" for _ in req.source_attachment_ids)
             source_blobs = conn.execute(
-                f"SELECT id, filename, mime, width, height, content_blob "
+                f"SELECT id, filename, mime, width, height, byte_size, sha256, content_blob "
                 f"FROM chat_attachments WHERE notebook_id = ? AND kind = 'image' "
                 f"AND id IN ({placeholders}) ORDER BY created_at ASC",
                 (notebook_id, *req.source_attachment_ids),
             ).fetchall()
+        if keep_images and (
+            not source_blobs or len(source_blobs) != len(set(req.source_attachment_ids))
+            or not all(image_blob_intact(row) for row in source_blobs)
+        ):
+            raise WorkspaceError(
+                409, "mistake_image_missing",
+                "原题配图缺失或损坏，本次未收录。请恢复配图，或取消勾选「附带原题配图」后重试。",
+            )
+        source_image_hashes = [
+            hashlib.sha256(bytes(r["content_blob"] or b"")).hexdigest()
+            for r in source_blobs
+            if bytes(r["content_blob"] or b"")
+        ]
 
         for item in req.items:
-            fp = _chat_question_fingerprint(item.question_type, item.stem)
+            item_img_hashes = source_image_hashes if item.keep_images else []
+            legacy_fp = _chat_question_fingerprint(item.question_type, item.stem)
+            v2_fp = _chat_question_fingerprint_v2(
+                item.question_type,
+                item.stem,
+                item.options,
+                item.answer,
+                item_img_hashes,
+            )
             clean_tags = [t.strip()[:24] for t in item.tags if t.strip()][:12]
             clean_reasons = (
                 []
@@ -468,8 +553,32 @@ def save_extracted_chat_mistakes(
             found = conn.execute(
                 "SELECT id, is_removed, saved_as_good FROM forge_mistakes "
                 "WHERE notebook_id = ? AND question_fingerprint = ?",
-                (notebook_id, fp),
+                (notebook_id, v2_fp),
             ).fetchone()
+            if found is None:
+                legacy_row = conn.execute(
+                    "SELECT id, is_removed, saved_as_good, options_json, answer_json FROM forge_mistakes "
+                    "WHERE notebook_id = ? AND question_fingerprint = ?",
+                    (notebook_id, legacy_fp),
+                ).fetchone()
+                if legacy_row is not None:
+                    old_opts = _normalize_chat_identity_options(json.loads(legacy_row["options_json"] or "[]"))
+                    old_ans = _normalize_chat_identity_answer(json.loads(legacy_row["answer_json"] or "null"))
+                    old_imgs = sorted(
+                        hashlib.sha256(bytes(ir["content_blob"] or b"")).hexdigest()
+                        for ir in conn.execute(
+                            "SELECT content_blob FROM forge_mistake_images WHERE notebook_id = ? AND mistake_id = ?",
+                            (notebook_id, str(legacy_row["id"])),
+                        ).fetchall()
+                        if bytes(ir["content_blob"] or b"")
+                    )
+                    if (
+                        old_opts == _normalize_chat_identity_options(item.options)
+                        and old_ans == _normalize_chat_identity_answer(item.answer)
+                        and old_imgs == sorted(item_img_hashes)
+                    ):
+                        found = legacy_row
+            fp = v2_fp
             if found is not None:
                 mid = str(found["id"])
                 if found["is_removed"] or (as_good and not found["saved_as_good"]):
@@ -518,9 +627,7 @@ def save_extracted_chat_mistakes(
             )
             if item.keep_images and source_blobs:
                 for pos, blob_row in enumerate(source_blobs, start=1):
-                    blob = bytes(blob_row["content_blob"] or b"")
-                    if not blob:
-                        continue
+                    blob = bytes(blob_row["content_blob"])
                     conn.execute(
                         """
                         INSERT INTO forge_mistake_images (

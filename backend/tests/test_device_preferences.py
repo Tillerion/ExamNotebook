@@ -541,3 +541,142 @@ def test_real_gateway_and_guard_personal_vs_strict_device_profile_e2e(tmp_path: 
         s.stop()
         for client in s.clients.values():
             client.close()
+
+
+def test_reading_weight_validation_isolation_legacy_compat_and_v105_rollback(tmp_path):
+    cfg = tmp_path / "cfg"
+    data = tmp_path / "db"
+    manager = WorkspaceManager(config_root=cfg, data_root=data)
+
+    with TestClient(_build_app(manager), base_url=HEADERS["Origin"]) as client:
+        init = client.get(API).json()
+        scope = init["scope"]
+
+        # 1. Initial save without readingWeight omits readingWeight cleanly
+        r1 = client.put(
+            API,
+            headers=HEADERS,
+            json={"scope": scope, "revision": 1, "preferences": _base_prefs()},
+        )
+        assert r1.status_code == 200
+        assert "readingWeight" not in r1.json()["preferences"]
+
+        # 2. Invalid readingWeight values are strictly rejected with 422
+        for bad_weight in (300, 420, 600, 700, "500", True, 450.5):
+            bad_res = client.put(
+                API,
+                headers=HEADERS,
+                json={
+                    "scope": scope,
+                    "revision": 2,
+                    "preferences": _base_prefs(readingWeight=bad_weight),
+                },
+            )
+            assert bad_res.status_code == 422, f"Expected 422 for {bad_weight!r}"
+
+        # 3. Desktop saves readingWeight=500, Mobile saves readingWeight=450 (isolated!)
+        r2 = client.put(
+            API,
+            headers=HEADERS,
+            json={
+                "scope": scope,
+                "revision": 2,
+                "preferences": _base_prefs(readingWeight=500),
+            },
+        )
+        assert r2.status_code == 200
+        assert r2.json()["preferences"]["readingWeight"] == 500
+
+        r3 = client.put(
+            API + "?device_profile=mobile",
+            headers=HEADERS,
+            json={
+                "scope": scope,
+                "revision": 3,
+                "preferences": _base_prefs(
+                    readingSize=15.5, readingSpacing=1.7, pdfFlowSize=17.0, readingWeight=450
+                ),
+            },
+        )
+        assert r3.status_code == 200
+        assert r3.json()["preferences"]["readingWeight"] == 450
+
+        # Desktop remains 500, Mobile remains 450
+        assert client.get(API).json()["preferences"]["readingWeight"] == 500
+        assert (
+            client.get(API, params={"device_profile": "mobile"}).json()["preferences"][
+                "readingWeight"
+            ]
+            == 450
+        )
+
+        # 4. Old client PUT omitting readingWeight MUST NOT erase stored readingWeight
+        legacy_payload = _base_prefs(themeMode="dark")
+        legacy_payload.pop("readingWeight", None)
+        r4 = client.put(
+            API,
+            headers=HEADERS,
+            json={"scope": scope, "revision": 4, "preferences": legacy_payload},
+        )
+        assert r4.status_code == 200
+        assert r4.json()["preferences"]["readingWeight"] == 500
+        assert r4.json()["preferences"]["themeMode"] == "dark"
+
+        # 5. Explicit reset (readingWeight: None) clears desktop readingWeight without touching mobile
+        r5 = client.put(
+            API,
+            headers=HEADERS,
+            json={
+                "scope": scope,
+                "revision": 5,
+                "preferences": _base_prefs(themeMode="dark", readingWeight=None),
+            },
+        )
+        assert r5.status_code == 200
+        assert "readingWeight" not in r5.json()["preferences"]
+        assert (
+            client.get(API, params={"device_profile": "mobile"}).json()["preferences"][
+                "readingWeight"
+            ]
+            == 450
+        )
+
+        # 6. Save desktop=500 again and verify v1.0.5 rollback safety on desktop_preferences_v1
+        r6 = client.put(
+            API,
+            headers=HEADERS,
+            json={
+                "scope": scope,
+                "revision": 6,
+                "preferences": _base_prefs(themeMode="dark", readingWeight=500),
+            },
+        )
+        assert r6.status_code == 200
+
+    # Check raw SQLite table: desktop_preferences_v1 strictly conforms to v1.0.5 keys
+    with manager.lease() as store:
+        db_path = store.db_path
+    manager.close()
+
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT value_json FROM workspace_settings WHERE key='desktop_preferences_v1'"
+        ).fetchone()
+        assert row is not None
+        mirror_prefs = json.loads(row[0])["preferences"]
+        assert set(mirror_prefs.keys()) <= V105_DESKTOP_PREF_KEYS
+        assert "readingWeight" not in mirror_prefs
+
+    # 7. Restart WorkspaceManager and confirm persistence across restart
+    restarted = WorkspaceManager(config_root=cfg, data_root=data)
+    try:
+        with TestClient(_build_app(restarted), base_url=HEADERS["Origin"]) as client2:
+            assert client2.get(API).json()["preferences"]["readingWeight"] == 500
+            assert (
+                client2.get(API, params={"device_profile": "mobile"}).json()["preferences"][
+                    "readingWeight"
+                ]
+                == 450
+            )
+    finally:
+        restarted.close()

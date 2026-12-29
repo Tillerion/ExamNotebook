@@ -3,7 +3,7 @@ import { LayoutTemplate, Settings2 } from "lucide-react"
 import { HotPreview } from "../HotPreview"
 import {ReaderSlot} from "../ReaderBar"
 import { useTabWork } from "../tabs/tabProtection"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch } from "../components"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreviewDraft } from "./usePreviewDraft"
@@ -662,16 +662,25 @@ export function InteractiveQuizView({
                       </button>
                     ))}
                   </div>
-                  <Choice aria-label="刷题模式" className="sn-forge-select sn-quiz-mode-select"
-                    value={mode} onChange={(event) => setMode(event.target.value as QuizMode)}>
-                    {Object.entries(MODE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                  </Choice>
+                  <SelectDropdown<QuizMode>
+                    ariaLabel="刷题模式"
+                    size="compact"
+                    width="full"
+                    className="sn-quiz-mode-select"
+                    options={(Object.entries(MODE_LABELS) as [QuizMode, string][]).map(([value, label]) => ({
+                      value,
+                      label,
+                    }))}
+                    value={mode}
+                    onChange={(next) => setMode(next)}
+                  />
                 </div>
 
                 <div className="sn-forge-field">
                   <span>题目难度</span>
                   <NotchSlider
                     showHint
+                    mode="track"
                     ariaLabel="题目难度"
                     value={difficulty}
                     options={FORGE_DIFFICULTY_OPTIONS}
@@ -826,29 +835,37 @@ export function InteractiveQuizView({
                   )}
             </section>
             <CustomOptions error={error} preview={blueprintDraft} tags={[allowFreeGen && "自由出题",allowMockHints && "提示",qualityMode!=="fast" && "命题质量",confirmBlueprintFirst && "先看蓝图",!!extraPrompt && "补充要求",creativityLevel!==3 && "发散度",focusWeakPoints && "薄弱点"]}>
-                  <label className="sn-forge-free-toggle" data-testid="quiz-free-gen-toggle">
-                    <input
-                      type="checkbox"
+                  <label className="sn-forge-switch-row" data-testid="quiz-free-gen-toggle">
+                    <span className="sn-forge-switch-copy">
+                      <strong>自由出题（不限课程资料）</strong>
+                      <small>无需课程资料，按补充要求自由出题</small>
+                    </span>
+                    <SettingSwitch
                       checked={allowFreeGen}
                       onChange={(e) => {
-                      const next = e.target.checked
-                      setAllowFreeGen(next)
-                      if (next) setSelectedSourceIds([])
-                    }}
+                        const next = e.target.checked
+                        setAllowFreeGen(next)
+                        if (next) setSelectedSourceIds([])
+                      }}
                     />
-                    <span>
-                      <strong>自由出题（不限课程资料）</strong>
-                      <small>无需课程资料即可按补充提示词自由出题练习</small>
-                    </span>
                   </label>
-              {mode === "mock" && <label className="sn-forge-check">
-                <input type="checkbox" checked={allowMockHints} onChange={(event) => setAllowMockHints(event.target.checked)} />
-                允许查看提示
-              </label>}
+              {mode === "mock" && (
+                <label className="sn-forge-switch-row">
+                  <span className="sn-forge-switch-copy">
+                    <strong>允许查看提示</strong>
+                    <small>模拟小测中允许按题展开思路提示</small>
+                  </span>
+                  <SettingSwitch
+                    checked={allowMockHints}
+                    onChange={(event) => setAllowMockHints(event.target.checked)}
+                  />
+                </label>
+              )}
                   <div className="sn-forge-field" style={{ gridColumn: "1 / -1" }}>
                     <span>思维发散度</span>
                     <NotchSlider
                       showHint
+                      mode="track"
                       ariaLabel="思维发散度"
                       testId="quiz-creativity-select"
                       value={creativityLevel}
@@ -898,17 +915,16 @@ export function InteractiveQuizView({
                     />
                   </label>
                 </div>
-              <label className="sn-forge-free-toggle" data-testid="quiz-focus-weak-toggle">
-                    <input
-                      type="checkbox"
-                      checked={focusWeakPoints}
-                      onChange={(e) => setFocusWeakPoints(e.target.checked)}
-                    />
-                    <span>
-                      <strong>优先强化本课薄弱考点与对话盲区</strong>
-                      <small>按学情档案提高置顶盲区与高频失分点的测验权重，练对后自动降权</small>
-                    </span>
-                  </label>
+              <label className="sn-forge-switch-row" data-testid="quiz-focus-weak-toggle">
+                <span className="sn-forge-switch-copy">
+                  <strong>优先强化本课薄弱考点与对话盲区</strong>
+                  <small>提高置顶盲区与高频失分点权重，练对后自动降权</small>
+                </span>
+                <SettingSwitch
+                  checked={focusWeakPoints}
+                  onChange={(e) => setFocusWeakPoints(e.target.checked)}
+                />
+              </label>
             </CustomOptions>
             </>}
             <div className="sn-plan-submit sn-forge-form-footer">

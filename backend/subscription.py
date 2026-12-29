@@ -376,6 +376,62 @@ def current_request_login():
     return current
 
 
+def verify_commit_login(
+    expected_login: Any,
+    *,
+    expected_token_hash: str | None = None,
+) -> None:
+    """Re-verify subscription identity & generation right before persisting results.
+
+    Permits same-account, same-generation token rotation. Rejects logout, account
+    switch, same-account re-login (new generation), explicit token revocation,
+    corrupted credentials, or disabled subscription policy.
+    """
+    if expected_login is None or expected_login is _UNBOUND:
+        return
+    bound = _request_login.get()
+    if bound is not _UNBOUND and bound != expected_login:
+        raise AuthorizationRequired(STALE_MESSAGE)
+
+    if grant is not _DEFAULT_GRANT or _profile is not _DEFAULT_PROFILE:
+        current = _profile() if _profile is not _DEFAULT_PROFILE else grant()
+        if isinstance(current, _WaitingForDesktop):
+            _require_login(current, expected_login)
+            return
+        if not current or login_key(current) != expected_login:
+            raise AuthorizationRequired(STALE_MESSAGE)
+        if isinstance(current, Mapping) and "access_token" in current:
+            raw_tok = current.get("access_token")
+            if not isinstance(raw_tok, str) or not raw_tok.strip():
+                raise AuthorizationRequired(STALE_MESSAGE)
+            if expected_token_hash and _token_digest(raw_tok) != expected_token_hash:
+                raw_exp = current.get("expires_at")
+                if raw_exp is not None and (
+                    isinstance(raw_exp, bool)
+                    or not isinstance(raw_exp, (int, float))
+                    or float(raw_exp) <= time.time() + GRANT_EXPIRY_BUFFER_SECONDS
+                ):
+                    raise AuthorizationRequired(STALE_MESSAGE)
+        return
+
+    if not _policy_allows_subscription():
+        raise AuthorizationRequired(STALE_MESSAGE)
+    profile = _profile()
+    meta = _extract_non_secret_stream_meta(profile)
+    if meta is None:
+        raise AuthorizationRequired(STALE_MESSAGE)
+    current_key, current_token_hash, has_token, expires_at = meta
+    if current_key != expected_login or not has_token:
+        raise AuthorizationRequired(STALE_MESSAGE)
+    if expected_token_hash:
+        if current_token_hash == expected_token_hash:
+            if expires_at is None:
+                raise AuthorizationRequired(STALE_MESSAGE)
+            return
+        if expires_at is None or expires_at <= time.time() + GRANT_EXPIRY_BUFFER_SECONDS:
+            raise AuthorizationRequired(STALE_MESSAGE)
+
+
 def _require_login(account, expected):
     bound = _request_login.get()
     if not account or login_key(account) != expected or (bound is not _UNBOUND and bound != expected):
@@ -1510,6 +1566,7 @@ def _handle_sse_data(
     start_monotonic: float,
     max_output_bytes: int,
     disallowed_item_message: str,
+    sse_event_name: str = "",
     on_before_event: Callable[[], None] | None = None,
     on_text_delta: Callable[[str], None] | None = None,
     on_reasoning_delta: Callable[[str], None] | None = None,
@@ -1521,6 +1578,14 @@ def _handle_sse_data(
     if not value:
         return None
     if value == "[DONE]":
+        if sse_event_name == "error":
+            summary = _format_progress_summary(stats_out)
+            raise Unavailable(
+                502,
+                f"订阅服务未完成本次生成{summary}。",
+                retryable=True,
+                error_kind="sse_failed",
+            )
         return "done"
     event = json.loads(value)
     if not isinstance(event, Mapping):
@@ -1535,6 +1600,16 @@ def _handle_sse_data(
     if isinstance(event_type, str) and stats_out is not None:
         stats_out["sse_events"] = int(stats_out.get("sse_events", 0)) + 1
         stats_out["last_event_type"] = event_type.replace("\r", "").replace("\n", "")[:64]
+    if sse_event_name == "error" or event_type in ("error", "response.failed") or event.get("error") is not None:
+        if _is_rate_limit_event(event):
+            raise Unavailable(429, "已达到用量限制，请在 ChatGPT 用量设置中查看。")
+        summary = _format_progress_summary(stats_out)
+        raise Unavailable(
+            502,
+            f"订阅服务未完成本次生成{summary}。",
+            retryable=True,
+            error_kind="sse_failed",
+        )
     if event_type == "response.incomplete":
         if _is_rate_limit_event(event):
             raise Unavailable(429, "已达到用量限制，请在 ChatGPT 用量设置中查看。")
@@ -1623,9 +1698,12 @@ async def _consume_bounded_responses_sse(
     line_buffer = ""
     pending_cr = False
     data_lines: list[str] = []
+    current_event_name = ""
 
     def flush_event() -> ResponsesResult | Literal["done"] | None:
-        nonlocal data_lines
+        nonlocal data_lines, current_event_name
+        ev_name = current_event_name
+        current_event_name = ""
         if not data_lines:
             return None
         joined = "\n".join(data_lines)
@@ -1636,6 +1714,7 @@ async def _consume_bounded_responses_sse(
             start_monotonic=start_monotonic,
             max_output_bytes=max_output_bytes,
             disallowed_item_message=disallowed_item_message,
+            sse_event_name=ev_name,
             on_before_event=on_before_event,
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta,
@@ -1645,9 +1724,13 @@ async def _consume_bounded_responses_sse(
         )
 
     def process_line(line: str) -> ResponsesResult | Literal["done"] | None:
+        nonlocal current_event_name
         if line == "":
             return flush_event()
         if line.startswith(":"):
+            return None
+        if line.startswith("event:"):
+            current_event_name = line[6:].strip()
             return None
         if line.startswith("data:"):
             raw_val = line[5:]
@@ -1655,9 +1738,25 @@ async def _consume_bounded_responses_sse(
                 raw_val = raw_val[1:]
             stripped = raw_val.strip()
             if stripped == "[DONE]":
+                ev_name = current_event_name
                 pending = flush_event()
                 if pending is not None:
                     return pending
+                if ev_name == "error":
+                    return _handle_sse_data(
+                        "[DONE]",
+                        selected_model=selected_model,
+                        start_monotonic=start_monotonic,
+                        max_output_bytes=max_output_bytes,
+                        disallowed_item_message=disallowed_item_message,
+                        sse_event_name=ev_name,
+                        on_before_event=on_before_event,
+                        on_text_delta=on_text_delta,
+                        on_reasoning_delta=on_reasoning_delta,
+                        on_activity=on_activity,
+                        timing_out=timing_out,
+                        stats_out=stats_out,
+                    )
                 return "done"
             # Support both standard blank-line-delimited SSE and newline-separated JSON data lines.
             if (
@@ -1903,20 +2002,20 @@ async def run_structured_response(
                     timing_out=timing_out,
                     stats_out=stream_stats,
                 )
-                # Final identity/generation re-check before returning/persisting output.
-                # Bypass stream_auth_cache to perform one real DPAPI check so even
-                # a same-tick, same-size in-place corruption cannot slip through.
-                if account is None:
-                    _check_stream_current(resolved_account, None)
-                _sync_stream_stats()
-                return ResponsesResult(
-                    model=result.model,
-                    output_text=result.output_text,
-                    elapsed_ms=result.elapsed_ms,
-                    input_tokens=result.input_tokens,
-                    output_tokens=result.output_tokens,
-                    reasoning_effort=resolved_effort,
-                )
+        # Final identity/generation re-check AFTER async stream & HTTP client close completes.
+        # Bypasses stream_auth_cache to perform one real DPAPI check so logout/switch/relogin
+        # or same-tick in-place corruption during stream teardown can never slip through.
+        if account is None:
+            _check_stream_current(resolved_account, None)
+        _sync_stream_stats()
+        return ResponsesResult(
+            model=result.model,
+            output_text=result.output_text,
+            elapsed_ms=result.elapsed_ms,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            reasoning_effort=resolved_effort,
+        )
     except Unavailable as exc:
         elapsed_s = _sync_stream_stats()
         if exc.retryable:

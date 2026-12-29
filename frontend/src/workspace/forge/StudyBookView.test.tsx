@@ -2,6 +2,7 @@
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import * as cloud from "../../cloud/client"
 import type { BookDetailItem, BookSummaryItem } from "./forgeApi"
 
 vi.mock("./forgeApi", async (importOriginal) => {
@@ -240,6 +241,29 @@ afterEach(() => {
 })
 
 describe("StudyBookView editorial redesign & entry-bug regressions", () => {
+  it.each([
+    { personal: true, forge: true },
+    { personal: true, forge: false },
+    { personal: false, forge: true },
+    { personal: false, forge: false },
+  ])("keeps source selection and gates chapter preview by Forge access $personal/$forge", async ({ personal, forge }) => {
+    const profile = vi.spyOn(cloud, "isPersonalCloud").mockReturnValue(personal)
+    const access = vi.spyOn(cloud, "supports").mockImplementation(feature => feature === "forge" && forge)
+    try {
+      vi.mocked(forgeApi.getStudyBook).mockResolvedValue({ ...mockDetail, source_ids: ["source-1"] })
+      await act(async () => {
+        root.render(<StudyBookView notebookId="nb-1" notebookTitle="数据库原理"
+          focusMode="view" focusAssetId="book-1" focusNonce={1} />)
+      })
+      expect(container.textContent).toContain("本章取材")
+      expect(container.textContent).toContain("核对全书资料与版本")
+      expect(container.querySelector('[aria-label="本章选材预览"]') !== null).toBe(forge)
+    } finally {
+      access.mockRestore()
+      profile.mockRestore()
+    }
+  })
+
   it("refreshes jobs when a manual save discovers a compile started in another window", async () => {
     const refresh = vi.fn()
     vi.mocked(forgeApi.updateStudyBookBlockManual).mockResolvedValue({
@@ -1456,4 +1480,30 @@ describe("StudyBookView editorial redesign & entry-bug regressions", () => {
       Object.defineProperty(window, "innerWidth", { configurable: true, value: origInnerWidth })
     }
   })
+})
+
+it("checks the source version again before jumping from chapter evidence", async () => {
+  const open = vi.fn()
+  const item = { id: "source-a", filename: "讲义.pdf", version: 1, page: 7, location: "第 7 页", excerpt: "隔离机制" }
+  const sources = { ...item, notebook_id: "nb-1", index_status: "ready" }
+  const meta = { ...mockDetail.meta, chapter_evidence: { "ch-1": { sources: [item], gaps: ["缺少实验条件"] } } }
+  vi.mocked(forgeApi.getStudyBook).mockResolvedValue({ ...mockDetail, meta })
+  await act(async () => {
+    root.render(<StudyBookView notebookId="nb-1" notebookTitle="数据库原理" focusMode="view"
+      focusAssetId="book-1" focusNonce={1} onOpenSource={open} />)
+  })
+  const button = Array.from(container.querySelectorAll("button")).find(b => b.textContent?.includes("讲义.pdf v1"))!
+  expect(container.textContent).toContain("缺少实验条件")
+  const fetchMock = vi.spyOn(globalThis, "fetch")
+  try {
+    for (const version of [1, 2]) {
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([{ ...sources, version }])))
+      await act(async () => { button.click() })
+    }
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(open).toHaveBeenCalledWith("source-a", 7)
+    expect(container.textContent).toContain("已换版或不可用")
+  } finally {
+    fetchMock.mockRestore()
+  }
 })

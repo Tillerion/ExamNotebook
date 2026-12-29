@@ -1,6 +1,6 @@
-import { Choice } from "./../Choice"
 import { canSearch, remote, subscribe } from "../../cloud/client"
 import { useState, useSyncExternalStore } from "react"
+import { SelectDropdown, type SelectDropdownOption } from "../components"
 import { updateSearch, type SearchConfig } from "./providerHubApi"
 
 const presets = {
@@ -8,6 +8,13 @@ const presets = {
   brave: ["Brave Search", "https://api.search.brave.com/res/v1/web/search"],
   searxng: ["SearXNG / 兼容 JSON", "http://127.0.0.1:8080/search"],
 }
+
+const SEARCH_PRESET_OPTIONS: readonly SelectDropdownOption<"" | keyof typeof presets>[] = [
+  { value: "", label: "请选择搜索服务", disabled: true },
+  { value: "tavily", label: "Tavily", description: "专为 AI 问答优化的摘要检索" },
+  { value: "brave", label: "Brave Search", description: "独立网页索引，API 稳定" },
+  { value: "searxng", label: "SearXNG / 兼容 JSON", description: "适合自托管聚合搜索实例" },
+]
 
 function savedForm(saved?: SearchConfig) {
   return {
@@ -88,15 +95,20 @@ export function SearchSettings({ saved, onSaved }: {
     </div>
     {saved?.invalid && !draft ? <p>配置已失效，请先移除再重新配置。</p> :
       <div className="sn-v2-form">
-        <label className="sn-v2-field"><span>搜索服务</span>
-          <Choice disabled={busy} value={preset ?? ""} onChange={e => {
-            const next = e.target.value as keyof typeof presets
-            edit({ preset: next, endpoint: remote && next === "searxng" ? "" : presets[next][1], key: "" })
-          }}>
-            <option value="" disabled>请选择搜索服务</option>
-            {Object.entries(presets).map(([id, [name]]) => <option key={id} value={id}>{name}</option>)}
-          </Choice>
-        </label>
+        <div className="sn-v2-field"><span>搜索服务</span>
+          <SelectDropdown<"" | keyof typeof presets>
+            ariaLabel="搜索服务"
+            triggerTestId="search-preset-select"
+            width="full"
+            disabled={busy}
+            options={SEARCH_PRESET_OPTIONS}
+            value={(preset ?? "") as "" | keyof typeof presets}
+            onChange={(val) => {
+              if (!val) return
+              edit({ preset: val, endpoint: remote && val === "searxng" ? "" : presets[val][1], key: "" })
+            }}
+          />
+        </div>
         <label className="sn-v2-field"><span>搜索端点（完整 URL）</span>
           <input disabled={busy} value={endpoint} onChange={e => edit({ endpoint: e.target.value, key: "" })} />
         </label>

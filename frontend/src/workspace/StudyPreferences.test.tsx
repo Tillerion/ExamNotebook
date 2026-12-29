@@ -375,22 +375,30 @@ describe("StudyPreferences typography bounds & keyboard editing", () => {
     expect(preview.style.getPropertyValue("--sn-font-serif")).toContain("SNWenYuanSansSC")
     expect(preview.style.getPropertyValue("--sn-font-sans")).toContain("Outfit")
 
+    const selectDropdownOption = (triggerTestId: string, optionValue: string) => {
+      const trigger = container.querySelector<HTMLButtonElement>(`[data-testid="${triggerTestId}"]`)!
+      expect(trigger).toBeTruthy()
+      act(() => {
+        trigger.click()
+      })
+      const opt = document.querySelector<HTMLButtonElement>(
+        `[role="listbox"] [data-option-value="${optionValue}"]`,
+      )!
+      expect(opt).toBeTruthy()
+      act(() => {
+        opt.click()
+      })
+    }
+
     // Customize reading Chinese font to KaiTi -> custom badge + +6% optical scale + auto synthesis
-    const readingZh = container.querySelector<HTMLSelectElement>('[data-testid="font-reading-zh-select"]')!
-    act(() => {
-      readingZh.value = "system-kaiti"
-      readingZh.dispatchEvent(new Event("change", { bubbles: true }))
-    })
+    selectDropdownOption("font-reading-zh-select", "system-kaiti")
     expect(container.querySelector('[data-testid="font-preset-status"]')?.textContent).toBe("自定义组合")
     expect(preview.style.getPropertyValue("--sn-reading-font-scale")).toBe("1.06")
     expect(preview.style.getPropertyValue("--sn-reading-font-synthesis")).toBe("auto")
     expect(preview.style.getPropertyValue("--sn-katex-scale")).toBe("1.02")
 
     // Select HarmonyOS Sans (not installed) -> show gentle notice with official Huawei URL
-    act(() => {
-      readingZh.value = "harmonyos-sans"
-      readingZh.dispatchEvent(new Event("change", { bubbles: true }))
-    })
+    selectDropdownOption("font-reading-zh-select", "harmonyos-sans")
     const notice = container.querySelector('[data-testid="harmonyos-missing-notice"]')
     expect(notice).not.toBeNull()
     expect(notice?.textContent).toContain("当前已自动回退为文渊黑体")
@@ -402,11 +410,90 @@ describe("StudyPreferences typography bounds & keyboard editing", () => {
     act(() => {
       root.render(<FontHarness harmonyOsAvailable={true} />)
     })
-    const uiZh = container.querySelector<HTMLSelectElement>('[data-testid="font-ui-zh-select"]')!
-    act(() => {
-      uiZh.value = "harmonyos-sans"
-      uiZh.dispatchEvent(new Event("change", { bubbles: true }))
-    })
+    selectDropdownOption("font-ui-zh-select", "harmonyos-sans")
     expect(container.querySelector('[data-testid="harmonyos-missing-notice"]')).toBeNull()
+  })
+
+  it("manages readingWeight capability matrix honestly, preserves saved preference across fonts, and renders rich specimen", () => {
+    function WeightHarness() {
+      const [prefs, setPrefs] = useState<WorkspacePreferences>({ ...DEFAULT_PREFERENCES })
+      return (
+        <StudyPreferences
+          prefs={prefs}
+          harmonyOsAvailable={true}
+          update={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
+        />
+      )
+    }
+
+    act(() => {
+      root.render(<WeightHarness />)
+    })
+
+    const preview = container.querySelector<HTMLElement>('[data-testid="font-live-preview"]')!
+    // Unset default preserves legacy behavior (does not force 400 override)
+    expect(preview.style.getPropertyValue("--sn-reading-weight-effective")).toBe("")
+    expect(preview.textContent).toContain("饕餮")
+    expect(preview.textContent).toContain("熵增")
+    expect(preview.textContent).toContain("髀睨")
+    expect(preview.textContent).toContain("2026")
+    expect(preview.querySelector("code")?.textContent).toBe("dp[i][j]")
+    expect(preview.querySelector("table.sn-study-preview-table")).not.toBeNull()
+
+    // WenYuan Serif supports 400 and 500; 450 is disabled
+    const btn400 = () => container.querySelector<HTMLButtonElement>('[data-testid="reading-weight-400"]')!
+    const btn450 = () => container.querySelector<HTMLButtonElement>('[data-testid="reading-weight-450"]')!
+    const btn500 = () => container.querySelector<HTMLButtonElement>('[data-testid="reading-weight-500"]')!
+    expect(btn400().disabled).toBe(false)
+    expect(btn450().disabled).toBe(true)
+    expect(btn500().disabled).toBe(false)
+
+    // Select 500 on WenYuan Serif
+    act(() => {
+      btn500().click()
+    })
+    expect(preview.style.getPropertyValue("--sn-reading-weight")).toBe("500")
+    expect(preview.style.getPropertyValue("--sn-reading-weight-effective")).toBe("500")
+    expect(container.querySelector('[data-testid="font-preview-weight-badge"]')?.textContent).toBe(
+      "正文 500 · 粗体 700",
+    )
+
+    // Switch to SimSun (single-weight 400): 450 & 500 disabled, effective falls back to 400, saved 500 preserved!
+    const pickZh = (val: string) => {
+      act(() => {
+        container.querySelector<HTMLButtonElement>('[data-testid="font-reading-zh-select"]')!.click()
+      })
+      act(() => {
+        document.querySelector<HTMLButtonElement>(`[role="listbox"] [data-option-value="${val}"]`)!.click()
+      })
+    }
+    pickZh("system-simsun")
+    expect(btn450().disabled).toBe(true)
+    expect(btn500().disabled).toBe(true)
+    expect(preview.style.getPropertyValue("--sn-reading-weight")).toBe("500")
+    expect(preview.style.getPropertyValue("--sn-reading-weight-effective")).toBe("400")
+    expect(container.querySelector('[data-testid="reading-weight-capability-note"]')?.textContent).toContain(
+      "偏好 500 → 生效 400",
+    )
+
+    // Switch back to WenYuan Serif: saved 500 automatically restores!
+    pickZh("wenyuan-serif")
+    expect(preview.style.getPropertyValue("--sn-reading-weight-effective")).toBe("500")
+    expect(btn500().getAttribute("aria-checked")).toBe("true")
+
+    // Switch to WenYuan Sans (VF): 450 enabled & exact; switching back to WenYuan Serif snaps 450 -> 500
+    pickZh("wenyuan-sans")
+    expect(btn450().disabled).toBe(false)
+    act(() => {
+      btn450().click()
+    })
+    expect(preview.style.getPropertyValue("--sn-reading-weight-effective")).toBe("450")
+
+    pickZh("wenyuan-serif")
+    expect(preview.style.getPropertyValue("--sn-reading-weight")).toBe("450")
+    expect(preview.style.getPropertyValue("--sn-reading-weight-effective")).toBe("500")
+    expect(container.querySelector('[data-testid="reading-weight-capability-note"]')?.textContent).toContain(
+      "偏好 450 → 生效 500",
+    )
   })
 })

@@ -1,7 +1,7 @@
-import { Choice } from "./../Choice"
 import { useEffect, useState } from "react"
 import { BookMarked, CheckCircle2, Eye, Loader2, Settings, UploadCloud, X } from "lucide-react"
 import { Button } from "../../components/ui/button"
+import { SelectDropdown, SettingSwitch } from "../components"
 import {
   getCourseObsidianBinding,
   listObsidianVaults,
@@ -244,23 +244,23 @@ export function ObsidianSyncDialog({
             </div>
           ) : (
             <>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                <label className="sn-obs-field">
+              <div className="sn-obs-two-col">
+                <div className="sn-obs-field">
                   <span>目标 Obsidian 笔记库</span>
-                  <Choice
-                    className="sn-obs-select"
+                  <SelectDropdown<string>
+                    ariaLabel="目标 Obsidian 笔记库"
+                    triggerTestId="obsidian-sync-vault-select"
+                    size="compact"
+                    width="full"
                     disabled={busy}
+                    options={vaults.map((v) => ({
+                      value: v.id,
+                      label: `${v.name}${v.enabled ? "" : "（已停用）"}`,
+                    }))}
                     value={selectedVaultId}
-                    onChange={(e) => selectVault(e.target.value)}
-                    data-testid="obsidian-sync-vault-select"
-                  >
-                    {vaults.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name}{v.enabled ? "" : "（已停用）"}
-                      </option>
-                    ))}
-                  </Choice>
-                </label>
+                    onChange={(val) => selectVault(val)}
+                  />
+                </div>
 
                 <label className="sn-obs-field">
                   <span>沉淀目标子目录（留空按课程 ID 分目录）</span>
@@ -324,7 +324,7 @@ export function ObsidianSyncDialog({
                 </div>
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="sn-obs-toggle-group">
                 <label className="sn-obs-check-row">
                   <input
                     type="checkbox"
@@ -335,15 +335,14 @@ export function ObsidianSyncDialog({
                   />
                   <span>一并复制课程 PDF/PPT 原件进 Vault 附件目录（默认关闭，仅写链接清单省空间）</span>
                 </label>
-                <label className="sn-obs-check-row">
-                  <input
-                    type="checkbox"
+                <label className="sn-obs-switch-row">
+                  <span>开启后台自动增量同步（本课新生成成果后静默增量写入）</span>
+                  <SettingSwitch
                     disabled={busy}
                     checked={autoSync}
                     onChange={(e) => setAutoSync(e.target.checked)}
-                    data-testid="obsidian-auto-sync-checkbox"
+                    testId="obsidian-auto-sync-checkbox"
                   />
-                  <span>开启后台自动增量同步（本课新生成试卷/报告/教材/错题后静默增量写入）</span>
                 </label>
               </div>
 

@@ -1,14 +1,17 @@
-import { type CSSProperties, useId, useState } from "react"
+import { type CSSProperties, type PointerEvent as ReactPointerEvent, useId, useRef, useState } from "react"
 
 /**
  * Discrete stepped slider adapted from UI Moments `notch-slider`
  * (https://github.com/guanmo-ai/ui-moments, MIT License).
+ * Supports smooth pointer-capture dragging (mouse & touch), click-to-jump
+ * notches, keyboard arrow/Home/End navigation, and reduced-motion.
  */
 export interface NotchSliderOption<T extends string | number = string> {
   value: T
   label: string
   shortLabel?: string
   hint?: string
+  disabled?: boolean
 }
 
 export interface NotchSliderProps<T extends string | number = string> {
@@ -18,6 +21,8 @@ export interface NotchSliderProps<T extends string | number = string> {
   ariaLabel: string
   disabled?: boolean
   compact?: boolean
+  /** "track" always shows the draggable notched slider track; "auto" keeps legacy segmented bar for <=6 options. */
+  mode?: "auto" | "track"
   showHint?: boolean
   testId?: string
   className?: string
@@ -30,11 +35,15 @@ export function NotchSlider<T extends string | number = string>({
   ariaLabel,
   disabled = false,
   compact = false,
+  mode = "auto",
   showHint = false,
   testId,
   className,
 }: NotchSliderProps<T>) {
   const [dragging, setDragging] = useState(false)
+  const [dragRatio, setDragRatio] = useState<number | null>(null)
+  const trackWrapRef = useRef<HTMLDivElement>(null)
+  const activePointerIdRef = useRef<number | null>(null)
   const rangeId = useId()
 
   if (options.length === 0) return null
@@ -42,21 +51,73 @@ export function NotchSlider<T extends string | number = string>({
   const rawIdx = options.findIndex((opt) => opt.value === value)
   const activeIdx = rawIdx >= 0 ? rawIdx : 0
   const maxIdx = Math.max(1, options.length - 1)
-  const ratio = options.length <= 1 ? 0 : activeIdx / maxIdx
+  const snappedRatio = options.length <= 1 ? 0 : activeIdx / maxIdx
+  const visualRatio = dragRatio ?? snappedRatio
   const activeOption = options[activeIdx] ?? options[0]
 
   const selectIndex = (nextIdx: number) => {
     if (disabled) return
     const clamped = Math.max(0, Math.min(options.length - 1, Math.round(nextIdx)))
     const nextOpt = options[clamped]
-    if (nextOpt && nextOpt.value !== value) {
+    if (nextOpt && !nextOpt.disabled && nextOpt.value !== value) {
       onChange(nextOpt.value)
     }
   }
 
+  const clientXToRatio = (clientX: number): number => {
+    const el = trackWrapRef.current
+    if (!el) return snappedRatio
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0) return snappedRatio
+    const inset = compact ? 14 : 16
+    const usable = Math.max(1, rect.width - inset * 2)
+    return Math.max(0, Math.min(1, (clientX - rect.left - inset) / usable))
+  }
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLInputElement>) => {
+    if (disabled || (event.pointerType === "mouse" && event.button !== 0)) return
+    event.preventDefault()
+    event.currentTarget.focus({ preventScroll: true })
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      /* synthetic events in jsdom may not register pointerId */
+    }
+    activePointerIdRef.current = event.pointerId
+    setDragging(true)
+    const nextRatio = clientXToRatio(event.clientX)
+    setDragRatio(nextRatio)
+    if (options.length > 1) {
+      selectIndex(Math.round(nextRatio * (options.length - 1)))
+    }
+  }
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLInputElement>) => {
+    if (activePointerIdRef.current !== event.pointerId || disabled) return
+    const nextRatio = clientXToRatio(event.clientX)
+    setDragRatio(nextRatio)
+    if (options.length > 1) {
+      selectIndex(Math.round(nextRatio * (options.length - 1)))
+    }
+  }
+
+  const finishDrag = (event: ReactPointerEvent<HTMLInputElement>) => {
+    if (activePointerIdRef.current !== event.pointerId) return
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId)
+      }
+    } catch {
+      /* ignore release failure */
+    }
+    activePointerIdRef.current = null
+    setDragging(false)
+    setDragRatio(null)
+  }
+
   return (
     <div
-      data-segments={options.length <= 6 ? options.length : undefined}
+      data-segments={mode === "auto" && options.length <= 6 ? options.length : undefined}
       className={`sn-notch-slider${compact ? " is-compact" : ""}${disabled ? " is-disabled" : ""}${className ? ` ${className}` : ""}`}
       data-testid={testId}
       data-dragging={dragging ? "true" : undefined}
@@ -64,7 +125,7 @@ export function NotchSlider<T extends string | number = string>({
       style={
         {
           "--sn-notch-steps": options.length,
-          "--sn-notch-ratio": ratio,
+          "--sn-notch-ratio": visualRatio,
           fontSize: "var(--sn-type-ui, 14px)",
         } as CSSProperties
       }
@@ -72,6 +133,7 @@ export function NotchSlider<T extends string | number = string>({
       <div className="sn-notch-labels" role="group" aria-label={`${ariaLabel}快捷档位`}>
         {options.map((opt, idx) => {
           const isActive = idx === activeIdx
+          const isOptDisabled = disabled || Boolean(opt.disabled)
           return (
             <button
               key={String(opt.value)}
@@ -79,7 +141,7 @@ export function NotchSlider<T extends string | number = string>({
               className="sn-notch-label-btn"
               data-active={isActive ? "true" : undefined}
               aria-pressed={isActive}
-              disabled={disabled}
+              disabled={isOptDisabled}
               title={opt.hint ? `${opt.label}：${opt.hint}` : opt.label}
               onClick={() => selectIndex(idx)}
             >
@@ -89,7 +151,7 @@ export function NotchSlider<T extends string | number = string>({
         })}
       </div>
 
-      <div className="sn-notch-track-wrap">
+      <div ref={trackWrapRef} className="sn-notch-track-wrap">
         <input
           id={rangeId}
           type="range"
@@ -102,12 +164,21 @@ export function NotchSlider<T extends string | number = string>({
           aria-label={ariaLabel}
           aria-valuetext={activeOption.label}
           onChange={(e) => selectIndex(Number(e.target.value))}
-          onPointerDown={() => {
-            if (!disabled) setDragging(true)
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={finishDrag}
+          onPointerCancel={finishDrag}
+          onLostPointerCapture={() => {
+            activePointerIdRef.current = null
+            setDragging(false)
+            setDragRatio(null)
           }}
-          onPointerUp={() => setDragging(false)}
-          onPointerCancel={() => setDragging(false)}
-          onBlur={() => setDragging(false)}
+          onBlur={() => {
+            if (activePointerIdRef.current === null) {
+              setDragging(false)
+              setDragRatio(null)
+            }
+          }}
         />
         <div className="sn-notch-track-visual" aria-hidden="true">
           <span className="sn-notch-fill" />
@@ -117,6 +188,7 @@ export function NotchSlider<T extends string | number = string>({
                 key={String(opt.value)}
                 className="sn-notch-dot"
                 data-passed={idx <= activeIdx ? "true" : undefined}
+                data-disabled={opt.disabled ? "true" : undefined}
                 style={
                   {
                     "--sn-dot-ratio": options.length <= 1 ? 0 : idx / maxIdx,

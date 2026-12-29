@@ -11,7 +11,7 @@ import { useTouchWorkspace } from "../ReaderBar"
 import { usePaneActive } from "./paneActive"
 import { ChatSheet } from "../journal/ChatSheet"
 import { SafeMarkdownContent as OutlineMarkdown } from "../markdown"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch } from "../components"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useReadingPalette } from "../readingPalette"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -1153,39 +1153,41 @@ export function MindMapView({
             />
             <section className="sn-core-option">
             <h3><LayoutTemplate size={17} aria-hidden="true"/>导图设置</h3>
-              <label className="sn-forge-field">
-                <span>细化深度</span>
-                <Choice
-                  className="sn-forge-select"
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as ForgeDifficulty)}
-                >
-                  {FORGE_DIFFICULTY_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </Choice>
-              </label>
+              <div className="sn-forge-form-grid">
+                <div className="sn-forge-field">
+                  <span>细化深度</span>
+                  <SelectDropdown<ForgeDifficulty>
+                    ariaLabel="细化深度"
+                    width="full"
+                    options={FORGE_DIFFICULTY_OPTIONS.map((opt) => ({
+                      value: opt.value,
+                      label: opt.label,
+                      description: opt.hint,
+                    }))}
+                    value={difficulty}
+                    onChange={(val) => setDifficulty(val)}
+                  />
+                </div>
 
-              <label className="sn-forge-field">
-                <span>导图结构</span>
-                <Choice
-                  className="sn-forge-select"
-                  value={layout}
-                  onChange={(e) => setLayout(e.target.value as MindMapLayoutId)}
-                  data-testid="mindmap-create-layout-select"
-                >
-                  {MINDMAP_LAYOUT_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </Choice>
-                <span className="sn-forge-field-hint">
-                  {MINDMAP_LAYOUT_OPTIONS.find((o) => o.id === layout)?.hint}
-                </span>
-              </label>
+                <div className="sn-forge-field">
+                  <span>导图结构</span>
+                  <SelectDropdown<MindMapLayoutId>
+                    ariaLabel="导图结构"
+                    triggerTestId="mindmap-create-layout-select"
+                    width="full"
+                    options={MINDMAP_LAYOUT_OPTIONS.map((opt) => ({
+                      value: opt.id,
+                      label: opt.label,
+                      description: opt.hint,
+                    }))}
+                    value={layout}
+                    onChange={(val) => setLayout(val)}
+                  />
+                  <span className="sn-forge-field-hint">
+                    {MINDMAP_LAYOUT_OPTIONS.find((o) => o.id === layout)?.hint}
+                  </span>
+                </div>
+              </div>
             </section>
             <CustomOptions error={error} tags={[!!title && "主题",styleMode!==initialPrefs.styleMode && "样式",allowFreeGen && "自由构建",!!extraPrompt && "补充要求"]}>
               <label className="sn-forge-field">
@@ -1220,9 +1222,12 @@ export function MindMapView({
                     : "经典线式彩色分支，节点紧凑轻盈，适合高密度大纲。"}
                 </span>
               </div>
-            <label className="sn-forge-free-toggle" data-testid="mindmap-free-gen-toggle">
-              <input
-                type="checkbox"
+            <label className="sn-forge-switch-row" data-testid="mindmap-free-gen-toggle">
+              <span className="sn-forge-switch-copy">
+                <strong>自由构建导图（不限课程资料）</strong>
+                <small>无需导入资料，按主题与提示词直接构建</small>
+              </span>
+              <SettingSwitch
                 checked={allowFreeGen}
                 onChange={(e) => {
                   const next = e.target.checked
@@ -1230,10 +1235,6 @@ export function MindMapView({
                   if (next) setSelectedSourceIds([])
                 }}
               />
-              <span>
-                <strong>自由构建导图（不限课程资料）</strong>
-                <small>无需导入资料即可按主题与提示词直接构建知识导图</small>
-              </span>
             </label>
 
             <label className="sn-forge-field">
@@ -1300,19 +1301,19 @@ export function MindMapView({
             <div className="sn-forge-paper-ops sn-mindmap-ops">
               <HeaderFold surface="map" />
               {/* 6 XMind layouts selector */}
-              <Choice
-                className="sn-forge-select sn-forge-select-sm sn-mindmap-layout-select"
-                aria-label="导图结构布局"
-                data-testid="mindmap-layout-select"
+              <SelectDropdown<MindMapLayoutId>
+                ariaLabel="导图结构布局"
+                triggerTestId="mindmap-layout-select"
+                size="compact"
+                width="auto"
+                className="sn-mindmap-layout-select"
+                options={MINDMAP_LAYOUT_OPTIONS.map((opt) => ({
+                  value: opt.id,
+                  label: opt.label,
+                }))}
                 value={layout}
-                onChange={(e) => setLayout(e.target.value as MindMapLayoutId)}
-              >
-                {MINDMAP_LAYOUT_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </Choice>
+                onChange={(val) => setLayout(val)}
+              />
 
               <div className="sn-mindmap-zoom-group" role="group" aria-label="画布缩放">
                 <Button

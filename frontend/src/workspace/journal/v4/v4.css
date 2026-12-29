@@ -625,21 +625,21 @@
 
 .sn-v4-mermaid-lightbox[data-theme="dark"] .sn-v4-mermaid-lightbox-card,
 .sn-v4-mermaid-lightbox[data-theme="dark"] .sn-v4-mermaid-lightbox-head {
-  background: #171d23;
-  border-color: #2d3741;
-  color: #e6edf3;
+  background: #252526;
+  border-color: #3e3e42;
+  color: #e6e6e6;
 }
 
 .sn-v4-mermaid-lightbox[data-theme="dark"] .sn-v4-mermaid-lightbox-title {
-  color: #e6edf3;
+  color: #e6e6e6;
 }
 
 .sn-v4-mermaid-lightbox[data-theme="dark"] .sn-v4-mermaid-lightbox-stage {
-  background: #11161b;
+  background: #181818;
 }
 
 .sn-v4-mermaid-lightbox[data-theme="dark"] .sn-v4-mermaid-zoom-pct {
-  color: #9ba8b4;
+  color: #9e9e9e;
 }
 
 .sn-v4-mermaid-lightbox-card {

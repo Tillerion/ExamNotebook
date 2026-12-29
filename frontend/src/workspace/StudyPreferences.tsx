@@ -1,8 +1,10 @@
 import { createContext, useEffect, useMemo, useState, type CSSProperties } from "react"
+import { SelectDropdown, type SelectDropdownOption } from "./components"
 import {
   FONT_PRESETS,
   HARMONYOS_DOWNLOAD_URL,
   READING_LATIN_FONTS,
+  READING_WEIGHT_OPTIONS,
   READING_ZH_FONTS,
   UI_LATIN_FONTS,
   UI_ZH_FONTS,
@@ -13,6 +15,7 @@ import {
   getUiLatinFontOption,
   getUiZhFontOption,
   matchFontPreset,
+  resolveReadingWeight,
   type ReadingLatinFontId,
   type ReadingZhFontId,
   type UiLatinFontId,
@@ -61,6 +64,40 @@ export function useResolvedTheme(mode: ThemeMode) {
   return mode === "system" ? (dark ? "dark" : "light") : mode
 }
 
+const READING_ZH_DROPDOWN_OPTIONS: readonly SelectDropdownOption<ReadingZhFontId>[] =
+  READING_ZH_FONTS.map((opt) => ({
+    value: opt.id,
+    label: opt.label,
+    tag:
+      opt.weightMode === "variable"
+        ? "可变"
+        : opt.id === "wenyuan-serif"
+          ? "原生 500"
+          : undefined,
+    description: opt.hint,
+  }))
+
+const READING_LATIN_DROPDOWN_OPTIONS: readonly SelectDropdownOption<ReadingLatinFontId>[] =
+  READING_LATIN_FONTS.map((opt) => ({
+    value: opt.id,
+    label: opt.label,
+    description: opt.hint,
+  }))
+
+const UI_ZH_DROPDOWN_OPTIONS: readonly SelectDropdownOption<UiZhFontId>[] =
+  UI_ZH_FONTS.map((opt) => ({
+    value: opt.id,
+    label: opt.label,
+    description: opt.hint,
+  }))
+
+const UI_LATIN_DROPDOWN_OPTIONS: readonly SelectDropdownOption<UiLatinFontId>[] =
+  UI_LATIN_FONTS.map((opt) => ({
+    value: opt.id,
+    label: opt.label,
+    description: opt.hint,
+  }))
+
 export function StudyPreferences({ prefs, update, harmonyOsAvailable }: {
   prefs: WorkspacePreferences
   update: (patch: Partial<WorkspacePreferences>) => void
@@ -79,10 +116,20 @@ export function StudyPreferences({ prefs, update, harmonyOsAvailable }: {
   const readingLatinOpt = getReadingLatinFontOption(prefs.readingLatinFont)
   const uiZhOpt = getUiZhFontOption(prefs.uiZhFont)
   const uiLatinOpt = getUiLatinFontOption(prefs.uiLatinFont)
+  const resolvedWeight = useMemo(
+    () => resolveReadingWeight(prefs.readingZhFont, prefs.readingWeight),
+    [prefs.readingZhFont, prefs.readingWeight],
+  )
 
   const previewStyle = useMemo(
     () => getFontPreferenceCssVars(prefs) as CSSProperties,
-    [prefs.readingZhFont, prefs.readingLatinFont, prefs.uiZhFont, prefs.uiLatinFont],
+    [
+      prefs.readingZhFont,
+      prefs.readingLatinFont,
+      prefs.readingWeight,
+      prefs.uiZhFont,
+      prefs.uiLatinFont,
+    ],
   )
 
   return <>
@@ -93,8 +140,12 @@ export function StudyPreferences({ prefs, update, harmonyOsAvailable }: {
     >
       <div className="sn-study-preview-meta" data-testid="font-preview-meta">
         <span>阅读：{readingZhOpt.label} + {readingLatinOpt.label}</span>
-        <span aria-hidden>·</span>
         <span>界面：{uiZhOpt.label} + {uiLatinOpt.label}</span>
+        <span className="sn-study-preview-badge" data-testid="font-preview-weight-badge">
+          {resolvedWeight.effective !== undefined
+            ? `正文 ${resolvedWeight.effective} · 粗体 700`
+            : "正文默认 · 粗体 700"}
+        </span>
       </div>
       <div className="sn-study-preview-h1" data-testid="font-preview-heading">
         供需均衡与比较静态分析（700 粗体标题）
@@ -103,9 +154,37 @@ export function StudyPreferences({ prefs, update, harmonyOsAvailable }: {
         2.1 均衡价格与弹性测算（600 副标题）
       </div>
       <div className="sn-study-preview-body" data-testid="font-preview-body">
-        <SafePlainMathContent
-          content="当需求函数 $Q_d(P) = 100 - 2P$ 与供给函数 $Q_s(P) = 20 + 2P$ 相等时，市场在 $P^* = 20$、$Q^* = 60$ 处达到均衡（Equilibrium · 2026 年例题）。"
-        />
+        <p>
+          当需求函数 <SafePlainMathContent as="span" content="$Q_d(P) = 100 - 2P$" /> 与供给函数{" "}
+          <SafePlainMathContent as="span" content="$Q_s(P) = 20 + 2P$" /> 相等时，市场在{" "}
+          <strong>
+            均衡点 <SafePlainMathContent as="span" content="$P^* = 20$" />、
+            <SafePlainMathContent as="span" content="$Q^* = 60$" />
+          </strong>{" "}
+          处出清（Equilibrium · 2026 年例题）。生僻字 饕餮、熵增、髀睨 与行内代码{" "}
+          <code>dp[i][j]</code> 均保持清晰层次。
+        </p>
+        <table className="sn-study-preview-table" aria-label="排版对照样表">
+          <thead>
+            <tr>
+              <th scope="col">状态量</th>
+              <th scope="col">表达式</th>
+              <th scope="col">经济含义</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>超额供给</td>
+              <td><SafePlainMathContent as="span" content="$Q_s - Q_d > 0$" /></td>
+              <td>价格承压回落至均衡点</td>
+            </tr>
+            <tr>
+              <td>点弹性</td>
+              <td><SafePlainMathContent as="span" content="$|\varepsilon| = 2P / Q$" /></td>
+              <td>价格微调时的需求敏感度</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
 
@@ -147,38 +226,93 @@ export function StudyPreferences({ prefs, update, harmonyOsAvailable }: {
         <span className="sn-appearance-hint">用于教材、对话、报告、试卷、测验、笔记与来源正文</span>
       </div>
       <div className="sn-font-zone-grid">
-        <label className="sn-font-field">
+        <div className="sn-font-field">
           <span className="sn-font-field-label">中文字体</span>
-          <select
-            className="sn-font-select"
-            aria-label="阅读内容中文字体"
-            data-testid="font-reading-zh-select"
+          <SelectDropdown
+            width="full"
+            size="compact"
+            ariaLabel="阅读内容中文字体"
+            triggerTestId="font-reading-zh-select"
+            options={READING_ZH_DROPDOWN_OPTIONS}
             value={prefs.readingZhFont}
-            onChange={(e) => update({ readingZhFont: e.target.value as ReadingZhFontId })}
-          >
-            {READING_ZH_FONTS.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="sn-font-field">
+            onChange={(readingZhFont) => update({ readingZhFont })}
+          />
+        </div>
+        <div className="sn-font-field">
           <span className="sn-font-field-label">英文与数字</span>
-          <select
-            className="sn-font-select"
-            aria-label="阅读内容英文与数字字体"
-            data-testid="font-reading-latin-select"
+          <SelectDropdown
+            width="full"
+            size="compact"
+            ariaLabel="阅读内容英文与数字字体"
+            triggerTestId="font-reading-latin-select"
+            options={READING_LATIN_DROPDOWN_OPTIONS}
             value={prefs.readingLatinFont}
-            onChange={(e) => update({ readingLatinFont: e.target.value as ReadingLatinFontId })}
-          >
-            {READING_LATIN_FONTS.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            onChange={(readingLatinFont) => update({ readingLatinFont })}
+          />
+        </div>
+      </div>
+    </div>
+
+    <div className="sn-reading-weight-row" data-testid="reading-weight-row">
+      <div className="sn-reading-weight-copy">
+        <div className="sn-reading-weight-head">
+          <span className="sn-appearance-label">阅读基准字重</span>
+          {prefs.readingWeight !== undefined && (
+            <button
+              type="button"
+              className="sn-btn sn-btn-ghost sn-btn-xs"
+              data-testid="reading-weight-reset"
+              onClick={() => update({ readingWeight: undefined })}
+            >
+              恢复默认
+            </button>
+          )}
+        </div>
+        <span className="sn-appearance-hint">仅调节正文与纯文字表格，不改公式与代码</span>
+        <div
+          className={`sn-weight-capability-note${resolvedWeight.snapped || resolvedWeight.weightMode === "static-single" ? " is-warn" : ""}`}
+          data-testid="reading-weight-capability-note"
+        >
+          {resolvedWeight.reason}
+        </div>
+      </div>
+      <div className="sn-reading-weight-ctrl">
+        <div
+          className="sn-segmented sn-appearance-options"
+          role="radiogroup"
+          aria-label="阅读基准字重"
+          data-testid="reading-weight-control"
+        >
+          {READING_WEIGHT_OPTIONS.map((opt) => {
+            const supported = resolvedWeight.supported.includes(opt.value)
+            const isChecked =
+              resolvedWeight.effective !== undefined
+                ? resolvedWeight.effective === opt.value
+                : false
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="radio"
+                disabled={!supported}
+                aria-checked={isChecked}
+                data-testid={`reading-weight-${opt.value}`}
+                title={
+                  supported
+                    ? opt.label
+                    : `「${readingZhOpt.label}」不提供原生 ${opt.value} 字重（不启用假加粗）`
+                }
+                className={`sn-segmented-btn${isChecked ? " is-active" : ""}`}
+                onClick={() => {
+                  if (supported) update({ readingWeight: opt.value })
+                }}
+              >
+                <span>{opt.label}</span>
+                <span aria-hidden>{isChecked ? "✓" : ""}</span>
+              </button>
+            )
+          })}
+        </div>
       </div>
     </div>
 
@@ -188,38 +322,30 @@ export function StudyPreferences({ prefs, update, harmonyOsAvailable }: {
         <span className="sn-appearance-hint">用于顶栏、侧栏、按钮与标签</span>
       </div>
       <div className="sn-font-zone-grid">
-        <label className="sn-font-field">
+        <div className="sn-font-field">
           <span className="sn-font-field-label">中文字体</span>
-          <select
-            className="sn-font-select"
-            aria-label="系统界面中文字体"
-            data-testid="font-ui-zh-select"
+          <SelectDropdown
+            width="full"
+            size="compact"
+            ariaLabel="系统界面中文字体"
+            triggerTestId="font-ui-zh-select"
+            options={UI_ZH_DROPDOWN_OPTIONS}
             value={prefs.uiZhFont}
-            onChange={(e) => update({ uiZhFont: e.target.value as UiZhFontId })}
-          >
-            {UI_ZH_FONTS.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="sn-font-field">
+            onChange={(uiZhFont) => update({ uiZhFont })}
+          />
+        </div>
+        <div className="sn-font-field">
           <span className="sn-font-field-label">英文与数字</span>
-          <select
-            className="sn-font-select"
-            aria-label="系统界面英文与数字字体"
-            data-testid="font-ui-latin-select"
+          <SelectDropdown
+            width="full"
+            size="compact"
+            ariaLabel="系统界面英文与数字字体"
+            triggerTestId="font-ui-latin-select"
+            options={UI_LATIN_DROPDOWN_OPTIONS}
             value={prefs.uiLatinFont}
-            onChange={(e) => update({ uiLatinFont: e.target.value as UiLatinFontId })}
-          >
-            {UI_LATIN_FONTS.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            onChange={(uiLatinFont) => update({ uiLatinFont })}
+          />
+        </div>
       </div>
       {needsHarmonyNotice ? (
         <div className="sn-font-harmony-notice" role="status" data-testid="harmonyos-missing-notice">

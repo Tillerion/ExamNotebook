@@ -389,8 +389,11 @@ def collect_deliberate_weak_memory_guidance(
     q_norm = question.strip()
 
     try:
+        from ..forge.quiz_service import excluded_tainted_mistake_context
+
+        excluded_mistakes, _, _ = excluded_tainted_mistake_context(connection, notebook_id)
         mistake_rows = connection.execute(
-            "SELECT knowledge_point, stem, explanation, "
+            "SELECT id, knowledge_point, stem, explanation, "
             "       (wrong_count - COALESCE(wrong_count_offset, 0)) AS real_wrong_count "
             "FROM forge_mistakes "
             "WHERE notebook_id = ? AND is_removed = 0 AND (wrong_count - COALESCE(wrong_count_offset, 0)) >= 1 "
@@ -398,6 +401,8 @@ def collect_deliberate_weak_memory_guidance(
             (notebook_id,),
         ).fetchall()
         for r in mistake_rows:
+            if str(r["id"]) in excluded_mistakes:
+                continue
             kp = str(r["knowledge_point"] or "").strip()
             stem = _clean_text(str(r["stem"] or ""), 120)
             exp = _clean_text(str(r["explanation"] or ""), 140)
@@ -480,6 +485,9 @@ def _collect_forge_memory_items(
 ) -> list[CourseMemoryResponse]:
     derived: list[CourseMemoryResponse] = []
     try:
+        from ..forge.quiz_service import excluded_tainted_mistake_context
+
+        excluded_mistakes, _, _ = excluded_tainted_mistake_context(connection, notebook_id)
         mistake_rows = connection.execute(
             "SELECT id, knowledge_point, stem, explanation, source_citation, "
             "       (wrong_count - COALESCE(wrong_count_offset, 0)) AS real_wrong_count, created_at, updated_at "
@@ -489,6 +497,8 @@ def _collect_forge_memory_items(
             (notebook_id,),
         ).fetchall()
         for r in mistake_rows:
+            if str(r["id"]) in excluded_mistakes:
+                continue
             kp = str(r["knowledge_point"] or "").strip()
             stem = _clean_text(str(r["stem"] or ""), 160)
             exp = str(r["explanation"] or "").strip()

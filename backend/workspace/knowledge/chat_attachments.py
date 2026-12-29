@@ -207,6 +207,15 @@ def _extract_temp_doc_text(filename: str, raw_bytes: bytes) -> tuple[str, bool]:
     return text[:MAX_CHAT_DOC_EXTRACTED_CHARS], large
 
 
+def image_blob_intact(row: sqlite3.Row) -> bool:
+    """Check stored chat or note image bytes before giving them a new owner."""
+    blob = row["content_blob"]
+    return (
+        isinstance(blob, bytes) and bool(blob) and len(blob) == row["byte_size"]
+        and hashlib.sha256(blob).hexdigest() == row["sha256"]
+    )
+
+
 def _build_preview_url(notebook_id: str, attachment_id: str, kind: str) -> str | None:
     if kind != "image":
         return None
@@ -679,6 +688,13 @@ async def transcribe_images_with_vision_relay(
                 instructions=instructions, selected_model=vision_model, require_vision=True,
                 overall_timeout=timeout_seconds, transport=transport,
             )
+        except subscription.OutputTruncated as exc:
+            raise WorkspaceError(
+                502,
+                "vision_relay_truncated",
+                f"订阅看图模型「{vision_runtime.name} · {vision_model}」转写图片时达到输出长度上限被截断，"
+                "为避免按残缺题干误答，本次未发给主模型也未保存；请重试、精简图片数量或更换看图模型。",
+            ) from exc
         except subscription.Unavailable as exc:
             raise WorkspaceError(422, "vision_relay_failed", "订阅看图模型不可用或转写失败，请重新选择或重试。") from exc
         if not res.output_text.strip():
@@ -695,5 +711,18 @@ async def transcribe_images_with_vision_relay(
         timeout_seconds=min(60.0, max(20.0, timeout_seconds)),
         transport=transport,
     )
+    if res.truncated:
+        raise WorkspaceError(
+            502,
+            "vision_relay_truncated",
+            f"辅助看图模型「{res.provider_name} · {res.model}」转写图片时达到输出长度上限被截断，"
+            "为避免按残缺题干误答，本次未发给主模型也未保存；请重试、精简图片数量或更换看图模型。",
+        )
+    if not res.output_text.strip():
+        raise WorkspaceError(
+            502,
+            "vision_relay_failed",
+            f"辅助看图模型「{res.provider_name} · {res.model}」未返回有效转写内容，本次未发给主模型也未保存，请重试。",
+        )
     notice = f"当前主模型不支持直接看图，已由「{res.provider_name} · {res.model}」识图转写后交由主模型解答。"
     return res.output_text.strip(), notice

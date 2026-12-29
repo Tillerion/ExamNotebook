@@ -424,18 +424,22 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   })
   if (!res.ok) {
     let msg = `请求失败（HTTP ${res.status}）`
+    let detail: unknown = undefined
+    let code: string | undefined = undefined
     try {
       const body = (await res.json()) as {
-        detail?: string | { message?: string }
+        detail?: string | { code?: string; message?: string; [key: string]: unknown }
       }
+      detail = body?.detail
       if (typeof body?.detail === "string") msg = body.detail
-      else if (body?.detail && typeof body.detail === "object" && body.detail.message) {
-        msg = body.detail.message
+      else if (body?.detail && typeof body.detail === "object") {
+        if (body.detail.message) msg = body.detail.message
+        if (typeof body.detail.code === "string") code = body.detail.code
       }
     } catch {
       // ignore json parse error
     }
-    throw Object.assign(new Error(msg), { status: res.status })
+    throw Object.assign(new Error(msg), { status: res.status, code, detail })
   }
   return (await res.json()) as T
 }
@@ -469,7 +473,7 @@ export function listForgeJobs(
 
 export function startForgeJob(
   notebookId: string,
-  payload: { kind: ForgeJobKind; title?: string; payload: Record<string, unknown> },
+  payload: { kind: ForgeJobKind; title?: string; payload: Record<string, unknown>; client_request_id?: string },
 ): Promise<ForgeJob> {
   return requestJson<ForgeJob>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/jobs`,
@@ -903,6 +907,9 @@ export interface QuizQuestion {
   knowledge_point: string
   source_citation: string
   mistake_id?: string | null
+  source_key_conflict?: boolean
+  source_key_conflict_reason?: string
+  source_key_evidence?: string
 }
 
 export interface QuizSession {
@@ -915,7 +922,17 @@ export interface QuizSession {
   config: Record<string, unknown>
   pending_short?: Record<string, string>
   questions: QuizQuestion[]
-  answers: Record<string, { user_answer: unknown; is_correct: boolean; answered_at: string; give_up?: boolean }>
+  answers: Record<
+    string,
+    {
+      user_answer: unknown
+      is_correct: boolean | null
+      answered_at: string
+      give_up?: boolean
+      conflict_excluded?: boolean
+      conflict_reason?: string
+    }
+  >
   collected_indices?: number[]
   in_mistake_book_indices?: number[]
   score: number | null
@@ -971,6 +988,10 @@ export interface MistakeItem {
   folder_id?: string | null
   hint?: string
   images?: MistakeImageMeta[]
+  answer_disputed?: boolean
+  dispute_reason?: string
+  corrected_answer?: unknown
+  original_answer?: unknown
   is_removed: boolean
   created_at: string
   updated_at: string
@@ -1185,10 +1206,30 @@ export const getArtifactFolders = (notebookId: string, item: Pick<ForgeFeedItem,
 export const saveArtifactFolders = (notebookId: string, item: Pick<ForgeFeedItem, "kind" | "id">, add: string[], remove: string[]) =>
   requestJson<string[]>(artifactFoldersUrl(notebookId, item), { method: "PATCH", body: JSON.stringify({ add, remove }) })
 
+export function extractConflictMistake(err: unknown): MistakeItem | null {
+  if (!err || typeof err !== "object") return null
+  const detail = (err as { detail?: unknown }).detail
+  if (!detail || typeof detail !== "object") return null
+  const latest = (detail as { latest?: unknown }).latest
+  if (!latest || typeof latest !== "object") return null
+  const candidate = latest as Partial<MistakeItem>
+  if (typeof candidate.id !== "string" || typeof candidate.updated_at !== "string") return null
+  return candidate as MistakeItem
+}
+
 export function updateMistake(
   notebookId: string,
   mistakeId: string,
-  payload: Partial<MistakeEditableFields> & { expected?: MistakeEditableFields; knowledge_point?: string },
+  payload: Partial<MistakeEditableFields> & {
+    expected?: MistakeEditableFields
+    base_updated_at?: string
+    expected_updated_at?: string
+    expected_knowledge_point?: string
+    knowledge_point?: string
+    answer_disputed?: boolean
+    dispute_reason?: string
+    corrected_answer?: unknown
+  },
 ): Promise<MistakeItem> {
   return requestJson<MistakeItem>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/mistakes/${encodeURIComponent(mistakeId)}`,
@@ -1213,9 +1254,11 @@ export function restoreMistake(notebookId: string, mistakeId: string, removedAt:
   )
 }
 
-export function fetchFlashcardDeck(notebookId: string): Promise<FlashcardDeck> {
+export function fetchFlashcardDeck(notebookId: string, offline?: {signal:AbortSignal; workspace?:string}): Promise<FlashcardDeck> {
   return requestJson<FlashcardDeck>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/flashcards`,
+    offline && { signal:offline.signal, cache:"no-store",
+      headers:offline.workspace ? {"x-exam-reader":offline.workspace} : undefined },
   )
 }
 
@@ -1281,7 +1324,7 @@ export function updateFlashcard(
 export function reviewFlashcard(
   notebookId: string,
   cardId: string,
-  payload: { rating: 1 | 2 | 3 | 4; elapsed_ms?: number; base_updated_at?: string },
+  payload: { rating: 1 | 2 | 3 | 4; elapsed_ms?: number; base_updated_at?: string; request_id?:string },
   offline?: {signal:AbortSignal; workspace?:string},
 ): Promise<FlashcardItem> {
   return requestJson<FlashcardItem>(
@@ -1289,6 +1332,25 @@ export function reviewFlashcard(
     { method: "POST", body: JSON.stringify(payload), signal:offline?.signal,
       headers:offline?.workspace ? {"x-exam-reader":offline.workspace} : undefined },
   )
+}
+
+// Only skip an individual failed review. Abort, authorization and server
+// failures must stop the queue; a missing response never clears the item.
+export async function syncQueuedReview(
+  course:string, id:string, rating:1|2|3, version:string, requestId:string,
+  offline?: {signal:AbortSignal; workspace?:string},
+):Promise<string | undefined> {
+  try {
+    const result = await reviewFlashcard(course,id,{
+      rating, base_updated_at:version, request_id:requestId,
+    },offline)
+    if(result.id!==id || result.notebook_id!==course || !result.updated_at) throw Error("无法核对评分回执")
+  } catch(error) {
+    offline?.signal.throwIfAborted()
+    if(error instanceof TypeError && navigator.onLine) return "未收到评分确认，请重试。"
+    if(error instanceof Error && "status" in error && (error.status===409 || error.status===404)) return error.message
+    throw error
+  }
 }
 
 export function deleteFlashcard(
@@ -1339,6 +1401,8 @@ export function createReport(
     difficulty?: ForgeDifficulty
     source_ids?: string[]
     extra_prompt?: string
+    allow_free_generation?: boolean
+    client_request_id?: string
   },
 ): Promise<ForgeAsset> {
   return requestJson<ForgeAsset>(
@@ -2039,7 +2103,14 @@ export function generatePresentationSlideVisual(
   notebookId: string,
   presId: string,
   slideIndex: number,
-  payload: ForgeModelSelection & { extra_instruction?: string } = {},
+  payload: ForgeModelSelection & {
+    intent?: "fill" | "redraw"
+    base_revision?: number
+    base_updated_at?: string
+    visual_id?: string
+    expected_status?: SlideVisualStatus
+    extra_instruction?: string
+  } = {},
 ): Promise<PresentationItem> {
   return requestJson<PresentationItem>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/presentations/${encodeURIComponent(presId)}/slides/${slideIndex}/visual/generate`,
@@ -2047,9 +2118,17 @@ export function generatePresentationSlideVisual(
   )
 }
 
-export function deletePresentation(notebookId: string, presId: string): Promise<{ deleted: boolean }> {
+export async function deletePresentation(
+  notebookId: string,
+  confirmed: Pick<ForgeFeedItem, "id" | "revision" | "updated_at">,
+): Promise<{ deleted: boolean }> {
+  if (!confirmed.revision || !confirmed.updated_at) throw new Error("无法确认要删除的版本，请刷新后重新确认。")
+  const query = new URLSearchParams({
+    base_revision: String(confirmed.revision),
+    base_updated_at: confirmed.updated_at,
+  })
   return requestJson<{ deleted: boolean }>(
-    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/presentations/${encodeURIComponent(presId)}`,
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/presentations/${encodeURIComponent(confirmed.id)}?${query}`,
     { method: "DELETE" },
   )
 }
@@ -2216,7 +2295,7 @@ export async function fetchAudioOverviewBlob(audioUrl: string): Promise<Blob> {
 export async function downloadForgeFileBlob(
   url: string,
   fallbackFilename: string,
-): Promise<void> {
+): Promise<string | null> {
   const resp = await fetch(url, { credentials: "same-origin" })
   if (!resp.ok) {
     let msg = `导出文件失败（HTTP ${resp.status}）`
@@ -2261,6 +2340,10 @@ export async function downloadForgeFileBlob(
   } finally {
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000)
   }
+  const missing = resp.headers.get("X-Missing-Visual-Pages")
+  return missing
+    ? `已发起保存，但第 ${missing.split(",").join("、")} 页缺少配图。请检查这些页面的图示后重新导出。`
+    : null
 }
 
 export function listAudioOverviews(notebookId: string): Promise<AudioOverviewItem[]> {
@@ -2551,6 +2634,7 @@ export interface BookOutlineCreatePayload extends ForgeModelSelection {
   widget_mode?: BookWidgetMode
   chapter_count_hint?: number | null
   source_ids?: string[]
+  source_versions?: Record<string, number>
   conversation_ids?: string[]
   extra_prompt?: string
   allow_free_generation?: boolean
@@ -2604,6 +2688,7 @@ export function updateStudyBookOutline(
     writing_style?: BookWritingStyle
     custom_style_note?: string
     source_ids?: string[]
+    source_versions?: Record<string, number>
     chapters: Array<{
       id?: string
       title: string
@@ -2727,6 +2812,7 @@ export function compileStudyBookChapter(
   chapterId: string,
   payload: ForgeModelSelection & {
     force?: boolean
+    source_ids?: string[]
     extra_instruction?: string
     writing_style?: BookWritingStyle
     custom_style_note?: string
@@ -2844,8 +2930,13 @@ export function saveStudyBookMistake(
   notebookId: string,
   bookId: string,
   blockId: string,
-  payload: { question_id: string; user_answer?: string },
-): Promise<{ saved: boolean; added: boolean; key: string; saved_mistakes: string[] }> {
+  payload: {
+    question_id: string
+    user_answer?: string
+    is_correct?: boolean
+    save_as?: "mistake" | "good"
+  },
+): Promise<{ saved: boolean; added: boolean; as_good?: boolean; key: string; saved_mistakes: string[] }> {
   return requestJson(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/books/${encodeURIComponent(bookId)}/blocks/${encodeURIComponent(blockId)}/save-mistake`,
     { method: "POST", body: JSON.stringify(payload) },
@@ -2879,5 +2970,39 @@ export function deleteStudyBook(notebookId: string, bookId: string): Promise<{ d
   return requestJson<{ deleted: boolean }>(
     `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/books/${encodeURIComponent(bookId)}`,
     { method: "DELETE" },
+  )
+}
+
+export interface PreviewPassage {
+  id: string
+  filename: string
+  location: string
+  version: number
+  excerpt: string
+  length?: number
+  fixed?: boolean
+}
+
+export interface ChapterPreview {
+  title: string
+  sources: PreviewPassage[]
+  can_expand?: boolean
+  extra?: PreviewPassage[]
+  comparison?: { selected: number[]; gained: number[]; lost: number[] }
+  cancelled?: boolean
+  gaps: string[]
+  max_chars: number
+  max_chunks: number
+  recipient?: { url: string; model: string }
+  ticket?: string
+  order?: number[]
+  warning?: string
+}
+
+export function previewChapter(notebook: string, book: string, chapter: string,
+  selection: ForgeModelSelection & { source_ids?: string[] }, ticket?: string, confirmed = false, expanded = false) {
+  return requestJson<ChapterPreview>(
+    `/api/v1/notebooks/${encodeURIComponent(notebook)}/forge/books/${encodeURIComponent(book)}/chapters/${encodeURIComponent(chapter)}/preview`,
+    { method: "POST", body: JSON.stringify({ selection, ticket, confirmed, expanded }) },
   )
 }

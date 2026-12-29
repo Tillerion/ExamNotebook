@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from heapq import nlargest
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -133,12 +135,17 @@ def resolve_grounding_budget(
         tier_chunks, tier_chars = (128, 64_000) if follow_source else (108, 54_000)
     elif ctx <= 400_000:
         tier = "200k"
-        tier_chunks, tier_chars = (140, 72_000) if follow_source else (132, 68_000)
+        tier_chunks, tier_chars = (156, 92_000) if follow_source else (144, 86_000)
     else:
         tier = "1m"
         tier_chunks, tier_chars = (220, 120_000) if follow_source else (196, 108_000)
 
-    ratio = 1.0 if follow_source else min(1.0, max(0.45, floor_chars / 7500.0))
+    if follow_source:
+        ratio = 1.0
+    elif floor_chars > 7500 and ctx > 96_000:
+        ratio = min(1.12, floor_chars / 7500.0)
+    else:
+        ratio = min(1.0, max(0.45, floor_chars / 7500.0))
     target_chunks = int(round(tier_chunks * ratio))
     target_chars = int(round(tier_chars * ratio))
 
@@ -253,6 +260,7 @@ class CourseEvidenceBundle:
     per_source_coverage: list[dict[str, Any]] = field(default_factory=list)
     past_exam_fully_in_chunks: bool = False
     pairing_note: str = ""
+    chapter_gaps: list[str] = field(default_factory=list)
     free_generation: bool = False
 
     def coverage_summary(self) -> dict[str, Any]:
@@ -330,6 +338,8 @@ class CourseEvidenceBundle:
                 parts.append(entry)
                 used += len(entry) + 1
         if not parts:
+            if self.chapter_gaps:
+                return "【资料缺口】本章未检索到匹配的原文。只列明缺少的依据，不得提供推测性答案或编造出处。"
             if not self.free_generation:
                 raise WorkspaceError(400, "forge_grounding_required", "缺少可用证据，请重新选择课程资料。")
             return (
@@ -508,6 +518,15 @@ def _extract_query_terms(query_hint: str) -> tuple[list[str], list[str], list[st
     return ascii_terms[:30], cjk_terms[:60], chapter_hints[:8]
 
 
+def _ascii_boundary_pattern(term: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![a-z0-9_])" + re.escape(term) + r"(?![a-z0-9_])")
+
+
+def _is_toc_or_frontmatter(text: str) -> bool:
+    cleaned = _PAGE_HEADING.sub("", (text or "").strip(), count=1)
+    return bool(_CONTENTS_PAGE.search(cleaned))
+
+
 def _score_chunk_relevance(
     text: str,
     locator_label: str,
@@ -521,9 +540,14 @@ def _score_chunk_relevance(
     distinct_hits = 0
 
     for tok in ascii_terms:
-        if tok in low:
+        if tok not in low:
+            continue
+        pat = _ascii_boundary_pattern(tok) if tok.isascii() else None
+        hits = len(pat.findall(low)) if pat is not None else low.count(tok)
+        if hits > 0:
             distinct_hits += 1
-            score += 4.5 + (2.5 if tok in head else 0.0) + min(2.0, low.count(tok) * 0.4)
+            in_head = bool(pat.search(head)) if pat is not None else (tok in head)
+            score += 4.5 + (2.5 if in_head else 0.0) + min(2.0, hits * 0.4)
 
     for gram in cjk_terms:
         if gram in text:
@@ -541,7 +565,7 @@ def _score_chunk_relevance(
         score += distinct_hits * 1.2
 
     # Strongly demote table-of-contents & copyright frontmatter so actual body chapters win
-    if _TOC_NOISE_RE.search(text):
+    if _is_toc_or_frontmatter(text):
         score *= 0.2
     if len(text) < 80:
         score *= 0.6
@@ -606,6 +630,7 @@ def _compute_optional_semantic_scores(
     notebook_id: str,
     source_ids: list[str],
     query_hint: str | None,
+    *, cache_only: bool = False,
 ) -> dict[str, float]:
     """Compute local BGE cosine similarity scores when embeddings already exist in DB (fast, zero-network)."""
     q = (query_hint or "").strip()
@@ -630,7 +655,8 @@ def _compute_optional_semantic_scores(
         )
         if not chunk_vecs:
             return {}
-        q_vec = embed_query(q, model_name=DEFAULT_EMBEDDING_MODEL)
+        q_vec = (embed_query(q, model_name=DEFAULT_EMBEDDING_MODEL, cache_only=True)
+                 if cache_only else embed_query(q, model_name=DEFAULT_EMBEDDING_MODEL))
         if q_vec is None:
             return {}
         scores: dict[str, float] = {}
@@ -653,14 +679,14 @@ def _prioritize_clause_matches(scored: list[tuple[float, int, Any]], hint: str) 
     # reach the prompt. Repeated occurrences do not count as extra coverage.
     ascii_terms, cjk_terms, _ = _extract_query_terms(hint)
     terms = set(ascii_terms + cjk_terms)
-    clauses = {frozenset(t for t in terms if t in part) for part in parts}
+    clauses = {frozenset(t for t in terms if _chapter_contains(part, t)) for part in parts}
     clauses.discard(frozenset())
     if len(clauses) < 2:
         return
     best: dict[frozenset[str], tuple[int, int]] = {}
     for _, idx, row in scored:
         text = str(row["text"] or "").strip()[:1800].lower()
-        hits = {t for t in terms if t in text}
+        hits = {t for t in terms if _chapter_contains(text, t)}
         for clause in clauses:
             count = len(hits & clause)
             if count and (clause not in best or count > best[clause][0]):
@@ -697,7 +723,7 @@ def _select_source_chunks(
         for node in outline_nodes:
             ntitle = str(node.get("title") or "")
             ntitle_low = ntitle.lower()
-            hit = any(tok in ntitle_low for tok in ascii_terms) or any(g in ntitle for g in cjk_terms)
+            hit = any(_chapter_contains(ntitle_low, tok) for tok in ascii_terms) or any(g in ntitle for g in cjk_terms)
             if not hit and chapter_hints:
                 hit = any(f"第{ch}章" in ntitle or f"第 {ch} 章" in ntitle or f"{ch}." in ntitle for ch in chapter_hints)
             if hit:
@@ -707,7 +733,8 @@ def _select_source_chunks(
                     matched_outline_ranges.append((cs, max(cs, ce)))
 
     if ascii_terms or cjk_terms or chapter_hints or sem:
-        scored: list[tuple[float, int, Any]] = []
+        scored_body: list[tuple[float, int, Any]] = []
+        scored_toc: list[tuple[float, int, Any]] = []
         for idx, row in enumerate(all_rows):
             txt = str(row["text"] or "").strip()
             if not txt:
@@ -721,7 +748,11 @@ def _select_source_chunks(
             if matched_outline_ranges and any(cs <= ord_n <= ce for cs, ce in matched_outline_ranges):
                 sc += 3.5
             if sc > 0:
-                scored.append((sc, idx, row))
+                if _is_toc_or_frontmatter(txt):
+                    scored_toc.append((sc, idx, row))
+                else:
+                    scored_body.append((sc, idx, row))
+        scored = scored_body if scored_body else scored_toc
         if scored:
             scored.sort(key=lambda item: (-item[0], item[1]))
             if prioritize and sem and not chapter_hints:
@@ -752,8 +783,8 @@ def _select_source_chunks(
     if len(all_rows) <= limit:
         return all_rows
     # No query_hint (or zero hits): prefer chapter-bucket stratified sampling over real outline chapters
-    body_rows = [r for r in all_rows if not _TOC_NOISE_RE.search(str(r["text"] or ""))]
-    pool = body_rows if len(body_rows) >= limit else all_rows
+    body_rows = [r for r in all_rows if not _is_toc_or_frontmatter(str(r["text"] or ""))]
+    pool = body_rows if body_rows else all_rows
     if len(pool) <= limit:
         return pool
 
@@ -1129,12 +1160,403 @@ def ready_forge_sources(
     return rows
 
 
+_EXAMPLE_START = re.compile(r"^(?:例题?|习题|题目|问题|定理|命题|引理|Example)\s*[\d一二三四五六七八九十.：:]", re.I)
+_CONTINUATION = re.compile(r"^(?:续|条件|已知|解[：:答析法]|证明|推导|代入|由此|因此|所以|故|则|得出|结论|答[：:]|从而|\$|=|\\\[)")
+# Ellipses alone are also used for page-to-page handoffs in proofs.
+_CONTENTS_PAGE = re.compile(r"^(?:目\s*录\b|contents\b)|ISBN\s*[\d-]+|图书在版编目|(?:\.{4,}|…{2,})\s*\d+\s*$", re.I | re.M)
+_PAGE_LINK = re.compile(
+    r"^(?:[（(]?(?:接上|承上|续上|上接|紧接上|接前)(?:一)?页|[（(]续[）)]|"
+    r"(?:附?表|图)\s*[\d一二三四五六七八九十.－-]*\s*[（(]续(?:表)?[）)]|续表|步骤\s*[（(]?\d)"
+)
+_PAGE_HEADING = re.compile(r"^(?:\[[^\]\n]{1,60}\]\s*\n)?\s*#{0,6}\s*")
+_CONCLUSION = re.compile(r"^(?:因此|所以|故|结论|答[：:]|得出|从而)")
+_GENERAL_EXAMPLE_ANCHOR_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:例题?|习题|计算题|思考题|题目|问题|定理|命题|引理|Example|第[ \t]*\d{1,3}[ \t]*[题小题]|\d{1,3}[ \t]*[.、．)）](?!\d))",
+    re.I,
+)
+_GENERAL_SECTION_BOUNDARY_RE = re.compile(
+    r"^(?:#{1,3}\s+|第[一二三四五六七八九十百0-9]+[章节讲篇部分]\b|(?:chapter|section|part)\s+\d+\b)",
+    re.I,
+)
+
+
+def _expand_worked_example_continuations(
+    all_rows: list[Any],
+    selected_rows: list[Any],
+    *,
+    filename: str,
+    outline_nodes: list[dict[str, Any]] | None,
+    available_chars: int,
+    available_chunks: int,
+    chunk_char_cap: int = 1800,
+) -> list[Any]:
+    """Pull at most 1 immediate contiguous continuation chunk when a selected chunk starts an example/question."""
+    if not selected_rows or not all_rows or available_chunks <= 0 or available_chars <= 0:
+        return selected_rows
+    pos_by_id = {r["id"]: idx for idx, r in enumerate(all_rows)}
+    selected_ids = {r["id"] for r in selected_rows}
+    section_starts = {
+        int(n.get("chunk_start") or n.get("ordinal") or 0)
+        for n in (outline_nodes or [])
+        if int(n.get("chunk_start") or n.get("ordinal") or 0) > 0
+    }
+    extras: list[Any] = []
+    rem_chars = available_chars
+    rem_chunks = available_chunks
+    for row in selected_rows:
+        if rem_chunks <= 0 or rem_chars <= 0:
+            break
+        idx = pos_by_id.get(row["id"])
+        if idx is None or idx + 1 >= len(all_rows):
+            continue
+        nxt = all_rows[idx + 1]
+        if nxt["id"] in selected_ids:
+            continue
+        if int(nxt["ordinal"] or 0) != int(row["ordinal"] or 0) + 1:
+            continue
+        row_text = _PAGE_HEADING.sub("", str(row["text"] or "").strip(), count=1)
+        if not _GENERAL_EXAMPLE_ANCHOR_RE.search(row_text):
+            continue
+        nxt_raw = str(nxt["text"] or "").strip()
+        if not nxt_raw:
+            continue
+        nxt_ord = int(nxt["ordinal"] or 0)
+        if nxt_ord in section_starts:
+            continue
+        if _GENERAL_SECTION_BOUNDARY_RE.match(nxt_raw):
+            continue
+        nxt_head = _PAGE_HEADING.sub("", nxt_raw, count=1)
+        if _CONTENTS_PAGE.search(nxt_head):
+            continue
+        if not (_PAGE_LINK.match(nxt_head) or _CONTINUATION.match(nxt_head)):
+            continue
+        loc = _format_locator(nxt["locator_json"])
+        cost = len(f"[S999] {filename} ({loc}):\n") + len(nxt_raw[:chunk_char_cap]) + 2
+        if cost > rem_chars:
+            continue
+        selected_ids.add(nxt["id"])
+        extras.append(nxt)
+        rem_chars -= cost
+        rem_chunks -= 1
+    if not extras:
+        return selected_rows
+    return sorted([*selected_rows, *extras], key=lambda r: int(r["ordinal"] or 0))
+
+
+_DIRECTORY_LINE = re.compile(r"^(?:目\s*录\s*|contents\s+)?(.{1,100}?)\s*(?:\.{4,}|…{2,})\s*(\d{1,5})\s*$", re.I)
+
+
+def _chapter_contains(text: str, term: str) -> bool:
+    if term not in text:
+        return False
+    if not term.isascii():
+        return True
+    return bool(re.search(r"(?<![a-z0-9_])" + re.escape(term) + r"(?![a-z0-9_])", text))
+
+
+def _directory_section(rows, headings, topic, outline, semantic):
+    """None means no directory hit. An empty list means no trustworthy destination."""
+    entries = set()
+    body = []
+    for row, heading in zip(rows, headings):
+        if not _CONTENTS_PAGE.search(heading):
+            body.append((row, heading))
+        elif "…" in heading or "...." in heading:
+            for line in heading.splitlines():
+                hit = _DIRECTORY_LINE.fullmatch(line.strip())
+                if hit:
+                    entries.add((hit[1].strip().casefold(), int(hit[2])))
+    title = topic.strip().casefold()
+    targets = {page for name, page in entries if name == title}
+    if not targets:
+        return None
+    if len(targets) != 1:
+        return []
+
+    # Prefer actual chunk ranges over printed page numbers.
+    ranges = set()
+    for node in outline:
+        if str(node.get("title") or "").strip().casefold() == title:
+            start = int(node.get("chunk_start") or node.get("ordinal") or 0)
+            if start:
+                ranges.add((start, int(node.get("chunk_end") or start)))
+    if len(ranges) > 1:
+        return []
+    if ranges:
+        start, end = ranges.pop()
+        section = [r for r, _ in body if start <= r["ordinal"] <= end]
+        if section:
+            return section
+
+    pages = {}
+    starts = {}
+    for row, heading in body:
+        try:
+            loc = json.loads(row["locator_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(loc, dict) or loc.get("kind") not in ("pdf", "parsed"):
+            continue
+        page = loc.get("page")
+        if type(page) is not int or page < 1:
+            continue
+        pages.setdefault(page, []).append(row)
+        label = re.split(r"[。；：:\n]", heading, maxsplit=1)[0].strip().casefold()
+        starts.setdefault(label, set()).add(page)
+
+    # Infer an offset only from distinct, unambiguous matching headings.
+    anchors = {(printed, next(iter(starts[name]))) for name, printed in entries
+               if name != title and len(starts.get(name, ())) == 1}
+    offsets = {actual - printed for printed, actual in anchors}
+    printed = targets.pop()
+    if anchors:
+        if len(offsets) != 1 or len(anchors) < 2:
+            return []
+        return pages.get(printed + offsets.pop(), [])
+
+    # An uncalibrated printed number alone is unsafe. Require agreement with
+    # the unique best body passage from the existing query, without re-embedding.
+    target = pages.get(printed, [])
+    best = nlargest(2, (r for r, _ in body if r["id"] in semantic), key=lambda r: semantic[r["id"]])
+    if not best or best[0] not in target:
+        return []
+    if len(best) == 2 and semantic[best[0]["id"]] == semantic[best[1]["id"]]:
+        return []
+    return target
+
+
+
+def _chapter_rows(
+    rows: list[Any], ranked: list[Any], topic: str, query: str, limit: int, available: int,
+    filename: str, gaps: list[str], *, concepts: list[str], outline: list[dict[str, Any]], required: bool = False,
+    semantic: dict[str, float] | None = None, instruction: str = "",
+) -> list[Any]:
+    """Prefer precise headings and keep a worked example together in reading order."""
+    ascii_terms, cjk_terms, _ = _extract_query_terms(query)
+    terms = set(ascii_terms + cjk_terms)
+    texts = [str(r["text"]).strip() for r in rows]
+    positions = {r["id"]: i for i, r in enumerate(rows)}
+
+    headings = [_PAGE_HEADING.sub("", text, count=1) for text in texts]
+    # Rank normalized headings, but send the original text untouched.
+    phrases = {topic.lower(), *(c.lower() for c in concepts if len(c.strip()) >= 3)}
+    common = set()
+    if len(phrases) > 1 and len(rows) >= 4:
+        lowered = [text.lower() for text in texts]
+        counts = {p: sum(p in text for text in lowered) for p in phrases}
+        if any(0 < n < len(rows) / 2 for n in counts.values()):
+            common = {p for p, n in counts.items() if n >= len(rows) / 2}
+    specific = phrases - common
+    if common:
+        # A slide may use the shared course keyword and a distinctive goal
+        # (e.g. a subtopic) instead of repeating a full concept verbatim.
+        specific.update(t for t in terms if not any(t in p for p in common)
+                        and 0 < sum(t in text for text in lowered) < len(rows) / 2)
+    ranges = []
+    for node in outline:
+        if any(_chapter_contains(str(node.get("title") or "").lower(), phrase) for phrase in phrases):
+            first = int(node.get("chunk_start") or node.get("ordinal") or 0)
+            if first:
+                ranges.append((first, int(node.get("chunk_end") or first)))
+
+    # Only terms actually supplied by the chapter can supply an alias.
+    subject = query.removesuffix(instruction).strip()
+    abbreviations = {m.group().lower() for m in re.finditer(
+        r"(?<![A-Za-z0-9_])[A-Z]{2,12}(?![A-Za-z0-9_])", subject
+    )}
+    standalone = re.compile(r"(?<!\w)" + re.escape(topic.lower()) + r"(?!\w)") if abbreviations else None
+
+    # A shared acronym is not evidence of a shared meaning. Prefer the
+    # expansion or chapter concepts that occur alongside it.
+    context = specific - abbreviations
+    section_starts = {int(n.get("chunk_start") or n.get("ordinal") or 0) for n in outline}
+    section_terms = set()
+    if abbreviations and ranges:
+        for node in outline:
+            label = str(node.get("title") or "").lower()
+            if any(_chapter_contains(label, token) for token in abbreviations):
+                section_terms.update(t for t in ascii_terms if _chapter_contains(label, t))
+
+    def strength(row):
+        text = texts[positions[row["id"]]].lower()
+        # A term starting the heading is more specific than the same substring
+        # embedded in another name. Keep hybrid order for equal-strength hits.
+        title = re.sub(r"^[#\s\d.、]+", "", text)
+        heading = title.partition("\n")[0]
+        if section_terms and any(lo <= row["ordinal"] <= hi for lo, hi in ranges):
+            # Keep other named parts of the same lesson alongside its acronym.
+            if any(_chapter_contains(heading, t) for t in context) or any(
+                _chapter_contains(heading, t) and (heading.startswith(t) or any(g in heading for g in cjk_terms))
+                for t in section_terms
+            ):
+                return 6
+        if standalone and standalone.search(title):
+            return 6
+        if any(_chapter_contains(text, token) for token in abbreviations):
+            if any(_chapter_contains(text, phrase) for phrase in context):
+                return 6
+            return 5 if any(title.startswith(t) and _chapter_contains(title, t) for t in abbreviations) else 4
+        if any(_chapter_contains(text, p) for p in specific):
+            return 4
+        if any(lo <= row["ordinal"] <= hi for lo, hi in ranges) or any(_chapter_contains(text, p) for p in common):
+            return 3
+        if any(title.startswith(t) and _chapter_contains(title, t) for t in terms):
+            return 2
+        return 1 if any(_chapter_contains(text, t) for t in terms) else 0
+
+    ranked = [r for r in (rows if required else ranked)
+              if not _CONTENTS_PAGE.search(headings[positions[r["id"]]])]
+    scores = {r["id"]: strength(r) for r in ranked}
+    if not required and max(scores.values(), default=0) < 4:
+        section = _directory_section(rows, headings, topic, outline, semantic or {})
+        if section == []:
+            # Ambiguous navigation must neither erase supported body hits nor
+            # admit the arbitrary top three semantic neighbours.
+            def supported(row):
+                text = texts[positions[row["id"]]].lower()
+                hits = [t for t in terms if _chapter_contains(text, t)]
+                return any(t in ascii_terms or len(t) >= 3 for t in hits) or len(hits) >= 2
+
+            section = [r for r in ranked if supported(r)]
+        if section is not None:
+            ranked = section
+            scores = {r["id"]: 4 for r in section}
+    ordered = sorted(ranked, key=lambda r: scores[r["id"]], reverse=True)
+    if not ordered:
+        return []
+    peak = scores[ordered[0]["id"]]
+    if required:
+        candidates = ordered
+    elif peak >= 2:
+        candidates = [r for r in ordered if scores[r["id"]] == peak]
+    else:
+        candidates = ordered[:3]
+
+    def continues(index: int) -> bool:
+        if index and rows[index]["ordinal"] != rows[index - 1]["ordinal"] + 1:
+            return False
+        if rows[index]["ordinal"] in section_starts or _CONTENTS_PAGE.search(headings[index]):
+            return False
+        if _PAGE_LINK.match(headings[index]) or _CONTINUATION.match(headings[index]):
+            return True
+        # Pair adjacent numbered questions with their own answer, even if
+        # the solution never repeats the abbreviation from the question.
+        line = headings[index].partition("\n")[0]
+        # Do not expand weak fallback neighbours into unrelated exam pairs.
+        if (index and max(scores.get(rows[j]["id"], 0) for j in (index - 1, index)) >= 4
+                and re.search(r"答案|解析|详析|解答|评分细则", line)):
+            previous = headings[index - 1].partition("\n")[0]
+            number = _QUESTION_ANCHOR_INLINE_RE.search(line)
+            question = _QUESTION_ANCHOR_INLINE_RE.search(previous)
+            return bool(number and question and number[1] == question[1]
+                        and line[:number.start()].strip() == previous[:question.start()].strip())
+        return False
+
+    chosen = set()
+    seen = set()
+    for row in candidates:
+        i = positions[row["id"]]
+        if i in chosen or texts[i] in seen:
+            continue
+        start = end = i
+        while start > max(0, i - 5) and continues(start):
+            if _CONCLUSION.match(headings[start - 1]) or _CONTENTS_PAGE.search(headings[start - 1]):
+                break
+            start -= 1
+        if i + 1 < len(rows) and continues(i + 1):
+            while end + 1 < min(len(rows), start + 7) and not _CONCLUSION.match(headings[end]):
+                if not continues(end + 1) or _EXAMPLE_START.match(headings[end + 1]):
+                    break
+                end += 1
+        group = [j for j in range(start, end + 1) if j not in chosen and texts[j] not in seen]
+        cost = sum(len(texts[j]) + len(filename) + len(_format_locator(rows[j]["locator_json"])) + 20
+                   for j in group)
+        if len(chosen) + len(group) > limit or cost > available:
+            gaps.append(f"《{filename}》{_format_locator(row['locator_json'])} 超出本章预算，未完整纳入。")
+            continue
+        chosen.update(group)
+        seen.update(texts[j] for j in group)
+        available -= cost
+    return [rows[j] for j in sorted(chosen)]
+
+
+def _chapter_files(
+    entries: list[dict[str, Any]], topic: str, query: str, outlines: dict[str, list[dict[str, Any]]],
+    semantic: dict[str, float], required: bool, instruction: str, concepts: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Compare the best passage per file, so sheer document length buys no quota."""
+    ascii_terms, cjk_terms, _ = _extract_query_terms(query)
+    terms = set(ascii_terms + cjk_terms)
+
+    def score(text):
+        value = text.lower()
+        hits = [t for t in terms if _chapter_contains(value, t)]
+        if _chapter_contains(value, topic.lower()):
+            return 8 + sum(map(len, hits))
+        # One overlapping CJK bigram is weak evidence for a longer subject.
+        if len(hits) == 1 and len(hits[0]) == 2 and hits[0] in cjk_terms and hits[0] not in concepts:
+            return 0
+        return sum(map(len, hits))
+
+    words, grams, _ = _extract_query_terms(instruction)
+    anchors = tuple(t for t in words + grams if t not in topic.lower())
+    for entry in entries:
+        entry["mentioned"] = entry["filename"] in instruction or any(
+            r["text"].lstrip().lower().startswith(anchors) for r in entry["all_rows"]
+        )
+        rows = entry["all_rows"]
+        headings = [n.get("title") or "" for n in outlines.get(entry["id"], [])]
+        entry["match"] = max(score(entry["filename"]), max(map(score, headings), default=0),
+                             max(score(r["text"]) for r in rows))
+        entry["similarity"] = max((semantic.get(r["id"], 0) for r in rows), default=0)
+    ranked = sorted(entries, key=lambda e: (e["match"], e["similarity"]), reverse=True)
+    if required:
+        # Consume small required files first so unused space flows to long textbooks.
+        return sorted(ranked, key=lambda e: e["total_chars"])
+    if not ranked:
+        return []
+    # Generic numbered headings carry no topic. Otherwise a zero-match query
+    # must not inject a document simply because it ranked first.
+    if not ranked[0]["match"] and re.fullmatch(r"第[一二三四五六七八九十百0-9]+章", topic):
+        return ranked[:1]
+    threshold = max(1, ranked[0]["match"] * 0.3)
+    selected = [e for e in ranked if e["mentioned"] or e["match"] >= threshold]
+    # A paraphrase can win the vector search yet miss the lexical file cutoff.
+    # Only rescue a clear local BGE leader, never a list of nearest neighbours.
+    leaders = nlargest(2, semantic, key=semantic.__getitem__)
+    if not leaders or semantic[leaders[0]] < 0.60:
+        return selected
+    best = leaders[0]
+    if len(leaders) == 2 and semantic[best] == semantic[leaders[1]]:
+        return selected
+    for entry in ranked:
+        if entry["similarity"] != semantic[best] or entry in selected:
+            continue
+        rows = entry["all_rows"]
+        leader = next(r for r in rows if r["id"] == best)
+        if _CONTENTS_PAGE.search(_PAGE_HEADING.sub("", leader["text"].strip(), count=1)):
+            break
+        # With no lexical file at all, require independent topic support in
+        # the same source's runner-up. A weak overlap alone remains a gap.
+        supported = not selected and len(leaders) == 2 and semantic[leaders[1]] >= 0.55 and any(
+            r["id"] == leaders[1] and any(g in r["text"] and g in topic for g in cjk_terms)
+            for r in rows
+        )
+        if score(leader["text"]) or supported:
+            selected.append(dict(entry, semantic_leader=best))
+        break
+    return selected
+
+
 def collect_course_evidence(
     conn: sqlite3.Connection,
     notebook_id: str,
     *,
     source_ids: list[str] | None = None,
     confirmed_sources: ConfirmedSources | None = None,
+    chapter_topic: str = "",
+    chapter_concepts: list[str] | None = None,
+    required_sources: bool = False,
     conversation_ids: list[str] | None = None,
     requested_difficulty: ForgeDifficulty | None = None,
     allow_empty_evidence: bool = False,
@@ -1147,6 +1569,8 @@ def collect_course_evidence(
     follow_source: bool = False,
     max_output_tokens: int = 0,
     budget: GroundingBudget | None = None,
+    cached_embeddings_only: bool = False,
+    preview_trace: Any = None,
 ) -> CourseEvidenceBundle:
     """Load strictly course-scoped indexed source chunks and/or conversation messages.
 
@@ -1313,9 +1737,11 @@ def collect_course_evidence(
             "total_chars": total_chars,
         })
 
-    large_ids = [str(e["id"]) for e in source_entries if not e["is_short_doc"]]
+    large_ids = [str(e["id"]) for e in source_entries if chapter_topic or not e["is_short_doc"]]
     outlines_by_source = _load_usable_source_outlines(conn, notebook_id, large_ids)
-    semantic_scores = _compute_optional_semantic_scores(conn, notebook_id, large_ids, query_hint)
+    semantic_scores = _compute_optional_semantic_scores(
+        conn, notebook_id, large_ids, query_hint, cache_only=cached_embeddings_only,
+    )
 
     for entry in source_entries:
         sid = str(entry["id"])
@@ -1325,18 +1751,31 @@ def collect_course_evidence(
             outlines_by_source.get(sid),
         )
 
-    # Priority order: short exam sheet first, then other short docs, then large exam / answer docs, then other large docs
+    # Priority order: short exam sheet first, then other short docs, then large exam / answer docs,
+    # then other large docs (shorter large docs first under char budgeting so leftover quota flows cleanly).
     source_entries.sort(
         key=lambda e: (
             0 if (e["is_short_doc"] and e["is_exam_file"] and not e["is_answer_key"]) else
             1 if e["is_short_doc"] else
             2 if e["is_exam_file"] else
-            3
+            3,
+            int(e["total_chars"]) if (enforce_char_budget and not chapter_topic and not e["is_short_doc"] and not e["is_exam_file"]) else 0,
         )
     )
 
+    no_topic_match = False
+    if chapter_topic:
+        source_entries = _chapter_files(source_entries, chapter_topic, query_hint or "",
+                                        outlines_by_source, semantic_scores or {}, required_sources, coverage_hint,
+                                        tuple(chapter_concepts or []))
+        no_topic_match = bool(src_rows) and not source_entries
+        for entry in source_entries:
+            entry["is_short_doc"] = False  # rank short slides too, using one shared budget
+
     outline_digest_lines: list[str] = []
     for entry in source_entries:
+        if "semantic_leader" in entry:
+            continue
         sid = str(entry["id"])
         onodes = outlines_by_source.get(sid)
         if not onodes:
@@ -1376,10 +1815,18 @@ def collect_course_evidence(
                         paired_exam_q_nums.update(q_nums)
                         paired_exam_sections.update(sec_tags)
 
+    # Under explicit character budgeting (non-chapter mode), decouple short-chunk corpora
+    # (e.g. slide-per-chunk PPTX) from nominal chunk counts while strictly enforcing char budget.
+    chunk_guard = (
+        min(600, max(effective_max_chunks, effective_max_chars // 150))
+        if (enforce_char_budget and not chapter_topic)
+        else effective_max_chunks
+    )
+
     large_entries = [e for e in source_entries if not e["is_short_doc"]]
     large_count = len(large_entries)
     short_chunk_total = sum(len(e["all_rows"]) for e in source_entries if e["is_short_doc"])
-    remaining_for_large = max(1, effective_max_chunks - short_chunk_total) if large_count else 0
+    remaining_for_large = max(1, chunk_guard - short_chunk_total) if large_count else 0
 
     has_past_exam = False
     past_exam_parts_by_src: dict[str, list[str]] = {}
@@ -1390,7 +1837,9 @@ def collect_course_evidence(
     used_render_chars = 0
     pairing_note = ""
 
-    remaining_large_sources = large_count
+    chapter_gaps: list[str] = []
+    # The optional passage comes last and uses only leftover chapter space.
+    remaining_large_sources = sum("semantic_leader" not in e for e in large_entries)
     for entry in source_entries:
         sid = str(entry["id"])
         fname = str(entry["filename"])
@@ -1412,11 +1861,10 @@ def collect_course_evidence(
             chunk_rows = list(all_chunk_rows)
             chunk_char_cap = 8000
         else:
-            rem_chunks_now = max(0, effective_max_chunks - len(chunks))
+            rem_chunks_now = max(0, chunk_guard - len(chunks))
             if rem_chunks_now <= 0:
                 chunk_rows = []
             else:
-                per_this_large = max(1, rem_chunks_now // max(1, remaining_large_sources))
                 rem_chars_now = (
                     max(0, chunk_char_budget_total - used_render_chars)
                     if enforce_char_budget
@@ -1427,6 +1875,18 @@ def collect_course_evidence(
                     if enforce_char_budget
                     else 0
                 )
+                if enforce_char_budget and not chapter_topic and per_this_char_budget > 0:
+                    avg_chunk_text = sum(
+                        min(1800, len(str(r["text"] or "").strip())) for r in all_chunk_rows
+                    ) / max(1, len(all_chunk_rows))
+                    avg_chunk_render = max(120.0, avg_chunk_text + len(fname) + 28.0)
+                    char_driven_per_src = max(1, int(math.ceil(per_this_char_budget / avg_chunk_render)))
+                    max_for_this_src = max(1, rem_chunks_now - max(0, remaining_large_sources - 1))
+                    per_this_large = min(max_for_this_src, char_driven_per_src)
+                    source_char_limit = min(chunk_char_budget_total, used_render_chars + per_this_char_budget)
+                else:
+                    max_for_this_src = rem_chunks_now
+                    per_this_large = max(1, rem_chunks_now // max(1, remaining_large_sources))
                 # Check if the ENTIRE large document fits cleanly inside remaining chunk & char budget
                 full_entry_render_cost = sum(
                     len(str(r["text"] or "").strip()[:1800]) + len(fname) + 24
@@ -1452,28 +1912,49 @@ def collect_course_evidence(
                             "系统已按原卷题号与大题锚点优先提取对应连续解析片段（每段均标注来源文件名与页码）。"
                             "请严格按原卷题号逐题对齐答案与解析，切勿错位。"
                         )
-                if fits_all:
+                if fits_all and not chapter_topic:
                     chunk_rows = list(all_chunk_rows)
-                elif paired_rows is not None:
+                elif paired_rows is not None and not chapter_topic:
                     chunk_rows = paired_rows
                 elif follow_source and len(source_entries) <= 3 and not query_hint:
                     # Follow-source mode: preserve sequential order from the beginning rather than scattered stride
                     chunk_rows = list(all_chunk_rows[:per_this_large])
                 else:
                     prioritize = enforce_char_budget and bool(query_hint)
-                    chunk_rows = _select_source_chunks(
-                        all_chunk_rows,
-                        limit=per_this_large,
-                        query_hint=query_hint,
-                        outline_nodes=outlines_by_source.get(sid),
-                        semantic_scores=semantic_scores,
-                        prioritize=prioritize,
-                        coverage_hint=coverage_hint,
-                    )
-                    if prioritize:
+                    if "semantic_leader" in entry:
+                        chunk_rows = [r for r in all_chunk_rows if r["id"] == entry["semantic_leader"]]
+                    else:
+                        select_limit = (
+                            len(all_chunk_rows)
+                            if chapter_topic
+                            else (
+                                min(len(all_chunk_rows), max_for_this_src, max(per_this_large + 4, int(math.ceil(per_this_large * 1.25))))
+                                if prioritize
+                                else per_this_large
+                            )
+                        )
+                        chunk_rows = _select_source_chunks(
+                            all_chunk_rows,
+                            limit=select_limit,
+                            query_hint=query_hint,
+                            outline_nodes=outlines_by_source.get(sid),
+                            semantic_scores=semantic_scores,
+                            prioritize=prioritize,
+                            coverage_hint=coverage_hint,
+                        )
+                    if chapter_topic:
+                        if preview_trace is not None:
+                            preview_trace.ranked(sid, fname, all_chunk_rows, chunk_rows,
+                                                 per_this_large, per_this_char_budget, chunk_char_budget_total)
+                        chunk_rows = _chapter_rows(all_chunk_rows, chunk_rows, chapter_topic, query_hint or "",
+                                                   per_this_large, per_this_char_budget, fname, chapter_gaps,
+                                                   concepts=chapter_concepts or [], outline=outlines_by_source.get(sid, []),
+                                                   required=required_sources, semantic=semantic_scores,
+                                                   instruction=coverage_hint)
+                    elif prioritize:
                         # Reserve later sources' shares. Fit complete hits by relevance
                         # before restoring reading order and assigning citation numbers.
-                        source_char_limit = used_render_chars + per_this_char_budget
+                        source_char_limit = min(chunk_char_budget_total, used_render_chars + per_this_char_budget)
                         available = per_this_char_budget
                         retained = []
                         for row in chunk_rows:
@@ -1487,15 +1968,40 @@ def collect_course_evidence(
                                 # The existing clipping path can still use the best hit.
                                 retained.append(row)
                                 break
-                        chunk_rows = sorted(retained, key=lambda row: int(row["ordinal"]))
+                        chunk_rows = _expand_worked_example_continuations(
+                            all_chunk_rows,
+                            sorted(retained, key=lambda row: int(row["ordinal"])),
+                            filename=fname,
+                            outline_nodes=outlines_by_source.get(sid),
+                            available_chars=max(0, available),
+                            available_chunks=max(0, max_for_this_src - len(retained)),
+                        )
+                    elif not chapter_topic and chunk_rows:
+                        sel_cost = sum(
+                            len(f"[S{len(chunks) + i + 1}] {fname} ({_format_locator(r['locator_json'])}):\n")
+                            + len(str(r["text"] or "").strip()[:1800])
+                            + 2
+                            for i, r in enumerate(chunk_rows)
+                        )
+                        avail_chars_cont = (
+                            max(0, per_this_char_budget - sel_cost) if enforce_char_budget else 999_999
+                        )
+                        chunk_rows = _expand_worked_example_continuations(
+                            all_chunk_rows,
+                            chunk_rows,
+                            filename=fname,
+                            outline_nodes=outlines_by_source.get(sid),
+                            available_chars=avail_chars_cont,
+                            available_chunks=max(0, max_for_this_src - len(chunk_rows)),
+                        )
             remaining_large_sources = max(0, remaining_large_sources - 1)
-            chunk_char_cap = 1800
+            chunk_char_cap = effective_max_chars if chapter_topic else 1800
 
         if not chunk_rows:
             continue
 
         for crow in chunk_rows:
-            if enforce_char_budget and len(chunks) >= effective_max_chunks:
+            if enforce_char_budget and len(chunks) >= chunk_guard:
                 break
             raw_text = str(crow["text"] or "").strip()
             if not raw_text:
@@ -1526,6 +2032,8 @@ def collect_course_evidence(
                 used_source_names.append(fname)
 
             chunks.append(GroundedChunk(source_id=sid, filename=fname, locator_label=loc, text=clipped))
+            if preview_trace is not None:
+                preview_trace.selected.append(crow["id"])
             used_render_chars += entry_render_len
             included_chars_by_src[sid] += len(clipped)
             included_chunks_by_src[sid] += 1
@@ -1535,10 +2043,22 @@ def collect_course_evidence(
                 past_exam_parts_by_src.setdefault(sid, []).append(piece)
                 past_exam_chars_by_src[sid] = past_exam_chars_by_src.get(sid, 0) + len(piece)
 
-            if len(chunks) >= effective_max_chunks and (enforce_char_budget or not is_short_doc):
+            if len(chunks) >= chunk_guard and (enforce_char_budget or not is_short_doc):
                 break
 
-    if not chunks and not conv_excerpts and (not allow_empty_evidence or clean_source_ids or clean_conv_ids):
+    missing = [e["filename"] for e in source_entries if e["id"] not in seen_sources]
+    if chapter_topic and not required_sources and not chunks and not chapter_gaps:
+        no_topic_match = bool(src_rows)
+    if chapter_topic and not required_sources and not no_topic_match:
+        chapter_gaps.extend(f"《{name}》未能放入本次请求。" for name in missing)
+    if chapter_topic and required_sources and missing:
+        raise WorkspaceError(400, "book_required_source_missing",
+                             "本次空间不足，未能读入指定资料：" + "、".join(missing) + "。请减少指定资料或切换更大窗口。")
+    if no_topic_match:
+        chapter_gaps.append("所选资料没有匹配本章的原文。请调整章节要求或指定资料。")
+    if not chunks and chapter_gaps and not no_topic_match:
+        raise WorkspaceError(400, "book_evidence_too_large", chapter_gaps[0])
+    if not no_topic_match and not chunks and not conv_excerpts and (not allow_empty_evidence or clean_source_ids or clean_conv_ids):
         raise WorkspaceError(
             400,
             "forge_grounding_required",
@@ -1595,6 +2115,7 @@ def collect_course_evidence(
     reported_budget_chars = effective_max_chars if effective_max_chars > 0 else max(16000, included_chars)
 
     return CourseEvidenceBundle(
+        chapter_gaps=chapter_gaps,
         notebook_id=notebook_id,
         notebook_title=str(nb["title"]),
         effective_difficulty=effective_diff,

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,7 +37,9 @@ from ..contracts import (
     PdfLocator,
 )
 from .base import ParserAvailability, ParserRetrievalSettings
-from .mineru_pdf import MineruPdfCheckpoint, parse_cloud_pdf
+from .mineru_pdf import MAX_BOOK_PAGES, MineruPdfCheckpoint, parse_cloud_pdf
+
+_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MINERU_TRANSPORT: httpx.BaseTransport | None = None
 MINERU_POLL_INTERVAL_SECONDS = 1.5
@@ -140,6 +145,198 @@ def _response_chunks(response: httpx.Response):
         yield from response.iter_raw(65536)
 
 
+def _heading_text(line: str) -> str:
+    return re.sub(r"^#{1,6}[ \t]+", "", line).strip()
+
+
+def _anchored_pages(md: str, by_page: dict[int, list[str]]) -> list[tuple[int, str]] | None:
+    """Without page labels only an internal, doubly anchored gap has a location."""
+    lines = md.split("\n")
+    positions = {}
+    keys = [_heading_text(line) for line in lines]
+    for i, key in enumerate(keys):
+        if key:
+            positions.setdefault(key, []).append(i)
+    # Bound total verification work even when every line is a common delimiter.
+    remaining = 4 * len(md)
+    pages = []
+    cursor = 0
+    for number in sorted(by_page):
+        start = cursor
+        previous = ""
+        for piece in by_page[number]:
+            block = piece.split("\n")
+            first = _heading_text(block[0])
+            # Probe the least frequent nonblank line, then verify the whole
+            # ordered block globally. A shared opener is not itself ambiguous.
+            candidates = [(j, positions.get(key, ())) for j, line in enumerate(block)
+                          if (key := _heading_text(line))]
+            if not candidates:
+                return None
+            pivot, hits = min(candidates, key=lambda item: len(item[1]))
+            at = None
+            for hit in hits:
+                start_at = hit - pivot
+                remaining -= len(piece)
+                if remaining < 0:
+                    return None
+                if (start_at < 0 or keys[start_at] != first
+                        or lines[start_at + 1:start_at + len(block)] != block[1:]):
+                    continue
+                if at is not None:
+                    return None
+                at = start_at
+            if at is None or at < cursor:
+                return None
+            if any(line.strip() for line in lines[cursor:at]):
+                # A gap before the first item could belong to either page.
+                if not previous or not all(_strong_anchor(x) for x in (previous, first)):
+                    return None
+            cursor = at + len(block)
+            previous = first if len(block) == 1 else ""
+        pages.append((number, "\n".join(lines[start:cursor]).strip()))
+    if any(line.strip() for line in lines[cursor:]):
+        return None
+    return pages
+
+
+def _strong_anchor(line: str) -> bool:
+    count = 0
+    for char in line:
+        if char.isalnum():
+            count += 1
+            if count == 6:
+                return True
+    return False
+
+
+def _content_line(line: str) -> bool:
+    # Repeated delimiters, table rows and short labels are not independent
+    # passages. Compare those as part of the complete added block instead.
+    return not (line in ("$$", r"\[", r"\]") or line.startswith(("|", "<"))
+                or re.fullmatch(r"[^:：]{1,8}[:：]", line))
+
+
+def _aligned_pages(
+    md: str, by_page: dict[int | None, list[str]], *, kind: str, filename: str, generic: bool = False,
+) -> list[ExtractedSegment] | None:
+    """Accept only a page-aligned, ordered superset of structured passages."""
+    if None in by_page or kind == "image" or "\ufffd" in md:
+        return None
+    if not by_page or len(by_page) > MAX_BOOK_PAGES or max(by_page) > MAX_BOOK_PAGES:
+        return None
+    if md.count("\n") + sum(piece.count("\n") for items in by_page.values() for piece in items) > 100_000:
+        return None
+    md = md.replace("\r\n", "\n").strip()
+    parts = _PAGE_SPLIT_RE.split(md + "\n")
+    if len(parts) == 1:
+        pages = _anchored_pages(md, by_page)
+        if not pages:
+            return None
+    else:
+        if parts[0].strip() or len(parts) > 2 * MAX_BOOK_PAGES + 1:
+            return None
+        pages = []
+        for i in range(1, len(parts), 2):
+            if not re.fullmatch(r"[1-9][0-9]{0,3}", parts[i]):
+                return None
+            page = int(parts[i])
+            if page > MAX_BOOK_PAGES or (pages and page <= pages[-1][0]):
+                return None
+            pages.append((page, parts[i + 1].strip()))
+    if generic:
+        # full.md carries no document identity. Require independent, unique
+        # textual anchors in addition to matching every structured item.
+        counts = Counter(_heading_text(line) for line in md.split("\n"))
+        anchors = {_heading_text(piece) for items in by_page.values() for piece in items if "\n" not in piece}
+        if sum(counts[a] == 1 and _strong_anchor(a) for a in anchors) < 2:
+            return None
+    result = []
+    known = set()
+    additions = set()
+    code_blocks = set()
+    blocks = {piece for items in by_page.values() for piece in items}
+    for page, body in pages:
+        if not body:
+            return None
+        original = by_page.get(page)
+        if not original:
+            # No extrapolation at either edge or across a run of missing pages.
+            if page - 1 not in by_page or page + 1 not in by_page:
+                return None
+        else:
+            known.add(page)
+        # Each structured item must match as a whole (including multiline
+        # formulas and tables). Only insert complete lines between/after items.
+        anchors = (piece.split("\n") for piece in original or [])
+        anchor = next(anchors, None)
+        matched = False
+        lines = iter(body.split("\n"))
+        added = []
+        fence = None
+        for line in lines:
+            if not line.strip():
+                if added and added[-1]:
+                    added.append("")
+                continue
+            if re.match(r"^\s*---\s*(?:page|第)", line, re.IGNORECASE):
+                return None  # malformed page marker, never treat it as prose
+            if fence is not None:
+                if line.strip() == fence:
+                    code = "\n".join(added[code_start:]).strip()
+                    if not code or code in code_blocks:
+                        return None
+                    code_blocks.add(code)
+                    added.append(line)
+                    fence = None
+                    continue
+                if re.match(r"^\s*(?:`{3,}|~{3,})", line):
+                    return None
+            if fence is None and anchor is not None and (anchor[0] == line or (
+                    len(anchor) == 1 and line.startswith("#") and _heading_text(line) == anchor[0])):
+                if any(next(lines, None) != tail for tail in anchor[1:]):
+                    return None
+                if added and added[-1]:
+                    added.append("")
+                matched = True
+                anchor = next(anchors, None)
+            elif original and not matched:
+                return None
+            else:
+                opening = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*[\w.+-]*", line.rstrip())
+                if opening:
+                    fence = opening[1]
+                    code_start = len(added) + 1
+                    added.append(line)
+                    continue
+                key = _heading_text(line)
+                if _content_line(key):
+                    if key in additions:
+                        return None
+                    additions.add(key)
+                added.append(line)
+        if anchor is not None or fence is not None:
+            return None
+        if added:
+            for block in "\n".join(added).strip().split("\n\n"):
+                if re.fullmatch(r"[^:：\n]{1,8}[:：]", block):
+                    continue
+                if block in blocks:
+                    return None
+                blocks.add(block)
+        if original and not added:
+            body = "\n\n".join(original)
+        result.append(ExtractedSegment(
+            locator=_build_mineru_locator(kind, page, filename=filename), text=body, raw_text=body,
+        ))
+    if known != by_page.keys():
+        return None
+    if additions and any(_heading_text(line) in additions for pieces in by_page.values()
+                         for piece in pieces for line in piece.split("\n")):
+        return None
+    return result
+
+
 def _extract_segments_from_mineru_zip(
     zip_bytes: Any,
     *,
@@ -153,10 +350,9 @@ def _extract_segments_from_mineru_zip(
         names = zf.namelist()
         if len(names) > 20_000:
             raise WorkspaceError(413, "index_budget_exceeded", "MinerU 结果包文件数超出上限。")
-        content_list_name = next(
-            (n for n in names if n.lower().endswith("_content_list.json") or n.lower().endswith("content_list.json")),
-            None,
-        )
+        lists = [n for n in names if n.lower().endswith("content_list.json")]
+        markdown = [n for n in names if n.lower().endswith(".md")]
+        content_list_name = lists[0] if lists else None
         if content_list_name:
             raw = json.loads(_read_archive_text(zf, content_list_name))
             if isinstance(raw, list):
@@ -191,9 +387,31 @@ def _extract_segments_from_mineru_zip(
                             )
                         )
                 if segments:
+                    if not markdown:
+                        return segments
+                    # A second member is optional. Keep structured success even
+                    # if its companion is corrupt, ambiguous or over budget.
+                    stem = content_list_name.removesuffix("_content_list.json")
+                    directory, slash, _ = content_list_name.rpartition("/")
+                    generic = markdown[0] != stem + ".md"
+                    if (len(lists) != 1 or len(markdown) != 1 or stem == content_list_name
+                            or not stem or (generic and markdown[0] != directory + slash + "full.md")):
+                        _LOGGER.warning("MinerU 结果包文档配对不明确，保留逐页结构。")
+                        return segments
+                    if zf.getinfo(content_list_name).file_size + zf.getinfo(markdown[0]).file_size > MAX_MINERU_TEXT_BYTES:
+                        _LOGGER.warning("MinerU 补充文本超出读取预算，保留逐页结构。")
+                        return segments
+                    try:
+                        aligned = _aligned_pages(_read_archive_text(zf, markdown[0]), by_page,
+                                                 kind=kind, filename=filename, generic=generic)
+                    except (WorkspaceError, zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error):
+                        aligned = None
+                    if aligned is not None:
+                        return aligned
+                    _LOGGER.warning("MinerU 补充文本不可读、页码不明确或正文冲突，保留逐页结构。")
                     return segments
 
-        md_name = next((n for n in names if n.lower().endswith(".md")), None)
+        md_name = markdown[0] if markdown else None
         if md_name:
             md_text = _read_archive_text(zf, md_name).strip()
             if md_text:

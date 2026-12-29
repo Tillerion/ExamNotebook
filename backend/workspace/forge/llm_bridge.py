@@ -25,7 +25,14 @@ from ..knowledge.provider import (
     is_responses_available,
     is_workspace_responses_enabled,
 )
-from ..providers.adapters import _extract_json_payload, bind_recipient_check, run_hub_completion, strictify_json_schema
+from ..providers.adapters import (
+    DEFAULT_MAX_HTTP_ATTEMPTS,
+    _extract_json_payload,
+    bind_http_attempt_budget,
+    bind_recipient_check,
+    run_hub_completion,
+    strictify_json_schema,
+)
 from ..providers.registry import (
     PRESET_BY_ID,
     ProviderRuntimeConfig,
@@ -289,6 +296,25 @@ class ForgeLLMResult:
     finish_reason: str | None = None
     execution_plan: ExecutionPlan | None = None
     attempts_used: int = 1
+    http_attempts: int = 1
+    subscription_login: Any = None
+
+
+def verify_subscription_commit_login(expected_login: Any) -> None:
+    """Re-verify Codex SIWC login generation inside write transactions before committing Forge outputs."""
+    if expected_login is None:
+        return
+    try:
+        subscription.verify_commit_login(expected_login)
+    except subscription.AuthorizationRequired as exc:
+        raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
+
+
+def require_commit_login(result: ForgeLLMResult | None) -> None:
+    """Re-verify subscription login generation when a Forge LLM result came from Codex SIWC."""
+    if result is None:
+        return
+    verify_subscription_commit_login(getattr(result, "subscription_login", None))
 
 
 def _is_agent_or_plan(protocol: str, preset_id: str) -> bool:
@@ -330,9 +356,12 @@ def bind_forge_recipients(store: WorkspaceStore, recipients: ForgeRecipients) ->
         changed = WorkspaceError(422, "model_selection_invalid", "原模型配置已变更或不可用，请重新选择模型。")
         try:
             with store.transaction(write=False) as conn:
-                current = get_provider_runtime(conn, cfg.id)
+                current = get_provider_runtime(conn, cfg.id, require_enabled=True)
         except WorkspaceError as exc:
             raise changed from exc
+        entry = current.find_model(model)
+        if current.models and (entry is None or not entry.enabled):
+            raise changed
         if current.recipient_revision != cfg.recipient_revision or (cfg.recipient_revision, model) not in recipients:
             raise changed
 
@@ -885,6 +914,8 @@ _RETRY_FORBIDDEN_WORKSPACE_CODES = frozenset(
         "model_selection_invalid",
         "forge_model_required",
         "provider_rate_limited",
+        "provider_content_filtered",
+        "provider_retry_budget_exhausted",
         "forge_output_truncated",
         "invalid_input",
     }
@@ -995,10 +1026,27 @@ def _emit_retry_stage(
         _LOGGER.debug("Forge retry stage callback ignored error", exc_info=True)
 
 
-def _attach_retry_attempts(err: WorkspaceError, retries_used: int) -> WorkspaceError:
+def _attach_retry_attempts(
+    err: WorkspaceError, retries_used: int, *, http_attempts: int | None = None
+) -> WorkspaceError:
     if retries_used > 0:
         setattr(err, "retry_attempts", retries_used)
+    if http_attempts is not None:
+        setattr(err, "http_attempts", http_attempts)
     return err
+
+
+_PRESEND_NON_HTTP_CODES = frozenset(
+    {
+        "provider_retry_budget_exhausted",
+        "model_selection_invalid",
+        "provider_authorization_required",
+        "provider_forbidden",
+        "cloud_forbidden",
+        "invalid_input",
+        "forge_model_required",
+    }
+)
 
 
 async def call_forge_llm_with_runtime(
@@ -1055,48 +1103,184 @@ async def call_forge_llm_with_runtime(
 
     started_at = time.monotonic()
 
-    if target.kind == "codex_siwc":
-        wire_schema = (
-            _strictify_schema(json_schema) if json_schema is not None else None
-        )
-        effective_schema_name = schema_name if wire_schema is not None else None
-        for attempt_idx in range(resolved_max_retries + 1):
-            _check_job_recipient(target)
-            elapsed_s = max(0.0, time.monotonic() - started_at)
-            attempt_timeout = max(1.0, effective_timeout - elapsed_s)
-            # Allow deep reasoning models up to 5 min silent thinking per chunk and up to 20 min total
-            effective_request_timeout = min(300.0, max(90.0, attempt_timeout))
-            on_text_delta, on_thinking_delta, on_activity = _build_stage_stream_callbacks(
-                target.display_label
-            )
+    with bind_http_attempt_budget(max_attempts=DEFAULT_MAX_HTTP_ATTEMPTS) as http_budget:
+        if target.kind == "codex_siwc":
             try:
-                res = await subscription.run_structured_response(
-                    input_items=[{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
-                    instructions=system_instructions,
-                    schema_name=effective_schema_name,
-                    json_schema=wire_schema,
-                    selected_model=target.model_id or None,
-                    reasoning_effort=target.reasoning_effort,
-                    overall_timeout=attempt_timeout,
-                    request_timeout=effective_request_timeout,
-                    max_sse_bytes=32_000_000,
-                    max_output_bytes=512_000,
-                    on_text_delta=on_text_delta,
-                    on_reasoning_delta=on_thinking_delta,
-                    on_activity=on_activity,
-                )
+                expected_sub_login = subscription.current_request_login()
             except subscription.AuthorizationRequired as exc:
                 raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
-            except subscription.OutputTruncated as exc:
-                raise WorkspaceError(502, "forge_output_truncated", str(exc)) from exc
-            except subscription.ProtocolViolation as exc:
-                raise WorkspaceError(502, "provider_unavailable", str(exc)) from exc
-            except subscription.Unavailable as exc:
-                if _is_retryable_codex_error(exc) and attempt_idx < resolved_max_retries:
+            wire_schema = (
+                _strictify_schema(json_schema) if json_schema is not None else None
+            )
+            effective_schema_name = schema_name if wire_schema is not None else None
+            for attempt_idx in range(resolved_max_retries + 1):
+                _check_job_recipient(target)
+                elapsed_s = max(0.0, time.monotonic() - started_at)
+                attempt_timeout = max(1.0, effective_timeout - elapsed_s)
+                # Allow deep reasoning models up to 5 min silent thinking per chunk and up to 20 min total
+                effective_request_timeout = min(300.0, max(90.0, attempt_timeout))
+                on_text_delta, on_thinking_delta, on_activity = _build_stage_stream_callbacks(
+                    target.display_label
+                )
+                http_budget.record_http()
+                try:
+                    res = await subscription.run_structured_response(
+                        input_items=[{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
+                        instructions=system_instructions,
+                        schema_name=effective_schema_name,
+                        json_schema=wire_schema,
+                        selected_model=target.model_id or None,
+                        reasoning_effort=target.reasoning_effort,
+                        overall_timeout=attempt_timeout,
+                        request_timeout=effective_request_timeout,
+                        max_sse_bytes=32_000_000,
+                        max_output_bytes=512_000,
+                        on_text_delta=on_text_delta,
+                        on_reasoning_delta=on_thinking_delta,
+                        on_activity=on_activity,
+                    )
+                except subscription.AuthorizationRequired as exc:
+                    raise _attach_retry_attempts(
+                        WorkspaceError(401, "provider_authorization_required", str(exc)),
+                        attempt_idx,
+                        http_attempts=http_budget.http_attempts,
+                    ) from exc
+                except subscription.OutputTruncated as exc:
+                    raise _attach_retry_attempts(
+                        WorkspaceError(502, "forge_output_truncated", str(exc)),
+                        attempt_idx,
+                        http_attempts=http_budget.http_attempts,
+                    ) from exc
+                except subscription.ProtocolViolation as exc:
+                    raise _attach_retry_attempts(
+                        WorkspaceError(502, "provider_unavailable", str(exc)),
+                        attempt_idx,
+                        http_attempts=http_budget.http_attempts,
+                    ) from exc
+                except subscription.Unavailable as exc:
+                    if (
+                        _is_retryable_codex_error(exc)
+                        and attempt_idx < resolved_max_retries
+                        and http_budget.can_attempt()
+                    ):
+                        now_elapsed = max(0.0, time.monotonic() - started_at)
+                        allowed, remaining_s = _has_retry_budget(now_elapsed, effective_timeout)
+                        delay = _compute_retry_delay(attempt_idx)
+                        if allowed and remaining_s > delay:
+                            http_budget.transient_retries += 1
+                            _emit_retry_stage(
+                                target.display_label,
+                                retry_attempt=attempt_idx + 1,
+                                total_retries=resolved_max_retries,
+                            )
+                            if delay > 0:
+                                await asyncio.sleep(delay)
+                            continue
+                    if exc.status == 401:
+                        raise _attach_retry_attempts(
+                            WorkspaceError(401, "provider_authorization_required", str(exc)),
+                            attempt_idx,
+                            http_attempts=http_budget.http_attempts,
+                        ) from exc
+                    if exc.status == 403:
+                        raise _attach_retry_attempts(
+                            WorkspaceError(403, "provider_forbidden", str(exc)),
+                            attempt_idx,
+                            http_attempts=http_budget.http_attempts,
+                        ) from exc
+                    if exc.status == 422:
+                        raise _attach_retry_attempts(
+                            WorkspaceError(422, "model_selection_invalid", str(exc)),
+                            attempt_idx,
+                            http_attempts=http_budget.http_attempts,
+                        ) from exc
+                    status = exc.status if exc.status in (429, 502, 503, 504) else 503
+                    raise _attach_retry_attempts(
+                        WorkspaceError(status, "provider_unavailable", str(exc)),
+                        attempt_idx,
+                        http_attempts=http_budget.http_attempts,
+                    ) from exc
+                except Exception as exc:
+                    raise _attach_retry_attempts(
+                        WorkspaceError(
+                            503,
+                            "forge_generation_failed",
+                            "订阅推理暂不可用，请在电脑端检查授权。" if policy.CLOUD else f"Codex 模型生成失败：{exc}",
+                        ),
+                        attempt_idx,
+                        http_attempts=http_budget.http_attempts,
+                    ) from exc
+
+                raw_text = (res.output_text or "").strip()
+                if not raw_text:
+                    raise _attach_retry_attempts(
+                        WorkspaceError(502, "forge_empty_output", "AI 模型返回了空内容，请重试或切换模型。"),
+                        attempt_idx,
+                        http_attempts=http_budget.http_attempts,
+                    )
+                verify_subscription_commit_login(expected_sub_login)
+                return ForgeLLMResult(
+                    text=raw_text,
+                    generation_mode="llm",
+                    provider_name="Codex 官方订阅",
+                    model=res.model,
+                    execution_plan=active_plan,
+                    attempts_used=attempt_idx + 1,
+                    http_attempts=http_budget.http_attempts,
+                    subscription_login=expected_sub_login,
+                )
+
+        cfg, model_id = target.cfg, target.model_id
+        hub_schema = (
+            _strictify_schema(json_schema)
+            if (json_schema is not None and active_plan.supports_strict_json_schema)
+            else json_schema
+        )
+
+        for attempt_idx in range(resolved_max_retries + 1):
+            _check_job_recipient(target)
+            if not http_budget.can_attempt():
+                break
+            elapsed_s = max(0.0, time.monotonic() - started_at)
+            attempt_timeout = max(1.0, effective_timeout - elapsed_s)
+            on_text_delta, on_thinking_delta, _on_activity = _build_stage_stream_callbacks(
+                target.display_label
+            )
+            before_http = http_budget.http_attempts
+            try:
+                res = await run_hub_completion(
+                    cfg,
+                    model=model_id,
+                    instructions=system_instructions,
+                    user_prompt=user_prompt,
+                    json_schema=hub_schema,
+                    schema_name=schema_name,
+                    reasoning_effort=target.reasoning_effort,
+                    timeout_seconds=attempt_timeout,
+                    on_text_delta=on_text_delta,
+                    on_thinking_delta=on_thinking_delta,
+                    generation_params=effective_gen_params,
+                    enforce_token_cap=active_plan.enforce_hard_limit,
+                    execution_plan=active_plan,
+                )
+                if http_budget.http_attempts == before_http:
+                    http_budget.record_http()
+            except WorkspaceError as exc:
+                exc_http = getattr(exc, "http_attempts", None)
+                is_presend_failure = exc_http == 0 or exc.code in _PRESEND_NON_HTTP_CODES
+                if http_budget.http_attempts == before_http and not is_presend_failure:
+                    if http_budget.can_attempt():
+                        http_budget.record_http()
+                if (
+                    _is_retryable_hub_error(exc)
+                    and attempt_idx < resolved_max_retries
+                    and http_budget.can_attempt()
+                ):
                     now_elapsed = max(0.0, time.monotonic() - started_at)
                     allowed, remaining_s = _has_retry_budget(now_elapsed, effective_timeout)
                     delay = _compute_retry_delay(attempt_idx)
                     if allowed and remaining_s > delay:
+                        http_budget.transient_retries += 1
                         _emit_retry_stage(
                             target.display_label,
                             retry_attempt=attempt_idx + 1,
@@ -1105,110 +1289,44 @@ async def call_forge_llm_with_runtime(
                         if delay > 0:
                             await asyncio.sleep(delay)
                         continue
-                if exc.status == 401:
-                    raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
-                if exc.status == 403:
-                    raise WorkspaceError(403, "provider_forbidden", str(exc)) from exc
-                if exc.status == 422:
-                    raise WorkspaceError(422, "model_selection_invalid", str(exc)) from exc
-                status = exc.status if exc.status in (429, 502, 503, 504) else 503
+                _LOGGER.info(
+                    "Forge LLM failed: model=%s outer_attempts=%d http_attempts=%d compat_retries=%d code=%s",
+                    model_id,
+                    attempt_idx + 1,
+                    http_budget.http_attempts,
+                    http_budget.compat_retries,
+                    exc.code,
+                )
+                raise _attach_retry_attempts(exc, attempt_idx, http_attempts=http_budget.http_attempts)
+
+            output_text = (res.output_text or "").strip()
+            if not output_text:
                 raise _attach_retry_attempts(
-                    WorkspaceError(status, "provider_unavailable", str(exc)),
+                    WorkspaceError(502, "forge_empty_output", f"模型「{res.model}」返回了空内容，请重试。"),
                     attempt_idx,
-                ) from exc
-            except Exception as exc:
+                    http_attempts=http_budget.http_attempts,
+                )
+            if res.truncated:
                 raise _attach_retry_attempts(
                     WorkspaceError(
-                        503,
-                        "forge_generation_failed",
-                        "订阅推理暂不可用，请在电脑端检查授权。" if policy.CLOUD else f"Codex 模型生成失败：{exc}",
+                        502,
+                        "forge_output_truncated",
+                        f"模型「{res.model}」输出达到长度上限被截断，生成内容不完整；请适当精简题量或范围、提高最大输出上限或调低思考档位后重试。",
                     ),
                     attempt_idx,
-                ) from exc
-
-            raw_text = (res.output_text or "").strip()
-            if not raw_text:
-                raise _attach_retry_attempts(
-                    WorkspaceError(502, "forge_empty_output", "AI 模型返回了空内容，请重试或切换模型。"),
-                    attempt_idx,
+                    http_attempts=http_budget.http_attempts,
                 )
             return ForgeLLMResult(
-                text=raw_text,
+                text=output_text,
                 generation_mode="llm",
-                provider_name="Codex 官方订阅",
+                provider_name=res.provider_name,
                 model=res.model,
+                truncated=res.truncated,
+                finish_reason=res.finish_reason,
                 execution_plan=active_plan,
                 attempts_used=attempt_idx + 1,
+                http_attempts=http_budget.http_attempts,
             )
-
-    cfg, model_id = target.cfg, target.model_id
-    hub_schema = (
-        _strictify_schema(json_schema)
-        if (json_schema is not None and active_plan.supports_strict_json_schema)
-        else json_schema
-    )
-
-    for attempt_idx in range(resolved_max_retries + 1):
-        _check_job_recipient(target)
-        elapsed_s = max(0.0, time.monotonic() - started_at)
-        attempt_timeout = max(1.0, effective_timeout - elapsed_s)
-        on_text_delta, on_thinking_delta, _on_activity = _build_stage_stream_callbacks(
-            target.display_label
-        )
-        try:
-            res = await run_hub_completion(
-                cfg,
-                model=model_id,
-                instructions=system_instructions,
-                user_prompt=user_prompt,
-                json_schema=hub_schema,
-                schema_name=schema_name,
-                reasoning_effort=target.reasoning_effort,
-                timeout_seconds=attempt_timeout,
-                on_text_delta=on_text_delta,
-                on_thinking_delta=on_thinking_delta,
-                generation_params=effective_gen_params,
-                enforce_token_cap=active_plan.enforce_hard_limit,
-                execution_plan=active_plan,
-            )
-        except WorkspaceError as exc:
-            if _is_retryable_hub_error(exc) and attempt_idx < resolved_max_retries:
-                now_elapsed = max(0.0, time.monotonic() - started_at)
-                allowed, remaining_s = _has_retry_budget(now_elapsed, effective_timeout)
-                delay = _compute_retry_delay(attempt_idx)
-                if allowed and remaining_s > delay:
-                    _emit_retry_stage(
-                        target.display_label,
-                        retry_attempt=attempt_idx + 1,
-                        total_retries=resolved_max_retries,
-                    )
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                    continue
-            raise _attach_retry_attempts(exc, attempt_idx)
-
-        output_text = (res.output_text or "").strip()
-        if not output_text:
-            raise _attach_retry_attempts(
-                WorkspaceError(502, "forge_empty_output", f"模型「{res.model}」返回了空内容，请重试。"),
-                attempt_idx,
-            )
-        if res.truncated:
-            raise WorkspaceError(
-                502,
-                "forge_output_truncated",
-                f"模型「{res.model}」输出达到长度上限被截断，生成内容不完整；请适当精简题量或范围、提高最大输出上限或调低思考档位后重试。",
-            )
-        return ForgeLLMResult(
-            text=output_text,
-            generation_mode="llm",
-            provider_name=res.provider_name,
-            model=res.model,
-            truncated=res.truncated,
-            finish_reason=res.finish_reason,
-            execution_plan=active_plan,
-            attempts_used=attempt_idx + 1,
-        )
 
     raise WorkspaceError(503, "provider_unavailable", "模型调用失败，请重试。")
 

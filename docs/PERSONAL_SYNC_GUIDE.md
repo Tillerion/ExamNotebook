@@ -28,3 +28,17 @@
 - **地址或证书报错**　核对电脑显示的完整网址和端口，检查 MagicDNS 与 HTTPS 证书。不要改成 HTTP 或直接使用 IP 地址。
 - **启用代理后失效**　让代理直连 `*.ts.net` 和 `100.64.0.0/10`，若使用 Fake-IP，请将 `*.ts.net` 加入排除列表。重新连接后再试。
 - **断网后看不到资料**　确认下载已完成，并检查是否使用了原来的浏览器或 APK。没有提前保存的内容须等电脑恢复连接后再打开。
+
+## 个人网关命令行冷备与还原
+
+适用于已配置 Python 个人网关的电脑。先完成或撤销待切换的工作区，退出桌面程序和服务。核对 `EXAMNOTEBOOK_CLOUD=1`、`EXAM_CLOUD_PROFILE=personal`、独立的 `EXAM_CLOUD_ROOT`、配置目录 `EXAMNOTEBOOK_CONFIG_DIR` 和当前工作区 `EXAMNOTEBOOK_DATA_DIR`。目录使用绝对路径，保存时使用现有 `master.key`。**备份包含密钥和私人资料，请放在受保护的目录中。**
+
+```text
+python -m backend.cloud.personal save backup
+python -m backend.cloud.personal verify backup
+python -m backend.cloud.personal restore backup --into recovered
+```
+
+- 保存和还原默认只带当前工作区及配置。配置顶层的 `desktop`、`phase0`、`models` 和实例锁不进新包。迁出或切换后留在 `config/workspace` 的旧库会提示排除。要一起保存或还原它，在对应命令末尾加 `--include-inactive`。其他位置的历史库需单独备份。
+- `archive=verified` 表示包内文件与清单相符。`active-originals` 和 `inactive-originals` 分别报告两个库登记原件的核对结果。`verify` 默认检查两个库。若历史包旧库原件已损坏或存在尚未合并的数据库日志，可用 `verify backup --active-only` 检查整包清单与活动库，再按默认方式单独还原活动库。旧库显示 `not-checked`，请保留原包继续处理。清单不符时禁止还原。
+- 示例中的 `backup` 和 `recovered` 都要选用独立的新目录。还原后设置配置目录为新目录下的 `config`，数据目录为同级的 `workspace`，重启并核对课程和原件。额外还原的旧库留在 `config/workspace`，不会自动启用。若操作中断，保留原库和原包，换全新目录重试。

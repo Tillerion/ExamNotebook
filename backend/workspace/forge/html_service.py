@@ -470,6 +470,7 @@ async def create_interactive_html_artifact(
             allow_empty_evidence=req.allow_free_generation,
             budget=html_budget,
             query_hint=user_topic_hint or None,
+            coverage_hint=req.prompt.strip(),
         )
         if target_err is not None:
             raise target_err
@@ -567,6 +568,7 @@ async def create_interactive_html_artifact(
     verif_dict = verif_report.model_dump()
 
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
         require_notebook(conn, notebook_id)
         conn.execute(
             "INSERT INTO forge_html_artifacts "
@@ -647,6 +649,7 @@ async def refine_interactive_html_artifact(
             allow_empty_evidence=cfg.get("allow_free_generation") is True,
             budget=ref_budget,
             query_hint=f"{art.title} {req.instruction.strip()}",
+            coverage_hint=req.instruction.strip(),
         )
 
     system_instructions = _build_generation_system_prompt(
@@ -711,6 +714,7 @@ async def refine_interactive_html_artifact(
     model_name = llm_res.model or target.model_id
 
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
         row = conn.execute(
             "SELECT current_revision, meta_json FROM forge_html_artifacts WHERE id = ? AND notebook_id = ?",
             (artifact_id, notebook_id),

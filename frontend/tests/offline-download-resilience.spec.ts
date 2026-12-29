@@ -37,7 +37,7 @@ test("390px 流式 MB 进度、>80MB 超大原件跳过、Office 403/503 不清 
   test.setTimeout(150000)
   page.setDefaultTimeout(10000)
 
-  const pyExe = process.env.EXAMNOTEBOOK_TEST_PYTHON || "F:\\Code\\Project Repository\\StudyNotebook\\.venv\\Scripts\\python.exe"
+  const pyExe = process.env.EXAMNOTEBOOK_TEST_PYTHON || fileURLToPath(new URL("../../.venv/Scripts/python.exe", import.meta.url))
   const server = spawn(pyExe, ["-u", "-m", "backend.tests.reader_gateway"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)),
     stdio: ["pipe", "pipe", "inherit"],

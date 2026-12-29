@@ -468,3 +468,67 @@
   color: var(--sn-text);
   cursor: pointer;
 }
+
+/* Item 133 Batch 2C: Flatten Skills panel into open hairline canvas */
+.sn-skills-panel.sn-setting-page {
+  max-width: 820px;
+}
+
+.sn-skills-tabs {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  gap: 6px;
+}
+
+.sn-skills-tab {
+  padding: 6px 11px;
+  border-radius: 8px;
+}
+
+.sn-skills-tab.is-active {
+  background: var(--sn-accent-soft);
+  color: var(--sn-accent);
+  box-shadow: none;
+}
+
+.sn-skills-toolbar {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--sn-border);
+}
+
+.sn-skills-search {
+  border-color: var(--sn-border-strong);
+  background: var(--sn-surface-elevated, var(--sn-surface-canvas));
+}
+
+.sn-skill-card {
+  border: 0;
+  border-bottom: 1px solid var(--sn-border);
+  border-radius: 0;
+  background: transparent;
+  padding: 4px 0;
+}
+
+.sn-skill-card:last-child {
+  border-bottom: 0;
+}
+
+.sn-skill-global-toggle {
+  width: 100%;
+  justify-content: space-between;
+  padding: 8px 0;
+  margin: 4px 0;
+  border-top: 1px solid var(--sn-border);
+  border-bottom: 1px solid var(--sn-border);
+  font-size: calc(13px * var(--sn-scale, 1));
+  font-weight: 550;
+  color: var(--sn-ink);
+}
+
+.sn-course-skill-switch {
+  justify-content: space-between;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--sn-border);
+}

@@ -23,13 +23,13 @@ export function Shortcuts({saved,save}:{saved:Keys,save:(keys:Keys)=>void}){
    if(new Set(actions.map(a=>next[a]||commands[a][1])).size===actions.length)save(next)
    else warn("组合键冲突，解决后自动保存")
  }
- return <div className="sn-keys">
- <div><small role={error?"alert":"status"}>{error||"点击组合键录入，支持 Alt 加字母或数字，可加 Shift。"}</small><button className="sn-btn" onClick={()=>change({})}>全部恢复默认</button></div>
+ return <div className="sn-keys sn-setting-page">
+ <div className="sn-keys-head"><small role={error?"alert":"status"}>{error||"点击组合键录入，支持 Alt 加字母或数字，可加 Shift。"}</small><button type="button" className="sn-btn" onClick={()=>change({})}>全部恢复默认</button></div>
  {actions.map(a=>{
    const key=draft[a]||commands[a][1]
    const conflict=actions.some(b=>a!==b&&(draft[b]||commands[b][1])===key)
-   return <div key={a}><span>{commands[a][0]}</span>
-   <button type="button" className="sn-btn" aria-invalid={conflict} aria-label={"录制"+commands[a][0]} onClick={()=>set(a)} onBlur={()=>set(undefined)}
+   return <div key={a} className="sn-keys-row"><span className="sn-keys-label">{commands[a][0]}</span>
+   <button type="button" className="sn-btn sn-keycap-btn" aria-invalid={conflict} aria-label={"录制"+commands[a][0]} onClick={()=>set(a)} onBlur={()=>set(undefined)}
    onKeyDown={e=>{
     if(record!==a||e.key==="Tab")return
     e.stopPropagation();e.preventDefault()
@@ -38,7 +38,7 @@ export function Shortcuts({saved,save}:{saved:Keys,save:(keys:Keys)=>void}){
     if(!validKey(k)){warn("该组合不可用，请换用 Alt 加数字或字母");return}
     change({...draft,[a]:k})
    }}>{record===a?"请按键…":key}</button>
-   <button className="sn-btn sn-btn-ghost" onClick={()=>{const next={...draft};delete next[a];change(next)}}>恢复默认</button></div>
+   <button type="button" className="sn-btn sn-btn-ghost" onClick={()=>{const next={...draft};delete next[a];change(next)}}>恢复默认</button></div>
  })}
  </div>
 }

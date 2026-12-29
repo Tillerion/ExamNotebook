@@ -99,6 +99,14 @@
   color: var(--sn-text);
 }
 
+.sn-cp-group-title {
+  display: block;
+  margin-bottom: 4px;
+  font-size: calc(13.5px * var(--sn-scale, 1));
+  font-weight: 650;
+  color: var(--sn-ink);
+}
+
 .sn-cp-preview-inline code {
   font-family: "JetBrains Mono", "Cascadia Code", Consolas, "PingFang SC", "Microsoft YaHei", monospace;
   font-size: 0.88em;
@@ -108,13 +116,9 @@
   border: 1px solid color-mix(in srgb, var(--sn-border) 70%, transparent);
 }
 
-.sn-workspace .sn-cp-card input[type="checkbox"] {
-  appearance: none; border: none; box-sizing: border-box; width: 40px; height: 24px; padding: 3px; background: var(--sn-border-strong);
-  cursor: pointer; border-radius: 14px; flex-shrink: 0;
+@media (max-width: 600px) {
+  .sn-cp-row > .sn-select-dropdown {
+    width: 100%;
+    min-width: 0;
+  }
 }
-.sn-workspace .sn-cp-card input[type="checkbox"]::before {
-  display: block; width: 18px; height: 18px; background: white; border-radius: 50%; content: "";
-  transition: transform var(--sn-duration-fast);
-}
-.sn-workspace .sn-cp-card input[type="checkbox"]:checked { background: var(--sn-accent); }
-.sn-workspace .sn-cp-card input[type="checkbox"]:checked::before { transform: translateX(16px); }

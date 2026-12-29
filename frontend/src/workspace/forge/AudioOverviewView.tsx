@@ -3,7 +3,7 @@ import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { ChevronDown, ChevronUp, LayoutTemplate, Settings2 } from "lucide-react"
 import {ReaderDelete, ReaderSlot} from "../ReaderBar"
 import { useTabWork } from "../tabs/tabProtection"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch } from "../components"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreviewDraft } from "./usePreviewDraft"
@@ -481,6 +481,10 @@ export function AudioOverviewView({
   }
 
   const handleDelete = async (audioId: string) => {
+    setError(null)
+    if (activeId === audioId && audioRef.current) {
+      audioRef.current.pause()
+    }
     try {
       await deleteAudioOverview(notebookId, audioId)
       setItems((prev) => {
@@ -688,16 +692,18 @@ export function AudioOverviewView({
                 <div className="sn-forge-field">
                   <span>{formatMode === "duo_podcast" ? "主讲人音色（晓晓）" : "主讲音色"}</span>
                   <div className="sn-audio-voice-row">
-                    <Choice
-                      className="sn-forge-select"
+                    <SelectDropdown<string>
+                      ariaLabel={formatMode === "duo_podcast" ? "主讲人音色" : "主讲音色"}
+                      triggerTestId="audio-host-voice-select"
+                      size="compact"
+                      width="full"
+                      options={(selectedTtsModel?.voices ?? []).map((v) => ({
+                        value: v.id,
+                        label: v.label,
+                      }))}
                       value={hostVoice}
-                      onChange={(e) => setHostVoice(e.target.value)}
-                      data-testid="audio-host-voice-select"
-                    >
-                      {(selectedTtsModel?.voices ?? []).map((v) => (
-                        <option key={v.id} value={v.id}>{v.label}</option>
-                      ))}
-                    </Choice>
+                      onChange={(val) => setHostVoice(val)}
+                    />
                     <button
                       type="button"
                       className="sn-audio-preview-btn"
@@ -722,16 +728,18 @@ export function AudioOverviewView({
                   <div className="sn-forge-field">
                     <span>追问搭档音色（云希）</span>
                     <div className="sn-audio-voice-row">
-                      <Choice
-                        className="sn-forge-select"
+                      <SelectDropdown<string>
+                        ariaLabel="追问搭档音色"
+                        triggerTestId="audio-guest-voice-select"
+                        size="compact"
+                        width="full"
+                        options={(selectedTtsModel?.voices ?? []).map((v) => ({
+                          value: v.id,
+                          label: v.label,
+                        }))}
                         value={guestVoice}
-                        onChange={(e) => setGuestVoice(e.target.value)}
-                        data-testid="audio-guest-voice-select"
-                      >
-                        {(selectedTtsModel?.voices ?? []).map((v) => (
-                          <option key={v.id} value={v.id}>{v.label}</option>
-                        ))}
-                      </Choice>
+                        onChange={(val) => setGuestVoice(val)}
+                      />
                       <button
                         type="button"
                         className="sn-audio-preview-btn"
@@ -806,34 +814,32 @@ export function AudioOverviewView({
                 <h3 className="sn-forge-group-title">资料依据与文稿控制</h3>
               </div>
 
-              <label className="sn-forge-free-toggle">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row">
+                <span className="sn-forge-switch-copy">
+                  <strong>自由串讲（不限课程资料）</strong>
+                  <small>直接按标题与提示词创作播客</small>
+                </span>
+                <SettingSwitch
                   checked={allowFreeGen}
                   onChange={(e) => {
                     setAllowFreeGen(e.target.checked)
                     if (e.target.checked) setSelectedSourceIds([])
                   }}
                 />
-                <span>
-                  <strong>自由串讲（不限课程资料）</strong>
-                  <small>直接按标题与提示词创作播客</small>
-                </span>
               </label>
 
-              <label className="sn-forge-free-toggle" data-testid="audio-review-script-toggle">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row" data-testid="audio-review-script-toggle">
+                <span className="sn-forge-switch-copy">
+                  <strong>先审阅/微调文稿，再合成语音</strong>
+                  <small>先生成可编辑逐字稿，确认满意后再合成 MP3</small>
+                </span>
+                <SettingSwitch
                   checked={reviewScriptFirst}
                   onChange={(e) => {
                     setReviewScriptFirst(e.target.checked)
                     if (!e.target.checked) setScriptDraft(null)
                   }}
                 />
-                <span>
-                  <strong>先审阅/微调文稿，再合成语音</strong>
-                  <small>先生成可编辑的口语逐字稿，确认读音与口吻满意后再花配音额度合成 MP3</small>
-                </span>
               </label>
 
               {scriptDraft && (
@@ -947,7 +953,7 @@ export function AudioOverviewView({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={downloadingMp3}
+                disabled={downloadingMp3 || activeAudio.status !== "ready" || !activeAudio.audio_url}
                 onClick={() => {
                   setDownloadingMp3(true)
                   setError(null)
@@ -976,6 +982,14 @@ export function AudioOverviewView({
           </div></ReaderSlot>
 
           <div className="sn-audio-player-card" data-testid="audio-player-card">
+            {(activeAudio.status !== "ready" || !activeAudio.audio_url) ? (
+              <div className="sn-forge-error" role="alert" data-testid="audio-integrity-error">
+                {typeof activeAudio.meta.audio_integrity_message === "string" && activeAudio.meta.audio_integrity_message
+                  ? activeAudio.meta.audio_integrity_message
+                  : "音频文件缺失或已损坏，当前无法播放（同步文稿已保留），请重新合成。"}
+              </div>
+            ) : (
+              <>
             <audio
               ref={audioRef}
               src={audioBlobUrl || undefined}
@@ -1055,6 +1069,8 @@ export function AudioOverviewView({
                 {playbackRate}x
               </button>
             </div>
+              </>
+            )}
           </div>
 
           <div className="sn-audio-transcript" data-testid="audio-transcript-list">

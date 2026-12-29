@@ -12,9 +12,9 @@ function snapshot() {
   const size = parseFloat(css?.getPropertyValue("--sn-study-size") || "") || 17.5
   return {
     dark,
-    paper: color("--sn-paper", dark ? "#1b2424" : "#ffffff"),
+    paper: color("--sn-paper", dark ? "#1f1f1f" : "#ffffff"),
     accent: color("--sn-accent", dark ? "#83d6bb" : "#145c52"),
-    ink: color("--sn-ink", dark ? "#eef5f4" : "#1a302c"),
+    ink: color("--sn-ink", dark ? "#e6e6e6" : "#1a302c"),
     labelSize: Math.min(24, Math.max(10, Math.round(size * .76))),
   }
 }

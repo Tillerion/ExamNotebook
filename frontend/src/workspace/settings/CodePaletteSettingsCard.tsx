@@ -1,5 +1,5 @@
-import { Choice } from "./../Choice"
 import { useMemo } from "react"
+import { SelectDropdown, SettingSwitch, type SelectDropdownOption } from "../components"
 import { CodeBlockView } from "../markdown/CodeBlockView"
 import {
   CODE_PALETTE_LANGUAGES,
@@ -76,16 +76,50 @@ export function CodePaletteSettingsCard() {
   const lightThemes = CODE_PALETTE_THEMES.filter((t) => !t.dark)
   const darkThemes = CODE_PALETTE_THEMES.filter((t) => t.dark)
 
+  const themeModeOptions: SelectDropdownOption<"auto" | "fixed">[] = [
+    { value: "auto", label: "跟随工作台明暗模式" },
+    { value: "fixed", label: "固定单一配色" },
+  ]
+  const lightThemeOptions: SelectDropdownOption<string>[] = lightThemes.map((t) => ({
+    value: t.id,
+    label: t.name,
+  }))
+  const darkThemeOptions: SelectDropdownOption<string>[] = darkThemes.map((t) => ({
+    value: t.id,
+    label: t.name,
+  }))
+  const fixedThemeOptions: SelectDropdownOption<string>[] = CODE_PALETTE_THEMES.map((t) => ({
+    value: t.id,
+    label: `${t.name}（${t.dark ? "深色" : "浅色"}）`,
+  }))
+  const courseLangOptions: SelectDropdownOption<string>[] = [
+    {
+      value: "",
+      label: `自动（${palette.detectedLanguage ? codeLanguageName(palette.detectedLanguage) : "不指定"}）`,
+    },
+    { value: "none", label: "关闭本课代码语言规则" },
+    ...CODE_PALETTE_LANGUAGES.map((lang) => ({ value: lang.id, label: lang.name })),
+  ]
+  const existingPolicyOptions: SelectDropdownOption<"keep" | "replace">[] = [
+    { value: "keep", label: "保留原声明语言", tag: "推荐" },
+    { value: "replace", label: "统一按本课默认语言高亮" },
+  ]
+  const inlineBgOptions: SelectDropdownOption<"surface" | "theme">[] = [
+    { value: "surface", label: "工作台柔和底衬", tag: "推荐" },
+    { value: "theme", label: "跟随代码配色底色" },
+  ]
+
   return (
-    <div className="sn-cp-card" data-testid="code-palette-settings">
+    <div className="sn-cp-card sn-setting-page" data-testid="code-palette-settings">
       <div className="sn-cp-head">
         <div className="sn-cp-title-wrap">
           <h4 className="sn-cp-title">代码高亮与配色</h4>
-          <p className="sn-cp-desc">用于正文、表格和代码块。可为课程单独指定语言。</p>
+          <p className="sn-cp-desc">作用于正文、表格与代码块，支持按课程指定语言</p>
         </div>
-        <input
-          className="sn-cp-enabled" role="switch" type="checkbox"
+        <SettingSwitch
+          className="sn-cp-enabled"
           aria-label="启用代码配色"
+          testId="code-palette-enabled-switch"
           checked={settings.enabled}
           onChange={(e) => {
             const enabled = e.target.checked
@@ -126,23 +160,19 @@ export function CodePaletteSettingsCard() {
               的索引边界。
             </p>
           </div>
-          <strong>全局配色方案</strong>
+          <strong className="sn-cp-group-title">全局配色方案</strong>
           <div className="sn-cp-row">
             <div className="sn-cp-row-label">
               <strong>配色切换方式</strong>
             </div>
-            <Choice
-              className="sn-cp-select"
-              aria-label="代码配色切换方式"
+            <SelectDropdown<"auto" | "fixed">
+              ariaLabel="代码配色切换方式"
+              options={themeModeOptions}
               value={settings.theme_mode}
-              onChange={(e) => {
-                const theme_mode = e.target.value as "auto" | "fixed"
+              onChange={(theme_mode) => {
                 void updateSettings((prev) => ({ ...prev, theme_mode }))
               }}
-            >
-              <option value="auto">跟随工作台明暗模式</option>
-              <option value="fixed">固定单一配色</option>
-            </Choice>
+            />
           </div>
 
           {settings.theme_mode === "auto" ? (
@@ -151,41 +181,27 @@ export function CodePaletteSettingsCard() {
                 <div className="sn-cp-row-label">
                   <strong>浅色模式配色</strong>
                 </div>
-                <Choice
-                  className="sn-cp-select"
-                  aria-label="浅色代码配色"
+                <SelectDropdown<string>
+                  ariaLabel="浅色代码配色"
+                  options={lightThemeOptions}
                   value={settings.light_theme}
-                  onChange={(e) => {
-                    const light_theme = e.target.value
+                  onChange={(light_theme) => {
                     void updateSettings((prev) => ({ ...prev, light_theme }))
                   }}
-                >
-                  {lightThemes.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </Choice>
+                />
               </div>
               <div className="sn-cp-row">
                 <div className="sn-cp-row-label">
                   <strong>深色模式配色</strong>
                 </div>
-                <Choice
-                  className="sn-cp-select"
-                  aria-label="深色代码配色"
+                <SelectDropdown<string>
+                  ariaLabel="深色代码配色"
+                  options={darkThemeOptions}
                   value={settings.dark_theme}
-                  onChange={(e) => {
-                    const dark_theme = e.target.value
+                  onChange={(dark_theme) => {
                     void updateSettings((prev) => ({ ...prev, dark_theme }))
                   }}
-                >
-                  {darkThemes.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </Choice>
+                />
               </div>
             </>
           ) : (
@@ -193,21 +209,14 @@ export function CodePaletteSettingsCard() {
               <div className="sn-cp-row-label">
                 <strong>固定代码配色</strong>
               </div>
-              <Choice
-                className="sn-cp-select"
-                aria-label="固定代码配色"
+              <SelectDropdown<string>
+                ariaLabel="固定代码配色"
+                options={fixedThemeOptions}
                 value={settings.fixed_theme}
-                onChange={(e) => {
-                  const fixed_theme = e.target.value
+                onChange={(fixed_theme) => {
                   void updateSettings((prev) => ({ ...prev, fixed_theme }))
                 }}
-              >
-                {CODE_PALETTE_THEMES.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}（{t.dark ? "深色" : "浅色"}）
-                  </option>
-                ))}
-              </Choice>
+              />
             </div>
           )}
 
@@ -227,34 +236,23 @@ export function CodePaletteSettingsCard() {
                   <strong>默认代码语言</strong>
                   <small>
                     {palette.detectedLanguage
-                      ? `已根据课名识别建议语言：${codeLanguageName(palette.detectedLanguage)}`
-                      : "非编程课建议保持默认（不着色行内代码）"}
+                      ? `已按课名识别建议语言：${codeLanguageName(palette.detectedLanguage)}`
+                      : "非编程课建议保持默认"}
                   </small>
                 </div>
-                <Choice
-                  className="sn-cp-select"
-                  aria-label="当前课程默认代码语言"
-                  data-testid="code-palette-course-lang"
+                <SelectDropdown<string>
+                  ariaLabel="当前课程默认代码语言"
+                  triggerTestId="code-palette-course-lang"
+                  options={courseLangOptions}
                   value={activeRule.enabled ? activeRule.language : "none"}
-                  onChange={(e) => {
-                    const val = e.target.value
+                  onChange={(val) => {
                     if (val === "none") {
                       patchCourseRule({ enabled: false, language: "none" })
                     } else {
                       patchCourseRule({ enabled: true, language: val })
                     }
                   }}
-                >
-                  <option value="">
-                    自动（{palette.detectedLanguage ? codeLanguageName(palette.detectedLanguage) : "不指定"}）
-                  </option>
-                  <option value="none">关闭本课代码语言规则</option>
-                  {CODE_PALETTE_LANGUAGES.map((lang) => (
-                    <option key={lang.id} value={lang.id}>
-                      {lang.name}
-                    </option>
-                  ))}
-                </Choice>
+                />
               </div>
 
               {activeRule.enabled && (
@@ -263,27 +261,21 @@ export function CodePaletteSettingsCard() {
                     <div className="sn-cp-row-label">
                       <strong>已有语言标签的代码块</strong>
                     </div>
-                    <Choice
-                      className="sn-cp-select"
-                      aria-label="已有语言代码块策略"
+                    <SelectDropdown<"keep" | "replace">
+                      ariaLabel="已有语言代码块策略"
+                      options={existingPolicyOptions}
                       value={activeRule.existing_code_policy}
-                      onChange={(e) =>
-                        patchCourseRule({
-                          existing_code_policy: e.target.value as "keep" | "replace",
-                        })
+                      onChange={(existing_code_policy) =>
+                        patchCourseRule({ existing_code_policy })
                       }
-                    >
-                      <option value="keep">保留原声明语言（推荐）</option>
-                      <option value="replace">统一按本课默认语言高亮</option>
-                    </Choice>
+                    />
                   </div>
 
                   <label className="sn-cp-row">
                     <div className="sn-cp-row-label">
                       <strong>高亮行内代码与表格内代码</strong>
                     </div>
-                    <input
-                      type="checkbox"
+                    <SettingSwitch
                       checked={activeRule.inline_enabled}
                       onChange={(e) => patchCourseRule({ inline_enabled: e.target.checked })}
                     />
@@ -291,11 +283,10 @@ export function CodePaletteSettingsCard() {
 
                   <label className="sn-cp-row">
                     <div className="sn-cp-row-label">
-                      <strong>识别正文中无反引号的代码表达式（习题模式）</strong>
-                      <small>保守识别如 print(len(x))、df.loc[0:3] 等未包反引号的调用片段，默认关闭</small>
+                      <strong>识别正文无反引号代码表达式</strong>
+                      <small>保守识别如 print(len(x)) 等习题片段，默认关闭</small>
                     </div>
-                    <input
-                      type="checkbox"
+                    <SettingSwitch
                       checked={activeRule.prose_inline_enabled}
                       onChange={(e) =>
                         patchCourseRule({ prose_inline_enabled: e.target.checked })
@@ -312,29 +303,24 @@ export function CodePaletteSettingsCard() {
           <div className="sn-cp-row">
             <div className="sn-cp-row-label">
               <strong>行内代码背景风格</strong>
-              <small>默认采用工作台柔和灰底 + 语法文字着色；也可切为跟随代码主题底色</small>
+              <small>默认柔和底衬配语法色，也可随代码主题底色</small>
             </div>
-            <Choice
-              className="sn-cp-select"
-              aria-label="行内代码背景风格"
+            <SelectDropdown<"surface" | "theme">
+              ariaLabel="行内代码背景风格"
+              options={inlineBgOptions}
               value={settings.inline_background}
-              onChange={(e) => {
-                const inline_background = e.target.value as "surface" | "theme"
+              onChange={(inline_background) => {
                 void updateSettings((prev) => ({ ...prev, inline_background }))
               }}
-            >
-              <option value="surface">工作台柔和底衬（推荐）</option>
-              <option value="theme">跟随代码配色底色</option>
-            </Choice>
+            />
           </div>
 
           <label className="sn-cp-row">
             <div className="sn-cp-row-label">
               <strong>代码块使用主题背景色</strong>
-              <small>仅作用于围栏代码块区域，不影响功能图表</small>
+              <small>仅作用于围栏代码块，不影响图表</small>
             </div>
-            <input
-              type="checkbox"
+            <SettingSwitch
               checked={settings.block_background}
               onChange={(e) => {
                 const block_background = e.target.checked
@@ -346,10 +332,9 @@ export function CodePaletteSettingsCard() {
           <label className="sn-cp-row">
             <div className="sn-cp-row-label">
               <strong>自动识别明确编程课语言</strong>
-              <small>仅对课名明确含 Python / SQL / C++ / Java 等课程自动生效，绝不对非编程课乱猜语言</small>
+              <small>仅对 Python / SQL / C++ / Java 等课程自动生效</small>
             </div>
-            <input
-              type="checkbox"
+            <SettingSwitch
               checked={settings.auto_detect_course_language}
               onChange={(e) => {
                 const auto_detect_course_language = e.target.checked
@@ -361,10 +346,9 @@ export function CodePaletteSettingsCard() {
           <label className="sn-cp-row">
             <div className="sn-cp-row-label">
               <strong>全局纯配色兜底（不猜语言）</strong>
-              <small>未设置语言的非编程课程中的无标记代码块仅应用主题基础文字/背景色</small>
+              <small>非编程课无标记代码块仅应用基础主题色</small>
             </div>
-            <input
-              type="checkbox"
+            <SettingSwitch
               checked={settings.global_palette_only}
               onChange={(e) => {
                 const global_palette_only = e.target.checked

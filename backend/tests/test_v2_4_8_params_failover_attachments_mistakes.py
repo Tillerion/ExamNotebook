@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import time
 import uuid
 from pathlib import Path
@@ -205,7 +206,7 @@ def test_course_review_memory_respects_origin_platform_and_backup(v248_client, m
 
     def create_platform(name):
         res = client.post("/api/v1/providers", headers=WRITE, json={
-            "preset_id": "deepseek", "name": name, "api_key": "fixture",
+            "preset_id": "deepseek", "name": name, "api_key": f"fixture-{name}",
             "models": [{"id": model, "display_name": "Flash", "enabled": True}],
         })
         assert res.is_success
@@ -1218,6 +1219,240 @@ def _attachment_course(client):
     path = f"/api/v1/notebooks/{nb['id']}"
     conv = client.post(path + "/conversations", headers=WRITE, json={"title": "实验"}).json()
     return path, conv["id"]
+
+
+def _course_image(client, path, conv, label):
+    response = client.post(path + "/chat-attachments", headers=WRITE, data={"conversation_id": conv},
+                           files=[("files", (label + ".png", _make_png_bytes(label), "image/png"))])
+    assert response.status_code == 201, response.text
+    return response.json()[0]
+
+
+@pytest.mark.parametrize("delete_original", [True, False])
+def test_note_copy_owns_images_and_replays_after_deletion(v248_client, delete_original):
+    client, manager = v248_client
+    path, conv = _attachment_course(client)
+    images = [_course_image(client, path, conv, label) for label in ("A", "B")]
+    original = client.post(path + "/notes/from-chat-turn", headers=WRITE, json={
+        "answer_markdown": "解法", "attachment_ids": [i["id"] for i in images],
+    }).json()["note"]
+    url = path + "/notes/" + original["id"]
+    assert client.patch(url, headers=WRITE, json={"title": "甲"}).status_code == 200
+    stale = {"expected_updated_at": original["updated_at"], "markdown": original["markdown"] + "乙"}
+    assert client.patch(url, headers=WRITE, json=stale).status_code == 409
+    payload = {"title": "副本", "markdown": stale["markdown"] * 2, "request_id": str(uuid.uuid4())}
+
+    def submit():
+        return client.post(path + "/notes", headers=WRITE, json=payload)
+
+    copied = submit().json()
+    assert submit().json() == copied
+    original_urls = re.findall(r"/api/[^)]+/content", original["markdown"])
+    copied_urls = re.findall(r"/api/[^)]+/content", copied["markdown"])
+    expected = [client.get(u).content for u in original_urls]
+    assert len(set(expected)) == 2
+    assert copied_urls[:2] == copied_urls[2:] and len(set(copied_urls)) == 2
+    assert set(original_urls).isdisjoint(copied_urls)
+    with manager.lease() as store, store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM note_assets WHERE note_id=?", (copied["id"],)).fetchone()[0] == 2
+    deleted = original if delete_original else copied
+    source = next(s for s in client.get(path + "/sources").json() if s["note_id"] == deleted["id"])
+    assert client.delete(path + "/sources/" + source["id"], headers=WRITE).status_code == 204
+    surviving_urls = copied_urls[:2] if delete_original else original_urls
+    assert [client.get(u).content for u in surviving_urls] == expected
+    if delete_original:
+        assert submit().json() == copied
+        assert client.patch(path + "/notes/" + copied["id"], headers=WRITE, json={"title": "修改"}).status_code == 200
+        assert submit().status_code == 409
+        payload["markdown"] += "变更"
+        assert submit().status_code == 409
+        payload["request_id"] = str(uuid.uuid4())
+        assert submit().status_code == 409
+    else:
+        assert submit().status_code == 410
+    assert len(client.get(path + "/notes").json()) == 1
+
+
+def test_note_copy_missing_or_foreign_image_rolls_back(v248_client):
+    client, manager = v248_client
+    path, conv = _attachment_course(client)
+    other, _ = _attachment_course(client)
+    image = _course_image(client, path, conv, "A")
+    note = client.post(path + "/notes/from-chat-turn", headers=WRITE, json={
+        "answer_markdown": "解法", "attachment_ids": [image["id"]],
+    }).json()["note"]
+    markdown = note["markdown"]
+    data = {"title": "另存", "request_id": str(uuid.uuid4()), "markdown": markdown}
+    for target, body in [(other, markdown), (other, markdown.replace(path, other)),
+                         (path, markdown + f"\n![缺图]({path}/note-assets/{uuid.uuid4()}/content)")]:
+        result = client.post(target + "/notes", headers=WRITE, json={**data, "markdown": body})
+        assert result.status_code == 409
+        assert result.json()["detail"]["code"] == "note_attachment_missing"
+    with manager.lease() as store, store.transaction() as conn:
+        for table in ("notes", "sources", "note_assets"):
+            assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
+    url = re.search(r"/api/[^)]+/content", markdown).group()
+    examples = f"\n\n原链接 {url}\n\n~~~md\n{markdown}\n~~~"
+    data["markdown"] = f"![引用][图]\n\n[图]: {url}" + examples
+    saved = client.post(path + "/notes", headers=WRITE, json=data)
+    assert saved.status_code == 201
+    assert saved.json()["markdown"].endswith(examples)
+    assert f"[图]: {url}" not in saved.json()["markdown"]
+
+
+def _image_note(client, path, conv):
+    images = [_course_image(client, path, conv, label) for label in ("A", "B")]
+    note = client.post(path + "/notes/from-chat-turn", headers=WRITE, json={
+        "answer_markdown": "原稿", "attachment_ids": [i["id"] for i in images],
+    }).json()["note"]
+    return note, re.findall(r"/api/[^)]+/content", note["markdown"])
+
+
+@pytest.mark.parametrize("fault", ["deleted", "missing", "damaged", "other", "forged"])
+def test_note_patch_refuses_unavailable_images_atomically(v248_client, fault):
+    client, manager = v248_client
+    path, conv = _attachment_course(client)
+    note, urls = _image_note(client, path, conv)
+    target = note
+    if fault in ("other", "forged"):
+        path, _ = _attachment_course(client)
+    if fault in ("deleted", "other", "forged"):
+        target = client.post(path + "/notes", headers=WRITE, json={"title": "目标", "markdown": "旧稿"}).json()
+    if fault == "deleted":
+        source = next(s for s in client.get(path + "/sources").json() if s["note_id"] == note["id"])
+        assert client.delete(path + "/sources/" + source["id"], headers=WRITE).status_code == 204
+        assert client.get(urls[0]).status_code == 404
+    if fault in ("missing", "damaged"):
+        with manager.lease() as store, store.transaction(write=True) as conn:
+            sql = "DELETE FROM note_assets" if fault == "missing" else "UPDATE note_assets SET content_blob=zeroblob(byte_size)"
+            conn.execute(sql + " WHERE id=?", (urls[1].split("/")[-2],))
+    body = note["markdown"] + "\n离线稿"
+    if fault == "forged":
+        body = body.replace(note["notebook_id"], target["notebook_id"])
+    url = path + "/notes/" + target["id"]
+    payload = {"markdown": body, "expected_updated_at": target["updated_at"]}
+
+    def snapshot():
+        with manager.lease() as store, store.transaction() as conn:
+            return (
+                conn.execute("SELECT id, version, sha256 FROM sources ORDER BY id").fetchall(),
+                conn.execute("SELECT id, note_id, sha256 FROM note_assets ORDER BY id").fetchall(),
+                conn.execute("SELECT * FROM note_save_receipts ORDER BY request_id").fetchall(),
+            )
+
+    before = snapshot()
+    refused = client.patch(url, headers=WRITE, json=payload)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "note_attachment_missing"
+    assert client.get(url).json() == target
+    assert snapshot() == before
+    payload["markdown"] = "已主动移除图片"
+    assert client.patch(url, headers=WRITE, json=payload).json()["markdown"] == payload["markdown"]
+
+
+def test_note_patch_preserves_owner_and_copies_only_foreign_links(v248_client):
+    client, manager = v248_client
+    path, conv = _attachment_course(client)
+    donor, urls = _image_note(client, path, conv)
+    target, own = _image_note(client, path, conv)
+    url = path + "/notes/" + target["id"]
+    expected = client.get(urls[0]).content
+    body = target["markdown"] + f"\n\n![图]({urls[0]})\n![重复]({urls[0]})\n\n`{urls[0]}`"
+    payload = {"markdown": body, "expected_updated_at": target["updated_at"]}
+    missing = f"\n![缺图]({path}/note-assets/{uuid.uuid4()}/content)"
+    assert client.patch(url, headers=WRITE, json={**payload, "markdown": body + missing}).status_code == 409
+    assert client.get(url).json() == target
+    with manager.lease() as store, store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM note_assets").fetchone()[0] == 4
+    result = client.patch(url, headers=WRITE, json=payload).json()
+    copied = re.findall(r"/api/[^)]+/content", result["markdown"])[2]
+    assert copied not in own + urls
+    assert result["markdown"] == body.replace(urls[0], copied, 2)
+    assert result.pop("attachment_rewrites") == [{"from": urls[0], "to": copied}]
+    assert client.get(url).json() == result
+    source = next(s for s in client.get(path + "/sources").json() if s["note_id"] == donor["id"])
+    assert client.delete(path + "/sources/" + source["id"], headers=WRITE).status_code == 204
+    assert client.get(urls[0]).status_code == 404
+    assert client.get(copied).content == expected
+    with manager.lease() as store, store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM note_assets WHERE note_id=?", (target["id"],)).fetchone()[0] == 3
+    current = {"markdown": result["markdown"], "expected_updated_at": result["updated_at"]}
+    assert client.patch(url, headers=WRITE, json=current).json()["markdown"] == result["markdown"]
+
+
+def test_note_patch_append_replays_only_intact_owned_images(v248_client):
+    client, manager = v248_client
+    path, conv = _attachment_course(client)
+    donor, urls = _image_note(client, path, conv)
+    target = client.post(path + "/notes", headers=WRITE, json={"title": "目标"}).json()
+    url = path + "/notes/" + target["id"]
+    payload = {"append_markdown": donor["markdown"], "request_id": str(uuid.uuid4())}
+    saved = client.patch(url, headers=WRITE, json=payload).json()
+    assert all(link not in saved["markdown"] for link in urls)
+    source = next(s for s in client.get(path + "/sources").json() if s["note_id"] == donor["id"])
+    assert client.delete(path + "/sources/" + source["id"], headers=WRITE).status_code == 204
+    assert client.patch(url, headers=WRITE, json=payload).json() == saved
+    with manager.lease() as store, store.transaction(write=True) as conn:
+        assert conn.execute("SELECT count(*) FROM note_assets").fetchone()[0] == 2
+        assert conn.execute("SELECT copied_images FROM note_save_receipts").fetchone()[0] == 2
+        conn.execute("DELETE FROM note_assets WHERE note_id=?", (target["id"],))
+    refused = client.patch(url, headers=WRITE, json=payload)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "note_attachment_missing"
+    assert client.get(url).json() == saved
+
+
+@pytest.mark.parametrize("kind", ["mistake", "good"])
+@pytest.mark.parametrize("partial", [False, True])
+def test_chat_question_images_require_complete_batch(v248_client, kind, partial):
+    client, _ = v248_client
+    path, conv = _attachment_course(client)
+    other, _ = _attachment_course(client)
+    second = client.post(path + "/conversations", headers=WRITE, json={"title": "第二轮"}).json()["id"]
+    images = [_course_image(client, path, conv, "A"), _course_image(client, path, second, "B")]
+    expected = [client.get(i["preview_url"]).content for i in images]
+    target = "/forge/mistakes/save-from-chat"
+    data = {"save_as": kind, "source_attachment_ids": [i["id"] for i in images],
+            "items": [{"stem": "纯文字", "keep_images": False}, {"stem": "图题", "keep_images": True}]}
+    assert client.delete(path + "/conversations/" + conv, headers=WRITE).status_code == 200
+    if not partial:
+        assert client.delete(path + "/conversations/" + second, headers=WRITE).status_code == 200
+    for course in (path, other):
+        result = client.post(course + target, headers=WRITE, json=data)
+        assert result.status_code == 409
+        assert result.json()["detail"]["code"] == "mistake_image_missing"
+        assert client.get(course + "/forge/mistakes").json() == []
+    data["items"][1]["keep_images"] = False
+    saved = client.post(path + target, headers=WRITE, json=data).json()
+    assert saved["added"] == 2 and all(not i["images"] for i in saved["items"])
+    new = client.post(path + "/conversations", headers=WRITE, json={"title": "重传"}).json()["id"]
+    ids = [_course_image(client, path, new, label)["id"] for label in ("A", "B")]
+    data.update(items=[{"stem": "新图题", "keep_images": True}], source_attachment_ids=ids)
+    saved = client.post(path + target, headers=WRITE, json=data).json()
+    assert saved["added"] == 1
+    assert client.post(path + target, headers=WRITE, json=data).json()["existing"] == 1
+    assert client.delete(path + "/conversations/" + new, headers=WRITE).status_code == 200
+    assert [client.get(i["url"]).content for i in saved["items"][0]["images"]] == expected
+
+
+def test_chat_question_images_corrupt_bytes_rejected_by_all_transfers(v248_client):
+    client, manager = v248_client
+    path, conv = _attachment_course(client)
+    image = _course_image(client, path, conv, "A")
+    with manager.lease() as store, store.transaction(write=True) as conn:
+        conn.execute("UPDATE chat_attachments SET content_blob=zeroblob(byte_size) WHERE id=?", (image["id"],))
+    turn = {"answer_markdown": "解法", "attachment_ids": [image["id"]]}
+    for suffix, data in [
+        ("/notes/from-chat-turn", turn),
+        ("/notes/from-chat-turns", {"turns": [turn]}),
+        ("/forge/mistakes/save-from-chat", {"items": [{"stem": "图题", "keep_images": True}],
+                                           "source_attachment_ids": [image["id"]]}),
+        ("/forge/mistakes/save-from-chat", {"items": [{"stem": "图题", "keep_images": True}],
+                                           "source_attachment_ids": []}),
+    ]:
+        assert client.post(path + suffix, headers=WRITE, json=data).status_code == 409, suffix
+    for endpoint in ("/notes", "/sources", "/forge/mistakes"):
+        assert client.get(path + endpoint).json() == []
+    assert client.post(path + "/forge/mistakes/save-from-chat", headers=WRITE,
+                       json={"items": [{"stem": "无图题"}]}).status_code == 201
 
 
 def test_temp_office_attachments_read_text_and_reject_damaged_batch(v248_client):

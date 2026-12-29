@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from contextlib import contextmanager
+from dataclasses import replace
 import hashlib
 import json
 import logging
 import re
 import sqlite3
+import threading
 from typing import Any, Callable, Iterator, Literal
 import uuid
 
@@ -20,10 +23,11 @@ from ..preferences import (
     build_tutor_and_personalization_instructions,
     resolve_effective_learning_profile,
 )
-from .execution_plan import assemble_forge_prompt
+from .execution_plan import assemble_forge_prompt, estimate_text_tokens
 from .flashcard_service import create_flashcard
 from .grounding import (
     CONDENSED_TYPESETTING_RULES,
+    GroundedChunk,
     collect_course_evidence,
     ready_forge_sources,
     resolve_target_grounding_budget,
@@ -193,6 +197,174 @@ BOOK_DEPTH_META: dict[BookDepthPreset, dict[str, Any]] = {
 }
 
 MAX_CONSECUTIVE_COMPILE_FAILURES = 2
+BOOK_RESTART_INTERRUPTED_MESSAGE = "服务重启中断，可点击续编/重试剩余章节"
+CHAPTER_RESTART_INTERRUPTED_MESSAGE = "服务重启中断，可点击重试本章"
+
+_ACTIVE_COMPILE_LOCK = threading.Lock()
+_ACTIVE_COMPILE_BOOKS: dict[str, int] = {}
+_ACTIVE_COMPILE_CHAPTERS: dict[str, int] = {}
+
+
+@contextmanager
+def _track_active_book_compile(book_id: str, chapter_id: str | None = None) -> Iterator[None]:
+    with _ACTIVE_COMPILE_LOCK:
+        _ACTIVE_COMPILE_BOOKS[book_id] = _ACTIVE_COMPILE_BOOKS.get(book_id, 0) + 1
+        if chapter_id:
+            _ACTIVE_COMPILE_CHAPTERS[chapter_id] = _ACTIVE_COMPILE_CHAPTERS.get(chapter_id, 0) + 1
+    try:
+        yield
+    finally:
+        with _ACTIVE_COMPILE_LOCK:
+            bc = _ACTIVE_COMPILE_BOOKS.get(book_id, 0) - 1
+            if bc <= 0:
+                _ACTIVE_COMPILE_BOOKS.pop(book_id, None)
+            else:
+                _ACTIVE_COMPILE_BOOKS[book_id] = bc
+            if chapter_id:
+                cc = _ACTIVE_COMPILE_CHAPTERS.get(chapter_id, 0) - 1
+                if cc <= 0:
+                    _ACTIVE_COMPILE_CHAPTERS.pop(chapter_id, None)
+                else:
+                    _ACTIVE_COMPILE_CHAPTERS[chapter_id] = cc
+
+
+def recover_interrupted_study_books(
+    store: WorkspaceStore,
+    *,
+    active_book_ids: Collection[str] = (),
+    active_chapter_ids: Collection[str] = (),
+) -> int:
+    """Recover orphaned compiling chapters/books after process restart and enforce completion invariants."""
+    with _ACTIVE_COMPILE_LOCK:
+        live_books = set(active_book_ids) | set(_ACTIVE_COMPILE_BOOKS.keys())
+        live_chapters = set(active_chapter_ids) | set(_ACTIVE_COMPILE_CHAPTERS.keys())
+
+    with store.transaction(write=False) as conn:
+        book_rows = conn.execute(
+            """
+            SELECT id FROM forge_books
+            WHERE status = 'compiling'
+               OR (
+                   status = 'completed'
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM forge_book_chapters c
+                           WHERE c.book_id = forge_books.id AND c.status NOT IN ('ready', 'skipped')
+                       )
+                       OR NOT EXISTS (
+                           SELECT 1 FROM forge_book_chapters c
+                           WHERE c.book_id = forge_books.id AND c.status = 'ready'
+                       )
+                   )
+               )
+               OR (
+                   status = 'paused_error'
+                   AND EXISTS (
+                       SELECT 1 FROM forge_book_chapters c
+                       WHERE c.book_id = forge_books.id AND c.status = 'ready'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM forge_book_chapters c
+                       WHERE c.book_id = forge_books.id AND c.status NOT IN ('ready', 'skipped')
+                   )
+               )
+            """
+        ).fetchall()
+        ch_book_rows = conn.execute(
+            "SELECT DISTINCT book_id FROM forge_book_chapters WHERE status = 'compiling'"
+        ).fetchall()
+
+    candidate_ids = (
+        {str(r["id"]) for r in book_rows} | {str(r["book_id"]) for r in ch_book_rows}
+    ) - live_books
+    if not candidate_ids:
+        return 0
+
+    now = utc_now()
+    recovered = 0
+    with store.transaction(write=True) as conn:
+        for book_id in sorted(candidate_ids):
+            with _ACTIVE_COMPILE_LOCK:
+                if book_id in _ACTIVE_COMPILE_BOOKS or book_id in active_book_ids:
+                    continue
+                live_ch_now = set(active_chapter_ids) | set(_ACTIVE_COMPILE_CHAPTERS.keys())
+            book_row = conn.execute(
+                "SELECT id, status, meta_json FROM forge_books WHERE id = ?",
+                (book_id,),
+            ).fetchone()
+            if book_row is None:
+                continue
+            orig_book_status = str(book_row["status"] or "active")
+            if orig_book_status == "outline_draft":
+                continue
+
+            ch_rows = conn.execute(
+                "SELECT id, status FROM forge_book_chapters WHERE book_id = ?",
+                (book_id,),
+            ).fetchall()
+            interrupted_chapters = 0
+            effective_statuses: list[str] = []
+            for cr in ch_rows:
+                cid = str(cr["id"])
+                cst = str(cr["status"] or "pending")
+                if cst == "compiling" and cid not in live_ch_now:
+                    has_blocks = (
+                        conn.execute(
+                            "SELECT 1 FROM forge_book_blocks WHERE chapter_id = ? AND block_type != 'looseleaf_ref' LIMIT 1",
+                            (cid,),
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_blocks:
+                        conn.execute(
+                            "UPDATE forge_book_chapters SET status = 'ready', error_message = '', updated_at = ? WHERE id = ? AND status = 'compiling'",
+                            (now, cid),
+                        )
+                        effective_statuses.append("ready")
+                    else:
+                        conn.execute(
+                            "UPDATE forge_book_chapters SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ? AND status = 'compiling'",
+                            (CHAPTER_RESTART_INTERRUPTED_MESSAGE, now, cid),
+                        )
+                        effective_statuses.append("failed")
+                    interrupted_chapters += 1
+                else:
+                    effective_statuses.append(cst)
+
+            active_statuses = [s for s in effective_statuses if s != "skipped"]
+            all_ready = bool(active_statuses) and all(s == "ready" for s in active_statuses)
+            any_compiling = any(s == "compiling" for s in effective_statuses)
+
+            meta = json.loads(book_row["meta_json"] or "{}")
+            changed_book = interrupted_chapters > 0
+            if any_compiling:
+                next_status: BookStatus = "compiling"
+            elif all_ready:
+                if orig_book_status in ("compiling", "paused_error"):
+                    meta["consecutive_failures"] = 0
+                    meta.pop("pause_reason", None)
+                    next_status = "completed"
+                    changed_book = True
+                else:
+                    next_status = orig_book_status  # type: ignore[assignment]
+            elif interrupted_chapters > 0 or orig_book_status == "compiling":
+                meta["pause_reason"] = BOOK_RESTART_INTERRUPTED_MESSAGE
+                next_status = "paused_error"
+                changed_book = True
+            elif orig_book_status == "completed":
+                # Missing/uncompiled active chapters MUST NEVER report the book as completed.
+                next_status = "active"
+                changed_book = True
+            else:
+                next_status = orig_book_status  # type: ignore[assignment]
+
+            if changed_book:
+                conn.execute(
+                    "UPDATE forge_books SET status = ?, meta_json = ?, updated_at = ? WHERE id = ?",
+                    (next_status, json.dumps(meta, ensure_ascii=False), now, book_id),
+                )
+                recovered += 1
+    return recovered
 MAX_CHAPTER_BLOCKS = 36
 
 
@@ -284,6 +456,7 @@ class BookOutlineCreateRequest(ForgeModelSelectionMixin):
     widget_mode: BookWidgetMode | None = None
     chapter_count_hint: int | None = Field(default=None, ge=2, le=20)
     source_ids: list[str] | None = Field(default=None, max_length=200)
+    source_versions: dict[str, int] | None = None
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
     allow_free_generation: StrictBool = False
@@ -320,6 +493,7 @@ class BookOutlineUpdateRequest(BaseModel):
     writing_style: BookWritingStyle | None = None
     custom_style_note: str | None = Field(default=None, max_length=160)
     source_ids: list[str] | None = Field(default=None, max_length=200)
+    source_versions: dict[str, int] | None = None
     chapters: list[BookChapterOutlinePatchItem] = Field(min_length=1, max_length=20)
 
 
@@ -355,6 +529,7 @@ class BookConfirmRequest(ForgeModelSelectionMixin):
 
 
 class BookChapterCompileRequest(ForgeModelSelectionMixin):
+    source_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
     book_id: str | None = Field(default=None, max_length=80)
     chapter_id: str | None = Field(default=None, max_length=80)
     force: bool = False
@@ -443,6 +618,8 @@ class BookReaderStatePatchRequest(BaseModel):
 class BookSaveMistakeRequest(BaseModel):
     question_id: str = Field(min_length=1, max_length=80)
     user_answer: str = Field(default="", max_length=500)
+    is_correct: bool | None = None
+    save_as: Literal["mistake", "good"] | None = None
 
 
 class BookSaveFlashcardRequest(BaseModel):
@@ -1208,7 +1385,7 @@ def _sanitize_book_meta_for_response(
     default_style: BookWritingStyle = "follow_personalization",
 ) -> dict[str, Any]:
     """Strip heavy block snapshots from meta while exposing lightweight chapter_available_styles."""
-    clean_meta = {k: v for k, v in raw_meta.items() if k != "chapter_style_variants"}
+    clean_meta = {k: v for k, v in raw_meta.items() if k not in ("chapter_style_variants", "chapter_evidence")}
     if chapter_rows is None:
         return clean_meta
     raw_variants = raw_meta.get("chapter_style_variants")
@@ -1236,6 +1413,9 @@ def _sanitize_book_meta_for_response(
                 }
         if status == "ready":
             active_s = _normalize_writing_style(ch_styles.get(cid) or default_style)
+            evidence = raw_meta.get("chapter_evidence", {}).get(cid, {}).get(active_s)
+            if evidence:
+                clean_meta.setdefault("chapter_evidence", {})[cid] = evidence
             if active_s not in items_by_style:
                 items_by_style[active_s] = {
                     "style": active_s,
@@ -1356,6 +1536,7 @@ def get_book_detail(conn: sqlite3.Connection, notebook_id: str, book_id: str) ->
         "SELECT * FROM forge_book_reader_state WHERE book_id = ? AND notebook_id = ?",
         (book_id, notebook_id),
     ).fetchone()
+    reader_state = _reconcile_book_reader_state(conn, notebook_id, chapters, _row_to_reader_state(rs_row))
     cfg = json.loads(row["config_json"] or "{}")
     raw_meta = json.loads(row["meta_json"] or "{}")
     default_style = _normalize_writing_style(cfg.get("writing_style"))
@@ -1375,7 +1556,7 @@ def get_book_detail(conn: sqlite3.Connection, notebook_id: str, book_id: str) ->
         conversation_ids=json.loads(row["conversation_ids_json"] or "[]"),
         revision=int(row["revision"] or 1),
         chapters=chapters,
-        reader_state=_row_to_reader_state(rs_row),
+        reader_state=reader_state,
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
     )
@@ -1476,6 +1657,23 @@ def _format_target_label(target: ForgeRuntimeTarget) -> str:
     return label
 
 
+def _book_sources(
+    conn: sqlite3.Connection, book: BookDetailResponse, override: list[str] | None = None,
+) -> list[str]:
+    scope = book.source_ids if override is None else list(dict.fromkeys(override))
+    if not set(scope).issubset(book.source_ids):
+        raise WorkspaceError(400, "forge_sources_unavailable", "本章只能从本书已选资料中取材。")
+    versions = book.meta.get("source_versions")
+    for row in ready_forge_sources(conn, book.notebook_id, scope):
+        # Legacy books have no snapshot. Do not infer approval of a replacement.
+        if not versions or row["id"] not in versions:
+            raise WorkspaceError(409, "book_source_changed", "旧书未记录资料版本，请在关联资料中核对并确认后再编写。")
+        if versions[row["id"]] != row["version"]:
+            raise WorkspaceError(409, "book_source_changed",
+                                 f"《{row['filename']}》已换版，请在更新关联资料中确认版本后再编写。")
+    return scope
+
+
 async def create_book_outline(
     store: WorkspaceStore,
     notebook_id: str,
@@ -1517,6 +1715,16 @@ async def create_book_outline(
             budget=outline_budget,
             query_hint=query_hint or None,
         )
+        # Freeze the entire selection in the same read snapshot as the preview.
+        if effective_source_ids is None:
+            scope = [item["source_id"] for item in bundle.per_source_coverage]
+        else:
+            scope = list(dict.fromkeys(x.strip() for x in effective_source_ids if x.strip()))
+        selected = {r["id"]: r for r in ready_forge_sources(conn, notebook_id, scope)}
+        if req.source_versions is not None and req.source_versions != {
+            sid: row["version"] for sid, row in selected.items()
+        }:
+            raise WorkspaceError(409, "book_source_changed", "建书前资料版本已改变，请重新选择并确认。")
         if target_err is not None:
             raise target_err
         assert target is not None
@@ -1623,12 +1831,15 @@ async def create_book_outline(
     meta_payload = {
         "provider": llm_res.provider_name,
         "model": llm_res.model,
-        "source_filenames": bundle.source_filenames,
+        "source_filenames": [selected[sid]["filename"] for sid in scope],
+        "source_versions": {sid: selected[sid]["version"] for sid in scope},
+        "outline_source_ids": bundle.source_ids,
         "consecutive_failures": 0,
         "editorial_version": 2,
     }
 
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
         conn.execute(
             """
             INSERT INTO forge_books (
@@ -1645,7 +1856,7 @@ async def create_book_outline(
                 req.depth_preset,
                 json.dumps(config_payload, ensure_ascii=False),
                 json.dumps(meta_payload, ensure_ascii=False),
-                json.dumps(bundle.source_ids, ensure_ascii=False),
+                json.dumps(scope, ensure_ascii=False),
                 json.dumps(bundle.conversation_ids, ensure_ascii=False),
                 now,
                 now,
@@ -1705,6 +1916,13 @@ def update_book_outline(
         clean_sids = list(dict.fromkeys(str(s).strip() for s in req.source_ids if str(s).strip()))[:200]
         if clean_sids:
             srows = ready_forge_sources(conn, notebook_id, clean_sids)
+            previous = current.meta.get("source_versions", {})
+            for row in srows:
+                sid = row["id"]
+                expected = (req.source_versions.get(sid) if req.source_versions is not None else
+                            previous.get(sid) if sid in current.source_ids else row["version"])
+                if expected != row["version"]:
+                    raise WorkspaceError(409, "book_source_changed", "资料版本已改变，请刷新并重新确认。")
             found_map = {str(r["id"]): str(r["filename"]) for r in srows}
             next_source_ids_json = json.dumps(clean_sids, ensure_ascii=False)
             next_source_filenames = [found_map[sid] for sid in clean_sids]
@@ -1717,6 +1935,7 @@ def update_book_outline(
     if next_source_ids_json is not None:
         brow_meta = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
         bmeta_src = json.loads((brow_meta["meta_json"] if brow_meta else None) or "{}")
+        bmeta_src["source_versions"] = {r["id"]: r["version"] for r in srows} if clean_sids else {}
         bmeta_src["source_filenames"] = next_source_filenames or []
         conn.execute(
             """
@@ -1846,7 +2065,7 @@ async def suggest_book_chapter_goals(
         bundle = collect_course_evidence(
             conn,
             notebook_id,
-            source_ids=book.source_ids,
+            source_ids=_book_sources(conn, book),
             conversation_ids=book.conversation_ids,
             allow_empty_evidence=book.config.get("allow_free_generation") is True,
             budget=goal_budget,
@@ -2103,6 +2322,16 @@ def manuscript_conflict() -> WorkspaceError:
     )
 
 
+_BOOK_TARGET_DELETED_CODES: frozenset[str] = frozenset({
+    "forge_asset_not_found",
+    "forge_chapter_not_found",
+    "forge_block_not_found",
+    "forge_widget_not_found",
+    "forge_target_deleted",
+    "notebook_not_found",
+})
+
+
 @contextmanager
 def _chapter_publish_transaction(
     store: WorkspaceStore, chapter: BookChapterResponse, style: BookWritingStyle,
@@ -2113,7 +2342,13 @@ def _chapter_publish_transaction(
             "SELECT config_json, meta_json FROM forge_books WHERE id = ?", (chapter.book_id,)
         ).fetchone()
         if row is None:
-            raise WorkspaceError(404, "forge_asset_not_found", "未找到对应的交互式精讲教材。")
+            raise WorkspaceError(404, "forge_target_deleted", "目标精讲教材已被删除，编排结果未写回。")
+        ch_exists = conn.execute(
+            "SELECT 1 FROM forge_book_chapters WHERE id = ? AND book_id = ?",
+            (chapter.id, chapter.book_id),
+        ).fetchone()
+        if ch_exists is None:
+            raise WorkspaceError(404, "forge_chapter_not_found", "目标教材章节已被删除，编排结果未写回。")
         config = json.loads(row["config_json"] or "{}")
         meta = json.loads(row["meta_json"] or "{}")
         styles = dict(meta.get("chapter_styles") or {})
@@ -2132,6 +2367,28 @@ def _chapter_publish_transaction(
     raise manuscript_conflict()
 
 
+def _verified_book_refs(
+    refs: list[str], chunks: list[GroundedChunk], versions: dict[str, int],
+) -> list[str]:
+    """Resolve only an actual excerpt number or an unambiguous exact filename."""
+    verified = []
+    for ref in refs:
+        key = re.fullmatch(r"(?:S([1-9]\d*)|\[S([1-9]\d*)\])", ref, re.I)
+        if key:
+            index = int(key[1] or key[2]) - 1
+            if index >= len(chunks):
+                continue
+            chunk = chunks[index]
+            label = f"{chunk.filename} v{versions[chunk.source_id]} · {chunk.locator_label}"
+        else:
+            ids = {chunk.source_id for chunk in chunks if chunk.filename == ref}
+            if len(ids) != 1:
+                continue
+            label = f"{ref} v{versions[next(iter(ids))]}"
+        verified.append(label)
+    return verified
+
+
 async def compile_book_chapter(
     store: WorkspaceStore,
     notebook_id: str,
@@ -2141,14 +2398,37 @@ async def compile_book_chapter(
     *,
     on_stage: Any = None,
     expected_versions: dict[str, int] | None = None,
+    on_chapter_manuscript_saved: Callable[[str], None] | None = None,
 ) -> BookDetailResponse:
+    recover_interrupted_study_books(store)
+    with _track_active_book_compile(book_id, chapter_id):
+        return await _chapter_operation(
+            store,
+            notebook_id,
+            book_id,
+            chapter_id,
+            req,
+            preview=False,
+            on_stage=on_stage,
+            expected_versions=expected_versions,
+            on_chapter_manuscript_saved=on_chapter_manuscript_saved,
+        )
+
+
+async def _chapter_operation(
+    store: WorkspaceStore, notebook_id: str, book_id: str, chapter_id: str,
+    req: BookChapterCompileRequest | None, *, preview: bool,
+    preview_trace: Any = None,
+    on_stage: Any = None, expected_versions: dict[str, int] | None = None,
+    on_chapter_manuscript_saved: Callable[[str], None] | None = None,
+) -> Any:
     req = req or BookChapterCompileRequest()
     with store.transaction(write=False) as conn:
         book = get_book_detail(conn, notebook_id, book_id)
         chapter = next((c for c in book.chapters if c.id == chapter_id), None)
         if chapter is None:
             raise WorkspaceError(404, "forge_chapter_not_found", "未找到对应的教材章节。")
-        if chapter.status == "ready" and not req.force and chapter.blocks:
+        if not preview and chapter.status == "ready" and not req.force and chapter.blocks:
             return book
         if expected_versions is not None and expected_versions != _block_versions(chapter):
             raise manuscript_conflict()
@@ -2160,16 +2440,6 @@ async def compile_book_chapter(
             p for p in (chapter.title, chapter.goal, " ".join(chapter.key_concepts), instruction) if p
         )
         ch_budget = resolve_target_grounding_budget(target, 20, 12000)
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=book.source_ids,
-            conversation_ids=book.conversation_ids,
-            allow_empty_evidence=book.config.get("allow_free_generation") is True,
-            budget=ch_budget,
-            query_hint=query_hint or book.title,
-            coverage_hint=instruction,
-        )
         effective_style = _normalize_writing_style(req.writing_style or book.config.get("writing_style"))
         effective_custom_note = (
             req.custom_style_note
@@ -2178,31 +2448,6 @@ async def compile_book_chapter(
         )
         style_directive, allow_visuals, allow_interactive = _build_writing_style_directives(
             conn, notebook_id, effective_style, custom_style_note=effective_custom_note
-        )
-
-    # Mark compiling & clear any stale chapter error / book pause_reason immediately
-    with store.transaction(write=True) as conn:
-        now_start = utc_now()
-        conn.execute(
-            "UPDATE forge_book_chapters SET status = 'compiling', error_message = '', updated_at = ? WHERE id = ?",
-            (now_start, chapter_id),
-        )
-        if book.status in ("outline_draft", "paused_error"):
-            brow_start = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
-            bmeta_start = json.loads((brow_start["meta_json"] if brow_start else None) or "{}")
-            bmeta_start["consecutive_failures"] = 0
-            bmeta_start.pop("pause_reason", None)
-            conn.execute(
-                "UPDATE forge_books SET status = 'compiling', meta_json = ?, updated_at = ? WHERE id = ?",
-                (json.dumps(bmeta_start, ensure_ascii=False), now_start, book_id),
-            )
-
-    if on_stage:
-        on_stage(
-            "generating",
-            f"正在由 {target.display_label} 编排第 {chapter.chapter_index} 章《{chapter.title}》…",
-            45,
-            _format_target_label(target),
         )
 
     depth_meta = BOOK_DEPTH_META.get(book.depth_preset, BOOK_DEPTH_META["standard"])
@@ -2223,7 +2468,7 @@ async def compile_book_chapter(
     grounding_rule = (
         "自由创作模式：围绕本章主题写出系统清晰的大学精讲内容。"
         if book.config.get("allow_free_generation") is True
-        else "严格依据下方课程原件编写，公式、定义与例题条件忠于课件，每块填写 `source_refs` 标注出处。"
+        else "严格依据下方课程原件编写，公式、定义与例题条件忠于课件，每块填写 `source_refs` 标注所用摘录号（如 S1）；资料未说明的要求须明确写出缺少依据，不得猜测。"
     )
 
     visual_rule = (
@@ -2270,8 +2515,79 @@ async def compile_book_chapter(
         f"本章核心概念：{', '.join(chapter.key_concepts) if chapter.key_concepts else '由资料提炼'}\n"
         + (f"用户补充要求：{instruction}\n" if instruction else "")
         + "\n"
-        + bundle.render_prompt_context(max_chars=ch_budget.max_chars)
     )
+    # Budget the actual instructions, table of contents and structured output contract
+    # before selecting passages. Leave room for at least one complete output unit.
+    schema_cost = estimate_text_tokens(json.dumps(_CHAPTER_BLOCKS_JSON_SCHEMA, ensure_ascii=False)) if use_strict_schema else 0
+    if ch_budget.context_window:
+        ctx = ch_budget.context_window
+        fixed = estimate_text_tokens(sys_prompt) + estimate_text_tokens(user_prompt) + schema_cost + 128
+        reserve = min(int(depth_meta.get("estimated_content_tokens") or 9000), max(1536, int(ctx * .45)))
+        available = ctx - fixed - reserve - min(2048, max(512, int(ctx * .02)))
+        if available < 500:
+            raise WorkspaceError(400, "book_context_small", "本章要求和输出预留已占满窗口，请缩短要求或换用更大窗口。")
+        ch_budget = replace(ch_budget, max_chars=min(ch_budget.max_chars, int(available / 1.25)))
+    with store.transaction(write=False) as conn:
+        current = conn.execute(
+            "SELECT revision FROM forge_books WHERE notebook_id = ? AND id = ?", (notebook_id, book_id)
+        ).fetchone()
+        if not current or current["revision"] != book.revision:
+            raise manuscript_conflict()
+        bundle = collect_course_evidence(
+            conn,
+            notebook_id,
+            source_ids=_book_sources(conn, book, req.source_ids),
+            chapter_topic=chapter.title,
+            chapter_concepts=chapter.key_concepts,
+            required_sources=req.source_ids is not None,
+            conversation_ids=book.conversation_ids,
+            allow_empty_evidence=book.config.get("allow_free_generation") is True,
+            budget=ch_budget,
+            cached_embeddings_only=preview,
+            preview_trace=preview_trace,
+            query_hint=query_hint or book.title,
+            coverage_hint=instruction,
+        )
+    context = bundle.render_prompt_context(max_chars=ch_budget.max_chars)
+    versions = book.meta.get("source_versions", {})
+    evidence = []
+    for number, chunk in enumerate(bundle.chunks, 1):
+        if f"[S{number}] {chunk.filename} ({chunk.locator_label}):\n{chunk.text}" not in context:
+            raise WorkspaceError(400, "book_evidence_cut", "摘录无法完整放入本次请求，请缩小范围。")
+        page = re.fullmatch(r"第 (\d+) 页(?:幻灯片)?", chunk.locator_label)
+        evidence.append({"id": chunk.source_id, "filename": chunk.filename,
+                         "version": versions[chunk.source_id], "location": chunk.locator_label,
+                         "page": int(page[1]) if page else None, "excerpt": chunk.text[:120]})
+    gaps = list(dict.fromkeys(bundle.chapter_gaps))[:6]
+    if not bundle.free_generation:
+        body = "\n".join(c.text.lower() for c in bundle.chunks)
+        for part in re.split(r"[，。！？、,;；\n]|以及|及", instruction):
+            part = part.strip()
+            if len(part) >= 3 and not any(part[i:i+2].lower() in body for i in range(len(part)-1)):
+                gaps.append(f"摘录中未找到对应字词，请核对：{part[:80]}")
+        for concept in chapter.key_concepts:
+            if concept.strip() and concept.lower() not in body:
+                gaps.append(f"摘录中未找到概念原词：{concept}")
+        if chapter.title.lower() not in body:
+            gaps.append("摘录中没有完整章名，请核对内容是否对应本章。")
+
+    if gaps:
+        warning = "【资料缺口】以下要求或原词未能完整核对，请明确标出缺少的依据，禁止编造事实或出处。\n"
+        room = ch_budget.max_chars - len(context) - len(warning) - 1
+        if room < 0:
+            raise WorkspaceError(400, "book_evidence_cut", "窗口不足以同时容纳原文和缺口说明，请缩小范围。")
+        user_prompt += warning + "\n".join(gaps)[:min(room, 800)] + "\n"
+    user_prompt += context
+
+    if preview:
+        scope = req.source_ids if req.source_ids is not None else book.source_ids
+        if preview_trace is not None:
+            preview_trace.bind(bundle, ch_budget, book.config, user_prompt, sys_prompt)
+        return {
+            "title": chapter.title, "revision": book.revision, "sources": evidence, "gaps": gaps,
+            "versions": {sid: versions[sid] for sid in scope},
+            "max_chars": ch_budget.max_chars, "max_chunks": ch_budget.max_chunks,
+        }
 
     chapter_timeout = (
         1200.0
@@ -2287,6 +2603,31 @@ async def compile_book_chapter(
         timeout_seconds=chapter_timeout,
         compact_schema_contract=not use_strict_schema,
     )
+    # Mark compiling & clear any stale chapter error / book pause_reason immediately
+    with store.transaction(write=True) as conn:
+        now_start = utc_now()
+        conn.execute(
+            "UPDATE forge_book_chapters SET status = 'compiling', error_message = '', updated_at = ? WHERE id = ?",
+            (now_start, chapter_id),
+        )
+        if book.status in ("outline_draft", "paused_error"):
+            brow_start = conn.execute("SELECT meta_json FROM forge_books WHERE id = ?", (book_id,)).fetchone()
+            bmeta_start = json.loads((brow_start["meta_json"] if brow_start else None) or "{}")
+            bmeta_start["consecutive_failures"] = 0
+            bmeta_start.pop("pause_reason", None)
+            conn.execute(
+                "UPDATE forge_books SET status = 'compiling', meta_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(bmeta_start, ensure_ascii=False), now_start, book_id),
+            )
+
+    if on_stage:
+        on_stage(
+            "generating",
+            f"正在由 {target.display_label} 编排第 {chapter.chapter_index} 章《{chapter.title}》…",
+            45,
+            _format_target_label(target),
+        )
+
     max_chapter_attempts = 3
     max_format_retries = 1
     total_attempts_used = 0
@@ -2374,6 +2715,7 @@ async def compile_book_chapter(
     now = utc_now()
     compiled_model_label = f"{llm_res.provider_name} · {llm_res.model}"
     with _chapter_publish_transaction(store, chapter, effective_style) as tx:
+        llm_bridge.require_commit_login(llm_res)
         conn, bcfg, bmeta, ch_styles, prev_blocks_snap = tx
         # Preserve previous style version as a switchable snapshot BEFORE replacing active blocks!
         if prev_blocks_snap:
@@ -2409,6 +2751,10 @@ async def compile_book_chapter(
         next_idx = 1
         new_blocks_snap: list[dict[str, Any]] = []
         for btype, btitle, bcontent, brefs in normalized:
+            verified = _verified_book_refs(brefs, bundle.chunks, versions)
+            if len(verified) < len(brefs) and "已移除无法对应本次摘录的出处，请核对原文。" not in gaps:
+                gaps.append("已移除无法对应本次摘录的出处，请核对原文。")
+            brefs = verified
             new_bid = str(uuid.uuid4())
             conn.execute(
                 """
@@ -2471,6 +2817,9 @@ async def compile_book_chapter(
             compiled_model=compiled_model_label,
             updated_at=now,
         )
+        bmeta.setdefault("chapter_evidence", {}).setdefault(chapter_id, {})[effective_style] = {
+            "sources": evidence, "gaps": gaps, "selection": req.source_ids,
+        }
         ch_styles[chapter_id] = effective_style
         bmeta["chapter_styles"] = ch_styles
         bmeta["editorial_version"] = 2
@@ -2499,48 +2848,109 @@ async def compile_book_chapter(
         _recompute_book_status(conn, book_id)
         compiled_book = get_book_detail(conn, notebook_id, book_id)
 
-    # Optional decoupled widget step: ONLY when widget_mode == "auto"; failures NEVER fail the chapter!
+    if on_chapter_manuscript_saved is not None:
+        on_chapter_manuscript_saved(chapter_id)
+
+    # Optional decoupled widget step: ONLY when widget_mode == "auto"; model failures
+    # NEVER fail the chapter, but deleting the book/chapter/block/widget mid-flight MUST abort!
     if effective_widget_mode == "auto":
-        compiled_ch = next((c for c in compiled_book.chapters if c.id == chapter_id), None)
-        pending_widgets: list[tuple[str, str]] = []
-        if compiled_ch is not None:
-            for blk in compiled_ch.blocks:
-                if blk.block_type != "concept":
-                    continue
-                for w in (blk.content.get("widgets") or []):
-                    if isinstance(w, dict) and w.get("status") == "placeholder" and w.get("widget_id"):
-                        pending_widgets.append((blk.id, str(w["widget_id"])))
-        for idx_w, (blk_id, wid) in enumerate(pending_widgets[:2], 1):
-            if on_stage:
-                on_stage(
-                    "generating",
-                    f"正在独立生成第 {chapter.chapter_index} 章互动微件（{idx_w}/{min(2, len(pending_widgets))}）…",
-                    88,
-                    _format_target_label(target),
-                )
-            try:
-                compiled_book = await generate_book_block_widget(
-                    store,
-                    notebook_id,
-                    book_id,
-                    chapter_id,
-                    blk_id,
-                    wid,
-                    BookWidgetGenerateRequest(
-                        provider_kind=req.provider_kind,
-                        provider_id=req.provider_id,
-                        recipient_revision=req.recipient_revision,
-                        model=req.model,
-                        reasoning_effort=req.reasoning_effort,
-                    ),
-                    fail_soft=True,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as w_exc:
-                _LOGGER.warning("Optional StudyBook widget %s skipped after error: %s", wid, w_exc)
+        compiled_book = await complete_pending_chapter_widgets(
+            store,
+            notebook_id,
+            book_id,
+            chapter_id,
+            req,
+            on_stage=on_stage,
+            target_label=_format_target_label(target),
+            fail_soft=True,
+        )
 
     return compiled_book
+
+
+async def complete_pending_chapter_widgets(
+    store: WorkspaceStore,
+    notebook_id: str,
+    book_id: str,
+    chapter_id: str,
+    req: BookChapterCompileRequest | BookCompileAllRequest | BookWidgetGenerateRequest | None = None,
+    *,
+    on_stage: Any = None,
+    target_label: str = "",
+    fail_soft: bool = True,
+) -> BookDetailResponse:
+    """Complete only pending/failed decoupled interactive widgets of an already-compiled chapter without rewriting its manuscript."""
+    with store.transaction(write=False) as conn:
+        book = get_book_detail(conn, notebook_id, book_id)
+        chapter = next((c for c in book.chapters if c.id == chapter_id), None)
+        if chapter is None:
+            raise WorkspaceError(404, "forge_chapter_not_found", "目标教材章节已被删除，微件生成已中止。")
+        if not target_label:
+            rt = resolve_book_runtime_target(conn, book.config, req, prefer_fast=False)
+            target_label = _format_target_label(rt)
+
+    ready_widgets = 0
+    pending_widgets: list[tuple[str, str]] = []
+    for blk in chapter.blocks:
+        if blk.block_type != "concept":
+            continue
+        for w in (blk.content.get("widgets") or []):
+            if not isinstance(w, dict) or not w.get("widget_id"):
+                continue
+            status = str(w.get("status") or "")
+            has_html = bool(str(w.get("html") or "").strip())
+            if status == "ready" and has_html:
+                ready_widgets += 1
+            elif status in ("placeholder", "failed") and not has_html:
+                pending_widgets.append((blk.id, str(w["widget_id"])))
+
+    remaining_cap = max(0, 2 - ready_widgets)
+    selected_widgets = pending_widgets[:remaining_cap]
+    w_req = BookWidgetGenerateRequest(
+        provider_kind=getattr(req, "provider_kind", None) if req else None,
+        provider_id=getattr(req, "provider_id", None) if req else None,
+        recipient_revision=getattr(req, "recipient_revision", None) if req else None,
+        model=getattr(req, "model", None) if req else None,
+        reasoning_effort=getattr(req, "reasoning_effort", None) if req else None,
+    )
+    compiled_book = book
+    for idx_w, (blk_id, wid) in enumerate(selected_widgets, 1):
+        if on_stage:
+            on_stage(
+                "generating",
+                f"正在独立生成第 {chapter.chapter_index} 章互动微件（{idx_w}/{len(selected_widgets)}）…",
+                88,
+                target_label,
+            )
+        try:
+            compiled_book = await generate_book_block_widget(
+                store,
+                notebook_id,
+                book_id,
+                chapter_id,
+                blk_id,
+                wid,
+                w_req,
+                fail_soft=fail_soft,
+            )
+        except asyncio.CancelledError:
+            raise
+        except WorkspaceError as ws_exc:
+            if ws_exc.code in _BOOK_TARGET_DELETED_CODES:
+                raise WorkspaceError(404, "forge_target_deleted", ws_exc.message or "目标教材或学习块已被删除，微件生成已中止。") from ws_exc
+            if not fail_soft:
+                raise
+            _LOGGER.warning("Optional StudyBook widget %s skipped after error: %s", wid, ws_exc)
+        except Exception as w_exc:
+            if not fail_soft:
+                raise
+            _LOGGER.warning("Optional StudyBook widget %s skipped after error: %s", wid, w_exc)
+
+    with store.transaction(write=False) as conn:
+        latest_book = get_book_detail(conn, notebook_id, book_id)
+        if not any(c.id == chapter_id for c in latest_book.chapters):
+            raise WorkspaceError(404, "forge_chapter_not_found", "目标教材章节已被删除，微件生成已中止。")
+        return latest_book
 
 
 def _extract_widget_html_fragment(raw_text: str) -> str:
@@ -2603,7 +3013,7 @@ async def _generate_sanitized_widget_html(
     clean_html, _warnings = sanitize_source_html(raw_frag)
     if not clean_html or len(clean_html.strip()) < 24 or "<" not in clean_html:
         raise WorkspaceError(502, "forge_invalid_model_output", "互动微件未返回有效的 HTML/JS 代码，请重试。")
-    return clean_html.strip()[:40_000], f"{llm_res.provider_name} · {llm_res.model}"
+    return clean_html.strip()[:40_000], f"{llm_res.provider_name} · {llm_res.model}", llm_res.subscription_login
 
 
 async def generate_book_block_widget(
@@ -2633,8 +3043,18 @@ async def generate_book_block_widget(
             raise WorkspaceError(404, "forge_widget_not_found", "未找到对应的互动微件占位。")
         target = resolve_book_runtime_target(conn, book.config, req, prefer_fast=False)
 
+    expected_sub_login: Any = None
+    if target.kind == "codex_siwc":
+        from ... import subscription as _sub
+
+        try:
+            expected_sub_login = _sub.current_request_login()
+        except _sub.AuthorizationRequired as exc:
+            raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
+
+    sub_login: Any = expected_sub_login
     try:
-        clean_html, model_label = await _generate_sanitized_widget_html(
+        widget_res = await _generate_sanitized_widget_html(
             target,
             book_title=book.title,
             chapter_title=chapter.title,
@@ -2644,35 +3064,75 @@ async def generate_book_block_widget(
             widget_goal=str(target_widget.get("goal") or ""),
             extra_instruction=req.extra_instruction,
         )
+        if len(widget_res) == 3:
+            clean_html, model_label, returned_login = widget_res
+            if returned_login is not None:
+                sub_login = returned_login
+        else:
+            clean_html, model_label = widget_res
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if llm_bridge.is_fatal_auth_error(exc):
+            raise
+        if isinstance(exc, WorkspaceError) and exc.code in _BOOK_TARGET_DELETED_CODES:
+            raise
+        if expected_sub_login is not None:
+            llm_bridge.verify_subscription_commit_login(expected_sub_login)
         err_msg = getattr(exc, "message", None) or str(exc) or "互动微件生成失败"
         now_fail = utc_now()
         with store.transaction(write=True) as conn:
+            if expected_sub_login is not None:
+                llm_bridge.verify_subscription_commit_login(expected_sub_login)
+            if not conn.execute(
+                "SELECT 1 FROM forge_books WHERE id = ? AND notebook_id = ?",
+                (book_id, notebook_id),
+            ).fetchone():
+                raise WorkspaceError(404, "forge_target_deleted", "目标精讲教材已被删除，微件状态未写回。")
+            if not conn.execute(
+                "SELECT 1 FROM forge_book_chapters WHERE id = ? AND book_id = ? AND notebook_id = ?",
+                (chapter_id, book_id, notebook_id),
+            ).fetchone():
+                raise WorkspaceError(404, "forge_chapter_not_found", "目标教材章节已被删除，微件状态未写回。")
             row = conn.execute(
                 "SELECT content_json FROM forge_book_blocks WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?",
                 (block_id, chapter_id, book_id, notebook_id),
             ).fetchone()
-            if row is not None:
-                cdict = json.loads(row["content_json"] or "{}")
-                wlist = [dict(w) for w in (cdict.get("widgets") or []) if isinstance(w, dict)]
-                for w in wlist:
-                    if str(w.get("widget_id")) == widget_id:
-                        w["status"] = "failed"
-                        w["error"] = str(err_msg)[:240]
-                cdict["widgets"] = wlist
-                conn.execute(
-                    "UPDATE forge_book_blocks SET content_json = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(cdict, ensure_ascii=False), now_fail, block_id),
-                )
-                _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now_fail)
+            if row is None:
+                raise WorkspaceError(404, "forge_block_not_found", "目标教材学习块已被删除，微件状态未写回。")
+            cdict = json.loads(row["content_json"] or "{}")
+            wlist = [dict(w) for w in (cdict.get("widgets") or []) if isinstance(w, dict)]
+            matched_fail = False
+            for w in wlist:
+                if str(w.get("widget_id")) == widget_id:
+                    w["status"] = "failed"
+                    w["error"] = str(err_msg)[:240]
+                    matched_fail = True
+            if not matched_fail:
+                raise WorkspaceError(404, "forge_widget_not_found", "目标互动微件已被删除，微件状态未写回。")
+            cdict["widgets"] = wlist
+            conn.execute(
+                "UPDATE forge_book_blocks SET content_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cdict, ensure_ascii=False), now_fail, block_id),
+            )
+            _sync_active_chapter_snapshot_if_needed(conn, book_id, chapter_id, now=now_fail)
             if fail_soft:
                 return get_book_detail(conn, notebook_id, book_id)
         raise
 
     now = utc_now()
     with store.transaction(write=True) as conn:
+        llm_bridge.verify_subscription_commit_login(sub_login)
+        if not conn.execute(
+            "SELECT 1 FROM forge_books WHERE id = ? AND notebook_id = ?",
+            (book_id, notebook_id),
+        ).fetchone():
+            raise WorkspaceError(404, "forge_target_deleted", "目标精讲教材已被删除，无法写回微件。")
+        if not conn.execute(
+            "SELECT 1 FROM forge_book_chapters WHERE id = ? AND book_id = ? AND notebook_id = ?",
+            (chapter_id, book_id, notebook_id),
+        ).fetchone():
+            raise WorkspaceError(404, "forge_chapter_not_found", "目标教材章节已被删除，无法写回微件。")
         row = conn.execute(
             "SELECT content_json, revision FROM forge_book_blocks WHERE id = ? AND chapter_id = ? AND book_id = ? AND notebook_id = ?",
             (block_id, chapter_id, book_id, notebook_id),
@@ -2681,6 +3141,7 @@ async def generate_book_block_widget(
             raise WorkspaceError(404, "forge_block_not_found", "未找到对应的教材学习块。")
         cdict = json.loads(row["content_json"] or "{}")
         wlist = [dict(w) for w in (cdict.get("widgets") or []) if isinstance(w, dict)]
+        matched = False
         for w in wlist:
             if str(w.get("widget_id")) == widget_id:
                 w["status"] = "ready"
@@ -2688,6 +3149,9 @@ async def generate_book_block_widget(
                 w["model"] = model_label
                 w["error"] = ""
                 w["revision"] = int(w.get("revision") or 0) + 1
+                matched = True
+        if not matched:
+            raise WorkspaceError(404, "forge_widget_not_found", "目标互动微件已被删除，无法写回。")
         cdict["widgets"] = wlist
         conn.execute(
             """
@@ -2786,9 +3250,41 @@ async def compile_all_remaining_chapters(
     on_chapter_done: Any = None,
     on_chapter_failed: Callable[[str], None] | None = None,
     expected_versions: dict[str, dict[str, int]] | None = None,
+    saved_chapters: Collection[str] = (),
+    on_chapter_manuscript_saved: Callable[[str], None] | None = None,
 ) -> BookDetailResponse:
     """Compile selected or all remaining pending/failed chapters with consecutive-failure circuit breaker."""
+    recover_interrupted_study_books(store)
+    with _track_active_book_compile(book_id):
+        return await _compile_all_remaining_chapters_impl(
+            store,
+            notebook_id,
+            book_id,
+            req,
+            on_stage=on_stage,
+            on_chapter_done=on_chapter_done,
+            on_chapter_failed=on_chapter_failed,
+            expected_versions=expected_versions,
+            saved_chapters=saved_chapters,
+            on_chapter_manuscript_saved=on_chapter_manuscript_saved,
+        )
+
+
+async def _compile_all_remaining_chapters_impl(
+    store: WorkspaceStore,
+    notebook_id: str,
+    book_id: str,
+    req: BookCompileAllRequest | None = None,
+    *,
+    on_stage: Any = None,
+    on_chapter_done: Any = None,
+    on_chapter_failed: Callable[[str], None] | None = None,
+    expected_versions: dict[str, dict[str, int]] | None = None,
+    saved_chapters: Collection[str] = (),
+    on_chapter_manuscript_saved: Callable[[str], None] | None = None,
+) -> BookDetailResponse:
     req = req or BookCompileAllRequest()
+    saved_set = set(saved_chapters)
     with store.transaction(write=True) as conn:
         book = get_book_detail(conn, notebook_id, book_id)
         if book.status in ("outline_draft", "paused_error") or req.confirm_outline:
@@ -2804,6 +3300,20 @@ async def compile_all_remaining_chapters(
         model_badge = resolved_target.display_label
         if resolved_target.reasoning_effort:
             model_badge = f"{model_badge} ({resolved_target.reasoning_effort})"
+        effective_style_all = _normalize_writing_style(req.writing_style or book.config.get("writing_style"))
+        _, _, allow_interactive_all = _build_writing_style_directives(
+            conn, notebook_id, effective_style_all, custom_style_note=str(book.config.get("custom_style_note") or "")
+        )
+        book_widget_mode = _resolve_book_widget_mode(
+            book.depth_preset, book.config.get("widget_mode"), allow_interactive=allow_interactive_all
+        )
+
+        # Resume any chapter whose manuscript was already saved by this job before cancel/retry
+        # by completing only its pending/failed widgets without rewriting its manuscript.
+        saved_widget_chapters = [
+            c for c in book.chapters
+            if c.id in saved_set and c.status == "ready" and book_widget_mode == "auto"
+        ]
 
         if req.chapter_ids is not None:
             wanted = {str(cid).strip() for cid in req.chapter_ids if str(cid).strip()}
@@ -2811,6 +3321,7 @@ async def compile_all_remaining_chapters(
                 c
                 for c in book.chapters
                 if c.id in wanted
+                and c.id not in saved_set
                 and c.status != "skipped"
                 and (req.force_compiled or c.status != "ready")
             ]
@@ -2818,7 +3329,8 @@ async def compile_all_remaining_chapters(
             target_chapters = [
                 c
                 for c in book.chapters
-                if c.status == "pending" or (req.retry_failed and c.status == "failed")
+                if c.id not in saved_set
+                and (c.status == "pending" or (req.retry_failed and c.status == "failed"))
             ]
 
         if target_chapters:
@@ -2828,6 +3340,18 @@ async def compile_all_remaining_chapters(
                     "UPDATE forge_book_reader_state SET last_chapter_id = ?, updated_at = ? WHERE book_id = ?",
                     (target_chapters[0].id, utc_now(), book_id),
                 )
+
+    for wch in saved_widget_chapters:
+        await complete_pending_chapter_widgets(
+            store,
+            notebook_id,
+            book_id,
+            wch.id,
+            req,
+            on_stage=on_stage,
+            target_label=model_badge,
+            fail_soft=True,
+        )
 
     if not target_chapters:
         with store.transaction(write=True) as conn:
@@ -2890,6 +3414,7 @@ async def compile_all_remaining_chapters(
                 expected_versions=(
                     expected_versions.get(ch.id, {}) if expected_versions is not None else _block_versions(ch)
                 ),
+                on_chapter_manuscript_saved=on_chapter_manuscript_saved,
             )
             consecutive_failures = 0
             done_in_batch += 1
@@ -2899,7 +3424,9 @@ async def compile_all_remaining_chapters(
             raise
         except Exception as exc:
             _LOGGER.warning("Book %s chapter %s compile failed: %s", book_id, ch.id, exc)
-            if isinstance(exc, WorkspaceError) and exc.code == "forge_manuscript_changed":
+            if isinstance(exc, WorkspaceError) and (
+                exc.code == "forge_manuscript_changed" or exc.code in _BOOK_TARGET_DELETED_CODES
+            ):
                 raise
             if on_chapter_failed:
                 on_chapter_failed(ch.id)
@@ -3007,7 +3534,7 @@ async def rewrite_book_block(
         bundle = collect_course_evidence(
             conn,
             notebook_id,
-            source_ids=book.source_ids,
+            source_ids=_book_sources(conn, book),
             conversation_ids=book.conversation_ids,
             allow_empty_evidence=book.config.get("allow_free_generation") is True,
             budget=rw_budget,
@@ -3069,12 +3596,14 @@ async def rewrite_book_block(
     if norm is None:
         raise WorkspaceError(502, "forge_invalid_model_output", "单块改写结果格式无效，请重试。")
     _, next_title, next_content, next_refs = norm
+    next_refs = _verified_book_refs(next_refs, bundle.chunks, book.meta.get("source_versions", {}))
     # Preserve previously generated/attached decoupled widgets if rewrite didn't replace them
     if block.block_type == "concept" and not next_content.get("widgets") and block.content.get("widgets"):
         next_content["widgets"] = block.content["widgets"]
 
     now = utc_now()
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
         changed = conn.execute(
             """
             UPDATE forge_book_blocks
@@ -3084,7 +3613,7 @@ async def rewrite_book_block(
             (
                 next_title,
                 json.dumps(next_content, ensure_ascii=False),
-                json.dumps(next_refs or block.source_refs, ensure_ascii=False),
+                json.dumps(next_refs, ensure_ascii=False),
                 now,
                 block_id,
                 chapter_id,
@@ -3305,7 +3834,7 @@ async def ask_book_companion(
         bundle = collect_course_evidence(
             conn,
             notebook_id,
-            source_ids=book.source_ids,
+            source_ids=_book_sources(conn, book),
             conversation_ids=book.conversation_ids,
             allow_empty_evidence=book.config.get("allow_free_generation") is True,
             budget=comp_budget,
@@ -3383,6 +3912,7 @@ async def ask_book_companion(
     asst_msg_id = str(uuid.uuid4())
 
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
         brow = conn.execute(
             "SELECT title, meta_json FROM forge_books WHERE id = ? AND notebook_id = ?",
             (book_id, notebook_id),
@@ -3503,6 +4033,152 @@ def patch_book_reader_state(
     return _row_to_reader_state(updated)
 
 
+def _normalize_book_card_face(text: str) -> str:
+    return " ".join(str(text or "").strip().lower().split())
+
+
+def _book_question_identity(
+    q: dict[str, Any],
+) -> tuple[str, str, list[str], Any, str, str]:
+    """Return (db_qtype, stem, options, answer, legacy_fp, v2_fp) for an in-book checkpoint question."""
+    from .quiz_service import canonical_retry_answer
+
+    qtype_raw = str(q.get("question_type") or "single_choice")
+    db_qtype = qtype_raw if qtype_raw in ("single_choice", "true_false") else "review_only"
+    options = list(q.get("options") or [])
+    answer = canonical_retry_answer(db_qtype, options, q.get("answer"))
+    if answer is None:
+        db_qtype, answer = "review_only", q.get("answer") or ""
+    elif db_qtype == "true_false":
+        options = ["正确", "错误"]
+    stem = str(q.get("stem") or "").strip()
+    legacy_fp = hashlib.sha256(f"{db_qtype}::{re.sub(r'\\s+', ' ', stem)}".encode("utf-8")).hexdigest()[:32]
+    identity = json.dumps([legacy_fp, options, answer], ensure_ascii=False, separators=(",", ":"))
+    v2_fp = "book:v2:" + hashlib.sha256(identity.encode()).hexdigest()
+    return db_qtype, stem, options, answer, legacy_fp, v2_fp
+
+
+def _reconcile_book_reader_state(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    chapters: list[BookChapterResponse],
+    reader_state: BookReaderStateResponse,
+) -> BookReaderStateResponse:
+    """Reconcile cached saved_mistakes / saved_flashcards against live Mistake Book & Flashcard Deck rows."""
+    if not reader_state.saved_mistakes and not reader_state.saved_flashcards:
+        return reader_state
+
+    from .quiz_service import canonical_retry_answer
+
+    question_map: dict[str, tuple[str, str, list[str], Any, str, str]] = {}
+    card_map: dict[str, tuple[str, str]] = {}
+    for ch in chapters:
+        for blk in ch.blocks:
+            if blk.block_type == "checkpoint_quiz":
+                for q in blk.content.get("questions") or []:
+                    if isinstance(q, dict) and q.get("id"):
+                        question_map[f"{blk.id}:{q['id']}"] = _book_question_identity(q)
+            elif blk.block_type == "flashcards":
+                for c in blk.content.get("cards") or []:
+                    if isinstance(c, dict) and c.get("id"):
+                        card_map[f"{blk.id}:{c['id']}"] = (
+                            _normalize_book_card_face(str(c.get("front") or "")),
+                            _normalize_book_card_face(str(c.get("back") or "")),
+                        )
+
+    live_mistakes: list[str] = list(reader_state.saved_mistakes)
+    if live_mistakes:
+        active_rows = conn.execute(
+            "SELECT question_fingerprint, question_type, options_json, answer_json "
+            "FROM forge_mistakes WHERE notebook_id = ? AND is_removed = 0",
+            (notebook_id,),
+        ).fetchall()
+        active_fps: set[str] = set()
+        active_legacy: dict[str, tuple[list[str], Any]] = {}
+        for mr in active_rows:
+            fp_val = str(mr["question_fingerprint"])
+            active_fps.add(fp_val)
+            m_qtype = str(mr["question_type"])
+            m_opts = json.loads(mr["options_json"] or "[]")
+            raw_ans = json.loads(mr["answer_json"] or "null")
+            if m_qtype == "review_only":
+                m_ans = raw_ans or ""
+            else:
+                m_ans = canonical_retry_answer(m_qtype, m_opts, raw_ans)
+                if m_qtype == "true_false" and m_ans is not None:
+                    m_opts = ["正确", "错误"]
+            active_legacy[fp_val] = (m_opts, m_ans)
+
+        reconciled_m: list[str] = []
+        for key in live_mistakes:
+            ident = question_map.get(key)
+            if ident is None:
+                reconciled_m.append(key)
+                continue
+            _, _, options, answer, legacy_fp, v2_fp = ident
+            if v2_fp in active_fps:
+                reconciled_m.append(key)
+            elif legacy_fp in active_legacy and active_legacy[legacy_fp] == (options, answer):
+                reconciled_m.append(key)
+        live_mistakes = reconciled_m
+
+    live_cards: list[str] = list(reader_state.saved_flashcards)
+    if live_cards:
+        fc_rows = conn.execute(
+            "SELECT front, back FROM forge_flashcards WHERE notebook_id = ?",
+            (notebook_id,),
+        ).fetchall()
+        existing_pairs = {
+            (_normalize_book_card_face(str(r["front"])), _normalize_book_card_face(str(r["back"])))
+            for r in fc_rows
+        }
+        reconciled_c: list[str] = []
+        for key in live_cards:
+            pair = card_map.get(key)
+            if pair is None:
+                reconciled_c.append(key)
+            elif pair in existing_pairs:
+                reconciled_c.append(key)
+        live_cards = reconciled_c
+
+    if live_mistakes == reader_state.saved_mistakes and live_cards == reader_state.saved_flashcards:
+        return reader_state
+    return reader_state.model_copy(
+        update={"saved_mistakes": live_mistakes, "saved_flashcards": live_cards}
+    )
+
+
+def _is_book_question_answered_correctly(
+    db_qtype: str,
+    options: list[str],
+    answer: Any,
+    req: BookSaveMistakeRequest,
+    saved_quiz_entry: Any,
+) -> bool:
+    """Detect whether the learner answered this checkpoint quiz question correctly."""
+    from .quiz_service import canonical_retry_answer
+
+    if req.save_as == "good" or req.is_correct is True:
+        return True
+    if req.save_as == "mistake" and req.is_correct is False:
+        return False
+
+    if isinstance(saved_quiz_entry, dict):
+        if saved_quiz_entry.get("is_correct") is True or saved_quiz_entry.get("correct") is True:
+            return True
+
+    candidate = req.user_answer.strip() if req.user_answer else ""
+    if not candidate and isinstance(saved_quiz_entry, dict):
+        candidate = str(saved_quiz_entry.get("selected") or "").strip()
+
+    if candidate and db_qtype in ("single_choice", "true_false"):
+        graded = canonical_retry_answer(db_qtype, options, candidate)
+        if graded is not None and graded == answer:
+            return True
+
+    return False
+
+
 def save_book_quiz_to_mistake(
     conn: sqlite3.Connection,
     notebook_id: str,
@@ -3532,29 +4208,29 @@ def save_book_quiz_to_mistake(
 
     from .quiz_service import canonical_retry_answer
 
-    qtype_raw = str(q.get("question_type") or "single_choice")
-    db_qtype = qtype_raw if qtype_raw in ("single_choice", "true_false") else "review_only"
-    options = q.get("options") or []
-    answer = canonical_retry_answer(db_qtype, options, q.get("answer"))
-    if answer is None:
-        db_qtype, answer = "review_only", q.get("answer") or ""
-    elif db_qtype == "true_false":
-        options = ["正确", "错误"]
-    stem = str(q.get("stem") or "").strip()
-    fp = hashlib.sha256(f"{db_qtype}::{re.sub(r'\\s+', ' ', stem)}".encode("utf-8")).hexdigest()[:32]
+    db_qtype, stem, options, answer, legacy_fp, v2_fp = _book_question_identity(q)
     # Keep a matching legacy record reachable, including archived entries.
     legacy = conn.execute(
         "SELECT options_json, answer_json FROM forge_mistakes WHERE notebook_id = ? AND question_fingerprint = ?",
-        (notebook_id, fp),
+        (notebook_id, legacy_fp),
     ).fetchone()
+    fp = v2_fp
     if legacy is not None:
         old_options = json.loads(legacy["options_json"] or "[]")
-        old_answer = canonical_retry_answer(db_qtype, old_options, json.loads(legacy["answer_json"] or "null"))
-        if db_qtype == "true_false" and old_answer is not None:
-            old_options = ["正确", "错误"]
-    if legacy is None or old_options != options or old_answer != answer:
-        identity = json.dumps([fp, options, answer], ensure_ascii=False, separators=(",", ":"))
-        fp = "book:v2:" + hashlib.sha256(identity.encode()).hexdigest()
+        old_raw_ans = json.loads(legacy["answer_json"] or "null")
+        if db_qtype == "review_only":
+            old_answer = old_raw_ans or ""
+        else:
+            old_answer = canonical_retry_answer(db_qtype, old_options, old_raw_ans)
+            if db_qtype == "true_false" and old_answer is not None:
+                old_options = ["正确", "错误"]
+        if old_options == options and old_answer == answer:
+            fp = legacy_fp
+
+    key = f"{block_id}:{req.question_id}"
+    saved_quiz_entry = (book.reader_state.quiz_answers or {}).get(key)
+    as_good = _is_book_question_answered_correctly(db_qtype, options, answer, req, saved_quiz_entry)
+
     citation = f"《{book.title}》第 {target_ch.chapter_index} 章 · {target_ch.title}"
     now = utc_now()
     mid = str(uuid.uuid4())
@@ -3563,10 +4239,12 @@ def save_book_quiz_to_mistake(
         INSERT INTO forge_mistakes (
             id, notebook_id, question_fingerprint, question_type, stem,
             options_json, answer_json, explanation, knowledge_point, source_citation,
-            difficulty, created_at, updated_at, wrong_option_counts_json, wrong_count_offset
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'default', ?, ?, '{}', 0)
+            difficulty, created_at, updated_at, wrong_option_counts_json,
+            saved_as_good, wrong_count_offset
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'default', ?, ?, '{}', ?, ?)
         ON CONFLICT(notebook_id, question_fingerprint) DO UPDATE SET
             is_removed = 0,
+            saved_as_good = MAX(saved_as_good, excluded.saved_as_good),
             updated_at = excluded.updated_at
         WHERE forge_mistakes.is_removed = 1
         """,
@@ -3583,20 +4261,21 @@ def save_book_quiz_to_mistake(
             citation[:200],
             now,
             now,
+            int(as_good),
+            int(as_good),
         ),
     )
     added = res.rowcount > 0
 
-    rs = _ensure_reader_state_row(conn, book_id, notebook_id)
-    saved_list = list(json.loads(rs["saved_mistakes_json"] or "[]"))
-    key = f"{block_id}:{req.question_id}"
+    _ensure_reader_state_row(conn, book_id, notebook_id)
+    saved_list = list(book.reader_state.saved_mistakes)
     if key not in saved_list:
         saved_list.append(key)
-        conn.execute(
-            "UPDATE forge_book_reader_state SET saved_mistakes_json = ?, updated_at = ? WHERE book_id = ?",
-            (json.dumps(saved_list, ensure_ascii=False), now, book_id),
-        )
-    return {"saved": True, "added": added, "key": key, "saved_mistakes": saved_list}
+    conn.execute(
+        "UPDATE forge_book_reader_state SET saved_mistakes_json = ?, updated_at = ? WHERE book_id = ?",
+        (json.dumps(saved_list, ensure_ascii=False), now, book_id),
+    )
+    return {"saved": True, "added": added, "as_good": as_good, "key": key, "saved_mistakes": saved_list}
 
 
 def save_book_card_to_flashcards(
@@ -3628,12 +4307,19 @@ def save_book_card_to_flashcards(
 
     front = str(card.get("front") or "").strip()
     back = str(card.get("back") or "").strip()
-    exists = conn.execute(
-        "SELECT id FROM forge_flashcards WHERE notebook_id = ? AND front = ? LIMIT 1",
-        (notebook_id, front),
-    ).fetchone()
+    norm_front = _normalize_book_card_face(front)
+    norm_back = _normalize_book_card_face(back)
+    same_front_rows = conn.execute(
+        "SELECT id, front, back FROM forge_flashcards WHERE notebook_id = ?",
+        (notebook_id,),
+    ).fetchall()
+    exists = any(
+        _normalize_book_card_face(str(r["front"])) == norm_front
+        and _normalize_book_card_face(str(r["back"])) == norm_back
+        for r in same_front_rows
+    )
     added = False
-    if exists is None:
+    if not exists:
         create_flashcard(
             conn,
             notebook_id,
@@ -3648,16 +4334,16 @@ def save_book_card_to_flashcards(
         )
         added = True
 
-    rs = _ensure_reader_state_row(conn, book_id, notebook_id)
-    saved_list = list(json.loads(rs["saved_flashcards_json"] or "[]"))
+    _ensure_reader_state_row(conn, book_id, notebook_id)
+    saved_list = list(book.reader_state.saved_flashcards)
     key = f"{block_id}:{req.card_id}"
     now = utc_now()
     if key not in saved_list:
         saved_list.append(key)
-        conn.execute(
-            "UPDATE forge_book_reader_state SET saved_flashcards_json = ?, updated_at = ? WHERE book_id = ?",
-            (json.dumps(saved_list, ensure_ascii=False), now, book_id),
-        )
+    conn.execute(
+        "UPDATE forge_book_reader_state SET saved_flashcards_json = ?, updated_at = ? WHERE book_id = ?",
+        (json.dumps(saved_list, ensure_ascii=False), now, book_id),
+    )
     return {"saved": True, "added": added, "key": key, "saved_flashcards": saved_list}
 
 

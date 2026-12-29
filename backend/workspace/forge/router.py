@@ -40,6 +40,7 @@ from .audio_service import (
     list_audio_overviews,
     preview_audio_script,
 )
+from .chapter_preview import PreviewRequest, preview_chapter
 from .book_service import (
     BookBlockManualUpdateRequest,
     BookBlockRewriteRequest,
@@ -76,6 +77,7 @@ from .book_service import (
     get_book_detail,
     list_books,
     patch_book_reader_state,
+    recover_interrupted_study_books,
     rewrite_book_block,
     save_book_card_to_flashcards,
     save_book_quiz_to_mistake,
@@ -227,6 +229,7 @@ from .quiz_service import (
     collect_quiz_question,
     create_quiz_session,
     delete_quiz_session,
+    excluded_tainted_mistake_context,
     list_mistakes,
     list_quiz_sessions,
     preview_quiz_blueprint,
@@ -473,10 +476,16 @@ def api_list_forge_jobs(
 async def api_start_forge_job(
     notebook_id: str,
     payload: ForgeJobCreateRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     manager: WorkspaceManager = Depends(get_workspace_manager),
     jobs: ForgeJobManager = Depends(get_forge_job_manager),
 ) -> ForgeJobResponse:
-    return jobs.start_job(manager, notebook_id, payload)
+    return jobs.start_job(
+        manager,
+        notebook_id,
+        payload,
+        client_request_id=payload.client_request_id or idempotency_key,
+    )
 
 
 @router.post(
@@ -644,23 +653,32 @@ def get_forge_summary(
             conn, notebook_id, now_dt=now_dt
         )
         due_flashcards = len(due_queue_rows)
-        active_mistakes = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM forge_mistakes WHERE notebook_id = ? AND is_removed = 0 "
-                "AND (saved_as_good = 0 OR wrong_count > wrong_count_offset)",
-                (notebook_id,),
-            ).fetchone()[0]
+        excluded_mistakes, tainted_attempts, regraded_correct = excluded_tainted_mistake_context(
+            conn, notebook_id
         )
-        attempt_row = conn.execute(
+        active_mistake_rows = conn.execute(
+            "SELECT id FROM forge_mistakes WHERE notebook_id = ? AND is_removed = 0 "
+            "AND (saved_as_good = 0 OR wrong_count > wrong_count_offset)",
+            (notebook_id,),
+        ).fetchall()
+        active_mistakes = sum(1 for r in active_mistake_rows if str(r["id"]) not in excluded_mistakes)
+        attempt_rows_7d = conn.execute(
             """
-            SELECT COUNT(*) AS total, COALESCE(SUM(is_correct), 0) AS correct
+            SELECT id, is_correct
             FROM forge_quiz_attempts
             WHERE notebook_id = ? AND created_at >= ?
             """,
             (notebook_id, seven_days_ago),
-        ).fetchone()
-        total_7d = int(attempt_row["total"] or 0)
-        correct_7d = int(attempt_row["correct"] or 0)
+        ).fetchall()
+        total_7d = 0
+        correct_7d = 0
+        for ar in attempt_rows_7d:
+            aid = str(ar["id"])
+            if aid in tainted_attempts:
+                continue
+            total_7d += 1
+            if aid in regraded_correct or int(ar["is_correct"] or 0) == 1:
+                correct_7d += 1
         accuracy_7d = round(correct_7d / total_7d, 4) if total_7d > 0 else None
 
         exam_papers_count = int(
@@ -804,6 +822,7 @@ def api_estimate_forge_evidence_coverage(
             budget=budget,
             follow_source=payload.follow_source,
             query_hint=payload.query_hint.strip() or None,
+            coverage_hint=payload.query_hint.strip(),
         )
     summary = bundle.coverage_summary()
     return ForgeEvidenceCoverageResponse(
@@ -1388,8 +1407,11 @@ def api_list_reports(
 async def api_create_report(
     notebook_id: str,
     payload: ReportCreateRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ForgeAssetResponse:
+    if not payload.client_request_id and idempotency_key:
+        payload = payload.model_copy(update={"client_request_id": idempotency_key})
     return await create_report(store, notebook_id, payload)
 
 
@@ -1851,27 +1873,33 @@ def api_export_presentation(
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
         pres = get_presentation(conn, notebook_id, pres_id)
+    visual_pages: set[int] = set()
     if format == "md":
         data, filename = export_presentation_markdown(pres)
         media_type = "text/markdown; charset=utf-8"
         fallback_name = "presentation_outline.md"
     elif format == "pdf":
-        data, filename = export_presentation_pdf(pres)
+        data, filename = export_presentation_pdf(pres, visual_pages=visual_pages)
         media_type = "application/pdf"
         fallback_name = "presentation.pdf"
     else:
-        data, filename = export_presentation_pptx(pres)
+        data, filename = export_presentation_pptx(pres, visual_pages=visual_pages)
         media_type = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
         fallback_name = "presentation.pptx"
     encoded = quote(filename, safe="")
-    return Response(
-        content=data,
-        media_type=media_type,
-        headers={
-            "Content-Disposition": f'attachment; filename="{fallback_name}"; filename*=UTF-8\'\'{encoded}',
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    headers = {
+        "Content-Disposition": f'attachment; filename="{fallback_name}"; filename*=UTF-8\'\'{encoded}',
+        "X-Content-Type-Options": "nosniff",
+    }
+    if format != "md":
+        missing = [
+            str(page)
+            for page, slide in enumerate(pres.slides, 1)
+            if slide.visual_kind != "none" and page not in visual_pages
+        ]
+        if missing:
+            headers["X-Missing-Visual-Pages"] = ",".join(missing)
+    return Response(content=data, media_type=media_type, headers=headers)
 
 
 @router.delete(
@@ -1881,11 +1909,19 @@ def api_export_presentation(
 def api_delete_presentation(
     notebook_id: str,
     pres_id: str,
+    base_revision: int | None = Query(default=None, ge=1),
+    base_updated_at: str | None = Query(default=None, max_length=64),
     store: WorkspaceStore = Depends(get_workspace),
 ) -> dict[str, bool]:
     with store.transaction(write=True) as conn:
         _ensure_notebook_exists(conn, notebook_id)
-        delete_presentation(conn, notebook_id, pres_id)
+        delete_presentation(
+            conn,
+            notebook_id,
+            pres_id,
+            base_revision=base_revision,
+            base_updated_at=base_updated_at,
+        )
     return {"deleted": True}
 
 
@@ -1941,7 +1977,7 @@ def api_list_audio_overviews(
 ) -> list[AudioOverviewResponse]:
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
-        return list_audio_overviews(conn, notebook_id)
+        return list_audio_overviews(conn, notebook_id, store_root=store.root)
 
 
 @router.get("/notebooks/{notebook_id}/forge/audio-overviews/{audio_id}", response_model=AudioOverviewResponse)
@@ -1952,7 +1988,7 @@ def api_get_audio_overview(
 ) -> AudioOverviewResponse:
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
-        return get_audio_overview(conn, notebook_id, audio_id)
+        return get_audio_overview(conn, notebook_id, audio_id, store_root=store.root)
 
 
 @router.post(
@@ -2025,6 +2061,7 @@ def api_list_study_books(
     notebook_id: str,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> list[BookSummaryResponse]:
+    recover_interrupted_study_books(store)
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
         return list_books(conn, notebook_id)
@@ -2039,6 +2076,7 @@ def api_get_study_book(
     book_id: str,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> BookDetailResponse:
+    recover_interrupted_study_books(store)
     with store.transaction(write=False) as conn:
         _ensure_notebook_exists(conn, notebook_id)
         return get_book_detail(conn, notebook_id, book_id)
@@ -2130,6 +2168,18 @@ async def api_confirm_study_book_outline(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> BookDetailResponse:
     return await confirm_book_outline(store, notebook_id, book_id, payload)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/forge/books/{book_id}/chapters/{chapter_id}/preview",
+    dependencies=[Depends(verify_workspace_action)],
+)
+async def api_preview_chapter(
+    request: Request, response: Response, notebook_id: str, book_id: str, chapter_id: str,
+    payload: PreviewRequest, store: WorkspaceStore = Depends(get_workspace),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await preview_chapter(request, store, notebook_id, book_id, chapter_id, payload)
 
 
 @router.post(

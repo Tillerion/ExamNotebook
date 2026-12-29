@@ -847,6 +847,11 @@ async def _generate_responses_answer(
             raw_delta_cb = _handle_raw_delta
 
     upstream_timing: dict[str, float] | None = {} if metadata_out is not None else None
+    from ..providers.adapters import current_http_attempt_budget
+
+    http_budget = current_http_attempt_budget()
+    if http_budget is not None:
+        http_budget.record_http()
     try:
         result = await subscription.run_structured_response(
             input_items=input_items,
@@ -1019,13 +1024,14 @@ async def _generate_hub_answer(
         else None
     )
     if not explicit_model:
-        if hub_runtime.models:
-            explicit_model = hub_runtime.models[0].id
+        enabled_default = next((m.id for m in hub_runtime.models if m.enabled), None)
+        if enabled_default:
+            explicit_model = enabled_default
         else:
             raise WorkspaceError(
                 422,
                 "model_selection_invalid",
-                f"模型厂商「{hub_runtime.name}」尚未配置可用模型，请先添加或拉取模型列表。",
+                f"模型厂商「{hub_runtime.name}」当前没有已启用的可用模型，请先启用或重新选择模型。",
             )
 
     context_budget = (

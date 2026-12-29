@@ -19,6 +19,7 @@ import { resolveSourceIdFromCitation, SourceChip, StudySourceLink, useForgeShowS
 import { StudyHint } from "./StudyHint"
 import { StudyQuestionTutor } from "./StudyQuestionTutor"
 import { choiceOptions, restoreChoiceDraft } from "./choiceOptions"
+import { ForgeNoticeBanner } from "./ForgeNoticeBanner"
 
 type Drafts = Record<number, string | boolean | string[]>
 type QuizReaderProps = Pick<InteractiveQuizViewProps, "onAskTutor" | "onOpenSource"> & {
@@ -34,17 +35,35 @@ type QuizReaderProps = Pick<InteractiveQuizViewProps, "onAskTutor" | "onOpenSour
   onDelete: (id: string) => void
 }
 
+function isConflictExcludedQuestion(
+  q: QuizQuestion,
+  answers: QuizSession["answers"],
+): boolean {
+  return Boolean(q.source_key_conflict || answers[String(q.index)]?.conflict_excluded)
+}
+
 export function quizAccuracy(session: QuizSession) {
-  if (session.status === "completed" && session.total_count > 0) {
-    const correct = Math.max(0, Math.min(session.total_count, session.correct_count))
-    return { correct, total: session.total_count, percent: Math.round(100 * correct / session.total_count) }
+  const gradableQuestions = session.questions.filter(
+    (q) => !isConflictExcludedQuestion(q, session.answers),
+  )
+  const gradableTotal =
+    session.questions.length > 0 ? gradableQuestions.length : session.total_count
+  if (session.status === "completed") {
+    if (gradableTotal <= 0) return null
+    const correct = Math.max(0, Math.min(gradableTotal, session.correct_count))
+    return {
+      correct,
+      total: gradableTotal,
+      percent: Math.round((100 * correct) / gradableTotal),
+    }
   }
   if (session.mode === "mock") return null
-  const grades = session.questions.map((question) => session.answers[String(question.index)]?.is_correct)
+  const grades = gradableQuestions
+    .map((question) => session.answers[String(question.index)]?.is_correct)
     .filter((grade): grade is boolean => typeof grade === "boolean")
   if (!grades.length) return null
   const correct = grades.filter(Boolean).length
-  return { correct, total: grades.length, percent: Math.round(100 * correct / grades.length) }
+  return { correct, total: grades.length, percent: Math.round((100 * correct) / grades.length) }
 }
 
 function loadProgress(key: string, session: QuizSession) {
@@ -89,9 +108,22 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
   const { questions, answers, total_count: total } = session
   const mock = session.mode === "mock"
   const pending = mock && session.status !== "completed"
+  const gradableQuestions = questions.filter((q) => !isConflictExcludedQuestion(q, answers))
+  const gradableTotal = questions.length > 0 ? gradableQuestions.length : total
+  const conflictCount = Math.max(0, total - gradableTotal)
+  const incompleteExtraction = Boolean(session.config?.incomplete_extraction)
+  const incompleteReason =
+    typeof session.config?.incomplete_reason === "string"
+      ? session.config.incomplete_reason.trim()
+      : ""
   useTabWork(busy || pending || (session.status !== "completed" &&
     (Object.keys(answers).length > 0 || Object.values(drafts).some(hasAnswer) || position > 0)))
-  const answered = questions.filter(q => answers[q.index] || (pending && hasAnswer(drafts[q.index]))).length
+  const answered = gradableQuestions.filter(
+    (q) =>
+      (answers[q.index] && !answers[q.index]?.conflict_excluded) ||
+      (pending && hasAnswer(drafts[q.index])),
+  ).length
+  const remainingUnanswered = Math.max(0, gradableTotal - answered)
   const accuracy = quizAccuracy(session)
   const [byItem,setByItem]=useState(false)
   const [confirmSubmit,setConfirmSubmit]=useState(false)
@@ -115,7 +147,7 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
     if(continuous)setByItem(true)
     setSheet(false)
     setProgress(prev => ({ ...prev, position: next }))
-    scroll.current?.scrollTo(0, 0)
+    scroll.current?.scrollTo?.(0, 0)
     scroll.current?.focus({ preventScroll: true })
   }
 
@@ -136,9 +168,17 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
   const numbers=<nav className="sn-study-nav" aria-label="测验题号">
           {questions.map((q, n) => {
             const result = pending ? undefined : answers[q.index]
-            const state = result ? result.is_correct ? "correct" : "wrong" : ""
+            const isConflicted = isConflictExcludedQuestion(q, answers)
+            const state = isConflicted
+              ? ""
+              : result
+                ? result.is_correct
+                  ? "correct"
+                  : "wrong"
+                : ""
             return <button key={q.index} type="button" aria-current={position === n ? "step" : undefined}
-              data-state={pending && hasAnswer(drafts[q.index]) ? "selected" : state} aria-label={`第 ${n + 1} 题${result ? result.is_correct ? "，回答正确" : "，回答错误" : ""}`}
+              data-state={!isConflicted && pending && hasAnswer(drafts[q.index]) ? "selected" : state}
+              aria-label={`第 ${n + 1} 题${isConflicted ? "，原文冲突不计分" : result ? (result.is_correct ? "，回答正确" : "，回答错误") : ""}`}
               onClick={() => navigate(n)}>{n + 1}</button>
           })}
         </nav>
@@ -150,9 +190,22 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
           {!mock && <button type="button" className="sn-judge-mode" onClick={() => setInstant(!instant)}
             title="切换单选与判断题的判题方式"><SlidersHorizontal size={16}/>{instant ? "点选即判" : "确认后判题"}</button>}
         </div>
+        {incompleteExtraction && (
+          <ForgeNoticeBanner
+            tone="warn"
+            testId="quiz-incomplete-extraction-banner"
+            message={
+              <>
+                <strong>原卷提取未完整（当前仅包含 {total} 题）</strong>
+                {" — "}
+                {incompleteReason || "达到分批上限时仍有未提取题目，请勿当作完整试卷，可用相同设置重新生成以继续提取剩余题目。"}
+              </>
+            }
+          />
+        )}
         {busy && <p role="status">正在保存…</p>}
         {mock && !pending && <div> {continuous?"连续回看 · 上下滚动":"逐题回看"} <button type="button" onClick={()=>{setByItem(continuous);scroll.current?.scrollTo(0,0)}}>{continuous?"逐题回看":"连续回看"}</button></div>}
-        <progress className="sn-study-meter" aria-label="测验作答进度" value={answered} max={total} />
+        <progress className="sn-study-meter" aria-label="测验作答进度" value={answered} max={Math.max(1, gradableTotal)} />
         {shown.map(q => {
           const i = q.index
           const grade = pending ? undefined : answers[i]
@@ -164,7 +217,8 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
           const short = q.type === "short_answer"
           const options = truth ? ["正确", "错误"] : q.options.map(stripInlineCitationNoise)
           const choices = choiceOptions(options)
-          const reviewOnly = (multi || q.type === "single_choice") && (!choices.length || (!pending && q.answer == null))
+          const sourceConflict = Boolean(q.source_key_conflict || grade?.conflict_excluded)
+          const reviewOnly = sourceConflict || ((multi || q.type === "single_choice") && (!choices.length || (!pending && q.answer == null)))
           const submitted = session.pending_short?.[i]
           const canGiveUp = !reviewOnly && !mock && !grade && !(short && submitted)
           const giveUpBtn = canGiveUp ? (
@@ -184,7 +238,7 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
           const saved = session.in_mistake_book_indices?.includes(i)
           const collected = grade?.is_correct ? session.collected_indices?.includes(i) : saved
           const change = (answer: Drafts[number]) => {
-            if (busy || grade) return
+            if (busy || grade || sourceConflict) return
             setProgress(prev => ({ ...prev, drafts: { ...prev.drafts, [i]: answer } }))
             if (!short && !mock && !confirm) onGrade(i, answer)
           }
@@ -192,14 +246,22 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
           return <article key={i} className="sn-study-question" data-turn-dir={!continuous ? (turnDir ?? undefined) : undefined} data-testid={`quiz-question-${i}`}>
             <div className="sn-study-row sn-question-meta">
               <span><strong>{pad(i + 1)}</strong> / {pad(total)}　{QUIZ_QUESTION_TYPE_LABELS[q.type]}</span>
-              {grade && (!grade.is_correct || session.mode === "instant") && (collected
+              {grade && !sourceConflict && typeof grade.is_correct === "boolean" && (!grade.is_correct || session.mode === "instant") && (collected
                 ? <span className="sn-study-saved"><BookmarkCheck size={17}/>{grade.is_correct ? "已收录" : "已入错题本"}</span>
                 : <button type="button" disabled={collecting} onClick={() => onCollect(session.id, i)}>
                   <BookmarkPlus size={16}/>{grade.is_correct ? "收录好题" : "加入错题本"}
                 </button>)}
             </div>
             <div className="sn-study-text sn-study-stem"><SafeMarkdownContent content={stripInlineCitationNoise(q.stem)} /></div>
-            {short ? <section className="sn-essay">
+            {sourceConflict ? <div className="sn-study-text" data-testid={`quiz-source-conflict-${i}`}>
+              <p role="alert">
+                {q.source_key_conflict_reason || grade?.conflict_reason || "本题参考答案与课程原文存在直接冲突，已暂停自动判分与错题写入。"}
+              </p>
+              {q.source_key_evidence && (
+                <p className="sn-exam-caption">原文依据：{q.source_key_evidence}</p>
+              )}
+              {options.map((opt, idx) => <SafeMarkdownContent key={idx} content={opt} />)}
+            </div> : short ? <section className="sn-essay">
               <label>我的答案
                 <textarea className="sn-study-text" value={String(submitted ?? (grade?.give_up ? "未作答（我不会）" : value) ?? "")}
                   disabled={busy} readOnly={!!submitted || !!grade} maxLength={8000}
@@ -244,14 +306,14 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
                   </button>
                 })}
               </div>}
-            {!grade && !short && q.hint && (!pending || draft === undefined) ? (
+            {!sourceConflict && !grade && !short && q.hint && (!pending || draft === undefined) ? (
               <StudyHint hint={q.hint} extraAction={giveUpBtn} />
             ) : giveUpBtn ? (
               <div className="sn-study-hint">
                 <div className="sn-study-hint-bar">{giveUpBtn}</div>
               </div>
             ) : null}
-            {grade && <section className="sn-study-answer" data-testid={`quiz-explanation-${i}`}>
+            {grade && !sourceConflict && typeof grade.is_correct === "boolean" && <section className="sn-study-answer" data-testid={`quiz-explanation-${i}`}>
               <div className="sn-study-row" role="status">
                 <strong data-state={grade.is_correct ? "correct" : "wrong"}>
                   {short && !grade.give_up && "自评 · "}
@@ -287,22 +349,48 @@ export function QuizReader({ session, sources, zoom, busy, collecting, onReferen
           </article>
         })}
         {total > 1 && <>
-          <button type="button" className="fusion-answers" onClick={()=>setSheet(true)}>答题卡 · {answered}/{total}</button>
+          <button type="button" className="fusion-answers" onClick={()=>setSheet(true)}>答题卡 · {answered}/{gradableTotal}</button>
           {sheet ? <ChatSheet dismiss={()=>setSheet(false)} className="fusion-create" aria-label="答题卡">
             <h3>答题卡</h3>{numbers}
             <button type="button" onClick={()=>setSheet(false)}>关闭</button>
           </ChatSheet> : <div className="fusion-inline-numbers">{numbers}</div>}
         </>}
         {pending && confirmSubmit && <ChatSheet className="fusion-create" aria-label="确认交卷" dismiss={()=>setConfirmSubmit(false)}>
-          <p>还有 {total-answered} 题未作答，交卷后不能修改。</p>
+          <p>{remainingUnanswered > 0
+            ? `还有 ${remainingUnanswered} 题未作答（已答 ${answered}/${gradableTotal} 题），未作答题目将计为错误且交卷后不能修改。`
+            : conflictCount > 0
+              ? `已完成全部 ${gradableTotal} 道可判分题（另有 ${conflictCount} 题存在原文冲突不计分），交卷后将统一判分且不能修改。`
+              : `已完成全部 ${gradableTotal} 题，交卷后将统一判分且不能修改。`}</p>
           <button type="button" onClick={()=>setConfirmSubmit(false)}>继续检查</button>
-          <button type="button" disabled={busy} onClick={()=>{setConfirmSubmit(false);onSubmit(drafts)}}>确认交卷</button>
+          <button type="button" disabled={busy || gradableTotal === 0 || answered === 0} onClick={()=>{setConfirmSubmit(false);onSubmit(drafts)}}>确认交卷</button>
         </ChatSheet>}
-        {pending && <p className="sn-exam-caption">交卷前可改选，交卷后统一判分。还有 {total - answered} 题未作答。</p>}
-        {pending && <Button type="button" disabled={busy} onClick={e => e.currentTarget.closest("[data-fusion=desktop]") ? onSubmit(drafts) : setConfirmSubmit(true)} data-testid="quiz-mock-submit-btn">
-          {busy ? "正在统一判分…" : "提交模拟小测并查看解析"}</Button>}
+        {pending && <p className="sn-exam-caption">
+          {gradableTotal === 0
+            ? "本套试卷全部题目存在原文冲突，已暂停自动判分。"
+            : answered === 0
+              ? "尚未作答，请至少完成 1 题后再交卷（空卷不可直接锁定）。"
+              : remainingUnanswered > 0
+                ? `交卷前可改选，交卷后统一判分。还有 ${remainingUnanswered} 题未作答。`
+                : conflictCount > 0
+                  ? `全部 ${gradableTotal} 道可判分题已作答（${conflictCount} 题原文冲突不计分），交卷后统一判分。`
+                  : "全部题目已作答，交卷后统一判分。"}
+        </p>}
+        {pending && <Button
+          type="button"
+          disabled={busy || gradableTotal === 0 || answered === 0}
+          onClick={e => {
+            if (gradableTotal === 0 || answered === 0) return
+            if (answered === gradableTotal && e.currentTarget.closest("[data-fusion=desktop]")) {
+              onSubmit(drafts)
+            } else {
+              setConfirmSubmit(true)
+            }
+          }}
+          data-testid="quiz-mock-submit-btn"
+        >
+          {busy ? "正在统一判分…" : gradableTotal === 0 ? "存在原文冲突，暂不可交卷" : answered === 0 ? "请至少作答 1 题后再交卷" : "提交模拟小测并查看解析"}</Button>}
         <footer className="sn-study-row sn-study-stats">
-          <span>进度 {answered} / {total} · {forgeDifficultyLabel(session.difficulty)}</span>
+          <span>进度 {answered} / {gradableTotal} · {forgeDifficultyLabel(session.difficulty)}</span>
           {accuracy && <span>{session.status === "completed" ? "正确率" : "当前正确率"} {accuracy.percent}%（{accuracy.correct}/{accuracy.total}）</span>}
           <button type="button" title="删除本次测验" disabled={busy} onClick={() => onDelete(session.id)}><Trash2 size={15}/></button>
         </footer>

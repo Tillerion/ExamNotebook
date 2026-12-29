@@ -93,14 +93,14 @@ export function readSandboxThemeSnapshot(): SandboxThemeSnapshot {
 
   return {
     theme: isDark ? "dark" : "light",
-    accent: getVar("--sn-accent", isDark ? "#56cbb8" : "#145c52"),
-    accentFill: getVar("--sn-accent-fill", isDark ? "#167365" : "#145c52"),
-    bg: getVar("--sn-paper", isDark ? "#161b20" : "#ffffff"),
+    accent: getVar("--sn-accent", isDark ? "#83d6bb" : "#145c52"),
+    accentFill: getVar("--sn-accent-fill", isDark ? "#17695c" : "#145c52"),
+    bg: getVar("--sn-paper", isDark ? "#1f1f1f" : "#ffffff"),
     labelSize: Math.min(24, Math.max(10, Math.round((parseFloat(getVar("--sn-study-size", "17.5")) || 17.5) * .8))),
-    surface: isDark ? "#1d242b" : "#f7f8f7",
-    text: isDark ? "#edf1f4" : "#16211e",
-    muted: isDark ? "#a1aeb8" : "#4a5954",
-    border: isDark ? "#313940" : "#d7ddd9",
+    surface: isDark ? "#252526" : "#f7f8f7",
+    text: isDark ? "#e6e6e6" : "#16211e",
+    muted: isDark ? "#9e9e9e" : "#4a5954",
+    border: isDark ? "#2b2b2b" : "#d7ddd9",
     reducedMotion,
   }
 }

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
+import threading
 from typing import Any
 import uuid
 
@@ -55,11 +57,119 @@ REPORT_PRESET_SPECS: dict[ReportPreset, tuple[str, str]] = {
 }
 
 
+_INFLIGHT_REPORTS_LOCK = threading.Lock()
+_INFLIGHT_REPORTS: dict[tuple[str, str, str], asyncio.Future[ForgeAssetResponse]] = {}
+
+
+def normalize_client_request_id(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 128 or any(ord(ch) < 32 for ch in cleaned):
+        raise WorkspaceError(422, "invalid_input", "幂等请求键 client_request_id 格式无效。")
+    return cleaned
+
+
+def find_report_by_client_request_id(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    client_request_id: str,
+) -> ForgeAssetResponse | None:
+    row = conn.execute(
+        """
+        SELECT * FROM forge_assets
+        WHERE notebook_id = ? AND kind = 'report'
+          AND json_extract(meta_json, '$.client_request_id') = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        (notebook_id, client_request_id),
+    ).fetchone()
+    return _row_to_asset(row) if row is not None else None
+
+
 async def create_report(
     store: WorkspaceStore,
     notebook_id: str,
     req: ReportCreateRequest,
     *,
+    on_stage: Any = None,
+    confirmed_sources: ConfirmedSources | None = None,
+    batch_provenance: tuple[str, str] | None = None,
+) -> ForgeAssetResponse:
+    req_key = normalize_client_request_id(req.client_request_id)
+    if req_key is None and batch_provenance is not None:
+        req_key = f"fbatch:{batch_provenance[0]}:{batch_provenance[1]}"
+    inflight_key: tuple[str, str, str] | None = None
+    own_future: asyncio.Future[ForgeAssetResponse] | None = None
+
+    if req_key is not None or batch_provenance is not None:
+        with store.transaction(write=False) as conn:
+            existing = find_report_by_client_request_id(conn, notebook_id, req_key) if req_key is not None else None
+            if existing is None and batch_provenance is not None:
+                row = conn.execute(
+                    """
+                    SELECT * FROM forge_assets
+                    WHERE notebook_id = ? AND kind = 'report'
+                      AND json_extract(meta_json, '$.batch_id') = ?
+                      AND json_extract(meta_json, '$.batch_item_id') = ?
+                    ORDER BY created_at DESC, id DESC LIMIT 1
+                    """,
+                    (notebook_id, batch_provenance[0], batch_provenance[1]),
+                ).fetchone()
+                existing = _row_to_asset(row) if row is not None else None
+        if existing is not None:
+            return existing
+
+        inflight_key = (str(store.db_path), notebook_id, req_key or f"fbatch:{batch_provenance[0]}:{batch_provenance[1]}")
+        loop = asyncio.get_running_loop()
+        shared_future: asyncio.Future[ForgeAssetResponse] | None = None
+        with _INFLIGHT_REPORTS_LOCK:
+            existing_fut = _INFLIGHT_REPORTS.get(inflight_key)
+            if existing_fut is not None and not existing_fut.done():
+                shared_future = existing_fut
+            else:
+                own_future = loop.create_future()
+                _INFLIGHT_REPORTS[inflight_key] = own_future
+        if shared_future is not None:
+            return await asyncio.shield(shared_future)
+
+    try:
+        result = await _create_report_impl(
+            store,
+            notebook_id,
+            req,
+            req_key=req_key,
+            batch_provenance=batch_provenance,
+            on_stage=on_stage,
+            confirmed_sources=confirmed_sources,
+        )
+    except BaseException as exc:
+        if own_future is not None and not own_future.done():
+            own_future.set_exception(exc)
+            # Mark exception retrieved if no waiter attaches to avoid asyncio warning
+            own_future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        raise
+    else:
+        if own_future is not None and not own_future.done():
+            own_future.set_result(result)
+        return result
+    finally:
+        if inflight_key is not None and own_future is not None:
+            with _INFLIGHT_REPORTS_LOCK:
+                if _INFLIGHT_REPORTS.get(inflight_key) is own_future:
+                    _INFLIGHT_REPORTS.pop(inflight_key, None)
+
+
+async def _create_report_impl(
+    store: WorkspaceStore,
+    notebook_id: str,
+    req: ReportCreateRequest,
+    *,
+    req_key: str | None,
+    batch_provenance: tuple[str, str] | None = None,
     on_stage: Any = None,
     confirmed_sources: ConfirmedSources | None = None,
 ) -> ForgeAssetResponse:
@@ -94,6 +204,7 @@ async def create_report(
             budget=report_budget,
             confirmed_sources=confirmed_sources,
             query_hint=report_query or None,
+            coverage_hint=req.extra_prompt.strip(),
         )
         if target_err is not None:
             raise target_err
@@ -160,7 +271,36 @@ async def create_report(
 
     asset_id = str(uuid.uuid4())
     now = utc_now()
+    meta_payload: dict[str, Any] = {
+        "provider": llm_res.provider_name,
+        "model": llm_res.model,
+        "source_filenames": bundle.source_filenames,
+        "refine_history": [],
+    }
+    if req_key is not None:
+        meta_payload["client_request_id"] = req_key
+    if batch_provenance is not None:
+        meta_payload["batch_id"] = batch_provenance[0]
+        meta_payload["batch_item_id"] = batch_provenance[1]
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
+        if req_key is not None:
+            existing = find_report_by_client_request_id(conn, notebook_id, req_key)
+            if existing is not None:
+                return existing
+        if batch_provenance is not None:
+            existing_row = conn.execute(
+                """
+                SELECT * FROM forge_assets
+                WHERE notebook_id = ? AND kind = 'report'
+                  AND json_extract(meta_json, '$.batch_id') = ?
+                  AND json_extract(meta_json, '$.batch_item_id') = ?
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """,
+                (notebook_id, batch_provenance[0], batch_provenance[1]),
+            ).fetchone()
+            if existing_row is not None:
+                return _row_to_asset(existing_row)
         conn.execute(
             """
             INSERT INTO forge_assets (
@@ -188,15 +328,7 @@ async def create_report(
                     ensure_ascii=False,
                 ),
                 llm_res.text,
-                json.dumps(
-                    {
-                        "provider": llm_res.provider_name,
-                        "model": llm_res.model,
-                        "source_filenames": bundle.source_filenames,
-                        "refine_history": [],
-                    },
-                    ensure_ascii=False,
-                ),
+                json.dumps(meta_payload, ensure_ascii=False),
                 json.dumps(bundle.source_ids, ensure_ascii=False),
                 json.dumps(bundle.conversation_ids, ensure_ascii=False),
                 now,
@@ -288,6 +420,7 @@ async def refine_report(
     }
 
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
         result = conn.execute(
             """
             UPDATE forge_assets
@@ -307,6 +440,11 @@ async def refine_report(
             ),
         )
         if result.rowcount != 1:
+            if not conn.execute(
+                "SELECT 1 FROM forge_assets WHERE id = ? AND notebook_id = ?",
+                (asset_id, notebook_id),
+            ).fetchone():
+                raise WorkspaceError(404, "forge_target_deleted", "目标报告已被删除，微调已中止。")
             raise WorkspaceError(409, "forge_revision_conflict", "报告在微调期间已有更新，已保留当前版本。")
         updated = conn.execute("SELECT * FROM forge_assets WHERE id = ?", (asset_id,)).fetchone()
     assert updated is not None
@@ -389,6 +527,7 @@ async def create_mindmap(
             allow_empty_evidence=req.allow_free_generation,
             budget=mm_budget,
             query_hint=mm_query or None,
+            coverage_hint=req.extra_prompt.strip(),
         )
         if target_err is not None:
             raise target_err
@@ -457,6 +596,7 @@ async def create_mindmap(
     asset_id = str(uuid.uuid4())
     now = utc_now()
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
         conn.execute(
             """
             INSERT INTO forge_assets (
@@ -593,6 +733,7 @@ async def refine_mindmap(
     now = utc_now()
     next_rev = current.revision + 1
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
         conn.execute(
             """
             UPDATE forge_assets
@@ -602,6 +743,11 @@ async def refine_mindmap(
             (llm_res.text.strip(), json.dumps(meta, ensure_ascii=False), next_rev, now, asset_id, notebook_id, current.revision),
         )
         if not conn.execute("SELECT changes()").fetchone()[0]:
+            if not conn.execute(
+                "SELECT 1 FROM forge_assets WHERE id = ? AND notebook_id = ?",
+                (asset_id, notebook_id),
+            ).fetchone():
+                raise WorkspaceError(404, "forge_target_deleted", "目标导图已被删除，微调已中止。")
             raise WorkspaceError(409, "forge_revision_conflict", "导图在微调期间已有更新，已保留当前版本。")
         updated = conn.execute("SELECT * FROM forge_assets WHERE id = ?", (asset_id,)).fetchone()
     assert updated is not None

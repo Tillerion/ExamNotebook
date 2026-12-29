@@ -16,6 +16,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response
+from markdown_it import MarkdownIt
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -34,11 +35,15 @@ from .common import (
     verify_workspace_action,
 )
 from .db import WorkspaceStore
+from .knowledge.chat_attachments import image_blob_intact
 from .sources import source_file_transaction, sync_note_to_source
 
 MAX_TITLE_LENGTH = 120
 MAX_MARKDOWN_BYTES = 512 * 1024
 MAX_CAPTURED_ASSET_BYTES = 8 * 1024 * 1024
+_NOTE_ASSET_URL = re.compile(
+    r"/api/v1/notebooks/([0-9a-f-]{36})/note-assets/([0-9a-f-]{36})/content", re.I,
+)
 
 router = APIRouter(tags=["notes"])
 
@@ -71,6 +76,15 @@ class NoteResponse(BaseModel):
     markdown: str
     created_at: str
     updated_at: str
+
+
+class AttachmentRewrite(BaseModel):
+    source: str = Field(serialization_alias="from")
+    to: str
+
+
+class NoteUpdateResponse(NoteResponse):
+    attachment_rewrites: list[AttachmentRewrite] | None = None
 
 
 SaveRequestId = Annotated[StrictStr, Field(
@@ -131,7 +145,8 @@ class NoteUpdate(BaseModel):
             if getattr(self, field_name) is None:
                 raise ValueError(f"字段 {field_name} 不能为 null。")
         if self.request_id and self.append_markdown is None:
-            raise ValueError("仅追加正文时可使用保存请求号。")
+            if self.markdown is None or self.title is not None or not self.expected_updated_at:
+                raise ValueError("带请求号的正文覆盖需要原笔记版本，且不能同时改标题。")
         if self.markdown is not None and self.append_markdown is not None:
             raise ValueError("覆盖和追加正文需要分别提交。")
         return self
@@ -164,6 +179,69 @@ def list_notes(
     return [_row_to_note(row) for row in rows]
 
 
+def _image_links(markdown: str, nb_id: str) -> dict[int, str]:
+    """Only an actual local Markdown image (including reference style) needs a new owner."""
+    if "/note-assets/" not in markdown.lower():
+        return {}
+    # Markdown tokens have no character offsets. Tag each URL in a parse-only copy
+    # so examples, code fences and plain text containing the same URL stay verbatim.
+    locations: dict[str, re.Match[str]] = {}
+
+    def mark(match: re.Match[str]) -> str:
+        marker = f"{match[0]}?position={match.start()}"
+        locations[marker] = match
+        return marker
+
+    tagged = _NOTE_ASSET_URL.sub(mark, markdown)
+    links: dict[int, str] = {}
+    for block in MarkdownIt("commonmark", {"html": False}).parse(tagged):
+        for token in block.children or ():
+            if token.type != "image":
+                continue
+            match = locations.get(str(token.attrGet("src")))
+            if not match:
+                continue
+            if match[1].lower() != nb_id:
+                raise WorkspaceError(409, "note_attachment_missing", "图片不属于本课程，未保存笔记。请核对草稿中的图片。")
+            links[match.start()] = match[2].lower()
+    return links
+
+
+def _own_images(
+    conn: sqlite3.Connection, nb_id: str, note_id: str, markdown: str, links: dict[int, str],
+    now: str | None = None,
+) -> tuple[str, int]:
+    """Validate each image once. Replays (no timestamp) must already own every image."""
+    copies: dict[str, str] = {}
+    for old_id in dict.fromkeys(links.values()):
+        asset = conn.execute(
+            "SELECT a.* FROM note_assets a JOIN notes n ON n.id=a.note_id AND n.notebook_id=a.notebook_id "
+            "WHERE a.id=? AND a.notebook_id=?", (old_id, nb_id),
+        ).fetchone()
+        if asset is None or not image_blob_intact(asset) or (now is None and asset["note_id"] != note_id):
+            raise WorkspaceError(
+                409, "note_attachment_missing", "部分图片已不可用，未保存笔记。请恢复图片或移除失效的图片链接后重试。",
+            )
+        if asset["note_id"] == note_id:
+            continue
+        new_id = copies[old_id] = str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO note_assets "
+            "(id, notebook_id, note_id, filename, mime, byte_size, width, height, sha256, content_blob, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (new_id, nb_id, note_id, asset["filename"], asset["mime"], asset["byte_size"],
+             asset["width"], asset["height"], asset["sha256"], asset["content_blob"], now),
+        )
+    if not copies:
+        return markdown, 0
+
+    def replace(match: re.Match[str]) -> str:
+        new_id = copies.get(links.get(match.start(), ""))
+        return f"/api/v1/notebooks/{nb_id}/note-assets/{new_id}/content" if new_id else match[0]
+
+    return _NOTE_ASSET_URL.sub(replace, markdown), len(copies)
+
+
 @router.post(
     "/notebooks/{notebook_id}/notes",
     response_model=NoteResponse,
@@ -179,11 +257,18 @@ def create_note(
     nb_id = str(notebook_id)
     # A lost create response can be retried without duplicating the note or its source.
     note_id = str(uuid.uuid5(notebook_id, payload.request_id) if payload.request_id else uuid.uuid4())
+    links = _image_links(payload.markdown, nb_id)
+    # The client retries the original URLs, even after the source note has been deleted.
+    key = _save_key(nb_id, "create_with_images", payload) if links else None
     index_service = getattr(request.app.state, "index_service", None)
     with source_file_transaction(store) as write_session:
         conn, _ = write_session
         now = utc_now()
         require_notebook(conn, nb_id)
+        if replay := _replay_save(conn, key):
+            if replay.note.updated_at != replay.note.created_at:
+                raise WorkspaceError(409, "note_create_conflict", "已创建的笔记有新改动，请先查看最新内容。")
+            return replay.note
         if payload.request_id:
             previous = conn.execute(
                 "SELECT id, notebook_id, title, markdown, created_at, updated_at "
@@ -198,6 +283,9 @@ def create_note(
             "VALUES (?, ?, ?, ?, ?, ?)",
             (note_id, nb_id, payload.title, payload.markdown, now, now),
         )
+        markdown, copied = _own_images(conn, nb_id, note_id, payload.markdown, links, now)
+        if copied:
+            conn.execute("UPDATE notes SET markdown=? WHERE id=?", (markdown, note_id))
         row = conn.execute(
             "SELECT id, notebook_id, title, markdown, created_at, updated_at "
             "FROM notes WHERE id = ? AND notebook_id = ?",
@@ -206,6 +294,7 @@ def create_note(
         sync_note_to_source(
             store, notebook_id=nb_id, note_id=note_id, index_service=index_service, write_session=write_session,
         )
+        _record_save(conn, key, note_id, copied)
     if index_service is not None and hasattr(index_service, "notify"):
         index_service.notify()
     return _row_to_note(row)
@@ -233,7 +322,8 @@ def get_note(
 
 @router.patch(
     "/notebooks/{notebook_id}/notes/{note_id}",
-    response_model=NoteResponse,
+    response_model=NoteUpdateResponse,
+    response_model_exclude_none=True,
     dependencies=[Depends(verify_workspace_action)],
 )
 def update_note(
@@ -242,11 +332,38 @@ def update_note(
     payload: NoteUpdate,
     request: Request,
     store: WorkspaceStore = Depends(get_workspace),
+) -> NoteUpdateResponse:
+    saved = _update_note(notebook_id, note_id, payload, request, store)
+    result = NoteUpdateResponse(**saved.model_dump())
+    if payload.markdown is not None and payload.markdown != saved.markdown:
+        # Only fixed-width image IDs change. Rebuild the same response on
+        # version-checked retries without looking up a possibly deleted donor.
+        links = _image_links(payload.markdown, saved.notebook_id)
+        rewrites: dict[str, str] = {}
+
+        def verified_link(match: re.Match[str]) -> str:
+            actual = saved.markdown[match.start():match.end()]
+            if match.start() not in links or actual == match[0]:
+                return match[0]
+            target = _NOTE_ASSET_URL.fullmatch(actual)
+            if not target or target[1] != saved.notebook_id:
+                return match[0]
+            return rewrites.setdefault(match[0], actual)
+
+        if _NOTE_ASSET_URL.sub(verified_link, payload.markdown) != saved.markdown:
+            raise WorkspaceError(409, "note_request_conflict", "笔记内容与保存请求不符，请核对。")
+        result.attachment_rewrites = [AttachmentRewrite(source=k, to=v) for k, v in rewrites.items()]
+    return result
+
+
+def _update_note(
+    notebook_id: UUID, note_id: UUID, payload: NoteUpdate, request: Request, store: WorkspaceStore,
 ) -> NoteResponse:
     nb_id = str(notebook_id)
     target_id = str(note_id)
     index_service = getattr(request.app.state, "index_service", None)
-    key = _save_key(nb_id, "append:" + target_id, payload)
+    replace_body = payload.request_id is not None and payload.markdown is not None
+    key = None if replace_body else _save_key(nb_id, "append:" + target_id, payload)
     with source_file_transaction(store) as write_session:
         conn, _ = write_session
         now = utc_now()
@@ -260,6 +377,15 @@ def update_note(
         if existing is None:
             raise WorkspaceError(404, "not_found", "笔记不存在。")
 
+        if replace_body:
+            # Include the committed version in the receipt. A later edit must
+            # never be returned as the new base of an older offline draft.
+            operation = f"replace:{target_id}:"
+            current_key = _save_key(nb_id, operation + existing["updated_at"], payload)
+            if replay := _replay_save(conn, current_key, check_revision=True):
+                return replay.note
+            key = _save_key(nb_id, operation + now, payload)
+
         if payload.expected_updated_at is not None and payload.expected_updated_at != existing["updated_at"]:
             raise WorkspaceError(
                 409, "note_conflict",
@@ -271,18 +397,19 @@ def update_note(
         if "title" in payload.model_fields_set:
             assignments.append("title = ?")
             params.append(payload.title)
-        if "markdown" in payload.model_fields_set:
-            assignments.append("markdown = ?")
-            params.append(payload.markdown)
+        markdown = payload.markdown
+        copied = 0
         if payload.append_markdown is not None:
             saved_markdown = str(existing["markdown"])
             separator = "\n\n---\n\n" if saved_markdown.strip() else ""
             try:
-                appended = _validate_markdown(saved_markdown + separator + payload.append_markdown)
+                markdown = _validate_markdown(saved_markdown + separator + payload.append_markdown)
             except ValueError as error:
                 raise WorkspaceError(422, "note_too_large", str(error)) from error
+        if markdown is not None:
+            markdown, copied = _own_images(conn, nb_id, target_id, markdown, _image_links(markdown, nb_id), now)
             assignments.append("markdown = ?")
-            params.append(appended)
+            params.append(markdown)
         assignments.append("updated_at = ?")
         params.append(now)
         params.extend((target_id, nb_id))
@@ -299,7 +426,7 @@ def update_note(
         sync_note_to_source(
             store, notebook_id=nb_id, note_id=target_id, index_service=index_service, write_session=write_session,
         )
-        _record_save(conn, key, target_id)
+        _record_save(conn, key, target_id, copied)
     if index_service is not None and hasattr(index_service, "notify"):
         index_service.notify()
     return _row_to_note(updated)
@@ -396,7 +523,7 @@ class SaveChatTurnToNoteResponse(BaseModel):
 
 def _check_note_attachments(ids: list[str], rows: list[sqlite3.Row], include_images: bool) -> None:
     if len(rows) != len(set(ids)) or (
-        include_images and any(row["kind"] == "image" and not row["content_blob"] for row in rows)
+        include_images and any(row["kind"] == "image" and not image_blob_intact(row) for row in rows)
     ):
         raise WorkspaceError(
             409, "note_attachment_missing",
@@ -426,7 +553,7 @@ def _web_references(conn: sqlite3.Connection, notebook_id: str, message_id: UUID
 
 
 def _save_key(
-    nb_id: str, operation: str, payload: NoteUpdate | SaveChatTurnToNoteRequest | SaveChatTurnsToNoteRequest,
+    nb_id: str, operation: str, payload: NoteCreate | NoteUpdate | SaveChatTurnToNoteRequest | SaveChatTurnsToNoteRequest,
 ) -> tuple[str, str, str] | None:
     if not payload.request_id:
         return None
@@ -439,7 +566,9 @@ def _save_key(
     return nb_id, payload.request_id, hashlib.sha256(serialized.encode()).hexdigest()
 
 
-def _replay_save(conn: sqlite3.Connection, key: tuple[str, str, str] | None) -> SaveChatTurnToNoteResponse | None:
+def _replay_save(
+    conn: sqlite3.Connection, key: tuple[str, str, str] | None, *, check_revision: bool = False,
+) -> SaveChatTurnToNoteResponse | None:
     if key is None:
         return None
     row = conn.execute(
@@ -451,9 +580,12 @@ def _replay_save(conn: sqlite3.Connection, key: tuple[str, str, str] | None) -> 
     if row is None:
         return None
     if row["payload_hash"] != key[2]:
+        if check_revision:
+            raise WorkspaceError(409, "note_request_conflict", "笔记版本或请求内容已变化，本次未覆盖，请核对。")
         raise WorkspaceError(409, "note_request_conflict", "此保存请求已用于其他内容，请核对笔记。")
     if row["id"] is None:
         raise WorkspaceError(410, "saved_note_deleted", "先前保存的笔记已删除，未重新写入。")
+    _own_images(conn, key[0], row["id"], row["markdown"], _image_links(row["markdown"], key[0]))
     return SaveChatTurnToNoteResponse(
         note=_row_to_note(row), copied_images=row["copied_images"], archived_sources=row["archived_sources"],
     )
@@ -507,7 +639,7 @@ async def save_chat_turn_to_note(
             placeholders = ",".join("?" for _ in att_id_strs)
             rows = conn.execute(
                 f"SELECT id, kind, filename, mime, byte_size, width, height, "
-                f"extracted_text, content_blob, {LIVE_SOURCE_COLUMN} "
+                f"extracted_text, content_blob, sha256, {LIVE_SOURCE_COLUMN} "
                 f"FROM chat_attachments WHERE notebook_id = ? AND id IN ({placeholders}) "
                 f"ORDER BY created_at ASC",
                 (nb_id, *att_id_strs),
@@ -872,7 +1004,7 @@ async def save_chat_turns_to_note(
             placeholders = ",".join("?" for _ in all_att_ids)
             rows = conn.execute(
                 f"SELECT id, kind, filename, mime, byte_size, width, height, "
-                f"extracted_text, content_blob, {LIVE_SOURCE_COLUMN} "
+                f"extracted_text, content_blob, sha256, {LIVE_SOURCE_COLUMN} "
                 f"FROM chat_attachments WHERE notebook_id = ? AND id IN ({placeholders}) "
                 f"ORDER BY created_at ASC",
                 (nb_id, *all_att_ids),

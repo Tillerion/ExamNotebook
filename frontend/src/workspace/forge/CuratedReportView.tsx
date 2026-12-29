@@ -5,7 +5,7 @@ import { LayoutTemplate } from "lucide-react"
 import { HotPreview } from "../HotPreview"
 import {ReaderDelete, ReaderSlot} from "../ReaderBar"
 import { ReaderSelectionToolbar } from "./ReaderSelectionToolbar"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch } from "../components"
 import { download } from "../../cloud/Media"
 import { remote } from "../../cloud/client"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
@@ -21,6 +21,7 @@ import { ForgeModelPicker } from "./ForgeModelPicker"
 import { DraftCardSkeleton, NotchSlider, SplitActionButton } from "../motion"
 import { PublishForgeSourceButton } from "./PublishForgeSourceButton"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
+import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { useForgeContentZoom } from "./useForgeContentZoom"
 import {
   createReport,
@@ -123,6 +124,7 @@ export function CuratedReportView({
   )
 
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
+  const selectedReadySources = sources.filter((source) => selectedSourceIds.includes(source.id))
 
   const [title, setTitle] = useState("")
   const [preset, setPreset] = useState<ReportPreset>("core_keypoints")
@@ -130,6 +132,11 @@ export function CuratedReportView({
   const [extraPrompt, setExtraPrompt] = useState("")
   const [allowFreeGen, setAllowFreeGen] = useState(false)
   const [refineText, setRefineText] = useState("")
+  const pendingRequestRef = useRef<{ fingerprint: string; key: string } | null>(null)
+
+  useEffect(() => {
+    pendingRequestRef.current = null
+  }, [notebookId])
 
   const lastConsumedIntentNonce = useRef<number>(0)
   useEffect(() => {
@@ -237,7 +244,7 @@ export function CuratedReportView({
     setBusy(true)
     setError(null)
     setNotice(null)
-    const payload = {
+    const basePayload = {
       title: title.trim() || undefined,
       preset,
       difficulty,
@@ -245,6 +252,21 @@ export function CuratedReportView({
       extra_prompt: extraPrompt.trim(),
       allow_free_generation: allowFreeGen,
       ...modelSelection,
+    }
+    const fingerprint = JSON.stringify({ notebookId, ...basePayload })
+    let clientRequestId = pendingRequestRef.current?.fingerprint === fingerprint
+      ? pendingRequestRef.current.key
+      : ""
+    if (!clientRequestId) {
+      clientRequestId =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? `rep_${crypto.randomUUID()}`
+          : `rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+      pendingRequestRef.current = { fingerprint, key: clientRequestId }
+    }
+    const payload = {
+      ...basePayload,
+      client_request_id: clientRequestId,
     }
     try {
       if (onStartForgeJob) {
@@ -254,17 +276,19 @@ export function CuratedReportView({
           title.trim() || `${notebookTitle} · ${presetLabel}`,
           payload as unknown as Record<string, unknown>,
         )
+        pendingRequestRef.current = null
         setTitle("")
         onClearLaunchIntent?.()
         setNotice("已提交至后台制作，可在右侧 Forge 进度栏查看实时进度，完成后自动弹窗提醒。")
       } else {
         const targetNb = notebookId
         const created = await createReport(targetNb, payload)
+        pendingRequestRef.current = null
         const cached = reportsMemoryCache.get(targetNb)
         if (cached) reportsMemoryCache.set(targetNb, [created, ...cached.filter((r) => r.id !== created.id)])
         if (activeNotebookIdRef.current !== targetNb) return
         setReports((prev) => {
-          const next = [created, ...prev]
+          const next = [created, ...prev.filter((r) => r.id !== created.id)]
           reportsMemoryCache.set(targetNb, next)
           return next
         })
@@ -415,6 +439,17 @@ export function CuratedReportView({
               selectedSourceIds={selectedSourceIds}
               onChange={setSelectedSourceIds}
             />
+            {selectedReadySources.length === selectedSourceIds.length && (
+              <EvidenceCoverageNotice
+                key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
+                notebookId={notebookId}
+                toolKind="report"
+                sourceIds={selectedSourceIds}
+                allowFreeGeneration={allowFreeGen}
+                queryHint={[title.trim(), extraPrompt.trim()].filter(Boolean).join(" ")}
+                modelSelection={modelSelection}
+              />
+            )}
             <ForgeHandoffBanner
               intent={launchIntent}
               target="report"
@@ -428,30 +463,32 @@ export function CuratedReportView({
             />
             <section className="sn-core-option">
             <h3><LayoutTemplate size={17} aria-hidden="true"/>报告设置</h3>
-              <label className="sn-forge-field">
-                <span>报告模板</span>
-                <Choice
-                  className="sn-forge-select"
-                  value={preset}
-                  onChange={(e) => setPreset(e.target.value as ReportPreset)}
-                >
-                  {REPORT_PRESETS.map((p) => (
-                    <option key={p.value} value={p.value}>
-                      {p.label}
-                    </option>
-                  ))}
-                </Choice>
-              </label>
+              <div className="sn-forge-form-grid">
+                <div className="sn-forge-field">
+                  <span>报告模板</span>
+                  <SelectDropdown<ReportPreset>
+                    ariaLabel="报告模板"
+                    width="full"
+                    options={REPORT_PRESETS.map((p) => ({
+                      value: p.value,
+                      label: p.label,
+                    }))}
+                    value={preset}
+                    onChange={(val) => setPreset(val)}
+                  />
+                </div>
 
-              <div className="sn-forge-field">
-                <span>深度与难度</span>
-                <NotchSlider
-                  showHint
-                  ariaLabel="深度与难度"
-                  value={difficulty}
-                  options={FORGE_DIFFICULTY_OPTIONS}
-                  onChange={(next) => setDifficulty(next)}
-                />
+                <div className="sn-forge-field">
+                  <span>深度与难度</span>
+                  <NotchSlider
+                    showHint
+                    mode="track"
+                    ariaLabel="深度与难度"
+                    value={difficulty}
+                    options={FORGE_DIFFICULTY_OPTIONS}
+                    onChange={(next) => setDifficulty(next)}
+                  />
+                </div>
               </div>
             </section>
             <CustomOptions error={error} tags={[!!title && "标题",allowFreeGen && "自由撰写",!!extraPrompt && "补充要求"]}>
@@ -467,9 +504,12 @@ export function CuratedReportView({
                   onChange={(e) => setTitle(e.target.value)}
                 />
               </label>
-            <label className="sn-forge-free-toggle" data-testid="report-free-gen-toggle">
-              <input
-                type="checkbox"
+            <label className="sn-forge-switch-row" data-testid="report-free-gen-toggle">
+              <span className="sn-forge-switch-copy">
+                <strong>自由撰写（不限课程资料）</strong>
+                <small>无资料时按标题和提示词生成</small>
+              </span>
+              <SettingSwitch
                 checked={allowFreeGen}
                 onChange={(e) => {
                   const next = e.target.checked
@@ -477,10 +517,6 @@ export function CuratedReportView({
                   if (next) setSelectedSourceIds([])
                 }}
               />
-              <span>
-                <strong>自由撰写（不限课程资料）</strong>
-                <small>无资料时按标题和提示词生成</small>
-              </span>
             </label>
 
             <label className="sn-forge-field">

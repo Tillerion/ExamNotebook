@@ -376,14 +376,14 @@ def audit_exam_structure(
                     evidence=blk[:240],
                 )
             )
-        norm = re.sub(r"\s+", "", blk)[:90]
+        norm = re.sub(r"\s+", "", blk)
         if len(norm) >= 24:
             if norm in seen_stems:
                 issues.append(
                     VerificationIssue(
                         question_number=qn,
                         layer="L1_structure",
-                        summary=f"第 {qn} 题与第 {seen_stems[norm]} 题题干高度重复。",
+                        summary=f"第 {qn} 题与第 {seen_stems[norm]} 题题干与选项高度重复。",
                         evidence=blk[:200],
                     )
                 )
@@ -395,7 +395,7 @@ def audit_exam_structure(
 def audit_quiz_structure(questions: list[QuizQuestion]) -> list[VerificationIssue]:
     """L1 fast deterministic structural integrity checks for interactive quiz questions."""
     issues: list[VerificationIssue] = []
-    seen_stems: dict[str, int] = {}
+    seen_stems: dict[str, list[tuple[int, set[str]]]] = {}
     for idx, q in enumerate(questions):
         qnum = idx + 1
         if not q.stem.strip():
@@ -432,14 +432,29 @@ def audit_quiz_structure(questions: list[QuizQuestion]) -> list[VerificationIssu
             if not str(q.answer or "").strip():
                 issues.append(VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题填空题答案为空。", verify_kind="answer"))
 
-        norm = re.sub(r"\s+", "", q.stem)[:90]
-        if len(norm) >= 20:
-            if norm in seen_stems:
+        norm_stem = re.sub(r"\s+", "", q.stem)
+        opt_bodies = {
+            re.sub(r"^\s*[A-F]\s*[.、．:：）)]\s*", "", re.sub(r"\s+", "", o), flags=re.I)
+            for o in q.options
+            if str(o).strip()
+        }
+        stem_key = f"{q.type}:{norm_stem}"
+        if len(norm_stem) >= 20:
+            prior = seen_stems.setdefault(stem_key, [])
+            dup_num = next(
+                (
+                    prev_num
+                    for prev_num, prev_opts in prior
+                    if not prev_opts or not opt_bodies or prev_opts <= opt_bodies or opt_bodies <= prev_opts
+                ),
+                None,
+            )
+            if dup_num is not None:
                 issues.append(
-                    VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题与第 {seen_stems[norm]} 题题干重复。")
+                    VerificationIssue(qnum, "L1_structure", f"第 {qnum} 题与第 {dup_num} 题题干和选项重复。")
                 )
             else:
-                seen_stems[norm] = qnum
+                prior.append((qnum, opt_bodies))
     return issues
 
 
@@ -1095,10 +1110,298 @@ async def _run_l3_blind_critic_exam(
     return issues
 
 
+_NEGATED_STEM_RE = re.compile(
+    r"不正确|错误的是|不属于|不是|除了|无关|不能|不会|不包括|不可能|说法错误|哪项错|以下错|\b(?:incorrect|false|not|except)\b",
+    re.IGNORECASE,
+)
+_VALUE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])-?\d+(?:\.\d+)?(?:\s*(?:%|‰|kHz|MHz|GHz|Hz|KB|MB|GB|TB|k字节|字节|bits|bit|B|ms|毫秒|分钟|小时|秒|s|mm|cm|km|kg|mol|m|g|天|次|个|位|页|层|级|度|V|A|W|Ω))?",
+    re.IGNORECASE,
+)
+_FILL_FACT_RE = re.compile(
+    r"(?:默认|最大|最小|至少|至多|共计?|标准|通常)?[^\n。；;，,]{0,24}(?:为|是|等于|=|约)\s*(-?\d+(?:\.\d+)?(?:\s*(?:%|‰|kHz|MHz|GHz|Hz|KB|MB|GB|TB|k字节|字节|bits|bit|B|ms|毫秒|分钟|小时|秒|s|mm|cm|km|kg|m|g|天|次|个|位|页|层|级|度|V|A|W|Ω))?)",
+    re.IGNORECASE,
+)
+_TF_SKIP_RE = re.compile(
+    r"并非|不等|大于|小于|超过|高于|低于|少于|多于|至少|至多|不少于|不多于|不超过|不低于|以上|以下|之间|范围|不大于|不小于|约|左右|大约|[<>≤≥≠]|~",
+    re.IGNORECASE,
+)
+_UNIT_ALIASES: dict[str, tuple[str, ...]] = {
+    "b": ("b", "字节", "byte", "bytes"),
+    "字节": ("字节", "b", "byte", "bytes"),
+    "kb": ("kb", "kib", "k字节", "千字节"),
+    "k字节": ("k字节", "kb", "kib", "千字节"),
+    "mb": ("mb", "mib", "m字节", "兆字节"),
+    "gb": ("gb", "gib", "g字节"),
+    "tb": ("tb", "tib", "t字节"),
+    "s": ("s", "秒", "sec", "secs"),
+    "秒": ("秒", "s", "sec", "secs"),
+    "ms": ("ms", "毫秒"),
+    "毫秒": ("毫秒", "ms"),
+    "bit": ("bit", "bits", "位"),
+    "bits": ("bits", "bit", "位"),
+    "位": ("位", "bit", "bits"),
+}
+_EXPLAIN_CHOICE_CONCL_RE = re.compile(
+    r"(?:正确\s*答案|标准\s*答案|参考\s*答案|故\s*选|因此\s*选|所以\s*选|应\s*选|选\s*项)\s*(?:为|是|：|:)?\s*([A-D])(?![A-Za-z0-9])"
+)
+_SOURCE_EXPLICIT_KEY_RE = re.compile(
+    r"(?:【\s*(?:参考|标准|正确)?答案\s*】|(?:参考|标准|正确)?答案\s*[：:])\s*([A-D]|正确|错误|true|false|-?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_SUBJECT_STOPWORDS = frozenset({
+    "下列", "以下", "关于", "说法", "正确", "的是", "哪个", "哪项", "多少", "什么", "属于",
+    "中", "的", "是", "为", "有", "与", "和", "在", "对", "可", "能", "会", "可以", "一般",
+    "默认", "通常", "大小", "数值", "结果", "值为", "等于",
+})
+
+
+def _extract_subject_tokens(text: str) -> set[str]:
+    cleaned = re.sub(r"[？?。，,、；;：:（）()\[\]【】\"'“”‘’]+", " ", str(text or ""))
+    tokens: set[str] = set()
+    for word in re.findall(r"[A-Za-z][A-Za-z0-9_+#.-]{1,24}", cleaned):
+        lw = word.lower()
+        if lw not in {"the", "and", "for", "with", "that", "this", "what", "which", "is", "are", "of", "in", "to"}:
+            tokens.add(lw)
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", cleaned):
+        if seg in _SUBJECT_STOPWORDS:
+            continue
+        if len(seg) <= 4:
+            tokens.add(seg)
+        else:
+            for size in (2, 3):
+                for i in range(0, len(seg) - size + 1):
+                    gram = seg[i : i + size]
+                    if gram not in _SUBJECT_STOPWORDS:
+                        tokens.add(gram)
+    return tokens
+
+
+def _extract_option_value_signature(opt_text: str) -> list[str]:
+    body = re.sub(r"^\s*[A-F]\s*[.、．:：）)]\s*", "", str(opt_text or "").strip(), flags=re.IGNORECASE).strip()
+    nums = [re.sub(r"\s+", "", m.group(0)).lower() for m in _VALUE_TOKEN_RE.finditer(body)]
+    return nums
+
+
+def _value_in_sentence(val_token: str, sentence: str) -> bool:
+    if not val_token:
+        return False
+    compact_sent = re.sub(r"\s+", "", sentence).lower()
+    # Match numeric portion with strict numeric boundaries so "2" does not match "20" or "12".
+    m_num = re.match(r"^(-?\d+(?:\.\d+)?)(.*)$", val_token)
+    if m_num:
+        num_part, unit_part = m_num.group(1), m_num.group(2)
+        if unit_part:
+            aliases = _UNIT_ALIASES.get(unit_part, (unit_part,))
+            for alias in aliases:
+                if re.search(r"[a-z0-9]$", alias):
+                    pat = rf"(?<![0-9.]){re.escape(num_part)}{re.escape(alias)}(?![a-z0-9])"
+                else:
+                    pat = rf"(?<![0-9.]){re.escape(num_part)}{re.escape(alias)}"
+                if re.search(pat, compact_sent):
+                    return True
+            # Never fall back to a bare number when an explicit unit failed to match (e.g. 16MB vs 16KB).
+            return False
+        pat_num = rf"(?<![0-9.]){re.escape(num_part)}(?![0-9.])"
+        return bool(re.search(pat_num, compact_sent))
+    return val_token in compact_sent
+
+
+def _best_matching_clauses(joined_text: str, stem_tokens: set[str]) -> str:
+    clauses = [c.strip() for c in re.split(r"[，,；;。]+", joined_text) if c.strip()]
+    if len(clauses) <= 1:
+        return joined_text
+    scored = [
+        (sum(1 for tok in stem_tokens if tok in clause.lower()), clause)
+        for clause in clauses
+    ]
+    max_hits = max((h for h, _ in scored), default=0)
+    if max_hits <= 0:
+        return joined_text
+    best = [c for h, c in scored if h == max_hits]
+    return "；".join(best)
+
+
+def audit_quiz_source_key_conflicts(
+    questions: list[QuizQuestion],
+    source_text: str,
+) -> list[VerificationIssue]:
+    """Deterministically detect direct contradictions between generated question answer keys and explicit source evidence."""
+    src = (source_text or "").strip()
+    if not src or not questions:
+        return []
+
+    raw_sentences = [
+        s.strip()
+        for s in re.split(r"[\n。！？；;]+", src)
+        if len(s.strip()) >= 6 and not s.strip().startswith(("===", "---", "[S"))
+    ]
+    issues: list[VerificationIssue] = []
+
+    for idx, q in enumerate(questions):
+        qnum = idx + 1
+        stem = q.stem.strip()
+        if not stem:
+            continue
+
+        # 1. Explicit explanation vs key contradiction for single_choice
+        if q.type == "single_choice" and isinstance(q.answer, str):
+            ans_letter = q.answer.strip().upper()
+            conclusions = {m.group(1).upper() for m in _EXPLAIN_CHOICE_CONCL_RE.finditer(q.explanation or "")}
+            if len(conclusions) == 1:
+                concluded = next(iter(conclusions))
+                if concluded != ans_letter:
+                    issues.append(
+                        VerificationIssue(
+                            question_number=qnum,
+                            layer="L2_sandbox",
+                            verify_kind="source_key_conflict",
+                            summary=f"第 {qnum} 题题钥（{ans_letter}）与解析结论（{concluded}）直接冲突。",
+                            evidence=f"解析摘录：{(q.explanation or '')[:180]}",
+                        )
+                    )
+                    continue
+
+        # 2. Direct explicit answer key embedded in source near matching stem
+        stem_core = re.sub(r"^\s*(?:第?\s*\d+\s*[题.、．)]\s*)", "", stem)
+        stem_core_clean = re.sub(r"\s+", "", stem_core)
+        if len(stem_core_clean) >= 8:
+            probe = stem_core_clean[: min(24, len(stem_core_clean))]
+            compact_src = re.sub(r"\s+", "", src)
+            pos = compact_src.find(probe)
+            if pos >= 0:
+                window = compact_src[pos : pos + 450]
+                m_key = _SOURCE_EXPLICIT_KEY_RE.search(window)
+                if m_key:
+                    src_key_raw = m_key.group(1).strip()
+                    conflict_detected = False
+                    if q.type == "single_choice" and re.fullmatch(r"[A-D]", src_key_raw, re.I):
+                        if src_key_raw.upper() != str(q.answer or "").strip().upper():
+                            conflict_detected = True
+                    elif q.type == "true_false" and src_key_raw.lower() in ("正确", "true", "错误", "false"):
+                        src_bool = src_key_raw.lower() in ("正确", "true")
+                        if isinstance(q.answer, bool) and src_bool != q.answer:
+                            conflict_detected = True
+                    elif q.type == "fill_blank" and re.fullmatch(r"-?\d+(?:\.\d+)?", src_key_raw):
+                        if str(q.answer or "").strip() != src_key_raw:
+                            conflict_detected = True
+                    if conflict_detected:
+                        issues.append(
+                            VerificationIssue(
+                                question_number=qnum,
+                                layer="L2_sandbox",
+                                verify_kind="source_key_conflict",
+                                summary=f"第 {qnum} 题题钥（{q.answer}）与原文显式答案（{src_key_raw}）直接冲突。",
+                                evidence=window[:220],
+                            )
+                        )
+                        continue
+
+        # 3. Unambiguous source numeric/value fact contradiction (skip negated questions)
+        if _NEGATED_STEM_RE.search(stem):
+            continue
+        stem_tokens = _extract_subject_tokens(stem)
+        if not stem_tokens:
+            continue
+        matched_sentences: list[tuple[int, str]] = []
+        for sent in raw_sentences:
+            sent_lower = sent.lower()
+            hits = sum(1 for tok in stem_tokens if tok in sent_lower)
+            if hits >= 2 or (len(stem_tokens) == 1 and hits == 1):
+                matched_sentences.append((hits, sent))
+        if not matched_sentences:
+            continue
+        matched_sentences.sort(key=lambda item: -item[0])
+        top_hits = matched_sentences[0][0]
+        top_sents = [s for h, s in matched_sentences if h >= max(2, top_hits - 1)][:3]
+        joined_top = "；".join(top_sents)
+
+        if q.type == "single_choice" and isinstance(q.answer, str) and len(q.options) >= 2:
+            ans_letter = q.answer.strip().upper()
+            option_sigs: dict[str, list[str]] = {}
+            for opt_idx, opt in enumerate(q.options):
+                m_lbl = re.match(r"^\s*([A-F])\s*[.、．:：）)]", opt, re.IGNORECASE)
+                lbl = m_lbl.group(1).upper() if m_lbl else chr(65 + opt_idx)
+                option_sigs[lbl] = _extract_option_value_signature(opt)
+            chosen_vals = option_sigs.get(ans_letter, [])
+            if chosen_vals:
+                chosen_supported = all(_value_in_sentence(v, joined_top) for v in chosen_vals)
+                if not chosen_supported:
+                    supporting_others = [
+                        lbl
+                        for lbl, vals in option_sigs.items()
+                        if lbl != ans_letter and vals and all(_value_in_sentence(v, joined_top) for v in vals)
+                    ]
+                    if len(supporting_others) == 1:
+                        other_lbl = supporting_others[0]
+                        issues.append(
+                            VerificationIssue(
+                                question_number=qnum,
+                                layer="L2_sandbox",
+                                verify_kind="source_key_conflict",
+                                summary=(
+                                    f"第 {qnum} 题题钥选 {ans_letter}（{', '.join(chosen_vals)}），"
+                                    f"但引用原文明确给出 {other_lbl}（{', '.join(option_sigs[other_lbl])}），存在直接冲突。"
+                                ),
+                                evidence=joined_top[:240],
+                            )
+                        )
+                        continue
+        elif q.type == "fill_blank" and isinstance(q.answer, str):
+            ans_vals = _extract_option_value_signature(q.answer)
+            focused_src = _best_matching_clauses(joined_top, stem_tokens)
+            if len(ans_vals) == 1 and not _value_in_sentence(ans_vals[0], focused_src):
+                src_vals = {
+                    re.sub(r"\s+", "", m.group(1)).lower()
+                    for m in _FILL_FACT_RE.finditer(focused_src)
+                    if m.group(1)
+                }
+                if len(src_vals) == 1:
+                    src_val = next(iter(src_vals))
+                    if not _value_in_sentence(src_val, q.answer):
+                        issues.append(
+                            VerificationIssue(
+                                question_number=qnum,
+                                layer="L2_sandbox",
+                                verify_kind="source_key_conflict",
+                                summary=f"第 {qnum} 题填空题钥（{q.answer}）与原文明确数值（{src_val}）直接冲突。",
+                                evidence=focused_src[:240],
+                            )
+                        )
+        elif q.type == "true_false" and q.answer is True and not _TF_SKIP_RE.search(stem):
+            stem_no_num = re.sub(r"^\s*(?:第?\s*\d+\s*[题.、．)]\s*)", "", stem)
+            stem_vals = _extract_option_value_signature(stem_no_num)
+            focused_src = _best_matching_clauses(joined_top, stem_tokens)
+            if len(stem_vals) == 1 and not _value_in_sentence(stem_vals[0], focused_src):
+                src_vals = {
+                    re.sub(r"\s+", "", m.group(1)).lower()
+                    for m in _FILL_FACT_RE.finditer(focused_src)
+                    if m.group(1)
+                }
+                if len(src_vals) == 1:
+                    src_val = next(iter(src_vals))
+                    if not _value_in_sentence(src_val, stem_no_num):
+                        issues.append(
+                            VerificationIssue(
+                                question_number=qnum,
+                                layer="L2_sandbox",
+                                verify_kind="source_key_conflict",
+                                summary=(
+                                    f"第 {qnum} 题判断题断言为「{stem_vals[0]}」且题钥为正确，"
+                                    f"但引用原文明确给出「{src_val}」，存在直接冲突。"
+                                ),
+                                evidence=focused_src[:240],
+                            )
+                        )
+    return issues
+
+
 async def _run_l3_blind_critic_quiz(
     questions: list[QuizQuestion],
     critic_target: ForgeRuntimeTarget,
     outcome: VerificationOutcome,
+    *,
+    source_context: str = "",
 ) -> list[VerificationIssue]:
     """Independent blind solve on answer-stripped quiz items, then deterministically compare answers."""
     outcome._reviewed.clear()
@@ -1126,6 +1429,8 @@ async def _run_l3_blind_critic_quiz(
     )
     try:
         qblind_user = json.dumps(stems_payload, ensure_ascii=False)
+        if source_context.strip():
+            qblind_user += f"\n\n## 课程来源原文依据（用于核对课程特定数值、定义与结论）\n{source_context.strip()[:10_000]}"
         qblind_plan = llm_bridge.plan_forge_execution(
             critic_target,
             task_profile="medium_content",
@@ -1366,6 +1671,8 @@ async def _repair_quiz_questions(
     questions: list[QuizQuestion],
     issues: list[VerificationIssue],
     target: ForgeRuntimeTarget,
+    *,
+    source_context: str = "",
 ) -> tuple[list[QuizQuestion], list[int]]:
     """Locally repair ONLY failing QuizQuestion items and splice back at exact indices."""
     bad_nums = sorted({iss.question_number for iss in issues if 1 <= iss.question_number <= len(questions)})
@@ -1390,6 +1697,8 @@ async def _repair_quiz_questions(
         '"stem":"...","options":["A. ..."],"answer":"A","explanation":"...","knowledge_point":"...","source_citation":"...","hint":"..."}]}'
     )
     qrep_user = json.dumps(target_payload, ensure_ascii=False)
+    if source_context.strip():
+        qrep_user += f"\n\n## 课程来源原文依据（请严格以原文数值与结论为准修正题钥与解析）\n{source_context.strip()[:10_000]}"
     qrep_plan = llm_bridge.plan_forge_execution(
         target,
         task_profile="medium_content",
@@ -1569,6 +1878,7 @@ async def verify_and_repair_quiz_questions(
     failed_calculations: dict[tuple[int, str], str] | None = None,
     quiz_checks: dict[tuple[int, str], str] | None = None,
     on_conflicts: Callable[[set[tuple[int, str]]], None] | None = None,
+    source_context: str = "",
 ) -> tuple[list[QuizQuestion], VerificationOutcome]:
     """Run L1 (+ L2 sandbox for standard/deep, + L3 blind critic for deep) and local repair on QuizQuestion list."""
     outcome = VerificationOutcome(
@@ -1590,6 +1900,8 @@ async def verify_and_repair_quiz_questions(
 
     issues = audit_quiz_structure(current_qs)
     outcome.l1_issues_found = len(issues)
+    if source_context.strip():
+        issues.extend(audit_quiz_source_key_conflicts(current_qs, source_context))
 
     async def verify_current(max_checks: int) -> list[VerificationIssue]:
         rows = [dict(question_number=n, type=q.type, stem=q.stem, options=q.options,
@@ -1639,14 +1951,18 @@ async def verify_and_repair_quiz_questions(
     if quality_mode == "deep":
         if on_stage:
             on_stage("critic", "正在由独立审题视角进行无答案盲解核验…", 80, effective_critic.display_label)
-        l3_issues = await _run_l3_blind_critic_quiz(current_qs, effective_critic, outcome)
+        l3_issues = await _run_l3_blind_critic_quiz(
+            current_qs, effective_critic, outcome, source_context=source_context
+        )
         issues.extend(l3_issues)
 
     max_repairs = 2 if quality_mode == "deep" else 1
     round_idx = 0
     while issues and round_idx < max_repairs:
         outcome._required_checks.update(
-            (i.question_number, i.verify_kind) for i in issues if i.layer == "L2_sandbox"
+            (i.question_number, i.verify_kind)
+            for i in issues
+            if i.layer == "L2_sandbox" and i.verify_kind != "source_key_conflict"
         )
         round_idx += 1
         if on_stage:
@@ -1656,13 +1972,21 @@ async def verify_and_repair_quiz_questions(
                 86,
                 gen_target.display_label,
             )
-        repaired_qs, repaired_nums = await _repair_quiz_questions(current_qs, issues, gen_target)
+        repaired_qs, repaired_nums = await _repair_quiz_questions(
+            current_qs, issues, gen_target, source_context=source_context
+        )
         # A repair request is only a proposal. Each disputed calculation
         # must independently authorize the proposed answer on the original item.
         disputed = outcome._required_checks.union(outcome._quiz_checks)
+        source_conflict_nums = {i.question_number for i in issues if i.verify_kind == "source_key_conflict"}
         for number in list(repaired_nums):
             old, new = current_qs[number - 1], repaired_qs[number - 1]
-            keys = [key for key in disputed if key[0] == number and key[1] != "blind"]
+            keys = [key for key in disputed if key[0] == number and key[1] not in ("blind", "source_key_conflict")]
+            if number in source_conflict_nums and not keys:
+                if new.stem != old.stem or new.options != old.options:
+                    repaired_qs[number - 1] = old
+                    repaired_nums.remove(number)
+                continue
             if not keys and number not in outcome._quiz_expected:
                 continue
             if (not keys or new.stem != old.stem or new.options != old.options or any(
@@ -1680,10 +2004,18 @@ async def verify_and_repair_quiz_questions(
 
         outcome._checked.clear()
         new_issues = audit_quiz_structure(current_qs)
+        if source_context.strip():
+            new_issues.extend(audit_quiz_source_key_conflicts(current_qs, source_context))
         new_issues.extend(await verify_current(6))
         if quality_mode == "deep":
-            new_issues.extend(await _run_l3_blind_critic_quiz(current_qs, effective_critic, outcome))
-        pending = _unrechecked_conflicts(issues, new_issues, outcome)
+            new_issues.extend(
+                await _run_l3_blind_critic_quiz(
+                    current_qs, effective_critic, outcome, source_context=source_context
+                )
+            )
+        pending = _unrechecked_conflicts(
+            [i for i in issues if i.verify_kind != "source_key_conflict"], new_issues, outcome
+        )
         issues = new_issues + pending
         if pending:
             break

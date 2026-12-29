@@ -21,6 +21,7 @@ from .db import WorkspaceStore
 from .forge.llm_bridge import (
     ForgeRuntimeTarget,
     call_forge_llm_with_runtime,
+    require_commit_login,
     resolve_forge_provider_runtime,
     try_parse_json_object,
 )
@@ -1190,6 +1191,7 @@ async def generate_course_concept_graph(
         raise WorkspaceError(502, "empty_graph", "模型未返回有效的概念节点，请重试。")
 
     with store.transaction(write=True) as conn:
+        require_commit_login(res)
         require_notebook(conn, notebook_id)
         created_nodes, created_edges = _persist_drafted_graph(
             conn,
@@ -1285,6 +1287,7 @@ async def enrich_course_concept_nodes(
         raise WorkspaceError(502, "empty_graph", "AI 未能补全所输入的概念，请重试。")
 
     with store.transaction(write=True) as conn:
+        require_commit_login(res)
         require_notebook(conn, notebook_id)
         created_nodes, created_edges = _persist_drafted_graph(
             conn,

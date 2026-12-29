@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { AlertTriangle, CheckCircle2, Link2 } from "lucide-react"
+import { AlertOctagon, AlertTriangle, CheckCircle2, ChevronDown, Link2 } from "lucide-react"
 import {
   estimateForgeEvidenceCoverage,
   type ForgeEvidenceCoverageResponse,
@@ -37,6 +37,31 @@ function formatContextWindowTag(ctx: number | null): string | null {
   return `${k}K 上下文`
 }
 
+function useIsNarrowViewport(breakpointPx = 600): boolean {
+  const [narrow, setNarrow] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false
+    if (typeof window.matchMedia === "function") {
+      return window.matchMedia(`(max-width: ${breakpointPx}px)`).matches
+    }
+    return window.innerWidth > 0 && window.innerWidth <= breakpointPx
+  })
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return
+    const mq = window.matchMedia(`(max-width: ${breakpointPx}px)`)
+    const update = () => setNarrow(mq.matches)
+    update()
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", update)
+      return () => mq.removeEventListener("change", update)
+    }
+    mq.addListener?.(update)
+    return () => mq.removeListener?.(update)
+  }, [breakpointPx])
+
+  return narrow
+}
+
 export function EvidenceCoverageNotice({
   notebookId,
   toolKind,
@@ -50,6 +75,8 @@ export function EvidenceCoverageNotice({
 }: EvidenceCoverageNoticeProps) {
   const [fetched, setFetched] = useState<ForgeEvidenceCoverageResponse | null>(null)
   const [issue, setIssue] = useState<string | null>(null)
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const isNarrow = useIsNarrowViewport(600)
   const sourceIdsKey = useMemo(() => [...sourceIds].sort().join(","), [sourceIds])
   const modelKey = useMemo(
     () =>
@@ -66,6 +93,10 @@ export function EvidenceCoverageNotice({
       modelSelection?.reasoning_effort,
     ],
   )
+
+  useEffect(() => {
+    setDetailsOpen(false)
+  }, [sourceIdsKey, modelKey])
 
   useEffect(() => {
     if (coverageOverride !== undefined) return
@@ -119,10 +150,14 @@ export function EvidenceCoverageNotice({
   }
 
   const ctxTag = formatContextWindowTag(coverage.model_context_window)
-  const truncatedItems = coverage.per_source_coverage.filter((item) => item.truncated)
+  const allItems = coverage.per_source_coverage ?? []
+  const truncatedItems = allItems.filter((item) => item.truncated)
+  const zeroIncludedItems = allItems.filter((item) => item.total_chars > 0 && item.included_chars <= 0)
   const overallPct = Math.max(0, Math.min(100, Math.round(coverage.coverage_ratio * 100)))
+  const isBlocking = overallPct === 0 || coverage.included_chars <= 0 || zeroIncludedItems.length > 0
 
-  if (!coverage.truncated) {
+  // Normal full-coverage state: compact single-line summary bar, per-file breakdown collapsed by default
+  if (!coverage.truncated && !isBlocking) {
     return (
       <div
         className={`sn-evidence-coverage is-full${className ? ` ${className}` : ""}`}
@@ -130,47 +165,155 @@ export function EvidenceCoverageNotice({
         data-testid="evidence-coverage-notice"
         data-state="full"
       >
-        <CheckCircle2 size={15} className="sn-evidence-coverage-icon" aria-hidden="true" />
-        <span className="sn-evidence-coverage-text">
-          已选 {coverage.source_count} 份资料共 {formatChineseCharCount(coverage.total_available_chars)} →{" "}
-          <strong>预计完整送入（100%）</strong>
-        </span>
-        {ctxTag && <span className="sn-evidence-coverage-badge">{ctxTag}</span>}
+        <div className="sn-evidence-coverage-bar">
+          <CheckCircle2 size={15} className="sn-evidence-coverage-icon" aria-hidden="true" />
+          <span className="sn-evidence-coverage-text">
+            已选 {coverage.source_count} 份资料共 {formatChineseCharCount(coverage.total_available_chars)} →{" "}
+            <strong>预计完整送入（100%）</strong>
+          </span>
+          <div className="sn-evidence-coverage-right">
+            {ctxTag && <span className="sn-evidence-coverage-badge">{ctxTag}</span>}
+            {allItems.length > 0 && (
+              <button
+                type="button"
+                className="sn-evidence-coverage-toggle"
+                aria-expanded={detailsOpen}
+                data-testid="evidence-coverage-toggle"
+                onClick={() => setDetailsOpen((prev) => !prev)}
+              >
+                <span>{detailsOpen ? "收起明细" : "查看明细"}</span>
+                <ChevronDown size={12} className={detailsOpen ? "is-open" : undefined} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+        {detailsOpen && allItems.length > 0 && (
+          <ul className="sn-evidence-coverage-list is-breakdown" data-testid="evidence-coverage-details">
+            {allItems.map((item) => {
+              const pct = Math.max(0, Math.min(100, Math.round(item.coverage_ratio * 100)))
+              return (
+                <li key={item.source_id} className="sn-evidence-coverage-file-row">
+                  <span className="sn-evidence-coverage-file-name" title={item.title}>{item.title}</span>
+                  <span className="sn-evidence-coverage-file-stat">
+                    {pct}%（{formatChineseCharCount(item.included_chars)} / {formatChineseCharCount(item.total_chars)}）
+                  </span>
+                </li>
+              )
+            })}
+          </ul>
+        )}
       </div>
+    )
+  }
+
+  // Blocking (0% or zero-included file) or partial truncation:
+  // - Blocking 0% files are ALWAYS pinned and directly visible (never hidden).
+  // - Non-0% truncated files use compact two-column rows with mobile-first folding & 220px scroll cap.
+  const blockingItems = isBlocking
+    ? zeroIncludedItems.length > 0
+      ? zeroIncludedItems
+      : allItems.length > 0
+        ? allItems
+        : truncatedItems
+    : []
+  const blockingIds = new Set(blockingItems.map((item) => item.source_id))
+  const foldableItems = isBlocking
+    ? truncatedItems.filter((item) => !blockingIds.has(item.source_id))
+    : truncatedItems
+  const defaultVisibleFoldable = isBlocking || isNarrow ? 0 : 2
+  const canFoldExtra = foldableItems.length > defaultVisibleFoldable
+  const visibleFoldableItems = canFoldExtra && !detailsOpen
+    ? foldableItems.slice(0, defaultVisibleFoldable)
+    : foldableItems
+  const toggleLabel = isBlocking
+    ? detailsOpen
+      ? "收起其余截断"
+      : `查看其余截断 (${foldableItems.length})`
+    : isNarrow
+      ? detailsOpen
+        ? "收起明细"
+        : `查看明细 (${foldableItems.length})`
+      : detailsOpen
+        ? "收起全部"
+        : `展开全部 (${foldableItems.length})`
+
+  const renderCompactRow = (item: (typeof allItems)[number], keyPrefix: string, isZeroRow = false) => {
+    const pct = isZeroRow
+      ? 0
+      : Math.max(0, Math.min(99, Math.round(item.coverage_ratio * 100)))
+    return (
+      <li
+        key={`${keyPrefix}-${item.source_id}`}
+        className={`sn-evidence-coverage-file-row${isZeroRow ? " is-zero" : ""}`}
+      >
+        <span className="sn-evidence-coverage-file-name" title={item.title}>{item.title}</span>
+        <span className="sn-evidence-coverage-file-stat">
+          <strong>{pct}%</strong>（{formatChineseCharCount(item.included_chars)} / {formatChineseCharCount(item.total_chars)}）
+        </span>
+      </li>
     )
   }
 
   return (
     <div
-      className={`sn-evidence-coverage is-truncated${className ? ` ${className}` : ""}`}
-      role="status"
+      className={`sn-evidence-coverage ${isBlocking ? "is-blocking" : "is-truncated"}${className ? ` ${className}` : ""}`}
+      role={isBlocking ? "alert" : "status"}
       data-testid="evidence-coverage-notice"
-      data-state="truncated"
+      data-state={isBlocking ? "blocking" : "truncated"}
     >
       <div className="sn-evidence-coverage-head">
-        <AlertTriangle size={15} className="sn-evidence-coverage-icon" aria-hidden="true" />
+        {isBlocking ? (
+          <AlertOctagon size={15} className="sn-evidence-coverage-icon" aria-hidden="true" />
+        ) : (
+          <AlertTriangle size={15} className="sn-evidence-coverage-icon" aria-hidden="true" />
+        )}
         <span className="sn-evidence-coverage-title">
-          部分资料超出当前模型单次输入预算（整体预计送入 {overallPct}%）
+          {isBlocking
+            ? `高风险提示：存在 0% 送入资料（整体预计送入 ${overallPct}%），请更换更大上下文模型或精简资料`
+            : `部分资料超出当前模型单次输入预算（整体预计送入 ${overallPct}%）`}
         </span>
-        {ctxTag && <span className="sn-evidence-coverage-badge">{ctxTag}</span>}
+        <div className="sn-evidence-coverage-right">
+          {ctxTag && <span className="sn-evidence-coverage-badge">{ctxTag}</span>}
+          {canFoldExtra && (
+            <button
+              type="button"
+              className="sn-evidence-coverage-toggle"
+              aria-expanded={detailsOpen}
+              data-testid="evidence-coverage-toggle"
+              onClick={() => setDetailsOpen((prev) => !prev)}
+            >
+              <span>{toggleLabel}</span>
+              <ChevronDown size={12} className={detailsOpen ? "is-open" : undefined} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
-      <ul className="sn-evidence-coverage-list">
-        {truncatedItems.map((item) => {
-          const pct = Math.max(0, Math.min(99, Math.round(item.coverage_ratio * 100)))
-          return (
-            <li key={item.source_id}>
-              <strong>{item.title}</strong> 预计仅送入 <strong>{pct}%</strong>（
-              {formatChineseCharCount(item.included_chars)} / {formatChineseCharCount(item.total_chars)}
-              ），建议切换更大上下文模型或按章节拆卷
-            </li>
-          )
-        })}
-      </ul>
+      {blockingItems.length > 0 && (
+        <ul
+          className="sn-evidence-coverage-list is-breakdown is-blocking-list"
+          data-testid="evidence-coverage-blocking-list"
+        >
+          {blockingItems.map((item) => renderCompactRow(item, "zero", true))}
+        </ul>
+      )}
+      {visibleFoldableItems.length > 0 && (
+        <ul
+          className={`sn-evidence-coverage-list is-breakdown${detailsOpen ? " is-scrollable" : ""}`}
+          data-testid="evidence-coverage-details"
+        >
+          {visibleFoldableItems.map((item) => renderCompactRow(item, "trunc", false))}
+        </ul>
+      )}
       {coverage.pairing_active && (
         <div className="sn-evidence-coverage-pairing">
           <Link2 size={13} aria-hidden="true" />
           <span>已启用原卷题号锚点配对：完整保留短原卷，并优先提取对应题号的连续答案解析。</span>
         </div>
+      )}
+      {!isBlocking && (
+        <p className="sn-evidence-coverage-advice" data-testid="evidence-coverage-advice">
+          建议切换更大上下文模型、精简资料或按章节拆卷
+        </p>
       )}
     </div>
   )

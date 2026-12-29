@@ -5,14 +5,17 @@ import { normalizeHexColor } from "./accentColor"
 import {
   FONT_DEFAULTS,
   isReadingLatinFont,
+  isReadingWeight,
   isReadingZhFont,
   isUiLatinFont,
   isUiZhFont,
   type ReadingLatinFontId,
+  type ReadingWeight,
   type ReadingZhFontId,
   type UiLatinFontId,
   type UiZhFontId,
 } from "./fonts/fontCatalog"
+export type { ReadingWeight } from "./fonts/fontCatalog"
 
 export type ThemeMode = "light" | "dark" | "system"
 export type DeviceProfile = "desktop" | "tablet" | "mobile"
@@ -30,10 +33,10 @@ export const EXTRA_ACCENTS = {
   graphite: { label: "石墨灰", swatch: "#444a50" },
 } as const
 export const READING_PAPERS = {
-  white: ["纯白", "#ffffff", "#1b2424"],
+  white: ["纯白", "#ffffff", "#1f1f1f"],
   warm: ["暖白", "#fffbf2", "#262521"],
   parchment: ["羊皮纸", "#f6edd8", "#2f2920"],
-  sage: ["灰绿", "#ebf3ed", "#192b27"],
+  sage: ["灰绿", "#ebf3ed", "#1e2624"],
 } as const
 export type ReadingPaper = keyof typeof READING_PAPERS
 export const MIN_READING_SIZE = 10
@@ -131,6 +134,7 @@ export interface WorkspacePreferences {
   pdfFlowSize: number
   readingZhFont: ReadingZhFontId
   readingLatinFont: ReadingLatinFontId
+  readingWeight?: ReadingWeight
   uiZhFont: UiZhFontId
   uiLatinFont: UiLatinFontId
   instantGrade: boolean
@@ -192,6 +196,7 @@ export const DEVICE_APPEARANCE_KEYS = [
   "readingWidth",
   "readingZhFont",
   "readingLatinFont",
+  "readingWeight",
   "uiZhFont",
   "uiLatinFont",
   "courseArt",
@@ -390,6 +395,7 @@ export function sanitizePreferences(
       ? Number(obj.pdfFlowSize.toFixed(READING_SIZE_DECIMALS)) : defaults.pdfFlowSize,
     readingZhFont: isReadingZhFont(obj.readingZhFont) ? obj.readingZhFont : FONT_DEFAULTS.readingZhFont,
     readingLatinFont: isReadingLatinFont(obj.readingLatinFont) ? obj.readingLatinFont : FONT_DEFAULTS.readingLatinFont,
+    ...(isReadingWeight(obj.readingWeight) ? { readingWeight: obj.readingWeight } : {}),
     uiZhFont: isUiZhFont(obj.uiZhFont) ? obj.uiZhFont : FONT_DEFAULTS.uiZhFont,
     uiLatinFont: isUiLatinFont(obj.uiLatinFont) ? obj.uiLatinFont : FONT_DEFAULTS.uiLatinFont,
     instantGrade: typeof obj.instantGrade === "boolean" ? obj.instantGrade : defaults.instantGrade,

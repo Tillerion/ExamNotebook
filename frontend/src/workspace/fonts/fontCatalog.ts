@@ -30,6 +30,19 @@ export type UiZhFontId =
 
 export type UiLatinFontId = "google-sans" | "outfit" | "system-sans"
 
+export type ReadingWeight = 400 | 450 | 500
+
+export const READING_WEIGHT_OPTIONS: readonly {
+  value: ReadingWeight
+  label: string
+}[] = [
+  { value: 400, label: "标准 400" },
+  { value: 450, label: "稍厚 450" },
+  { value: 500, label: "中等 500" },
+] as const
+
+export type ReadingZhWeightMode = "variable" | "static-multi" | "static-single"
+
 export type FontPresetId = "academic" | "modern" | "soft" | "classic-exam"
 
 export interface FontPreferenceSelection {
@@ -47,6 +60,8 @@ export interface ReadingZhFontOption {
   synthesis: "none" | "auto"
   visualScale: number
   katexScale: number
+  supportedWeights: readonly ReadingWeight[]
+  weightMode: ReadingZhWeightMode
   requiresLocalProbe?: boolean
   probeFamily?: string
 }
@@ -86,29 +101,35 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
   {
     id: "wenyuan-serif",
     label: "文渊宋体",
-    hint: "出版级 · 真粗体阶梯",
+    hint: "出版级 · 原生 400/500/600/700 阶梯",
     family: '"SNWenYuanSerifSC", "WenYuan Serif SC", "Songti SC", "SimSun", serif',
     synthesis: "none",
     visualScale: 1.0,
     katexScale: 1.07,
+    supportedWeights: [400, 500],
+    weightMode: "static-multi",
   },
   {
     id: "wenyuan-sans",
     label: "文渊黑体",
-    hint: "清晰锐利 · 真粗体阶梯",
+    hint: "清晰锐利 · 可变字重无级调节",
     family: '"SNWenYuanSansSC", "WenYuan Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
     synthesis: "none",
     visualScale: 1.0,
     katexScale: 1.06,
+    supportedWeights: [400, 450, 500],
+    weightMode: "variable",
   },
   {
     id: "wenyuan-rounded",
     label: "文渊圆体",
-    hint: "温润柔边 · 长时间护眼",
+    hint: "温润柔边 · 可变字重无级调节",
     family: '"SNWenYuanRoundedSC", "WenYuan Rounded SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
     synthesis: "none",
     visualScale: 1.0,
     katexScale: 1.06,
+    supportedWeights: [400, 450, 500],
+    weightMode: "variable",
   },
   {
     id: "harmonyos-sans",
@@ -118,6 +139,8 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
     synthesis: "none",
     visualScale: 1.0,
     katexScale: 1.06,
+    supportedWeights: [400, 500],
+    weightMode: "static-multi",
     requiresLocalProbe: true,
     probeFamily: "HarmonyOS Sans SC",
   },
@@ -129,6 +152,8 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
     synthesis: "none",
     visualScale: 1.0,
     katexScale: 1.06,
+    supportedWeights: [400],
+    weightMode: "static-single",
   },
   {
     id: "system-simsun",
@@ -138,6 +163,8 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
     synthesis: "auto",
     visualScale: 1.0,
     katexScale: 1.05,
+    supportedWeights: [400],
+    weightMode: "static-single",
   },
   {
     id: "system-kaiti",
@@ -147,6 +174,8 @@ export const READING_ZH_FONTS: readonly ReadingZhFontOption[] = [
     synthesis: "auto",
     visualScale: 1.06,
     katexScale: 1.02,
+    supportedWeights: [400],
+    weightMode: "static-single",
   },
 ] as const
 
@@ -317,6 +346,87 @@ export function isUiLatinFont(value: unknown): value is UiLatinFontId {
   return typeof value === "string" && UI_LATIN_MAP.has(value as UiLatinFontId)
 }
 
+export function isReadingWeight(value: unknown): value is ReadingWeight {
+  return value === 400 || value === 450 || value === 500
+}
+
+export interface ResolvedReadingWeight {
+  preferred: ReadingWeight | undefined
+  effective: ReadingWeight | undefined
+  supported: readonly ReadingWeight[]
+  weightMode: ReadingZhWeightMode
+  snapped: boolean
+  reason: string
+}
+
+/**
+ * Separates user-saved readingWeight preference from the effective rendered weight
+ * for the active Chinese reading font. Never erases the saved preference when
+ * switching to a single-weight font, and never requests synthetic fake bold.
+ */
+export function resolveReadingWeight(
+  readingZhFont: ReadingZhFontId,
+  preferred?: ReadingWeight,
+): ResolvedReadingWeight {
+  const opt = getReadingZhFontOption(readingZhFont)
+  const supported = opt.supportedWeights
+  const weightMode = opt.weightMode
+
+  if (preferred === undefined || !isReadingWeight(preferred)) {
+    const reason =
+      weightMode === "static-single"
+        ? `当前字体「${opt.label}」仅含标准字重 400（不启用假加粗）`
+        : weightMode === "variable"
+          ? "当前默认（对话/笔记 400 · 教材/测验 500），支持 400 / 450 / 500 连续调节"
+          : `当前默认（对话/笔记 400 · 教材/测验 500），「${opt.label}」原生支持 400 / 500`
+    return {
+      preferred: undefined,
+      effective: undefined,
+      supported,
+      weightMode,
+      snapped: false,
+      reason,
+    }
+  }
+
+  if (supported.includes(preferred)) {
+    const detail =
+      weightMode === "variable"
+        ? "可变字体无级渲染"
+        : weightMode === "static-multi"
+          ? `「${opt.label}」原生分片渲染`
+          : `「${opt.label}」标准字重`
+    return {
+      preferred,
+      effective: preferred,
+      supported,
+      weightMode,
+      snapped: false,
+      reason: `偏好 ${preferred} → 生效 ${preferred}（${detail}）`,
+    }
+  }
+
+  if (preferred === 450 && supported.includes(500)) {
+    return {
+      preferred,
+      effective: 500,
+      supported,
+      weightMode,
+      snapped: true,
+      reason: `偏好 450 → 生效 500（「${opt.label}」原生 400 / 500，切回可变字体自动恢复 450）`,
+    }
+  }
+
+  return {
+    preferred,
+    effective: 400,
+    supported,
+    weightMode,
+    snapped: true,
+    reason: `偏好 ${preferred} → 生效 400（「${opt.label}」仅含标准字重，不启用假加粗；切回支持字体自动恢复）`,
+  }
+}
+
 export function normalizeFontPreferences(
   raw: Partial<Record<keyof FontPreferenceSelection, unknown>> | null | undefined,
 ): FontPreferenceSelection {
@@ -375,18 +485,20 @@ export function getUiLatinFontOption(id: UiLatinFontId): UiLatinFontOption {
  * Only whitelisted catalog entries can ever be emitted; raw strings are never concatenated.
  */
 export function getFontPreferenceCssVars(
-  prefs: Partial<FontPreferenceSelection>,
+  prefs: Partial<FontPreferenceSelection & { readingWeight?: ReadingWeight }>,
 ): Record<string, string> {
   const safe = normalizeFontPreferences(prefs)
   const rZh = getReadingZhFontOption(safe.readingZhFont)
   const rLat = getReadingLatinFontOption(safe.readingLatinFont)
   const uZh = getUiZhFontOption(safe.uiZhFont)
   const uLat = getUiLatinFontOption(safe.uiLatinFont)
+  const safeWeight = isReadingWeight(prefs.readingWeight) ? prefs.readingWeight : undefined
+  const resolvedWeight = resolveReadingWeight(safe.readingZhFont, safeWeight)
 
   const readingStack = `${rLat.family}, ${rZh.family}`
   const uiStack = `${uLat.family}, ${uZh.family}`
 
-  return {
+  const vars: Record<string, string> = {
     "--sn-font-serif": readingStack,
     "--sn-font-book-serif": readingStack,
     "--sn-font-sans": uiStack,
@@ -395,6 +507,11 @@ export function getFontPreferenceCssVars(
     "--sn-katex-scale": String(rZh.katexScale),
     "--sn-reading-font-numeric": rLat.tabularNumeric ? "tabular-nums" : "normal",
   }
+  if (resolvedWeight.preferred !== undefined && resolvedWeight.effective !== undefined) {
+    vars["--sn-reading-weight"] = String(resolvedWeight.preferred)
+    vars["--sn-reading-weight-effective"] = String(resolvedWeight.effective)
+  }
+  return vars
 }
 
 const localFontProbeCache = new Map<string, boolean>()

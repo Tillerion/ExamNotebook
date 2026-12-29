@@ -49,8 +49,10 @@
 .sn-workspace .sn-mhub-model-row,.sn-workspace .sn-mhub-model-right,.sn-workspace .sn-v2-seg-group{flex-wrap:wrap}
 .sn-workspace .sn-v2-slot-row .sn-choice{width:100%;max-width:380px}
 
-.sn-workspace .sn-keys>div{padding-bottom:5px;margin:5px 0}
-.sn-workspace .sn-keys button[aria-label]{border:1px solid var(--sn-border);background:var(--sn-surface-hover);min-width:105px}
+.sn-workspace .sn-keys>div{padding:10px 0;margin:0}
+.sn-workspace .sn-keys .sn-keys-head{padding-top:2px;color:var(--sn-ink-muted)}
+.sn-workspace .sn-keys .sn-keys-label{font-size:calc(13.5px * var(--sn-scale, 1));font-weight:550;color:var(--sn-ink)}
+.sn-workspace .sn-keys button[aria-label]{border:1px solid var(--sn-border-strong);background:var(--sn-surface-rail);min-width:108px;font-family:var(--sn-font-mono, ui-monospace, monospace);font-size:calc(12px * var(--sn-scale, 1));font-weight:600;border-radius:7px;letter-spacing:0.01em}
 .sn-workspace .sn-mhub-side-name{white-space:normal;overflow-wrap:anywhere;text-overflow:clip}
 .sn-workspace .sn-quick-nav-btn svg,.sn-workspace .sn-home-collections button svg,.sn-workspace .sn-forge-tool-tile svg{color:var(--sn-accent)}
 .sn-workspace .sn-settings-center .sn-settings-nav{min-height:0}

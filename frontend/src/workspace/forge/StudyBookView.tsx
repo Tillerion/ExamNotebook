@@ -1,15 +1,16 @@
 import { documentPinch } from "../documentPinch"
 import { hasActiveTextSelection } from "../useSwipePager"
 import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
+import { SelectDropdown, SettingSwitch, type SelectDropdownOption } from "../components"
 import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate, Settings2 } from "lucide-react"
 import { HeaderFold } from "../HeaderFold"
 import {ActionPanel} from "../TouchOptions"
 import {ReaderSlot} from "../ReaderBar"
-import {storage as scopedBookStorage} from "../../cloud/client"
-import { Choice } from "./../Choice"
+import {supports, storage as scopedBookStorage} from "../../cloud/client"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { BookPublication, hasHandout } from "./BookPublication"
+import { ChapterMaterialPreview } from "./ChapterMaterialPreview"
 import { GradingContext, ReadingActions } from "../StudyPreferences"
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
@@ -55,7 +56,7 @@ import { SaveToNoteDialog } from "../journal/rich/SaveToNoteDialog"
 import { RichMarkdownDocument } from "../journal/v4/RichMarkdownDocument"
 import { SafeMarkdownContent } from "../markdown"
 import { DraftCardSkeleton } from "../motion"
-import { StudySourceLink, useNotebookSourcesForCitations } from "./SourceChip"
+import { listSources } from "../sources/sourcesApi"
 import { BookLayoutPopover } from "./BookLayoutPopover"
 import { BookPaginatedReader } from "./BookPaginatedReader"
 import { BookSelectionBar, type BookSelectionContext } from "./BookSelectionBar"
@@ -170,19 +171,43 @@ function writingStyleHint(style: BookWritingStyle): string {
   return found ? found.hint : ""
 }
 
-function ChapterCitations({ notebookId, references, onOpenSource }: {
+interface BookEvidence {
+  sources: Array<{ id: string; filename: string; version: number; page: number | null; location: string; excerpt: string }>
+  gaps: string[]
+  selection: string[] | null
+}
+
+function ChapterCitations({ notebookId, evidence, references, onOpenSource }: {
   notebookId: string
+  evidence?: BookEvidence
   references: string[]
   onOpenSource: StudyBookViewProps["onOpenSource"]
 }) {
-  const sources = useNotebookSourcesForCitations(notebookId)
-  return <div className="sn-book-source-list">
-    {references.map(ref => (
-      <div key={ref} className="sn-book-source-chip">
-        <span>{ref}</span>
-        <StudySourceLink citation={ref} sources={sources} onOpenSource={onOpenSource} />
+  const [warning, setWarning] = useState("")
+  const open = async (item: BookEvidence["sources"][number]) => {
+    try {
+      const current = (await listSources(notebookId)).find(s => s.id === item.id)
+      if (!current || current.version !== item.version || current.index_status !== "ready") {
+        setWarning(item.filename + " 已换版或不可用，无法打开编写时的原文。")
+        return
+      }
+      setWarning("")
+      onOpenSource?.(item.id, item.page ?? undefined)
+    } catch {
+      setWarning("暂时无法核对资料版本，请稍后重试。")
+    }
+  }
+  return <div className="sn-book-source-list sn-book-evidence">
+    {warning && <p role="alert">{warning}</p>}
+    {evidence?.sources.map((item, i) => (
+      <div key={i} style={{ overflowWrap: "anywhere" }}>
+        <button type="button" className="sn-forge-link-btn" disabled={!onOpenSource} onClick={() => void open(item)}>
+          S{i + 1} · {item.filename} v{item.version} · {item.location}{!item.page && "（无可靠页码，仅打开文件）"}
+        </button>
+        <p>{item.excerpt}</p>
       </div>
     ))}
+    {references.length > 0 && <p>正文标注{!evidence && "（旧版未记录资料版本，无法核对链接）"} · {references.join("、")}</p>}
   </div>
 }
 
@@ -369,6 +394,8 @@ export function StudyBookView({
   const [outlineStyle, setOutlineStyle] = useState<BookWritingStyle>("follow_personalization")
   const [outlineCustomStyleNote, setOutlineCustomStyleNote] = useState("")
   const [outlineRows, setOutlineRows] = useState<OutlineDraftRow[]>([])
+  const [chapterChoice, setChapterChoice] = useState<{ chapter: string; ids: string[] }>()
+  const [approvedVersions, setApprovedVersions] = useState("")
   const [outlineSourceIds, setOutlineSourceIds] = useState<string[]>([])
   const [outlineSourcesOpen, setOutlineSourcesOpen] = useState(false)
   const [suggestingGoalRowIdx, setSuggestingGoalRowIdx] = useState<number | "all" | null>(null)
@@ -477,6 +504,7 @@ export function StudyBookView({
     setOutlineCustomStyleNote(resolvedNote)
     setDefaultStyleDraft(resolvedStyle)
     setDefaultStyleNoteDraft(resolvedNote)
+    setApprovedVersions("")
     setOutlineSourceIds(book.source_ids ?? [])
     setOutlineRows(
       book.chapters.map((c) => ({
@@ -925,6 +953,16 @@ export function StudyBookView({
     [activeChapterVariants],
   )
 
+  const knownVersions = activeBook?.meta?.source_versions as Record<string, number> | undefined
+  const selectedVersions = Object.fromEntries(sources.filter(s => outlineSourceIds.includes(s.id)).map(s => [s.id, s.version]))
+  const changedFiles = sources.filter(s => outlineSourceIds.includes(s.id) && activeBook?.source_ids.includes(s.id)
+    && knownVersions?.[s.id] !== s.version)
+  const approvalKey = JSON.stringify(selectedVersions)
+  const chapterIds = chapterChoice && chapterChoice.chapter === activeChapter?.id ? chapterChoice.ids : undefined
+
+  const chapterEvidence = activeChapter
+    ? (activeBook?.meta?.chapter_evidence as Record<string, BookEvidence> | undefined)?.[activeChapter.id]
+    : undefined
   const chapterSourceRefs = useMemo(() => {
     if (!activeChapter) return []
     const seen = new Set<string>()
@@ -937,6 +975,7 @@ export function StudyBookView({
     return Array.from(seen)
   }, [activeChapter])
 
+  const evidenceCount = chapterEvidence?.sources.length || chapterSourceRefs.length
   const nonSkippedChapters = useMemo(
     () => (activeBook ? activeBook.chapters.filter((c) => c.status !== "skipped") : []),
     [activeBook],
@@ -988,6 +1027,9 @@ export function StudyBookView({
       ...(widgetModeTouched ? { widget_mode: widgetModeDraft } : {}),
       chapter_count_hint: chapterCountMode === "fixed" ? chapterCountFixed : null,
       source_ids: allowFreeGen ? [] : selectedSourceIds,
+      source_versions: allowFreeGen ? {} : Object.fromEntries(
+        sources.filter(s => selectedSourceIds.includes(s.id)).map(s => [s.id, s.version]),
+      ),
       extra_prompt: extraPrompt.trim(),
       allow_free_generation: allowFreeGen,
       focus_weak_points: focusWeakPoints,
@@ -1036,6 +1078,11 @@ export function StudyBookView({
       setError("请至少保留 1 个有效章节。")
       return null
     }
+    if (changedFiles.length && approvedVersions !== approvalKey) {
+      setOutlineSourcesOpen(true)
+      setError("资料已换版或缺少版本记录，请核对当前版本或取消勾选后再保存。")
+      return null
+    }
     setBusyMsg("正在保存章节目录调整…")
     setError(null)
     try {
@@ -1046,6 +1093,7 @@ export function StudyBookView({
         writing_style: outlineStyle,
         custom_style_note: outlineCustomStyleNote.trim(),
         source_ids: outlineSourceIds,
+        source_versions: selectedVersions,
         chapters: cleanRows.map((r) => ({
           id: r.id,
           title: r.title.trim(),
@@ -1272,6 +1320,11 @@ export function StudyBookView({
     saveAsDefault = false,
   ) => {
     if (!activeBook || compilingChapterId || activeBookCompileJob) return
+    const override = chapterId === activeChapter?.id ? chapterIds : undefined
+    if (override && !override.length) {
+      setError("请至少选择一份本章资料，或恢复自动取材。")
+      return
+    }
     const prevBookSnapshot = activeBook
     const targetChapter = activeBook.chapters.find((c) => c.id === chapterId)
     const hadReadyContent = Boolean(targetChapter && targetChapter.status === "ready" && targetChapter.blocks.length > 0)
@@ -1292,6 +1345,7 @@ export function StudyBookView({
         await onStartForgeJob("study_book_compile_chapter", `编排${chLabel} · ${activeBook.title}`, {
           book_id: activeBook.id,
           chapter_id: chapterId,
+          source_ids: override,
           force,
           writing_style: styleOverride,
           save_as_book_default: saveAsDefault,
@@ -1310,6 +1364,7 @@ export function StudyBookView({
 
     try {
       const updated = await compileStudyBookChapter(notebookId, activeBook.id, chapterId, {
+        source_ids: override,
         force,
         writing_style: styleOverride,
         save_as_book_default: saveAsDefault,
@@ -1567,15 +1622,23 @@ export function StudyBookView({
     }
   }
 
-  const handleManualSaveMistake = async (blockId: string, questionId: string, userAnswer: string) => {
+  const handleManualSaveMistake = async (
+    blockId: string,
+    questionId: string,
+    userAnswer: string,
+    isCorrect?: boolean,
+  ) => {
     if (!activeBook) return
     const key = `${blockId}:${questionId}`
     setSavingMistakeKey(key)
     setError(null)
+    const saveAsGood = isCorrect === true
     try {
       const res = await saveStudyBookMistake(notebookId, activeBook.id, blockId, {
         question_id: questionId,
         user_answer: userAnswer,
+        ...(typeof isCorrect === "boolean" ? { is_correct: isCorrect } : {}),
+        save_as: saveAsGood ? "good" : "mistake",
       })
       const synced: BookDetailItem = {
         ...activeBook,
@@ -1586,7 +1649,16 @@ export function StudyBookView({
       }
       bookDetailCache.set(synced.id, synced)
       setActiveBook(synced)
-      setNotice(res.added ? "已手动加入本课错题本！" : "这道题已在你的错题本中。")
+      const isGood = res.as_good ?? saveAsGood
+      setNotice(
+        res.added
+          ? isGood
+            ? "已作为好题收藏到错题本（不计答错）！"
+            : "已手动加入本课错题本！"
+          : isGood
+            ? "这道好题已在你的收藏中。"
+            : "这道题已在你的错题本中。",
+      )
       onForgeDataChanged?.()
     } catch (err) {
       setError(err instanceof Error ? err.message : "加入错题本失败")
@@ -1921,14 +1993,27 @@ export function StudyBookView({
           <div className="sn-forge-header-actions">
             {creatingMode && books.length===1 && <button type="button" className="sn-btn"
               onClick={()=>void openBookById(books[0].id)}>返回《{books[0].title}》</button>}
-            {books.length>1 && <Choice aria-label="切换本课教材" value={activeBook?.id??""}
-              onChange={e=>{
-                const b=books.find(item=>item.id===e.target.value)
-                if(b) {if(onOpenItemInTab)onOpenItemInTab(b.id,b.title);else void openBookById(b.id)}
-              }}>
-              {!activeBook&&<option value="" disabled>选择教材</option>}
-              {books.map(b=><option key={b.id} value={b.id}>{b.title} · 已编 {b.ready_chapters} 章 · {new Date(b.created_at).toLocaleString()}</option>)}
-            </Choice>}
+            {books.length>1 && <SelectDropdown<string>
+              ariaLabel="切换本课教材"
+              size="compact"
+              width="auto"
+              options={[
+                ...(!activeBook ? [{ value: "", label: "选择教材", disabled: true }] : []),
+                ...books.map((b) => ({
+                  value: b.id,
+                  label: `${b.title} · 已编 ${b.ready_chapters} 章`,
+                  description: new Date(b.created_at).toLocaleString(),
+                })),
+              ]}
+              value={activeBook?.id ?? ""}
+              onChange={(id) => {
+                const b = books.find((item) => item.id === id)
+                if (b) {
+                  if (onOpenItemInTab) onOpenItemInTab(b.id, b.title)
+                  else void openBookById(b.id)
+                }
+              }}
+            />}
             <ReaderSlot group="new"><Button data-new-only={!activeBook || undefined}
               type="button"
               size="sm"
@@ -2023,30 +2108,43 @@ export function StudyBookView({
               )}
             <section className="sn-core-option">
             <h3><LayoutTemplate size={17} aria-hidden="true"/>每章篇幅</h3>
-                <div className="sn-book-depth-grid" role="radiogroup" aria-label="教材篇幅档位">
-                  {BOOK_DEPTH_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={depthPreset === opt.value}
-                      className={`sn-book-depth-card${depthPreset === opt.value ? " is-active" : ""}`}
-                      onClick={() => {
-                        setDepthPreset(opt.value)
-                        if (!widgetModeTouched) {
-                          setWidgetModeDraft(opt.defaultWidgetMode)
-                        }
-                      }}
-                      data-testid={`book-depth-${opt.value}`}
-                    >
-                      <div className="sn-book-depth-head">
-                        <strong>{opt.label}</strong>
-                        <span className="sn-mono">{opt.badge}</span>
-                      </div>
-                      <p>{opt.hint}</p>
-                    </button>
-                  ))}
+                <div className="sn-book-depth-strip" role="radiogroup" aria-label="教材篇幅档位">
+                  {BOOK_DEPTH_OPTIONS.map((opt) => {
+                    const compactRange =
+                      opt.value === "exam_sprint"
+                        ? "1.5–2.5 千字"
+                        : opt.value === "standard"
+                          ? "3–5.5 千字"
+                          : "5–8.5 千字"
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={depthPreset === opt.value}
+                        className={`sn-book-depth-pill${depthPreset === opt.value ? " is-active" : ""}`}
+                        onClick={() => {
+                          setDepthPreset(opt.value)
+                          if (!widgetModeTouched) {
+                            setWidgetModeDraft(opt.defaultWidgetMode)
+                          }
+                        }}
+                        data-testid={`book-depth-${opt.value}`}
+                      >
+                        <span className="sn-book-depth-pill-name">
+                          <span>{opt.label}</span>
+                          {opt.value === "standard" && (
+                            <span className="sn-book-depth-rec">推荐</span>
+                          )}
+                        </span>
+                        <span className="sn-mono sn-book-depth-pill-spec">{compactRange}</span>
+                      </button>
+                    )
+                  })}
                 </div>
+                <p className="sn-book-depth-hint" data-testid="book-depth-active-hint">
+                  {BOOK_DEPTH_OPTIONS.find((o) => o.value === depthPreset)?.hint}
+                </p>
             </section>
             <section className="sn-core-option secondary">
             <h3><Settings2 size={17} aria-hidden="true"/>章节规划</h3>
@@ -2167,17 +2265,16 @@ export function StudyBookView({
                   data-testid="book-create-custom-style-note"
                 />
               </div>
-              <label className="sn-forge-checkbox-row">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row">
+                <span className="sn-forge-switch-copy">
+                  <strong>不限定本课来源</strong>
+                  <small>允许基于通用教材知识自由规划目录</small>
+                </span>
+                <SettingSwitch
                   checked={allowFreeGen}
                   onChange={(e) => setAllowFreeGen(e.target.checked)}
                 />
-                <span>不限定本课来源（允许基于通用教材知识自由规划目录）</span>
               </label>
-
-
-
 
               <label className="sn-forge-field">
                 <span>补充编排要求（可选）</span>
@@ -2190,13 +2287,15 @@ export function StudyBookView({
                 />
               </label>
 
-              <label className="sn-forge-checkbox-row">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row">
+                <span className="sn-forge-switch-copy">
+                  <strong>优先标注本课薄弱章节</strong>
+                  <small>结合学情档案将薄弱点标为重点深讲</small>
+                </span>
+                <SettingSwitch
                   checked={focusWeakPoints}
                   onChange={(e) => setFocusWeakPoints(e.target.checked)}
                 />
-                <span>结合本课薄弱知识点，优先将薄弱章节标为「重点深讲」</span>
               </label>
             </CustomOptions>
               <div className="sn-plan-submit sn-forge-submit-row">
@@ -2244,38 +2343,34 @@ export function StudyBookView({
                   data-testid="book-outline-title-input"
                 />
               </label>
-              <label className="sn-forge-field" style={{ flex: 1 }}>
+              <div className="sn-forge-field" style={{ flex: 1 }}>
                 <span>篇幅档位</span>
-                <Choice
-                  className="sn-forge-select"
+                <SelectDropdown<BookDepthPreset>
+                  ariaLabel="篇幅档位"
+                  size="compact"
+                  width="full"
+                  options={BOOK_DEPTH_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
                   value={outlineDepth}
-                  onChange={(e) => setOutlineDepth(e.target.value as BookDepthPreset)}
-                >
-                  {BOOK_DEPTH_OPTIONS.map((o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.label}
-                    </option>
-                  ))}
-                </Choice>
-              </label>
-              <label className="sn-forge-field" style={{ flex: 1 }}>
+                  onChange={(val) => setOutlineDepth(val)}
+                />
+              </div>
+              <div className="sn-forge-field" style={{ flex: 1 }}>
                 <span>默认风格</span>
-                <Choice
-                  className="sn-forge-select"
+                <SelectDropdown<BookWritingStyle>
+                  ariaLabel="默认风格"
+                  size="compact"
+                  width="full"
+                  options={BOOK_WRITING_STYLE_GROUPS.flatMap((grp): SelectDropdownOption<BookWritingStyle>[] =>
+                    BOOK_WRITING_STYLE_OPTIONS.filter((o) => o.group === grp.key).map((o) => ({
+                      value: o.value,
+                      label: o.label,
+                      group: grp.label,
+                    })),
+                  )}
                   value={outlineStyle}
-                  onChange={(e) => setOutlineStyle(e.target.value as BookWritingStyle)}
-                >
-                  {BOOK_WRITING_STYLE_GROUPS.map((grp) => (
-                    <optgroup key={grp.key} label={grp.label}>
-                      {BOOK_WRITING_STYLE_OPTIONS.filter((o) => o.group === grp.key).map((o) => (
-                        <option key={o.value} value={o.value}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </Choice>
-              </label>
+                  onChange={(val) => setOutlineStyle(val)}
+                />
+              </div>
             </div>
 
             <div className="sn-forge-inline-controls">
@@ -2647,6 +2742,13 @@ export function StudyBookView({
 
               {outlineSourcesOpen && sources.length > 0 && (
                 <div className="sn-book-outline-sources-box" data-testid="book-outline-sources-picker">
+                  {changedFiles.length > 0 && (
+                    <label>
+                      <input type="checkbox" checked={approvedVersions === approvalKey}
+                        onChange={e => setApprovedVersions(e.target.checked ? approvalKey : "")} />
+                      确认使用当前版本 {changedFiles.map(s => s.filename + " v" + s.version).join("、")}
+                    </label>
+                  )}
                   <ForgeSourcePicker
                     notebookId={notebookId}
                     label="本书关联的课程资料（后续补传新章节课件后，可在此勾入并保存）"
@@ -3050,12 +3152,19 @@ export function StudyBookView({
                 {navigation && <button type="button" className="sn-book-chrome-btn" title="返回课程首页"
                   aria-label="返回课程首页" onClick={navigation.home}><ArrowLeft size={17}/></button>}
                   {books.length > 1 && (
-                    <Choice
-                      aria-label="切换本课教材"
-                      className="sn-book-switcher-select" summary={activeBook.title}
+                    <SelectDropdown<string>
+                      ariaLabel="切换本课教材"
+                      size="compact"
+                      width="auto"
+                      className="sn-book-switcher-select"
+                      options={books.map((b) => ({
+                        value: b.id,
+                        label: b.title,
+                        description: `已编 ${b.ready_chapters} 章 · ${new Date(b.created_at).toLocaleString()}`,
+                      }))}
                       value={activeBook.id}
-                      onChange={(e) => {
-                        const target = books.find((b) => b.id === e.target.value)
+                      onChange={(id) => {
+                        const target = books.find((b) => b.id === id)
                         if (!target) return
                         if (onOpenItemInTab) {
                           onOpenItemInTab(target.id, target.title)
@@ -3063,13 +3172,7 @@ export function StudyBookView({
                           void openBookById(target.id)
                         }
                       }}
-                    >
-                      {books.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.title} · 已编 {b.ready_chapters} 章 · {new Date(b.created_at).toLocaleString()}
-                        </option>
-                      ))}
-                    </Choice>
+                    />
                   )}
                 {books.length>1&&<button type="button" title="新建教材" aria-label="新建教材" className="sn-book-chrome-btn"
                   onClick={() => (focusAssetId && onOpenCreate ? onOpenCreate() : setCreatingMode(true))}><Plus size={15}/></button>}
@@ -3372,22 +3475,21 @@ export function StudyBookView({
 
                 <div className="sn-book-tools-style-row" data-testid="book-default-style-row">
                   <span className="sn-book-tools-style-label">后续章节默认风格</span>
-                  <Choice
-                    aria-label="后续章节默认风格"
+                  <SelectDropdown<BookWritingStyle>
+                    ariaLabel="后续章节默认风格"
+                    size="compact"
+                    width="auto"
                     className="sn-book-switcher-select"
+                    options={BOOK_WRITING_STYLE_GROUPS.flatMap((grp): SelectDropdownOption<BookWritingStyle>[] =>
+                      BOOK_WRITING_STYLE_OPTIONS.filter((o) => o.group === grp.key).map((o) => ({
+                        value: o.value,
+                        label: o.label,
+                        group: grp.label,
+                      })),
+                    )}
                     value={defaultStyleDraft}
-                    onChange={(e) => setDefaultStyleDraft(e.target.value as BookWritingStyle)}
-                  >
-                    {BOOK_WRITING_STYLE_GROUPS.map((grp) => (
-                      <optgroup key={grp.key} label={grp.label}>
-                        {BOOK_WRITING_STYLE_OPTIONS.filter((o) => o.group === grp.key).map((o) => (
-                          <option key={o.value} value={o.value}>
-                            {o.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </Choice>
+                    onChange={(val) => setDefaultStyleDraft(val)}
+                  />
                   <AutoGrowTextarea
                     className="sn-book-tools-style-input"
                     minRows={1}
@@ -3443,6 +3545,44 @@ export function StudyBookView({
                     )}
                   </header>
 
+                  {activeBook.source_ids.length > 0 && (
+                    <details key={activeChapter.id} className="sn-book-outline-sources-box">
+                      <summary>
+                        本章取材 · {chapterIds ? "指定 " + chapterIds.length + " 份" : "从全书 " + activeBook.source_ids.length + " 份中自动选取"}
+                      </summary>
+                      <p>仅影响本章单独编写或重编。手动选择后，只从勾选的资料中取材。</p>
+                      <ForgeSourcePicker notebookId={notebookId} compact
+                        label="仅用于单章编写或重编，勾选后只读指定资料"
+                        sources={sources.filter(s => activeBook.source_ids.includes(s.id))}
+                        selectedSourceIds={chapterIds ?? activeBook.source_ids}
+                        onChange={ids => setChapterChoice({ chapter: activeChapter.id, ids })} />
+                      {chapterIds && <Button size="sm" variant="outline" onClick={() => setChapterChoice(undefined)}>恢复自动取材</Button>}
+                      <Button size="sm" variant="outline" onClick={() => {
+                        syncOutlineDraft(activeBook)
+                        setOutlineSourcesOpen(true)
+                        setEditingOutlineMode(true)
+                      }}>核对全书资料与版本</Button>
+                      {supports("forge") && <ChapterMaterialPreview
+                        key={JSON.stringify([notebookId, activeBook.id, activeBook.revision, activeChapter.id,
+                          chapterIds, modelSelection, sources.map(s => [s.id, s.version])])}
+                        notebook={notebookId} book={activeBook.id} chapter={activeChapter.id}
+                        selection={{ ...modelSelection, source_ids: chapterIds }} />}
+                    </details>
+                  )}
+
+                  {chapterEvidence && (
+                    <details key={activeChapter.id + activeChapterStyle} className="sn-book-outline-sources-box">
+                      <summary>
+                        编写依据 · {chapterEvidence.sources.length} 段
+                        {chapterEvidence.selection && "（指定 " + chapterEvidence.selection.length + " 份）"}
+                        {chapterEvidence.gaps.length > 0 && " · " + chapterEvidence.gaps.length + " 项待核对"}
+                      </summary>
+                      {chapterEvidence.gaps.map((gap, i) => <p key={i}>{gap}</p>)}
+                      <ChapterCitations notebookId={notebookId} evidence={chapterEvidence}
+                        references={chapterSourceRefs} onOpenSource={onOpenSource} />
+                    </details>
+                  )}
+
                   {/* Chapter Pending / Failed / Skipped State */}
                   {activeChapter.status !== "ready" ? (
                     <div className="sn-book-chapter-uncompiled" data-testid="book-chapter-pending-card">
@@ -3494,29 +3634,24 @@ export function StudyBookView({
                               preferredKey={`pending:${activeBook.id}`}
                               onChange={handleModelChange}
                             />
-                            <label className="sn-book-pending-style-row">
+                            <div className="sn-book-pending-style-row">
                               <span>本章风格</span>
-                              <Choice
-                                className="sn-forge-select"
+                              <SelectDropdown<BookWritingStyle>
+                                ariaLabel="本章风格"
+                                triggerTestId="book-pending-style-select"
+                                size="compact"
+                                width="auto"
+                                options={BOOK_WRITING_STYLE_GROUPS.flatMap((grp): SelectDropdownOption<BookWritingStyle>[] =>
+                                  BOOK_WRITING_STYLE_OPTIONS.filter((o) => o.group === grp.key).map((o) => ({
+                                    value: o.value,
+                                    label: o.label,
+                                    group: grp.label,
+                                  })),
+                                )}
                                 value={pendingCompileStyle ?? bookDefaultStyle}
-                                onChange={(e) =>
-                                  setPendingCompileStyle(e.target.value as BookWritingStyle)
-                                }
-                                data-testid="book-pending-style-select"
-                              >
-                                {BOOK_WRITING_STYLE_GROUPS.map((grp) => (
-                                  <optgroup key={grp.key} label={grp.label}>
-                                    {BOOK_WRITING_STYLE_OPTIONS.filter(
-                                      (o) => o.group === grp.key,
-                                    ).map((o) => (
-                                      <option key={o.value} value={o.value}>
-                                        {o.label}
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                ))}
-                              </Choice>
-                            </label>
+                                onChange={(val) => setPendingCompileStyle(val)}
+                              />
+                            </div>
                           </div>
                           <small className="sn-book-pending-style-hint">
                             {writingStyleHint(pendingCompileStyle ?? bookDefaultStyle)}
@@ -4297,17 +4432,18 @@ export function StudyBookView({
                                                         block.id,
                                                         q.id,
                                                         ansState.selected || "",
+                                                        ansState.is_correct,
                                                       )
                                                     }
                                                     data-testid={`book-save-mistake-${q.id}`}
                                                   >
                                                     {isSavedMistake ? (
                                                       <>
-                                                        <Check size={12} /> 已入错题本
+                                                        <Check size={12} /> {ansState.is_correct === true ? "已收藏好题" : "已入错题本"}
                                                       </>
                                                     ) : (
                                                       <>
-                                                        <BookmarkPlus size={12} /> + 手动加入错题本
+                                                        <BookmarkPlus size={12} /> {ansState.is_correct === true ? "+ 收藏好题" : "+ 手动加入错题本"}
                                                       </>
                                                     )}
                                                   </button>
@@ -4513,14 +4649,14 @@ export function StudyBookView({
                             </button>
                           </div>
 
-                          {chapterSourceRefs.length > 0 && (
+                          {evidenceCount > 0 && (
                             <button
                               type="button"
                               className="sn-book-source-pill"
                               aria-expanded={sourcesOpen}
                               onClick={() => setSourcesOpen((v) => !v)}
                             >
-                              <span>来源 · {chapterSourceRefs.length} 处</span>
+                              <span>来源 · {evidenceCount} 处</span>
                               {sourcesOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                             </button>
                           )}
@@ -4555,8 +4691,8 @@ export function StudyBookView({
                           </div>
                         )}
 
-                        {sourcesOpen && chapterSourceRefs.length > 0 && (
-                          <ChapterCitations key={notebookId} notebookId={notebookId}
+                        {sourcesOpen && evidenceCount > 0 && (
+                          <ChapterCitations key={activeChapter.id} evidence={chapterEvidence} notebookId={notebookId}
                             references={chapterSourceRefs} onOpenSource={onOpenSource} />
                         )}
 

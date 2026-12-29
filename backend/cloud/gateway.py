@@ -72,6 +72,25 @@ RETURN = {
     "retry-after",
 }
 METHODS = "GET, HEAD, POST, PUT, PATCH, DELETE"
+_WENYUAN_SHARDS = ("000-core", *(f"{i:03d}-ext" for i in range(1, 9)))
+PUBLIC_FONT_PATHS: frozenset[bytes] = frozenset(
+    path.encode("ascii")
+    for path in (
+        "/fonts/google-sans-text/GoogleSansText-Variable.woff2",
+        "/fonts/outfit/outfit-latin.woff2",
+        "/fonts/tex-gyre-termes/termes-400.woff2",
+        "/fonts/tex-gyre-termes/termes-700.woff2",
+        "/fonts/tex-gyre-termes/termes-400-italic.woff2",
+        "/fonts/tex-gyre-termes/termes-700-italic.woff2",
+        *(
+            f"/fonts/wenyuan-serif-sc/wenyuan-serif-{w}-{s}.woff2"
+            for w in (400, 500, 600, 700)
+            for s in _WENYUAN_SHARDS
+        ),
+        *(f"/fonts/wenyuan-sans-sc/wenyuan-sans-sc-{s}.woff2" for s in _WENYUAN_SHARDS),
+        *(f"/fonts/wenyuan-rounded-sc/wenyuan-rounded-sc-{s}.woff2" for s in _WENYUAN_SHARDS),
+    )
+)
 PATH = re.compile(rb"/(?:api/v1|auth)(?:/[A-Za-z0-9_-]+(?:\.pdf)?)+")
 _SKILL_SEG = rb"(?!\.+(?:/|$))(?:[A-Za-z0-9_.-]|(?::|%3[Aa]))+"
 PERSONAL_SKILL_PATH = re.compile(
@@ -411,9 +430,10 @@ class Gateway:
                     req.method in ("GET", "HEAD")
                     and (
                         re.fullmatch(
-                            rb"/(?:sw[.]js|manifest[.]webmanifest|icons/(?:app[.]svg|(?:192|512)[.]png)|assets/[A-Za-z0-9._-]+|fonts/(?:google-sans-text|outfit|tex-gyre-termes|wenyuan-serif-sc|wenyuan-sans-sc|wenyuan-rounded-sc)/[A-Za-z0-9_-]+[.]woff2)?",
+                            rb"/(?:sw[.]js|manifest[.]webmanifest|icons/(?:app[.]svg|(?:192|512)[.]png)|assets/[A-Za-z0-9._-]+)?",
                             req.scope["raw_path"],
                         )
+                        or req.scope["raw_path"] in PUBLIC_FONT_PATHS
                         or (
                             PERSONAL
                             and req.scope["raw_path"] in (b"/sandbox/frame", b"/sandbox/html-host")

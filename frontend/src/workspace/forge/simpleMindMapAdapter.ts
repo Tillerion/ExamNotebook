@@ -443,11 +443,11 @@ export function buildSimpleMindMapThemeConfig(
   const useLineStyle = styleMode === "line" && lineStyleSupportedForUnderline
 
   return {
-    backgroundColor: isDark ? "#0f172a" : "#ffffff",
+    backgroundColor: isDark ? "#1f1f1f" : "#ffffff",
     paddingX: 18,
     paddingY: 11,
     lineWidth: useLineStyle ? 2.4 : 2,
-    lineColor: isDark ? "#64748b" : "#94a3b8",
+    lineColor: isDark ? "#6e6e73" : "#94a3b8",
     lineStyle: "curve",
     rootLineKeepSameInCurve: true,
     rootLineStartPositionKeepSameInCurve: true,

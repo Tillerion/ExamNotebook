@@ -1,5 +1,6 @@
 import { CustomOptions } from "./CustomOptions"
 import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
+import { SettingSwitch } from "../components"
 import { LayoutTemplate } from "lucide-react"
 import { HotPreview } from "../HotPreview"
 import {ReaderSlot} from "../ReaderBar"
@@ -13,7 +14,8 @@ import {
 } from "../useSwipePager"
 import { OfflinePack } from "../OfflinePack"
 import { useConnection } from "../useConnection"
-import { storage } from "../../cloud/client"
+import { account, gateway, remote, storage } from "../../cloud/client"
+import { readerSession } from "../readerSession"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
@@ -41,6 +43,7 @@ import { ForgeActionDialog } from "./ForgeActionDialog"
 import { ForgeBatchModal } from "./ForgeBatchModal"
 import { PublishForgeSourceButton } from "./PublishForgeSourceButton"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
+import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { NumberStepper } from "./NumberStepper"
 import { stripInlineCitationNoise } from "./forgeTextFormat"
 import { SourceChip, useForgeShowSources } from "./SourceChip"
@@ -54,6 +57,7 @@ import {
   FORGE_DIFFICULTY_OPTIONS,
   generateFlashcards,
   reviewFlashcard,
+  syncQueuedReview,
   updateFlashcard,
   type FlashcardCountMode,
   type FlashcardDeck,
@@ -156,6 +160,18 @@ const RATINGS = [
 
 type ReviewRound = { practice: boolean; ids: string[]; ratings: Record<string, number> }
 
+// storage() already scopes remote keys by server and username. A restored
+// snapshot can have the very same course, card and revision under that name.
+// Use the stable workspace ID, never the transient reader unlock token.
+function reviewQueueKey(course:string) {
+  const prefix="edit:fsrs:v2:"
+  if (!remote) return prefix+JSON.stringify(["local",location.origin,course])
+  const user=account()
+  if (user?.profile!=="personal" || !user.account_id || !user.workspace_id || !/^[a-f0-9]{64}$/.test(user.workspace_id) ||
+      (gateway && readerSession()?.workspace!==user.workspace_id)) return null
+  return prefix+JSON.stringify([user.account_id,user.account_generation,user.workspace_id,course])
+}
+
 export function FlashcardDeckView({
   notebookId,
   notebookTitle,
@@ -172,20 +188,32 @@ export function FlashcardDeckView({
   onBackToPath,
 }: FlashcardDeckViewProps) {
   const online = useConnection()
-  type Pending = {id:string; rating:1|2|3; version:string}
-  const pendingKey="edit:fsrs:"+notebookId
+  type Pending = {id:string; rating:1|2|3; version:string; request_id:string}
+  const pendingKey=reviewQueueKey(notebookId)
+  function currentQueue() {
+    if (!pendingKey || pendingKey!==reviewQueueKey(notebookId)) throw Error("无法核对评分所属工作区，请回原工作区重试。")
+    return pendingKey
+  }
   function readPending():Pending[] {
     try {
-      const value=JSON.parse(storage("sessionStorage").getItem(pendingKey)??"[]")
-      return Array.isArray(value) ? value.filter(p=>p && typeof p.id==="string" && typeof p.version==="string" && p.version && [1,2,3].includes(p.rating)) : []
+      const value=JSON.parse(storage("sessionStorage").getItem(currentQueue())??"[]")
+      return Array.isArray(value) ? value.filter(p=>p && typeof p.id==="string" && typeof p.version==="string" && p.version &&
+        typeof p.request_id==="string" && p.request_id && [1,2,3].includes(p.rating)) : []
     } catch { return [] }
   }
+  // The pre-v2 key has no evidence of ownership, even when it has a request ID.
+  // Leave its bytes untouched and keep it out of both sync and discard actions.
+  const hasLegacy=useMemo(()=>{
+    try { return !!storage("sessionStorage").getItem("edit:fsrs:"+notebookId) }
+    catch { return false }
+  },[notebookId])
   const [pending,setPending]=useState(readPending)
-  useEffect(()=>{setPending(readPending())},[notebookId])
+  useEffect(()=>{setPending(readPending())},[pendingKey])
   function storePending(items:Pending[]) {
     const store=storage("sessionStorage")
-    if (items.length) store.setItem(pendingKey,JSON.stringify(items))
-    else store.removeItem(pendingKey)
+    const key=currentQueue()
+    if (items.length) store.setItem(key,JSON.stringify(items))
+    else store.removeItem(key)
     setPending(items)
   }
   const initialCached = flashcardDeckMemoryCache.get(notebookId) ?? null
@@ -217,6 +245,7 @@ export function FlashcardDeckView({
   )
 
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
+  const selectedReadySources = sources.filter((source) => selectedSourceIds.includes(source.id))
   const [selectedCardIds, setSelectedCardIds] = useState<ReadonlySet<string>>(() => new Set())
   const { contentZoomStyle } = useForgeContentZoom()
 
@@ -524,10 +553,23 @@ export function FlashcardDeckView({
     setBusy(true)
     setError(null)
     try {
-      for(const item of readPending()){
-        await reviewFlashcard(notebookId,item.id,{rating:item.rating,base_updated_at:item.version})
-        storePending(readPending().filter(p=>p.id!==item.id))
+      const session=readerSession()
+      currentQueue()
+      const workspace=remote ? account()?.workspace_id : undefined
+      const signal=session?.controller.signal ?? new AbortController().signal
+      const queue=readPending()
+      const failures:string[]=[]
+      for(const item of queue){
+        currentQueue()
+        if(session!==readerSession() || !readPending().some(p=>p.request_id===item.request_id)) return
+        const failure=await syncQueuedReview(notebookId,item.id,item.rating,item.version,item.request_id,
+          {signal,workspace})
+        currentQueue()
+        if(session!==readerSession()) return
+        if(failure) failures.push(failure)
+        else storePending(readPending().filter(p=>p.request_id!==item.request_id))
       }
+      if(failures.length) setError(failures[0]+" 已停止同步 "+failures.length+" 张，已保留待核对评分。")
       onForgeDataChanged?.()
     } catch(err){
       setError((err instanceof Error ? err.message : "同步失败")+"。已停止同步，请核对最新评分，避免重复提交。")
@@ -547,7 +589,7 @@ export function FlashcardDeckView({
       if (waiting.some(p=>p.id===currentCard.id)) throw Error("这张卡已有待同步评分")
       if (!online) {
         if (!currentCard.updated_at) throw Error("无法确认卡片版本，请联网后再试")
-        storePending([...waiting,{id:currentCard.id,rating,version:currentCard.updated_at}])
+        storePending([...waiting,{id:currentCard.id,rating,version:currentCard.updated_at,request_id:crypto.randomUUID()}])
       } else await reviewFlashcard(notebookId, currentCard.id, { rating, base_updated_at: currentCard.updated_at })
       const ratings = { ...round?.ratings, [currentCard.id]: rating }
       const ids = queue.map(card => card.id)
@@ -712,12 +754,16 @@ export function FlashcardDeckView({
       ) : tab === "review" ? (
         <div className="sn-forge-body sn-study-body" ref={reviewPane} tabIndex={-1}>
           {online && !pending.length && <ReaderSlot group="manage"><OfflinePack key={notebookId} course={notebookId} cards={queue.filter(c=>!round?.ratings[c.id])} refresh={()=>void loadDeck(true)} /></ReaderSlot>}
+          {hasLegacy && <p role="status">旧版评分无法确认所属工作区，已保留在本标签页，不会自动提交。请在原工作区核对。</p>}
           {(!online || pending.length>0) && <section role="status">
             {!online && "离线复习 · 请保持本页打开。"}待同步 {pending.length} 张
             {!!pending.length && <>
               <button className="sn-btn" disabled={!online || busy} onClick={()=>void syncPending()}>同步评分</button>
               <button className="sn-btn" disabled={busy} onClick={()=>{
-                if(window.confirm("清除本课程尚未同步的评分？")) {storePending([]);startRound()}
+                if(window.confirm("清除本课程尚未同步的评分？")) {
+                  try { storePending([]);startRound() }
+                  catch { setError("无法清除评分，请核对工作区和存储权限。") }
+                }
               }}>放弃待同步评分</button>
             </>}
           </section>}
@@ -834,6 +880,18 @@ export function FlashcardDeckView({
                 selectedSourceIds={selectedSourceIds}
                 onChange={setSelectedSourceIds}
               />
+            {selectedReadySources.length === selectedSourceIds.length && (
+              <EvidenceCoverageNotice
+                key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
+                notebookId={notebookId}
+                toolKind="flashcards"
+                sourceIds={selectedSourceIds}
+                allowFreeGeneration={genAllowFree}
+                followSource={genCountMode === "auto"}
+                queryHint={[...genFocusTags, genExtraPrompt.trim()].filter(Boolean).join(" ")}
+                modelSelection={modelSelection}
+              />
+            )}
             <ForgeHandoffBanner
               intent={launchIntent}
               target="flashcards"
@@ -888,6 +946,7 @@ export function FlashcardDeckView({
                   <span>制卡难度</span>
                   <NotchSlider
                     showHint
+                    mode="track"
                     ariaLabel="制卡难度"
                     value={genDifficulty}
                     options={FORGE_DIFFICULTY_OPTIONS}
@@ -920,9 +979,12 @@ export function FlashcardDeckView({
               </div>
 
 
-              <label className="sn-forge-free-toggle" data-testid="flashcard-free-gen-toggle">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row" data-testid="flashcard-free-gen-toggle">
+                <span className="sn-forge-switch-copy">
+                  <strong>自由制卡（不限课程资料）</strong>
+                  <small>无需导入资料，围绕主题或补充要求批量制卡</small>
+                </span>
+                <SettingSwitch
                   checked={genAllowFree}
                   onChange={(e) => {
                     const next = e.target.checked
@@ -930,13 +992,7 @@ export function FlashcardDeckView({
                     if (next) setSelectedSourceIds([])
                   }}
                 />
-                <span>
-                  <strong>自由制卡（不限课程资料）</strong>
-                  <small>无需导入资料即可围绕课程主题或补充提示词批量制卡</small>
-                </span>
               </label>
-
-
 
               <label className="sn-forge-field">
                 <span>补充制卡提示词（可选）</span>
@@ -949,16 +1005,15 @@ export function FlashcardDeckView({
                 />
               </label>
             </div>
-              <label className="sn-forge-free-toggle" data-testid="flashcard-focus-weak-toggle">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row" data-testid="flashcard-focus-weak-toggle">
+                <span className="sn-forge-switch-copy">
+                  <strong>优先覆盖本课薄弱考点与对话盲区</strong>
+                  <small>结合盲区台账与高频错题为薄弱知识点优先制卡</small>
+                </span>
+                <SettingSwitch
                   checked={genFocusWeakPoints}
                   onChange={(e) => setGenFocusWeakPoints(e.target.checked)}
                 />
-                <span>
-                  <strong>优先覆盖本课薄弱考点与对话盲区</strong>
-                  <small>自动结合本课 L2 盲区台账与高频错题为薄弱知识点优先制作记忆卡</small>
-                </span>
               </label>
             </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">

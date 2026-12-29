@@ -24,11 +24,20 @@ from .book_service import (
     BookOutlineCreateRequest,
     compile_all_remaining_chapters,
     compile_book_chapter,
+    complete_pending_chapter_widgets,
     create_book_outline,
     manuscript_conflict,
+    recover_interrupted_study_books,
     resolve_book_runtime_target,
 )
-from .content_service import REPORT_PRESET_SPECS, create_mindmap, create_report, refine_mindmap
+from .content_service import (
+    REPORT_PRESET_SPECS,
+    create_mindmap,
+    create_report,
+    find_report_by_client_request_id,
+    normalize_client_request_id,
+    refine_mindmap,
+)
 from .exam_service import create_exam_paper, create_exam_papers_batch, refine_exam_paper
 from .flashcard_service import compute_due_flashcards_snapshot, flashcard_deck_title, generate_flashcards_batch
 from .html_service import (
@@ -44,6 +53,7 @@ from .ppt_service import (
     PPT_THEME_META,
     PresentationCreateRequest,
     PresentationRefineRequest,
+    complete_pending_presentation_visuals,
     create_presentation,
     refine_presentation,
 )
@@ -103,6 +113,16 @@ _REFINE_KINDS = {
     "presentation_refine": "presentation",
 }
 _ACTIVE_STATES = ("queued", "collecting", "generating", "saving")
+_TARGET_DELETED_ERROR_CODES: frozenset[str] = frozenset({
+    "forge_target_deleted",
+    "forge_asset_not_found",
+    "forge_slide_not_found",
+    "forge_chapter_not_found",
+    "forge_block_not_found",
+    "forge_widget_not_found",
+    "html_artifact_not_found",
+    "notebook_not_found",
+})
 
 
 def _safe_json_loads(raw: str | None) -> dict[str, Any]:
@@ -423,12 +443,19 @@ class _JobRecord:
     recipients: ForgeRecipients = ()
     saved_fronts: frozenset[str] = frozenset()
     saved_papers: tuple[str, ...] = ()
+    saved_presentation_id: str | None = None
+    saved_book_chapters: tuple[str, ...] = ()
+    client_request_id: str | None = None
 
     def progress_note(self) -> str:
         if self.saved_fronts:
             return f"已保存 {len(self.saved_fronts)} 张"
         if self.saved_papers:
             return f"已保存 {len(self.saved_papers)} 套"
+        if self.saved_presentation_id:
+            return "已保存演示文稿主稿"
+        if self.saved_book_chapters:
+            return f"已保存 {len(self.saved_book_chapters)} 章正文"
         return ""
 
     def to_response(self) -> ForgeJobResponse:
@@ -519,10 +546,35 @@ class ForgeJobManager:
         *,
         saved_fronts: frozenset[str] = frozenset(),
         saved_papers: tuple[str, ...] = (),
+        saved_presentation_id: str | None = None,
+        saved_book_chapters: tuple[str, ...] = (),
         manuscript_versions: dict[str, dict[str, int]] | None = None,
         expected_recipients: ForgeRecipients = (),
+        client_request_id: str | None = None,
     ) -> ForgeJobResponse:
+        resolved_req_key = normalize_client_request_id(
+            client_request_id
+            or req.client_request_id
+            or (req.payload.get("client_request_id") if isinstance(req.payload, dict) else None)
+        )
+        if resolved_req_key is not None and isinstance(req.payload, dict) and req.kind == "report":
+            req = req.model_copy(
+                update={
+                    "client_request_id": resolved_req_key,
+                    "payload": {**req.payload, "client_request_id": resolved_req_key},
+                }
+            )
         parsed_req = _parse_job_payload(req.kind, req.payload)
+        if resolved_req_key is not None:
+            with self._lock:
+                for existing in self._jobs.values():
+                    if (
+                        existing.notebook_id == notebook_id
+                        and existing.kind == req.kind
+                        and existing.client_request_id == resolved_req_key
+                        and existing.state in (*_ACTIVE_STATES, "completed")
+                    ):
+                        return existing.to_response()
         target_kind = _REFINE_KINDS.get(req.kind)
         is_book_compile = req.kind in ("study_book_compile_all", "study_book_compile_chapter")
         target_id = (
@@ -543,6 +595,8 @@ class ForgeJobManager:
 
         # Pre-flight validation: verify notebook exists and AI model is configured before queuing.
         with manager.lease() as store:
+            if is_book_compile:
+                recover_interrupted_study_books(store)
             with store.transaction(write=False) as conn:
                 row = conn.execute(
                     "SELECT id, title, archived FROM notebooks WHERE id = ?",
@@ -551,12 +605,47 @@ class ForgeJobManager:
                 if row is None or int(row["archived"]) != 0:
                     raise WorkspaceError(404, "notebook_not_found", "未找到对应活跃课程。")
                 course_title = str(row["title"])
+                if resolved_req_key is not None and req.kind == "report":
+                    existing_report = find_report_by_client_request_id(conn, notebook_id, resolved_req_key)
+                    if existing_report is not None:
+                        existing_ts = existing_report.updated_at or existing_report.created_at or utc_now()
+                        reused = _JobRecord(
+                            id=f"fjob_{uuid.uuid4().hex[:12]}",
+                            notebook_id=notebook_id,
+                            kind="report",
+                            title=existing_report.title,
+                            state="completed",
+                            stage_label="制作完成",
+                            progress_pct=100,
+                            model_label=str(existing_report.meta.get("model") or existing_report.config.get("model") or ""),
+                            result_id=existing_report.id,
+                            result_kind="report",
+                            result_title=existing_report.title,
+                            result_count=1,
+                            error_message=None,
+                            created_at=existing_ts,
+                            updated_at=existing_ts,
+                            finished_at=existing_ts,
+                            client_request_id=resolved_req_key,
+                        )
+                        with self._lock:
+                            self._jobs[reused.id] = reused
+                            self._prune_old_jobs(notebook_id)
+                        return reused.to_response()
                 for paper_id in saved_papers:
                     if not conn.execute(
                         "SELECT 1 FROM forge_assets WHERE id = ? AND notebook_id = ? AND kind = 'exam_paper'",
                         (paper_id, notebook_id),
                     ).fetchone():
                         raise WorkspaceError(409, "forge_batch_changed", "已保存的试卷已移除，请确认剩余套数后重新生成。")
+                if saved_presentation_id:
+                    pres_row = conn.execute(
+                        "SELECT title FROM forge_presentations WHERE id = ? AND notebook_id = ?",
+                        (saved_presentation_id, notebook_id),
+                    ).fetchone()
+                    if pres_row is None:
+                        raise WorkspaceError(404, "forge_target_deleted", "已保存的教学 PPT 已被删除，无法继续补全配图。")
+                    target_title = str(pres_row["title"])
                 if target_kind:
                     if target_kind == "interactive_html":
                         target = conn.execute(
@@ -613,10 +702,11 @@ class ForgeJobManager:
                     ):
                         versions.setdefault(block["chapter_id"], {})[block["id"]] = block["revision"]
                     if manuscript_versions is not None:
+                        saved_chapter_set = set(saved_book_chapters)
                         if isinstance(parsed_req, BookChapterCompileRequest):
-                            targets = [ch_id]
+                            targets = [] if ch_id in saved_chapter_set else [ch_id]
                         elif parsed_req.force_compiled:
-                            targets = parsed_req.chapter_ids or []
+                            targets = [cid for cid in (parsed_req.chapter_ids or []) if cid not in saved_chapter_set]
                         else:
                             targets = []
                         if any(versions.get(cid, {}) != manuscript_versions.get(cid, {}) for cid in targets):
@@ -729,16 +819,19 @@ class ForgeJobManager:
             stage_label="已加入队列，准备读取课程资料…",
             progress_pct=5,
             model_label=model_label,
-            result_id=target_id if is_book_compile else None,
-            result_kind="study_book" if is_book_compile else None,
-            result_title=target_title if is_book_compile else None,
-            result_count=len(saved_fronts) or len(saved_papers) or None,
+            result_id=target_id if is_book_compile else saved_presentation_id,
+            result_kind="study_book" if is_book_compile else ("presentation" if saved_presentation_id else None),
+            result_title=target_title if (is_book_compile or saved_presentation_id) else None,
+            result_count=len(saved_fronts) or len(saved_papers) or len(saved_book_chapters) or None,
             error_message=None,
             created_at=now,
             updated_at=now,
             target_asset_id=target_id,
             saved_fronts=saved_fronts,
             saved_papers=saved_papers,
+            saved_presentation_id=saved_presentation_id,
+            saved_book_chapters=saved_book_chapters,
+            client_request_id=resolved_req_key,
             retry_request=req,
             manuscript_versions=manuscript_versions,
             recipients=recipients,
@@ -776,11 +869,17 @@ class ForgeJobManager:
             retry_req = rec.retry_request
             saved_fronts = rec.saved_fronts
             saved_papers = rec.saved_papers
+            saved_presentation_id = rec.saved_presentation_id
+            saved_book_chapters = rec.saved_book_chapters
+            client_request_id = rec.client_request_id
         result = self.start_job(
             manager, notebook_id, retry_req,
             saved_fronts=saved_fronts, saved_papers=saved_papers,
+            saved_presentation_id=saved_presentation_id,
+            saved_book_chapters=saved_book_chapters,
             manuscript_versions=rec.manuscript_versions,
             expected_recipients=rec.recipients,
+            client_request_id=client_request_id,
         )
         self.dismiss_job(notebook_id, job_id)
         return result
@@ -891,9 +990,27 @@ class ForgeJobManager:
                     rec.result_kind = "interactive_html"
                     rec.result_title = art.title
                 elif rec.kind == "presentation":
-                    pres = await create_presentation(
-                        store, rec.notebook_id, parsed_req, on_stage=on_stage
-                    )
+                    if rec.saved_presentation_id:
+                        pres = await complete_pending_presentation_visuals(
+                            store, rec.notebook_id, rec.saved_presentation_id, parsed_req, on_stage=on_stage
+                        )
+                    else:
+                        def remember_presentation(saved_pres: Any) -> None:
+                            with self._lock:
+                                rec.saved_presentation_id = saved_pres.id
+                                rec.result_id = saved_pres.id
+                                rec.result_kind = "presentation"
+                                rec.result_title = saved_pres.title
+                                rec.result_count = saved_pres.slide_count
+                                rec.updated_at = utc_now()
+
+                        pres = await create_presentation(
+                            store,
+                            rec.notebook_id,
+                            parsed_req,
+                            on_stage=on_stage,
+                            on_presentation_saved=remember_presentation,
+                        )
                     rec.result_id = pres.id
                     rec.result_kind = "presentation"
                     rec.result_title = pres.title
@@ -925,10 +1042,29 @@ class ForgeJobManager:
                         or (rec.retry_request.payload if rec.retry_request else {}).get("chapter_id")
                         or ""
                     )
-                    book = await compile_book_chapter(
-                        store, rec.notebook_id, bid, cid, parsed_req, on_stage=on_stage,
-                        expected_versions=(rec.manuscript_versions or {}).get(cid, {}),
-                    )
+                    if cid in rec.saved_book_chapters:
+                        book = await complete_pending_chapter_widgets(
+                            store, rec.notebook_id, bid, cid, parsed_req, on_stage=on_stage
+                        )
+                    else:
+                        def remember_single_chapter(saved_cid: str) -> None:
+                            with self._lock:
+                                if saved_cid not in rec.saved_book_chapters:
+                                    rec.saved_book_chapters += (saved_cid,)
+                                rec.result_id = bid
+                                rec.result_kind = "study_book"
+                                rec.updated_at = utc_now()
+
+                        book = await compile_book_chapter(
+                            store,
+                            rec.notebook_id,
+                            bid,
+                            cid,
+                            parsed_req,
+                            on_stage=on_stage,
+                            expected_versions=(rec.manuscript_versions or {}).get(cid, {}),
+                            on_chapter_manuscript_saved=remember_single_chapter,
+                        )
                     rec.result_id = book.id
                     rec.result_kind = "study_book"
                     rec.result_title = book.title
@@ -954,6 +1090,14 @@ class ForgeJobManager:
                             )
                             rec.updated_at = utc_now()
 
+                    def remember_batch_chapter(saved_cid: str) -> None:
+                        with self._lock:
+                            if saved_cid not in rec.saved_book_chapters:
+                                rec.saved_book_chapters += (saved_cid,)
+                            rec.result_id = bid
+                            rec.result_kind = "study_book"
+                            rec.updated_at = utc_now()
+
                     failed_chapter_ids: list[str] = []
                     book = await compile_all_remaining_chapters(
                         store,
@@ -964,6 +1108,8 @@ class ForgeJobManager:
                         on_chapter_done=on_chapter_done,
                         on_chapter_failed=failed_chapter_ids.append,
                         expected_versions=rec.manuscript_versions,
+                        saved_chapters=rec.saved_book_chapters,
+                        on_chapter_manuscript_saved=remember_batch_chapter,
                     )
                     rec.result_id = book.id
                     rec.result_kind = "study_book"
@@ -1044,6 +1190,8 @@ class ForgeJobManager:
                     rec.result_kind = "mindmap"
                     rec.result_title = asset.title
 
+                self._verify_job_target_alive(store, rec, parsed_req)
+
             with self._lock:
                 if rec.state == "cancelled" or rec.id not in self._jobs:
                     return
@@ -1051,6 +1199,8 @@ class ForgeJobManager:
                 is_refine = rec.kind in _REFINE_KINDS
                 rec.retry_request = None
                 rec.saved_papers = ()
+                rec.saved_presentation_id = None
+                rec.saved_book_chapters = ()
                 rec.state = "completed"
                 rec.progress_pct = 100
                 if rec.kind == "quiz" and getattr(parsed_req, "count_mode", "fixed") == "auto" and rec.result_count:
@@ -1083,12 +1233,20 @@ class ForgeJobManager:
                     return
                 now = utc_now()
                 is_refine = rec.kind in _REFINE_KINDS
-                rec.state = "failed"
-                rec.stage_label = "微调失败" if is_refine else "生成失败"
                 clean_msg = sanitize_error_text(exc.message, max_len=400, collapse_whitespace=True)
-                rec.error_message = clean_msg or "后台任务执行失败，请稍后重试。"
-                if (note := rec.progress_note()) and not rec.error_message.startswith("本次已保存"):
-                    rec.error_message = f"{note}。{rec.error_message}"
+                if exc.code in _TARGET_DELETED_ERROR_CODES:
+                    rec.state = "cancelled"
+                    rec.retry_request = None
+                    rec.saved_presentation_id = None
+                    rec.saved_book_chapters = ()
+                    rec.stage_label = "目标已删除，任务已中止"
+                    rec.error_message = clean_msg or "目标成果在执行期间已被删除，任务已中止。"
+                else:
+                    rec.state = "failed"
+                    rec.stage_label = "微调失败" if is_refine else "生成失败"
+                    rec.error_message = clean_msg or "后台任务执行失败，请稍后重试。"
+                    if (note := rec.progress_note()) and not rec.error_message.startswith("本次已保存"):
+                        rec.error_message = f"{note}。{rec.error_message}"
                 rec.updated_at = now
                 rec.finished_at = now
         except Exception:
@@ -1108,6 +1266,49 @@ class ForgeJobManager:
         finally:
             with self._lock:
                 self._tasks.pop(rec.id, None)
+
+    def _verify_job_target_alive(self, store: Any, rec: _JobRecord, parsed_req: Any) -> None:
+        """Ensure the target/produced entity was not deleted mid-flight before marking the job completed."""
+        with store.transaction(write=False) as conn:
+            if rec.kind in ("presentation", "presentation_refine") and rec.result_id:
+                row = conn.execute(
+                    "SELECT 1 FROM forge_presentations WHERE id = ? AND notebook_id = ?",
+                    (rec.result_id, rec.notebook_id),
+                ).fetchone()
+                if row is None:
+                    raise WorkspaceError(404, "forge_target_deleted", "目标演示文稿已被删除，任务已中止。")
+            elif rec.kind == "study_book_compile_chapter":
+                bid = rec.result_id or rec.target_asset_id
+                cid = getattr(parsed_req, "chapter_id", None) or (rec.retry_request.payload if rec.retry_request else {}).get("chapter_id")
+                if bid and not conn.execute(
+                    "SELECT 1 FROM forge_books WHERE id = ? AND notebook_id = ?",
+                    (bid, rec.notebook_id),
+                ).fetchone():
+                    raise WorkspaceError(404, "forge_target_deleted", "目标精讲教材已被删除，任务已中止。")
+                if bid and cid and not conn.execute(
+                    "SELECT 1 FROM forge_book_chapters WHERE id = ? AND book_id = ? AND notebook_id = ?",
+                    (cid, bid, rec.notebook_id),
+                ).fetchone():
+                    raise WorkspaceError(404, "forge_target_deleted", "目标教材章节已被删除，任务已中止。")
+            elif rec.kind in ("study_book_compile_all", "study_book_outline") and (rec.result_id or rec.target_asset_id):
+                bid = rec.result_id or rec.target_asset_id
+                if not conn.execute(
+                    "SELECT 1 FROM forge_books WHERE id = ? AND notebook_id = ?",
+                    (bid, rec.notebook_id),
+                ).fetchone():
+                    raise WorkspaceError(404, "forge_target_deleted", "目标精讲教材已被删除，任务已中止。")
+            elif rec.kind in ("interactive_html", "interactive_html_refine") and rec.result_id:
+                if not conn.execute(
+                    "SELECT 1 FROM forge_html_artifacts WHERE id = ? AND notebook_id = ?",
+                    (rec.result_id, rec.notebook_id),
+                ).fetchone():
+                    raise WorkspaceError(404, "forge_target_deleted", "目标交互网页已被删除，任务已中止。")
+            elif rec.kind in ("exam_refine", "mindmap_refine") and rec.result_id:
+                if not conn.execute(
+                    "SELECT 1 FROM forge_assets WHERE id = ? AND notebook_id = ?",
+                    (rec.result_id, rec.notebook_id),
+                ).fetchone():
+                    raise WorkspaceError(404, "forge_target_deleted", "目标成果已被删除，任务已中止。")
 
 
 def get_forge_job_manager(request: Request) -> ForgeJobManager:

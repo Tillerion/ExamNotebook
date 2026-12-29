@@ -5,6 +5,7 @@
   box-shadow: var(--sn-shadow-sheet); font-size: calc(14px * var(--sn-scale)); overflow: hidden;
 }
 .sn-welcome::backdrop { background: #071c2552; backdrop-filter: blur(4px); }
+.sn-workspace[data-theme="dark"] .sn-welcome::backdrop { background: rgba(0, 0, 0, 0.64); }
 .sn-workspace .sn-welcome[open] { display:flex; flex-direction:column; }
 .sn-welcome-brand,.sn-welcome h2,.sn-workspace .sn-welcome footer {
   display: flex; gap: 10px; align-items:center; font-weight: 650;
@@ -31,6 +32,11 @@
 .sn-welcome-row > * { min-width: 0; }
 :is(.sn-guide-copy,.sn-welcome) summary { padding: 12px 0; cursor:pointer; font-weight:600; color:var(--sn-accent); }
 .sn-guide-copy details { border-bottom: 1px solid var(--sn-border); }
+.sn-guide-copy.sn-setting-page { max-width: 780px; }
+.sn-guide-copy.sn-setting-page > section { padding: 14px 0; border-top: 1px solid var(--sn-border); }
+.sn-guide-copy.sn-setting-page > section:first-child { border-top: 0; padding-top: 2px; }
+.sn-guide-copy.sn-setting-page > section > h4 { margin: 0 0 8px; font-size: calc(13.5px * var(--sn-scale, 1)); font-weight: 650; color: var(--sn-ink); }
+.sn-guide-copy.sn-setting-page p { margin: 6px 0; font-size: calc(13px * var(--sn-scale, 1)); line-height: 1.6; color: var(--sn-ink-muted); }
 .sn-workspace .sn-welcome footer { flex-wrap:wrap; justify-content:flex-end; padding:16px 24px; border-top:1px solid var(--sn-border); }
 .sn-welcome [role=alert] { color:var(--sn-icon-red); }
 @media(max-width:580px){

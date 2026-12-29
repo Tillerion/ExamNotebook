@@ -252,7 +252,7 @@ export function QuickStart({onStart,onConnect}:{onStart:()=>void;onConnect:()=>v
     }catch{note("无法检查更新，请检查网络、代理或稍后重试。")}
     finally{clearTimeout(timer)}
   }
-  return <div className="sn-guide-copy">
+  return <div className="sn-guide-copy sn-setting-page">
     {host && !restricted && <section><h4>个人联网与手机连接</h4>
       <p>电脑和手机登录同一 Tailscale 网络，开启 MagicDNS 和 HTTPS 证书。在电脑设置远程访问密码，再用手机扫码，或将网址填入安卓 APK。保持电脑唤醒，可最小化到托盘。</p>
       <button className="sn-btn" onClick={onConnect}>打开工作区与账号</button>

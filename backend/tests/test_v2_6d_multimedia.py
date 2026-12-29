@@ -384,6 +384,161 @@ def test_visual_curated_report_pdf_embeds_svg_mermaid_and_chart() -> None:
     assert fallback is False
 
 
+def test_slide_svg_viewbox_only_is_bounded_and_keeps_aspect(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from backend.workspace.forge.visual_rasterizer import VisualBlockSpec, rasterize_visual_blocks
+
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 340"><rect width="640" height="340" fill="#e90082"/></svg>'
+    items = [
+        VisualBlockSpec("viewbox", "svg", svg, 980, 460),
+        VisualBlockSpec("zero", "svg", svg.replace("640 340", "640 0"), 980, 460),
+        VisualBlockSpec("sized", "svg", svg.replace("viewBox", 'width="640" height="340" viewBox'), 980, 460),
+        VisualBlockSpec("portrait", "svg", svg.replace("640 340", "170 340"), 980, 460),
+    ]
+    images = rasterize_visual_blocks(items, tmp_path, timeout_sec=12)
+    assert set(images) == {"viewbox", "sized", "portrait"}
+    for key, path in images.items():
+        with Image.open(path) as image:
+            assert 0 < image.width <= 1960 and 0 < image.height <= 920
+            assert image.width / image.height == pytest.approx(0.5 if key == "portrait" else 640 / 340, rel=0.005)
+            assert image.convert("RGB").getpixel((image.width // 2, image.height // 2)) == (233, 0, 130)
+
+
+def test_visual_timeout_recovers_only_completed_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    from backend.workspace.forge import visual_rasterizer as vr
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("node", 1, output=b'__VIS_DONE__:"vis_2"\n__VIS_DONE__:"vis_3')
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    items = [vr.VisualBlockSpec(key, "svg", "") for key in ("vis_2", "vis_3")]
+    for item in items:
+        (tmp_path / f"{item.id}.png").write_bytes(b"file")
+    assert vr.rasterize_visual_blocks(items, tmp_path) == {"vis_2": tmp_path / "vis_2.png"}
+
+
+def test_slide_export_reports_only_bad_page_and_keeps_neighbors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pypdf import PdfReader
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    from backend.workspace.forge import ppt_exporter, router
+
+    svg = '<svg viewBox="0 0 640 340"><circle cx="50" cy="40" r="24"/></svg>'
+    slides = [
+        SlideItem(index=i, layout="diagram_focus", title=f"图示 {i}", visual_kind="svg", visual_code=code)
+        for i, code in enumerate([svg, "<svg><rect></svg>", svg], 1)
+    ]
+    deck = PresentationResponse(
+        id="p1", notebook_id="nb1", title="混合课件", theme="academic_blue", difficulty="L2",
+        slide_count=3, slides=slides, created_at=utc_now(), updated_at=utc_now(),
+    )
+    monkeypatch.setattr(router, "get_presentation", lambda *args: deck)
+    monkeypatch.setenv("EXAMNOTEBOOK_TEST_MODE", "1")
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        assert Path(app.state.workspace.settings()["path"]).resolve() == (tmp_path / "data").resolve()
+        nb = client.post("/api/v1/notebooks", json={"title": "导出回归"}, headers=WRITE).json()["id"]
+        url = f"/api/v1/notebooks/{nb}/forge/presentations/p1/export?format="
+        pptx, pdf = client.get(url + "pptx"), client.get(url + "pdf")
+        for response in (pptx, pdf):
+            assert response.status_code == 200
+            assert response.headers["X-Missing-Visual-Pages"] == "2"
+        reopened = Presentation(io.BytesIO(pptx.content))
+        assert [sum(sh.shape_type == MSO_SHAPE_TYPE.PICTURE for sh in sl.shapes) for sl in reopened.slides] == [1, 0, 1]
+        assert [len(page.images) for page in PdfReader(io.BytesIO(pdf.content)).pages] == [1, 0, 1]
+        assert "X-Missing-Visual-Pages" not in client.get(url + "md").headers
+        # The text-only fallback must not claim the images prepared for Chromium.
+        monkeypatch.setattr(ppt_exporter, "render_html_to_slides_pdf", lambda html: None)
+        fallback = client.get(url + "pdf")
+        assert fallback.status_code == 200
+        assert fallback.headers["X-Missing-Visual-Pages"] == "1,2,3"
+
+
+def test_j09_j10_reordered_and_filled_svg_exports_with_real_images_and_missing_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Combined J09 + J10: reorder slides, fill one placeholder via versioned visual endpoint, export PPTX/PDF, verify real embedded images and missing-page header."""
+    from types import SimpleNamespace
+    import zipfile
+    from pypdf import PdfReader
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    from backend.workspace.forge import llm_bridge, ppt_service
+    from backend.workspace.forge.llm_bridge import ForgeLLMResult, ForgeRuntimeTarget
+
+    monkeypatch.setenv("EXAMNOTEBOOK_TEST_MODE", "1")
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    target = ForgeRuntimeTarget(
+        kind="hub", cfg=SimpleNamespace(id="hub1"), model_id="fixture", reasoning_effort=None, display_label="Test"
+    )
+    monkeypatch.setattr(ppt_service, "resolve_forge_provider_runtime", lambda *a, **kw: target)
+    svg_filled = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 340"><rect width="640" height="340" fill="#1d4ed8"/></svg>'
+    svg_inline = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 340"><circle cx="320" cy="170" r="120" fill="#059669"/></svg>'
+
+    async def fake_llm(_target, *, schema_name, **kwargs):
+        if schema_name == "forge_presentation_visual_svg":
+            return ForgeLLMResult(text=svg_filled, generation_mode="llm", provider_name="Test", model="fixture")
+        return ForgeLLMResult(
+            text=json.dumps({
+                "slides": [
+                    {"index": 1, "title": "封面", "layout": "cover"},
+                    {"index": 2, "title": "待补图页", "layout": "diagram_focus", "visual_kind": "svg", "visual_id": "fig-2", "visual_brief": "原理图"},
+                    {"index": 3, "title": "已有图页", "layout": "diagram_focus", "visual_kind": "svg", "visual_id": "fig-3", "visual_code": svg_inline},
+                    {"index": 4, "title": "未补占位页", "layout": "diagram_focus", "visual_kind": "svg", "visual_id": "fig-4", "visual_brief": "留白占位"},
+                ]
+            }),
+            generation_mode="llm",
+            provider_name="Test",
+            model="fixture",
+        )
+
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", fake_llm)
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        assert Path(app.state.workspace.settings()["path"]).resolve() == (tmp_path / "data").resolve()
+        nb = client.post("/api/v1/notebooks", json={"title": "J09+J10 联合验图"}, headers=WRITE).json()["id"]
+        base = f"/api/v1/notebooks/{nb}/forge/presentations"
+        created = client.post(
+            base,
+            json={"source_ids": [], "allow_free_generation": True, "length_preset": "custom", "slide_count": 4},
+            headers=WRITE,
+        ).json()
+        path = f"{base}/{created['id']}"
+        # Reorder slides 2 and 3 (keeping original slide.index metadata)
+        reordered = list(created["slides"])
+        reordered[1], reordered[2] = reordered[2], reordered[1]
+        patched = client.patch(path + "/outline", json={"base_revision": 1, "slides": reordered}, headers=WRITE)
+        assert patched.status_code == 200
+        # Fill the reordered placeholder now at 1-based page 3 with J09 version guards
+        filled = client.post(
+            path + "/slides/3/visual/generate",
+            json={"intent": "fill", "base_revision": 2, "visual_id": "fig-2", "expected_status": "placeholder"},
+            headers=WRITE,
+        )
+        assert filled.status_code == 200 and filled.json()["slides"][2]["visual_status"] == "ready"
+        # Export PPTX and PDF: page 2 (inline) and page 3 (J09-filled) must have real images; page 4 (unfilled placeholder) must be reported in X-Missing-Visual-Pages
+        pptx_resp = client.get(path + "/export?format=pptx")
+        pdf_resp = client.get(path + "/export?format=pdf")
+        assert pptx_resp.status_code == 200 and pptx_resp.headers["X-Missing-Visual-Pages"] == "4"
+        assert pdf_resp.status_code == 200 and pdf_resp.headers["X-Missing-Visual-Pages"] == "4"
+        with zipfile.ZipFile(io.BytesIO(pptx_resp.content)) as zf:
+            media = [n for n in zf.namelist() if n.startswith("ppt/media/")]
+            assert len(media) == 2
+            assert all(len(zf.read(m)) > 100 for m in media)
+            assert b"<p:pic>" in zf.read("ppt/slides/slide2.xml")
+            assert b"<p:pic>" in zf.read("ppt/slides/slide3.xml")
+            assert b"<p:pic>" not in zf.read("ppt/slides/slide4.xml")
+        reopened = Presentation(io.BytesIO(pptx_resp.content))
+        assert [sum(sh.shape_type == MSO_SHAPE_TYPE.PICTURE for sh in sl.shapes) for sl in reopened.slides] == [0, 1, 1, 0]
+        assert [len(page.images) for page in PdfReader(io.BytesIO(pdf_resp.content)).pages] == [0, 1, 1, 0]
+
+
 def test_ppt_dual_export_pptx_and_pdf_preserve_editable_text_tables_and_notes() -> None:
     pres = PresentationResponse(
         id="p1",
@@ -470,9 +625,8 @@ def test_ppt_dual_export_pptx_and_pdf_preserve_editable_text_tables_and_notes() 
         pres_xml = zf.read("ppt/presentation.xml").decode("utf-8")
         assert 'cx="12192000"' in pres_xml and 'cy="6858000"' in pres_xml
         assert "screen4x3" not in pres_xml
-        # Visual rasterizer must embed the SVG image (catches rfind("{") nested JSON regression!)
-        media_files = [n for n in zf.namelist() if n.startswith("ppt/media/")]
-        assert len(media_files) >= 1
+        # A formula on another page must not mask a missing diagram.
+        assert b"<p:pic>" in zf.read("ppt/slides/slide7.xml")
         # OOXML schema order: <p:transition> MUST appear BEFORE <p:timing>
         s6_xml = zf.read("ppt/slides/slide6.xml").decode("utf-8")
         assert "<p:transition" in s6_xml and "<p:timing" in s6_xml
@@ -860,7 +1014,11 @@ def test_v2_6d_http_routes_ppt_audio_tts_cache_minimax_and_isolation(
         assert client.get(f"/api/v1/notebooks/{nb2['id']}/forge/audio-overviews/{aud['id']}").status_code == 404
         assert client.delete(f"/api/v1/notebooks/{nb1['id']}/forge/audio-overviews/{aud['id']}", headers=WRITE).status_code == 200
         assert client.get(aud["audio_url"]).status_code == 404
-        assert client.delete(f"/api/v1/notebooks/{nb1['id']}/forge/presentations/{ppt['id']}", headers=WRITE).status_code == 200
+        assert client.delete(
+            f"/api/v1/notebooks/{nb1['id']}/forge/presentations/{ppt['id']}",
+            params={"base_revision": refined.json()["revision"], "base_updated_at": refined.json()["updated_at"]},
+            headers=WRITE,
+        ).status_code == 200
 
 
 def test_v2_6d_pptx_strict_ooxml_office_compatibility_and_anti_void_layouts() -> None:

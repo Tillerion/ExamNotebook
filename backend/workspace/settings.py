@@ -256,6 +256,7 @@ UiLatinFont = Literal[
     "outfit",
     "system-sans",
 ]
+ReadingWeight = Literal[400, 450, 500]
 
 FONT_PREFERENCE_DEFAULTS: dict[str, str] = {
     "readingZhFont": "wenyuan-serif",
@@ -275,6 +276,7 @@ DEVICE_PREF_FIELDS: frozenset[str] = frozenset({
     "readingWidth",
     "readingZhFont",
     "readingLatinFont",
+    "readingWeight",
     "uiZhFont",
     "uiLatinFont",
     "courseArt",
@@ -299,6 +301,7 @@ _INHERITED_STYLE_FIELDS: tuple[str, ...] = (
     "readingPaper",
     "readingZhFont",
     "readingLatinFont",
+    "readingWeight",
     "uiZhFont",
     "uiLatinFont",
     "courseArt",
@@ -366,6 +369,7 @@ class DesktopPreferences(BaseModel):
     readingPaper: Literal["white", "warm", "parchment", "sage"]
     readingZhFont: ReadingZhFont = "wenyuan-serif"
     readingLatinFont: ReadingLatinFont = "serif-classic"
+    readingWeight: ReadingWeight | None = None
     uiZhFont: UiZhFont = "wenyuan-sans"
     uiLatinFont: UiLatinFont = "google-sans"
     shortcuts: dict[str, str] = Field(default_factory=dict, max_length=15)
@@ -432,6 +436,8 @@ def _dump_desktop_preferences(
                 prefs["pdfFlowSize"] = _PROFILE_LAYOUT_DEFAULTS[profile]["pdfFlowSize"]
             else:
                 prefs.pop("pdfFlowSize", None)
+        if prefs.get("readingWeight") is None:
+            prefs.pop("readingWeight", None)
     return dumped
 
 
@@ -620,6 +626,11 @@ def save_desktop_preferences(
             merged.pop("pdfFlowSize", None)
             if explicit_profile:
                 merged["pdfFlowSize"] = _PROFILE_LAYOUT_DEFAULTS[effective_profile]["pdfFlowSize"]
+        if "readingWeight" not in payload.preferences.model_fields_set:
+            if "readingWeight" in previous and previous["readingWeight"] is not None:
+                merged["readingWeight"] = previous["readingWeight"]
+        elif merged.get("readingWeight") is None:
+            merged.pop("readingWeight", None)
 
         # Desktop-only shortcuts must never be clobbered by mobile/tablet writes.
         if effective_profile != "desktop":
@@ -684,9 +695,10 @@ def save_desktop_preferences(
                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
             (_DEVICE_PREFS_KEY, json.dumps(updated_buckets), now),
         )
-        # Strip newer device-only fields (like pdfFlowSize) from desktop_preferences_v1
+        # Strip newer device-only fields (like pdfFlowSize / readingWeight) from desktop_preferences_v1
         # so rolling back to v1.0.5 (which enforces extra="forbid") succeeds cleanly.
         desktop_mirror.pop("pdfFlowSize", None)
+        desktop_mirror.pop("readingWeight", None)
         conn.execute(
             """INSERT INTO workspace_settings(key,value_json,updated_at) VALUES(?,?,?)
                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",

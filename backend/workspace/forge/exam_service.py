@@ -516,6 +516,7 @@ async def preview_exam_blueprint(
             allow_empty_evidence=req.allow_free_generation,
             budget=budget,
             query_hint=exam_query or None,
+            coverage_hint=req.extra_prompt.strip(),
         )
         if target_err is not None:
             raise target_err
@@ -536,7 +537,22 @@ async def create_exam_paper(
     avoid_stems: list[str] | None = None,
     batch_index: int = 1,
     batch_total: int = 1,
+    batch_provenance: tuple[str, str] | None = None,
 ) -> ForgeAssetResponse:
+    if batch_provenance is not None:
+        with store.transaction(write=False) as conn:
+            existing = conn.execute(
+                """
+                SELECT * FROM forge_assets
+                WHERE notebook_id = ? AND kind = 'exam_paper'
+                  AND json_extract(meta_json, '$.batch_id') = ?
+                  AND json_extract(meta_json, '$.batch_item_id') = ?
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """,
+                (notebook_id, batch_provenance[0], batch_provenance[1]),
+            ).fetchone()
+            if existing is not None:
+                return _row_to_asset(existing)
     batch_prefix = f"第 {batch_index}/{batch_total} 套 · " if batch_total > 1 else ""
 
     def _stage(stage: str, label: str, pct: int, model_label: str | None = "") -> None:
@@ -575,6 +591,7 @@ async def create_exam_paper(
             confirmed_sources=confirmed_sources,
             follow_source=follow_src,
             query_hint=exam_query or None,
+            coverage_hint=req.extra_prompt.strip(),
         )
         if target_err is not None:
             raise target_err
@@ -727,8 +744,25 @@ async def create_exam_paper(
         meta_payload["verification_summary"] = verification_outcome.to_summary_dict()
     if blueprint is not None:
         meta_payload["blueprint_items_count"] = len(blueprint.items)
+    if batch_provenance is not None:
+        meta_payload["batch_id"] = batch_provenance[0]
+        meta_payload["batch_item_id"] = batch_provenance[1]
 
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
+        if batch_provenance is not None:
+            existing_row = conn.execute(
+                """
+                SELECT * FROM forge_assets
+                WHERE notebook_id = ? AND kind = 'exam_paper'
+                  AND json_extract(meta_json, '$.batch_id') = ?
+                  AND json_extract(meta_json, '$.batch_item_id') = ?
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """,
+                (notebook_id, batch_provenance[0], batch_provenance[1]),
+            ).fetchone()
+            if existing_row is not None:
+                return _row_to_asset(existing_row)
         conn.execute(
             """
             INSERT INTO forge_assets (
@@ -917,6 +951,7 @@ async def refine_exam_paper(
     next_meta.pop("verification_summary", None)
 
     with store.transaction(write=True) as conn:
+        llm_bridge.require_commit_login(llm_res)
         conn.execute(
             """
             UPDATE forge_assets
@@ -937,6 +972,11 @@ async def refine_exam_paper(
             ),
         )
         if not conn.execute("SELECT changes()").fetchone()[0]:
+            if not conn.execute(
+                "SELECT 1 FROM forge_assets WHERE id = ? AND notebook_id = ?",
+                (asset_id, notebook_id),
+            ).fetchone():
+                raise WorkspaceError(404, "forge_target_deleted", "目标试卷已被删除，微调已中止。")
             raise WorkspaceError(409, "forge_revision_conflict", "试卷在微调期间已有更新，已保留当前版本。")
         updated = conn.execute("SELECT * FROM forge_assets WHERE id = ?", (asset_id,)).fetchone()
     assert updated is not None

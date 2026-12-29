@@ -1,6 +1,6 @@
 import { DIRECTORY_READY } from "./forgeModelCatalog"
 import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch, type SelectDropdownOption } from "../components"
 import { useEffect, useState } from "react"
 import { ListChecks, Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react"
 import { Button } from "../../components/ui/button"
@@ -242,57 +242,66 @@ export function PropositionQualityPanel({
         )}
       </div>
 
-      {qualityMode === "deep" && (
-        <label className="sn-forge-field sn-forge-critic-field">
-          <span>独立盲解审题模型（可选，默认复用当前命题模型或设置中的独立审题槽位）</span>
-          <Choice
-            className="sn-forge-select"
-            disabled={disabled || loadingBlueprint}
-            value={selectedCriticKey}
-            onChange={(e) => {
-              const key = e.target.value
-              if (!key) {
-                onCriticOverrideChange({})
-                return
-              }
-              const matched = models.find((m) => m.key === key)
-              if (!matched) {
-                onCriticOverrideChange({})
-                return
-              }
-              onCriticOverrideChange({
-                critic_provider_kind: matched.provider_kind,
-                critic_provider_id: matched.provider_id ?? undefined,
-                critic_recipient_revision: matched.recipient_revision ?? undefined,
-                critic_model: matched.model_id,
-              })
-            }}
-            data-testid={`${testIdPrefix}-critic-model-select`}
-          >
-            <option value="" disabled={criticCatalog?.automaticChanged}>
-              {criticSlotLabel
-                ? `自动 · 独立审题槽位（${criticSlotLabel}）`
-                : "自动 · 复用当前命题模型（无答案独立上下文盲解）"}
-            </option>
-            {staleCritic && (
-              <option value={selectedCriticKey} disabled>原审题模型不可用，请重新选择</option>
-            )}
-            {models.map((m) => (
-              <option key={m.key} value={m.key}>
-                {m.provider_name} · {m.display_name}
-              </option>
-            ))}
-          </Choice>
-        </label>
-      )}
+      {qualityMode === "deep" && (() => {
+        const criticOptions: SelectDropdownOption<string>[] = [
+          {
+            value: "",
+            label: criticSlotLabel
+              ? `自动 · 独立审题槽位（${criticSlotLabel}）`
+              : "自动 · 复用当前命题模型（无答案独立盲解）",
+            disabled: Boolean(criticCatalog?.automaticChanged),
+          },
+          ...(staleCritic
+            ? [{ value: selectedCriticKey, label: "原审题模型不可用，请重新选择", disabled: true }]
+            : []),
+          ...models.map((m) => ({
+            value: m.key,
+            label: `${m.provider_name} · ${m.display_name}`,
+          })),
+        ]
+        return (
+          <div className="sn-forge-field sn-forge-critic-field">
+            <span>独立盲解审题模型（可选，默认复用当前命题模型或独立审题槽位）</span>
+            <SelectDropdown<string>
+              ariaLabel="独立盲解审题模型"
+              triggerTestId={`${testIdPrefix}-critic-model-select`}
+              width="full"
+              size="compact"
+              disabled={disabled || loadingBlueprint}
+              options={criticOptions}
+              value={selectedCriticKey}
+              onChange={(key) => {
+                if (!key) {
+                  onCriticOverrideChange({})
+                  return
+                }
+                const matched = models.find((m) => m.key === key)
+                if (!matched) {
+                  onCriticOverrideChange({})
+                  return
+                }
+                onCriticOverrideChange({
+                  critic_provider_kind: matched.provider_kind,
+                  critic_provider_id: matched.provider_id ?? undefined,
+                  critic_recipient_revision: matched.recipient_revision ?? undefined,
+                  critic_model: matched.model_id,
+                })
+              }}
+            />
+          </div>
+        )
+      })()}
 
       {qualityMode !== "fast" && (
         <label
-          className="sn-forge-free-toggle sn-forge-blueprint-toggle"
+          className="sn-forge-switch-row sn-forge-blueprint-toggle"
           data-testid={`${testIdPrefix}-blueprint-first-toggle`}
         >
-          <input
-            type="checkbox"
+          <span className="sn-forge-switch-copy">
+            <strong>先确认蓝图再出题</strong>
+            <small>先生成可编辑考点蓝图，确认后再正式出题</small>
+          </span>
+          <SettingSwitch
             disabled={disabled || loadingBlueprint}
             checked={confirmBlueprintFirst}
             onChange={(e) => {
@@ -301,10 +310,6 @@ export function PropositionQualityPanel({
               if (!checked) onBlueprintDraftChange(null)
             }}
           />
-          <span>
-            <strong>先确认蓝图再出题</strong>
-            <small>先生成可编辑的逐题考点蓝图，按需增删改后再一键正式出题（关闭则后台全自动完成）</small>
-          </span>
         </label>
       )}
 
@@ -366,22 +371,15 @@ export function PropositionQualityPanel({
                   aria-label={`第 ${item.number} 题考点`}
                   onChange={(e) => handleUpdateItem(idx, { knowledge_point: e.target.value })}
                 />
-                <Choice
-                  className="sn-forge-select sn-forge-blueprint-diff"
-                  aria-label={`第 ${item.number} 题难度`}
+                <SelectDropdown<BlueprintDifficultyTag>
+                  ariaLabel={`第 ${item.number} 题难度`}
+                  size="compact"
+                  width="auto"
+                  className="sn-forge-blueprint-diff"
+                  options={DIFFICULTY_TAGS.map((tag) => ({ value: tag, label: tag }))}
                   value={item.difficulty_tag}
-                  onChange={(e) =>
-                    handleUpdateItem(idx, {
-                      difficulty_tag: e.target.value as BlueprintDifficultyTag,
-                    })
-                  }
-                >
-                  {DIFFICULTY_TAGS.map((tag) => (
-                    <option key={tag} value={tag}>
-                      {tag}
-                    </option>
-                  ))}
-                </Choice>
+                  onChange={(tag) => handleUpdateItem(idx, { difficulty_tag: tag })}
+                />
                 <span
                   className={`sn-forge-blueprint-verify is-${item.verify_kind}`}
                   title="自动核验方式"

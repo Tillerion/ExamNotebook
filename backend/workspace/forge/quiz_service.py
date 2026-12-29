@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -13,9 +14,12 @@ from typing import Any
 import uuid
 from weakref import WeakValueDictionary
 
+from fastapi import HTTPException
+
 from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
 from ..preferences import load_global_learning_settings
+from .evidence_citations import citation_resolver as _quiz_citations, source_names as _quiz_source_names
 from .blueprint_service import (
     PropositionBlueprint,
     generate_quiz_blueprint,
@@ -42,7 +46,11 @@ from .llm_bridge import (
 )
 from .typst_compiler import strip_inline_citation_noise
 from .study_hints import STUDY_HINT_INSTRUCTION, clean_study_hint
-from .verifier_service import VerificationOutcome, verify_and_repair_quiz_questions
+from .verifier_service import (
+    VerificationOutcome,
+    audit_quiz_source_key_conflicts,
+    verify_and_repair_quiz_questions,
+)
 from .models import (
     MistakeResponse,
     MistakeUpdateRequest,
@@ -120,6 +128,25 @@ _quiz_generation_locks: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDict
 def _question_fingerprint(qtype: str, stem: str) -> str:
     norm = re.sub(r"\s+", " ", stem.strip().lower())
     return hashlib.sha256(f"{qtype}:{norm}".encode("utf-8")).hexdigest()[:32]
+
+
+def _question_dedup_fingerprint(q: QuizQuestion) -> str:
+    """Identity fingerprint for quiz deduplication that preserves same-stem questions with different options/answers."""
+    norm_stem = re.sub(r"\s+", " ", q.stem.strip().lower())
+    norm_opts = sorted(
+        re.sub(r"\s+", " ", (_choice_parts(o)[1] or o).strip().lower())
+        for o in (q.options or [])
+        if str(o).strip()
+    )
+    if q.type in ("single_choice", "multiple_choice") and norm_opts:
+        payload: list[Any] = [q.type, norm_stem, norm_opts]
+    else:
+        if isinstance(q.answer, list):
+            ans_key: Any = sorted(str(a).strip().lower() for a in q.answer)
+        else:
+            ans_key = str(q.answer).strip().lower() if q.answer is not None else ""
+        payload = [q.type, norm_stem, norm_opts, ans_key]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
 
 
 def _normalize_text(value: Any) -> str:
@@ -520,10 +547,178 @@ def _legacy_option_counts(
     return counters
 
 
+_MISTAKE_KEY_REVIEWS_PREFIX = "mistake_key_reviews:"
+
+
+def load_mistake_key_reviews(conn: sqlite3.Connection, notebook_id: str) -> dict[str, dict[str, Any]]:
+    """Load per-mistake answer-dispute / key-correction overlays from workspace_settings."""
+    try:
+        row = conn.execute(
+            "SELECT value_json FROM workspace_settings WHERE key = ?",
+            (_MISTAKE_KEY_REVIEWS_PREFIX + notebook_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return {}
+    if row is None or not row["value_json"]:
+        return {}
+    try:
+        parsed = json.loads(row["value_json"])
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): v for k, v in parsed.items() if isinstance(v, dict)}
+
+
+def save_mistake_key_reviews(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+    reviews: dict[str, dict[str, Any]],
+) -> None:
+    key = _MISTAKE_KEY_REVIEWS_PREFIX + notebook_id
+    if not reviews:
+        conn.execute("DELETE FROM workspace_settings WHERE key = ?", (key,))
+        return
+    conn.execute(
+        "INSERT OR REPLACE INTO workspace_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+        (key, json.dumps(reviews, ensure_ascii=False), utc_now()),
+    )
+
+
+def is_mistake_disputed_unresolved(review: dict[str, Any] | None) -> bool:
+    # Setting a corrected answer clears `disputed` to False; re-disputing later sets `disputed` back to True.
+    return bool(review and review.get("disputed"))
+
+
+def _validate_corrected_answer(kind: str, options: list[str], raw_answer: Any) -> Any:
+    if kind in ("single_choice", "multiple_choice", "true_false"):
+        key = canonical_retry_answer(kind, options, raw_answer)
+        if key is None:
+            raise WorkspaceError(422, "invalid_corrected_answer", "更正后的答案格式无效或不在有效选项范围内。")
+        return key
+    if isinstance(raw_answer, str) and raw_answer.strip():
+        return raw_answer.strip()
+    raise WorkspaceError(422, "invalid_corrected_answer", "更正后的参考答案不能为空。")
+
+
+def excluded_tainted_mistake_context(
+    conn: sqlite3.Connection,
+    notebook_id: str,
+) -> tuple[set[str], set[str], set[str]]:
+    """Return (excluded_mistake_ids, tainted_attempt_ids, regraded_correct_attempt_ids).
+
+    - Unresolved disputed mistakes and their historical attempts are excluded from weak-point penalties.
+    - Corrected mistakes re-evaluate matching historical attempts against the corrected answer; if a learner
+      was only penalized due to the old wrong key, that mistake is excluded from weak-point penalties too.
+    """
+    reviews = load_mistake_key_reviews(conn, notebook_id)
+    if not reviews:
+        return set(), set(), set()
+
+    reviewed_ids = list(reviews.keys())
+    placeholders = ",".join("?" for _ in reviewed_ids)
+    m_rows = conn.execute(
+        f"SELECT * FROM forge_mistakes WHERE notebook_id = ? AND is_removed = 0 AND id IN ({placeholders})",
+        (notebook_id, *reviewed_ids),
+    ).fetchall()
+    if not m_rows:
+        return set(), set(), set()
+
+    excluded_mistakes: set[str] = set()
+    tainted_attempts: set[str] = set()
+    regraded_correct_attempts: set[str] = set()
+
+    # Map session questions to mistake keys for matching attempts cleanly
+    session_rows = conn.execute(
+        "SELECT id, questions_json FROM forge_quiz_sessions WHERE notebook_id = ?",
+        (notebook_id,),
+    ).fetchall()
+    session_q_map: dict[str, list[dict[str, Any]]] = {}
+    for sr in session_rows:
+        try:
+            qs = json.loads(sr["questions_json"] or "[]")
+            if isinstance(qs, list):
+                session_q_map[str(sr["id"])] = qs
+        except ValueError:
+            continue
+
+    attempt_rows = conn.execute(
+        "SELECT id, session_id, question_index, user_answer_json, is_correct "
+        "FROM forge_quiz_attempts WHERE notebook_id = ?",
+        (notebook_id,),
+    ).fetchall()
+
+    for mr in m_rows:
+        mid = str(mr["id"])
+        rev = reviews.get(mid)
+        if not rev:
+            continue
+        m_key = _stored_key(mr)
+        options = json.loads(mr["options_json"] or "[]")
+        raw_ans = json.loads(mr["answer_json"] or "null")
+        qtype = str(mr["question_type"])
+        matching_attempts: list[sqlite3.Row] = []
+        for att in attempt_rows:
+            qs = session_q_map.get(str(att["session_id"]), [])
+            q_idx = int(att["question_index"])
+            if not (0 <= q_idx < len(qs)):
+                continue
+            qd = qs[q_idx]
+            if not isinstance(qd, dict):
+                continue
+            if qd.get("mistake_id") == mid:
+                matching_attempts.append(att)
+                continue
+            try:
+                q_obj = QuizQuestion(**qd)
+                if _quiz_key(q_obj) == m_key:
+                    matching_attempts.append(att)
+            except Exception:
+                continue
+
+        if is_mistake_disputed_unresolved(rev):
+            excluded_mistakes.add(mid)
+            for att in matching_attempts:
+                tainted_attempts.add(str(att["id"]))
+        elif rev.get("has_corrected_answer"):
+            corrected = rev.get("corrected_answer")
+            if qtype in ("single_choice", "multiple_choice", "true_false", "fill_blank"):
+                q_corrected = QuizQuestion(
+                    index=0,
+                    type=qtype,  # type: ignore[arg-type]
+                    stem=str(mr["stem"]),
+                    options=options,
+                    answer=corrected,
+                    explanation=str(mr["explanation"] or ""),
+                    knowledge_point=str(mr["knowledge_point"] or ""),
+                )
+                regraded_any_correct = False
+                still_wrong = False
+                for att in matching_attempts:
+                    try:
+                        user_ans = json.loads(att["user_answer_json"] or "null")
+                    except ValueError:
+                        user_ans = None
+                    if grade_answer(q_corrected, user_ans):
+                        regraded_correct_attempts.add(str(att["id"]))
+                        regraded_any_correct = True
+                    else:
+                        still_wrong = True
+                if regraded_any_correct and not still_wrong:
+                    excluded_mistakes.add(mid)
+            else:
+                # For review_only/short_answer with corrected key, keep traceable without forcing error penalty
+                if raw_ans != corrected and not matching_attempts:
+                    excluded_mistakes.add(mid)
+
+    return excluded_mistakes, tainted_attempts, regraded_correct_attempts
+
+
 def _row_to_mistake(
     row: sqlite3.Row,
     counts: dict[int, int] | None = None,
     images: list[Any] | None = None,
+    key_review: dict[str, Any] | None = None,
 ) -> MistakeResponse:
     options = json.loads(row["options_json"] or "[]")
     answer = json.loads(row["answer_json"] or "null")
@@ -536,6 +731,21 @@ def _row_to_mistake(
             answer = key
             if kind == "true_false":
                 options = ["正确", "错误"]
+
+    original_answer: Any = None
+    corrected_answer: Any = None
+    answer_disputed = False
+    dispute_reason = ""
+    if key_review:
+        answer_disputed = bool(key_review.get("disputed"))
+        dispute_reason = str(key_review.get("dispute_reason") or "")
+        if key_review.get("has_corrected_answer"):
+            original_answer = answer
+            corrected_answer = key_review.get("corrected_answer")
+            answer = corrected_answer
+        elif answer_disputed:
+            original_answer = answer
+
     return MistakeResponse(
         id=str(row["id"]),
         notebook_id=str(row["notebook_id"]),
@@ -560,6 +770,10 @@ def _row_to_mistake(
         folder_id=row["folder_id"],
         hint=str(row["hint"]),
         images=list(images or []),
+        answer_disputed=answer_disputed,
+        dispute_reason=dispute_reason,
+        corrected_answer=corrected_answer,
+        original_answer=original_answer,
         is_removed=bool(row["is_removed"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
@@ -610,6 +824,7 @@ async def preview_quiz_blueprint(
             budget=bp_budget,
             follow_source=follow_src,
             query_hint=req.extra_prompt.strip() or None,
+            coverage_hint=req.extra_prompt.strip(),
         )
         if target_err is not None:
             raise target_err
@@ -626,21 +841,40 @@ async def create_quiz_session(
     *,
     on_stage: Any = None,
     confirmed_sources: ConfirmedSources | None = None,
+    batch_provenance: tuple[str, str] | None = None,
 ) -> QuizSessionResponse:
+    if batch_provenance is not None:
+        with store.transaction(write=False) as conn:
+            existing = conn.execute(
+                """
+                SELECT * FROM forge_quiz_sessions
+                WHERE notebook_id = ?
+                  AND json_extract(config_json, '$.batch_id') = ?
+                  AND json_extract(config_json, '$.batch_item_id') = ?
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """,
+                (notebook_id, batch_provenance[0], batch_provenance[1]),
+            ).fetchone()
+            if existing is not None:
+                return _row_to_session(existing)
     if req.mode != "mistake_retry" and req.count_mode == "fixed" and "counts" not in req.model_fields_set:
         with store.transaction(write=False) as conn:
             defaults = load_global_learning_settings(conn).forge_quiz_defaults
         counts = defaults.instant if req.mode == "instant" else defaults.mock
         req = req.model_copy(update={"counts": counts.model_dump()})
     if req.mode != "instant" and req.count_mode != "auto":
-        return await _create_quiz_session(store, notebook_id, req, on_stage=on_stage, confirmed_sources=confirmed_sources)
+        return await _create_quiz_session(
+            store, notebook_id, req, on_stage=on_stage, confirmed_sources=confirmed_sources, batch_provenance=batch_provenance
+        )
     request_json = json.dumps(req.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
     lock_key = (store.root, notebook_id, request_json)
     lock = _quiz_generation_locks.setdefault(lock_key, asyncio.Lock())
     if lock.locked():
         raise WorkspaceError(409, "quiz_generation_in_progress", "相同的测验正在生成。")
     async with lock:
-        return await _create_quiz_session(store, notebook_id, req, on_stage=on_stage, confirmed_sources=confirmed_sources)
+        return await _create_quiz_session(
+            store, notebook_id, req, on_stage=on_stage, confirmed_sources=confirmed_sources, batch_provenance=batch_provenance
+        )
 
 
 def _parse_quiz_questions(parsed: dict | None) -> list[QuizQuestion]:
@@ -679,7 +913,7 @@ def _parse_quiz_questions(parsed: dict | None) -> list[QuizQuestion]:
             answer=answer,
             explanation=strip_inline_citation_noise(str(item.get("explanation") or "")),
             knowledge_point=str(item.get("knowledge_point") or "")[:40],
-            source_citation=str(item.get("source_citation") or ""),
+            source_citation=item["source_citation"] if isinstance(item.get("source_citation"), str) else "",
             hint=clean_study_hint(item.get("hint"), terms),
         ))
     return questions
@@ -739,8 +973,8 @@ def _validate_quiz_questions(
                 f"测验的题数或题型不符合设置（需要 {requested.total()} 题，收到 {actual.total()} 题）。"
                 "未保存这次小测，可以按原设置重试。",
             )
-    unique_stems = {_question_fingerprint("", q.stem) for q in questions}
-    if len(unique_stems) != len(questions) or not all(_valid_generated_question(q) for q in questions):
+    unique_questions = {_question_dedup_fingerprint(q) for q in questions}
+    if len(unique_questions) != len(questions) or not all(_valid_generated_question(q) for q in questions):
         raise WorkspaceError(
             502,
             "forge_invalid_model_output",
@@ -755,6 +989,7 @@ async def _create_quiz_session(
     *,
     on_stage: Any = None,
     confirmed_sources: ConfirmedSources | None = None,
+    batch_provenance: tuple[str, str] | None = None,
 ) -> QuizSessionResponse:
     # Mode: mistake_retry builds directly from active mistakes without calling LLM
     if req.mode == "mistake_retry":
@@ -785,10 +1020,22 @@ async def _create_quiz_session(
                     (notebook_id,),
                 )
 
+            key_reviews = load_mistake_key_reviews(conn, notebook_id)
             questions = []
             for m in mrows:
+                mid = str(m["id"])
+                review = key_reviews.get(mid)
+                if is_mistake_disputed_unresolved(review):
+                    if req.mistake_ids:
+                        raise WorkspaceError(
+                            409,
+                            "mistake_answer_disputed",
+                            "所选错题已标记答案存疑且尚未更正答案，已暂停按原答案重练；请先更正答案或取消争议后再练。",
+                        )
+                    continue
                 options = json.loads(m["options_json"] or "[]")
-                key = canonical_retry_answer(m["question_type"], options, json.loads(m["answer_json"] or "null"))
+                raw_ans = review["corrected_answer"] if (review and review.get("has_corrected_answer")) else json.loads(m["answer_json"] or "null")
+                key = canonical_retry_answer(m["question_type"], options, raw_ans)
                 if key is None:
                     if req.mistake_ids:
                         raise WorkspaceError(409, "mistake_answer_ambiguous", "所选错题中有无法确定正确选项的题目，请单独复习。")
@@ -802,7 +1049,7 @@ async def _create_quiz_session(
                     explanation=str(m["explanation"] or ""),
                     knowledge_point=str(m["knowledge_point"] or ""),
                     source_citation=str(m["source_citation"] or ""),
-                    mistake_id=str(m["id"]),
+                    mistake_id=mid,
                     hint=str(m["hint"]),
                 ))
                 if not req.mistake_ids and len(questions) == 20:
@@ -884,10 +1131,12 @@ async def _create_quiz_session(
             confirmed_sources=confirmed_sources,
             follow_source=follow_source,
             query_hint=req.extra_prompt.strip() or None,
+            coverage_hint=req.extra_prompt.strip(),
         )
         if target_err is not None:
             raise target_err
         assert runtime_target is not None
+        source_names = _quiz_source_names(conn, notebook_id)
         critic_target = (
             resolve_critic_provider_runtime(
                 conn,
@@ -993,6 +1242,14 @@ async def _create_quiz_session(
             past_exam_block = f"参考本课真题出题口吻：\n{bundle.past_exam_excerpt[:2500]}\n"
 
     blueprint_block = render_blueprint_prompt_block(blueprint) if blueprint is not None else ""
+    context = bundle.render_prompt_context(max_chars=quiz_budget.max_chars)
+    citation = _quiz_citations(bundle, context, source_names)
+
+    def sanitize(items: list[QuizQuestion]) -> list[QuizQuestion]:
+        for item in items:
+            item.source_citation = citation(item.source_citation)
+        return items
+
     user_prompt = (
         f"课程名称：{bundle.notebook_title}\n"
         f"测验模式：{'即时刷题' if req.mode == 'instant' else '模拟小测'}\n"
@@ -1000,8 +1257,10 @@ async def _create_quiz_session(
         + (f"用户补充说明：{req.extra_prompt.strip()}\n" if req.extra_prompt.strip() else "")
         + (f"\n{blueprint_block}\n" if blueprint_block else "")
         + "\n"
-        + bundle.render_prompt_context(max_chars=quiz_budget.max_chars)
+        + context
     )
+
+    quiz_subscription_login: Any = None
 
     async def generate(
         counts: dict[str, int],
@@ -1010,6 +1269,7 @@ async def _create_quiz_session(
         *,
         auto_batch_limit: int | None = None,
     ):
+        nonlocal quiz_subscription_login
         if is_auto_count:
             batch_limit = max(1, int(auto_batch_limit or _QUIZ_BATCH_SIZE))
             strategy_note = "按原卷/参考完整提取" if follow_source else "按资料知识密度智能覆盖"
@@ -1042,13 +1302,16 @@ async def _create_quiz_session(
             timeout_seconds=timeout,
         )
         with llm_bridge.bind_forge_execution_plan(quiz_plan):
-            return await call_forge_llm_with_runtime(
+            llm_res = await call_forge_llm_with_runtime(
                 runtime_target, system_instructions=sys_prompt,
                 user_prompt=full_user_prompt,
                 json_schema=active_schema, schema_name="forge_interactive_quiz",
                 timeout_seconds=quiz_plan.timeout_seconds,
                 generation_params=quiz_plan.to_generation_params(),
             )
+            if llm_res.subscription_login is not None:
+                quiz_subscription_login = llm_res.subscription_login
+            return llm_res
 
     checkpoint_key = None
     parsed_title = ""
@@ -1087,6 +1350,7 @@ async def _create_quiz_session(
                     failed_calculations = {(n, k): digest for n, k, digest in saved.get("failed_calculations", [])}
                     quiz_checks = {(n, k): stamp for n, k, stamp in saved.get("quiz_checks", [])}
             if questions:
+                sanitize(questions)
                 parsed_title = reconcile_generated_title_count(str(checkpoint["title"]), unit="题")
 
     def save_checkpoint() -> None:
@@ -1098,6 +1362,7 @@ async def _create_quiz_session(
             "failed_calculations": [[n, k, digest] for (n, k), digest in sorted(failed_calculations.items())],
         }
         with store.transaction(write=True) as conn:
+            llm_bridge.verify_subscription_commit_login(quiz_subscription_login)
             conn.execute(
                 """INSERT INTO forge_quiz_checkpoints (notebook_id, request_key, questions_json, title)
                    VALUES (?, ?, ?, ?) ON CONFLICT (notebook_id, request_key)
@@ -1112,13 +1377,16 @@ async def _create_quiz_session(
         required_checks.update(checks)
         save_checkpoint()
 
+    incomplete_extraction_reason: str | None = None
     if is_auto_count:
         auto_batch_size = 12 if runtime_cap.recommended_batch_scale <= 0.6 else _QUIZ_BATCH_SIZE
         max_total = int(req.max_total_count)
-        seen = {_question_fingerprint("", q.stem) for q in questions}
+        seen = {_question_dedup_fingerprint(q) for q in questions}
         stalled = 0
         batch_num = 0
         max_batches = max(6, math.ceil(max_total / max(1, auto_batch_size)) + 4)
+        prior_has_more = False
+        has_more = False
         while not required_checks and len(questions) < max_total and batch_num < max_batches:
             batch_num += 1
             batch_limit = min(auto_batch_size, max_total - len(questions))
@@ -1140,46 +1408,110 @@ async def _create_quiz_session(
                         f"已保存 {len(questions)} 题。用相同设置重新生成可继续。{exc.message}",
                     ) from exc
                 raise
+            if res.truncated:
+                raise WorkspaceError(
+                    502,
+                    "forge_output_truncated",
+                    (
+                        f"已保存 {len(questions)} 题，但第 {batch_num} 批输出达到长度上限被截断，试卷不完整，未发布为成品。用相同设置重新生成可继续。"
+                        if questions
+                        else "模型输出达到长度上限被截断，题目不完整，未保存本次测验。请重试或切换更长输出模型。"
+                    ),
+                )
             model, provider = res.model, res.provider_name
             parsed = try_parse_json_object(res.text)
-            if not parsed_title and parsed:
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("questions"), list):
+                stalled += 1
+                if stalled > _QUIZ_MAX_RETRIES:
+                    raise WorkspaceError(
+                        502,
+                        "forge_incomplete_quiz_batch" if questions else "forge_invalid_model_output",
+                        (
+                            f"已保存 {len(questions)} 题，但第 {batch_num} 批返回残缺或无法解析的内容，未将缺题试卷发布为成品。用相同设置重新生成可继续。"
+                            if questions
+                            else f"模型「{model}」连续未返回符合题库结构的有效题目，请重试或切换更强模型。"
+                        ),
+                    )
+                continue
+            if not parsed_title:
                 parsed_title = reconcile_generated_title_count(str(parsed.get("title") or ""), unit="题")
-            raw_has_more = parsed.get("has_more") if isinstance(parsed, dict) else False
+            raw_has_more = parsed.get("has_more")
+            if prior_has_more and not isinstance(raw_has_more, bool):
+                stalled += 1
+                if stalled > _QUIZ_MAX_RETRIES:
+                    raise WorkspaceError(
+                        502,
+                        "forge_incomplete_quiz_batch",
+                        f"已保存 {len(questions)} 题，但第 {batch_num} 批缺少续传完成标记（has_more），无法确认原卷已完整提取，未发布为成品。用相同设置重新生成可继续。",
+                    )
+                continue
             has_more = bool(raw_has_more) if isinstance(raw_has_more, bool) else False
-            for q in _parse_quiz_questions(parsed):
+            raw_list = parsed["questions"]
+            parsed_items = sanitize(_parse_quiz_questions(parsed))
+            malformed_raw = len(raw_list) - len(parsed_items)
+            invalid_items = 0
+            valid_candidates: list[tuple[QuizQuestion, str]] = []
+            batch_seen = set(seen)
+            for q in parsed_items:
+                if req.mode == "mock" and q.type == "short_answer":
+                    invalid_items += 1
+                    continue
+                fingerprint = _question_dedup_fingerprint(q)
+                if fingerprint in batch_seen:
+                    continue
+                if not _valid_generated_question(q):
+                    invalid_items += 1
+                    continue
+                batch_seen.add(fingerprint)
+                valid_candidates.append((q, fingerprint))
+            if malformed_raw > 0 or invalid_items > 0:
+                stalled += 1
+                if stalled > _QUIZ_MAX_RETRIES:
+                    raise WorkspaceError(
+                        502,
+                        "forge_incomplete_quiz_batch" if questions else "forge_invalid_model_output",
+                        (
+                            f"已保存 {len(questions)} 题，但第 {batch_num} 批包含 {malformed_raw + invalid_items} 道残缺或无效题目，未将缺题试卷发布为成品。用相同设置重新生成可继续。"
+                            if questions
+                            else f"模型「{model}」返回的题目包含残缺或无效条目，未保存本次测验，请重试。"
+                        ),
+                    )
+                continue
+            for q, fingerprint in valid_candidates:
                 if len(questions) >= max_total:
                     break
-                if req.mode == "mock" and q.type == "short_answer":
-                    continue
-                fingerprint = _question_fingerprint("", q.stem)
-                if fingerprint in seen or not _valid_generated_question(q):
-                    continue
                 questions.append(q.model_copy(update={"index": len(questions)}))
                 seen.add(fingerprint)
             added_now = len(questions) - before
             if added_now > 0:
                 stalled = 0
+                prior_has_more = has_more
                 save_checkpoint()
             else:
+                if questions and not has_more and not (prior_has_more and len(raw_list) == 0):
+                    break
                 stalled += 1
-                if questions:
-                    # Stop gracefully if we already have valid questions and a follow-up batch yielded nothing new
-                    if not has_more or stalled >= 2:
-                        break
-                    continue
                 if stalled > _QUIZ_MAX_RETRIES:
                     raise WorkspaceError(
                         502,
-                        "forge_invalid_model_output",
-                        f"模型「{model}」连续未返回符合题库结构的有效题目，请重试或切换更强模型。",
+                        "forge_incomplete_quiz_batch" if questions else "forge_invalid_model_output",
+                        (
+                            f"已保存 {len(questions)} 题，但后续批次未能续完剩余题目（返回空题集或持续未完），未将残缺试卷发布为成品。用相同设置重新生成可继续。"
+                            if questions
+                            else f"模型「{model}」连续未返回符合题库结构的有效题目，请重试或切换更强模型。"
+                        ),
                     )
                 continue
             if not has_more or len(questions) >= max_total:
                 break
+        if has_more and len(questions) < max_total and not required_checks:
+            incomplete_extraction_reason = (
+                f"已提取 {len(questions)} 题，但达到分批上限时仍有未提取题目（has_more=true），试卷不完整，用相同设置重新生成可继续。"
+            )
     elif req.mode == "instant":
         remaining = Counter(req.counts)
         remaining.subtract(q.type for q in questions)
-        seen = {_question_fingerprint("", q.stem) for q in questions}
+        seen = {_question_dedup_fingerprint(q) for q in questions}
         stalled = 0
         while len(questions) < total_requested:
             quota = _QUIZ_BATCH_SIZE
@@ -1199,12 +1531,18 @@ async def _create_quiz_session(
                     exc.status, exc.code,
                     f"已保存 {len(questions)}/{total_requested} 题。用相同设置重新生成可继续。{exc.message}",
                 ) from exc
+            if res.truncated:
+                raise WorkspaceError(
+                    502,
+                    "forge_output_truncated",
+                    f"已保存 {len(questions)}/{total_requested} 题。模型输出被截断，未发布残缺测验，用相同设置重新生成可继续。",
+                )
             model, provider = res.model, res.provider_name
             parsed = try_parse_json_object(res.text)
             if not parsed_title and parsed:
                 parsed_title = reconcile_generated_title_count(str(parsed.get("title") or ""), unit="题")
-            for q in _parse_quiz_questions(parsed):
-                fingerprint = _question_fingerprint("", q.stem)
+            for q in sanitize(_parse_quiz_questions(parsed)):
+                fingerprint = _question_dedup_fingerprint(q)
                 if batch.get(q.type, 0) <= 0 or fingerprint in seen or not _valid_generated_question(q):
                     continue
                 questions.append(q.model_copy(update={"index": len(questions)}))
@@ -1223,10 +1561,16 @@ async def _create_quiz_session(
         if on_stage:
             on_stage("generating", f"正在由 {runtime_target.display_label} 出题…", 48, runtime_target.display_label)
         res = await generate(req.counts, [], 900.0)
+        if res.truncated:
+            raise WorkspaceError(
+                502,
+                "forge_output_truncated",
+                "模型输出达到长度上限被截断，未保存残缺测验。请重试或减少单次题量。",
+            )
         model, provider = res.model, res.provider_name
         parsed = try_parse_json_object(res.text)
         parsed_title = reconcile_generated_title_count(str(parsed.get("title") or ""), unit="题") if parsed else ""
-        questions = _parse_quiz_questions(parsed)
+        questions = sanitize(_parse_quiz_questions(parsed))
         _validate_quiz_questions(questions, +Counter(req.counts), count_mode=req.count_mode, mode=req.mode)
 
     if not questions:
@@ -1236,7 +1580,9 @@ async def _create_quiz_session(
             f"模型「{model}」未返回符合题库结构的有效题目，请重试或切换更强模型。",
         )
 
+    grounded_source_context = context if (not req.allow_free_generation and bundle.chunks) else ""
     verification_outcome: VerificationOutcome | None = None
+    source_key_conflicts_summary: list[dict[str, Any]] = []
     if req.quality_mode != "fast":
         questions, verification_outcome = await verify_and_repair_quiz_questions(
             questions,
@@ -1249,7 +1595,37 @@ async def _create_quiz_session(
             failed_calculations=failed_calculations,
             quiz_checks=quiz_checks,
             on_conflicts=remember_conflicts if checkpoint_key is not None else None,
+            source_context=grounded_source_context,
         )
+    elif grounded_source_context:
+        # In fast mode, deterministically audit source-vs-key conflicts so conflicting items carry
+        # traceable conflict flags and are blocked from blind wrong-grading or mistake-book writes.
+        src_conflicts = audit_quiz_source_key_conflicts(questions, grounded_source_context)
+        if src_conflicts:
+            conflict_by_num = {iss.question_number: iss for iss in src_conflicts}
+            flagged: list[QuizQuestion] = []
+            for idx, q in enumerate(questions, 1):
+                iss = conflict_by_num.get(idx)
+                if iss is not None:
+                    flagged.append(
+                        q.model_copy(
+                            update={
+                                "source_key_conflict": True,
+                                "source_key_conflict_reason": iss.summary,
+                                "source_key_evidence": iss.evidence,
+                            }
+                        )
+                    )
+                    source_key_conflicts_summary.append(
+                        {
+                            "question_number": idx,
+                            "summary": iss.summary,
+                            "evidence": iss.evidence,
+                        }
+                    )
+                else:
+                    flagged.append(q)
+            questions = flagged
     # Recheck repaired items and resumed instant batches before publication.
     _validate_quiz_questions(questions, +Counter(req.counts), count_mode=req.count_mode, mode=req.mode)
     if verification_outcome is not None:
@@ -1277,10 +1653,38 @@ async def _create_quiz_session(
         "allow_mock_hints": req.mode == "mock" and req.allow_mock_hints,
         "evidence_coverage": bundle.coverage_summary(),
     }
+    if is_auto_count and incomplete_extraction_reason:
+        quiz_config_payload["incomplete_extraction"] = True
+        quiz_config_payload["incomplete_reason"] = incomplete_extraction_reason
+        quiz_config_payload["extracted_count"] = len(questions)
+    if source_key_conflicts_summary:
+        quiz_config_payload["source_key_conflicts"] = source_key_conflicts_summary
     if verification_outcome is not None:
         quiz_config_payload["verification_summary"] = verification_outcome.to_summary_dict()
+    if batch_provenance is not None:
+        quiz_config_payload["batch_id"] = batch_provenance[0]
+        quiz_config_payload["batch_item_id"] = batch_provenance[1]
 
     with store.transaction(write=True) as conn:
+        llm_bridge.verify_subscription_commit_login(quiz_subscription_login)
+        if batch_provenance is not None:
+            existing_row = conn.execute(
+                """
+                SELECT * FROM forge_quiz_sessions
+                WHERE notebook_id = ?
+                  AND json_extract(config_json, '$.batch_id') = ?
+                  AND json_extract(config_json, '$.batch_item_id') = ?
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """,
+                (notebook_id, batch_provenance[0], batch_provenance[1]),
+            ).fetchone()
+            if existing_row is not None:
+                return _row_to_session(existing_row)
+        # Repairs can return new text and files can change while the model runs.
+        current = _quiz_source_names(conn, notebook_id)
+        if current != source_names:
+            citation = _quiz_citations(bundle, context, source_names, current)
+        sanitize(questions)
         conn.execute(
             """
             INSERT INTO forge_quiz_sessions (
@@ -1307,7 +1711,7 @@ async def _create_quiz_session(
         row = conn.execute(
             "SELECT * FROM forge_quiz_sessions WHERE id = ?", (session_id,)
         ).fetchone()
-        if checkpoint_key is not None:
+        if checkpoint_key is not None and not incomplete_extraction_reason:
             conn.execute(
                 "DELETE FROM forge_quiz_checkpoints WHERE notebook_id = ? AND request_key = ?",
                 (notebook_id, checkpoint_key),
@@ -1499,6 +1903,12 @@ def answer_quiz_question(
 
     # Idempotency guard: if this question was already graded in this session, return existing result without double-counting!
     existing_ans = session.answers.get(key)
+    if question.source_key_conflict:
+        raise WorkspaceError(
+            409,
+            "quiz_source_key_conflict",
+            question.source_key_conflict_reason or "本题参考答案与课程原文存在直接冲突，暂不参与自动判分或写入错题本。",
+        )
     if question.type in ("single_choice", "multiple_choice") and question.answer is None:
         raise WorkspaceError(409, "mistake_answer_ambiguous", "题目标号或答案有歧义，仅供复习。")
     if req.give_up:
@@ -1643,6 +2053,16 @@ def answer_quiz_question(
     )
 
 
+def _has_submitted_answer(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, list):
+        return any(str(v).strip() for v in value)
+    if value is None:
+        return False
+    return bool(str(value).strip())
+
+
 def submit_mock_quiz(
     conn: sqlite3.Connection,
     notebook_id: str,
@@ -1666,13 +2086,37 @@ def submit_mock_quiz(
     if any(q.type in ("single_choice", "multiple_choice") and q.answer is None for q in session.questions):
         raise WorkspaceError(409, "mistake_answer_ambiguous", "试卷含标号或答案有歧义的题目，仅供复习。")
 
+    if session.questions and not any(_has_submitted_answer(req.answers.get(str(q.index))) for q in session.questions):
+        raise WorkspaceError(
+            400,
+            "mock_quiz_empty_submission",
+            "模拟小测尚未作答任何题目，未锁定交卷；请至少作答 1 题后再提交。",
+        )
+
+    gradable_questions = [q for q in session.questions if not q.source_key_conflict]
+    if session.questions and not gradable_questions:
+        raise WorkspaceError(
+            409,
+            "quiz_source_key_conflict",
+            "本套模拟小测题目参考答案与课程原文存在直接冲突，已拦截自动判分与错题写入。",
+        )
+
     now = utc_now()
     answers: dict[str, Any] = dict(session.answers)
-    per_q_ms = req.elapsed_ms // max(1, len(session.questions))
+    per_q_ms = req.elapsed_ms // max(1, len(gradable_questions))
 
     for q in session.questions:
         key = str(q.index)
         user_ans = req.answers.get(key)
+        if q.source_key_conflict:
+            answers[key] = {
+                "user_answer": user_ans,
+                "is_correct": None,
+                "conflict_excluded": True,
+                "conflict_reason": q.source_key_conflict_reason,
+                "answered_at": now,
+            }
+            continue
         is_correct = grade_answer(q, user_ans)
         answers[key] = {
             "user_answer": user_ans,
@@ -1710,8 +2154,9 @@ def submit_mock_quiz(
             now=now,
         )
 
-    correct_count = sum(1 for v in answers.values() if isinstance(v, dict) and v.get("is_correct"))
-    score = round((correct_count / max(1, session.total_count)) * 100, 1)
+    correct_count = sum(1 for v in answers.values() if isinstance(v, dict) and v.get("is_correct") is True)
+    denom = max(1, len(gradable_questions))
+    score = round((correct_count / denom) * 100, 1)
     conn.execute(
         """
         UPDATE forge_quiz_sessions
@@ -1800,7 +2245,37 @@ def serialize_mistakes(conn: sqlite3.Connection, notebook_id: str, rows: list[sq
 
     counts = _legacy_option_counts(conn, notebook_id, rows)
     images_map = list_mistake_images_map(conn, notebook_id, [str(r["id"]) for r in rows])
-    return [_row_to_mistake(r, counts.get(r["id"]), images_map.get(str(r["id"]))) for r in rows]
+    reviews = load_mistake_key_reviews(conn, notebook_id)
+    return [
+        _row_to_mistake(r, counts.get(r["id"]), images_map.get(str(r["id"])), reviews.get(str(r["id"])))
+        for r in rows
+    ]
+
+
+def _next_monotonic_timestamp(previous: str | None) -> str:
+    """Return a UTC timestamp strictly greater than *previous* even under coarse Windows clocks."""
+    now = utc_now()
+    if not previous or now > previous:
+        return now
+    try:
+        parsed = datetime.fromisoformat(previous.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        bumped = (parsed + timedelta(microseconds=1)).astimezone(timezone.utc)
+        return bumped.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    except ValueError:
+        return now
+
+
+def _raise_mistake_conflict(latest: MistakeResponse) -> None:
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "mistake_edit_conflict",
+            "message": "这道题的资料已在其他窗口更新，未覆盖最新内容。请核对已保存内容后再决定。",
+            "latest": latest.model_dump(),
+        },
+    )
 
 
 def update_mistake(
@@ -1815,28 +2290,90 @@ def update_mistake(
     ).fetchone()
     if row is None or row["is_removed"]:
         raise WorkspaceError(404, "mistake_not_found", "未找到对应的错题记录。")
+    current = serialize_mistakes(conn, notebook_id, [row])[0]
     saved = {
-        "user_note": str(row["user_note"] or ""),
-        "tags": json.loads(row["tags_json"] or "[]"),
-        "reasons": json.loads(row["reasons_json"] or "[]"),
+        "user_note": current.user_note,
+        "tags": current.tags,
+        "reasons": current.reasons,
     }
-    if req.expected is not None and req.expected.model_dump() != saved:
-        raise WorkspaceError(409, "mistake_edit_conflict", "这道题的资料已在其他窗口更新，请核对已保存内容。")
+    expected_stamps = [stamp for stamp in (req.base_updated_at, req.expected_updated_at) if stamp is not None]
+    stamp_conflict = any(stamp != row["updated_at"] for stamp in expected_stamps)
+    fields_conflict = req.expected is not None and req.expected.model_dump() != saved
+    topic_conflict = (
+        req.expected_knowledge_point is not None
+        and req.expected_knowledge_point != str(row["knowledge_point"] or "")
+    )
+    if stamp_conflict or fields_conflict or topic_conflict:
+        _raise_mistake_conflict(current)
     note = req.user_note if req.user_note is not None else saved["user_note"]
     tags = req.tags if req.tags is not None else saved["tags"]
     reasons = req.reasons if req.reasons is not None else saved["reasons"]
     clean_tags = list(dict.fromkeys(t.strip()[:30] for t in tags if t.strip()))[:12]
     clean_reasons = list(dict.fromkeys(reason.strip()[:40] for reason in reasons if reason.strip()))[:16]
     knowledge_point = req.knowledge_point.strip() if req.knowledge_point is not None else row["knowledge_point"]
-    now = utc_now()
-    conn.execute(
-        "UPDATE forge_mistakes SET user_note = ?, tags_json = ?, reasons_json = ?, knowledge_point = ?, updated_at = ? WHERE id = ?",
-        (note, json.dumps(clean_tags, ensure_ascii=False), json.dumps(clean_reasons, ensure_ascii=False), knowledge_point, now, mistake_id),
+    now = _next_monotonic_timestamp(str(row["updated_at"] or ""))
+    changed = conn.execute(
+        """
+        UPDATE forge_mistakes
+        SET user_note = ?, tags_json = ?, reasons_json = ?, knowledge_point = ?, updated_at = ?
+        WHERE id = ? AND notebook_id = ? AND is_removed = 0 AND updated_at = ?
+        """,
+        (
+            note,
+            json.dumps(clean_tags, ensure_ascii=False),
+            json.dumps(clean_reasons, ensure_ascii=False),
+            knowledge_point,
+            now,
+            mistake_id,
+            notebook_id,
+            row["updated_at"],
+        ),
+    ).rowcount
+    if not changed:
+        refreshed = conn.execute(
+            "SELECT * FROM forge_mistakes WHERE id = ? AND notebook_id = ?",
+            (mistake_id, notebook_id),
+        ).fetchone()
+        if refreshed is None or refreshed["is_removed"]:
+            raise WorkspaceError(404, "mistake_not_found", "未找到对应的错题记录。")
+        _raise_mistake_conflict(serialize_mistakes(conn, notebook_id, [refreshed])[0])
+
+    reviews = load_mistake_key_reviews(conn, notebook_id)
+    has_review_patch = (
+        req.answer_disputed is not None
+        or req.dispute_reason is not None
+        or "corrected_answer" in req.model_fields_set
     )
+    if has_review_patch:
+        review_entry = dict(reviews.get(mistake_id) or {})
+        options = json.loads(row["options_json"] or "[]")
+        raw_orig = json.loads(row["answer_json"] or "null")
+        qtype = str(row["question_type"])
+        if "corrected_answer" in req.model_fields_set:
+            if req.corrected_answer is None or (isinstance(req.corrected_answer, str) and not req.corrected_answer.strip()):
+                review_entry["has_corrected_answer"] = False
+                review_entry.pop("corrected_answer", None)
+            else:
+                validated = _validate_corrected_answer(qtype, options, req.corrected_answer)
+                review_entry["has_corrected_answer"] = True
+                review_entry["corrected_answer"] = validated
+                if req.answer_disputed is None:
+                    review_entry["disputed"] = False
+        if req.answer_disputed is not None:
+            review_entry["disputed"] = bool(req.answer_disputed)
+        if req.dispute_reason is not None:
+            review_entry["dispute_reason"] = req.dispute_reason.strip()[:500]
+        review_entry["original_answer"] = raw_orig
+        review_entry["updated_at"] = now
+        if not review_entry.get("disputed") and not review_entry.get("has_corrected_answer") and not review_entry.get("dispute_reason"):
+            reviews.pop(mistake_id, None)
+        else:
+            reviews[mistake_id] = review_entry
+        save_mistake_key_reviews(conn, notebook_id, reviews)
+
     updated = conn.execute("SELECT * FROM forge_mistakes WHERE id = ?", (mistake_id,)).fetchone()
     assert updated is not None
-    counts = _legacy_option_counts(conn, notebook_id, [updated])
-    return _row_to_mistake(updated, counts.get(mistake_id))
+    return serialize_mistakes(conn, notebook_id, [updated])[0]
 
 
 def set_mistake_removed(
@@ -1862,4 +2399,5 @@ def set_mistake_removed(
         ).fetchone()
         assert row is not None
     counts = _legacy_option_counts(conn, notebook_id, [row])
-    return _row_to_mistake(row, counts.get(mistake_id))
+    reviews = load_mistake_key_reviews(conn, notebook_id)
+    return _row_to_mistake(row, counts.get(mistake_id), key_review=reviews.get(mistake_id))

@@ -151,7 +151,8 @@ def identity(path: Path) -> str:
 
 
 def validate_originals(conn: sqlite3.Connection, store: db.WorkspaceStore, version: int) -> str:
-    """Verify every registered original and fingerprint the ordered manifest."""
+    """Verify every registered original and ready audio recording, fingerprinting the ordered manifest."""
+    from .forge.audio_service import validate_audio_recordings
     from .sources import _note_source_hash, source_path
 
     digest = hashlib.sha256()
@@ -166,6 +167,19 @@ def validate_originals(conn: sqlite3.Connection, store: db.WorkspaceStore, versi
         if actual_size != size or (_note_source_hash(note_id, raw_hash) if note_id else raw_hash) != sha:
             raise WorkspaceError(422, "damaged_original", "来源原件内容不符，请核对并同步外部修改或恢复完整的工作区。")
         digest.update(json.dumps([source_id, key, size, sha, note_id]).encode())
+    verified_audio, audio_issues = validate_audio_recordings(conn, store.root, version)
+    if audio_issues:
+        first = audio_issues[0]
+        code = "missing_audio_recording" if first["code"] == "missing" else "damaged_audio_recording"
+        names = "、".join(item["title"] or item["id"] for item in audio_issues[:3])
+        more = f"等 {len(audio_issues)} 条" if len(audio_issues) > 3 else ""
+        raise WorkspaceError(
+            422,
+            code,
+            f"音频概览文件缺失或已截短损坏（{names}{more}：{first['detail']}），请先恢复或重新合成后再迁移/打开。",
+        )
+    for audio_id, storage_key, actual_size, actual_sha in verified_audio:
+        digest.update(json.dumps(["audio", audio_id, storage_key, actual_size, actual_sha]).encode())
     return digest.hexdigest()
 
 

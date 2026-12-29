@@ -640,6 +640,9 @@ def test_book_unavailable_target_requires_explicit_reselection(
                 "VALUES (?,?,?,?,?,?,?)",
                 (book_id, nb_id, "fixture", json.dumps(config), json.dumps([sid]), utc_now(), utc_now()),
             )
+            # This fixture isolates model reselection with an already approved source.
+            conn.execute("UPDATE forge_books SET meta_json=? WHERE id=?",
+                         (json.dumps({"source_versions": {sid: 1}}), book_id))
         path = f"/api/v1/notebooks/{nb_id}/forge/books/{book_id}/outline/suggest-chapters"
         payload = {"chapters": [{"index": 1, "title": "fixture-private"}]}
         blocked = client.post(path, json=payload, headers=WRITE)
@@ -1853,3 +1856,558 @@ def test_chapter_retrieval_uses_same_instruction_as_prompt(tmp_path, monkeypatch
     assert queries == ["上线手续 识别签字人 审批 以南区为准", "异常处置 恢复服务 回滚 以北区为准"]
     assert "用户补充要求：以南区为准" in prompts[0]
     assert "用户补充要求：以北区为准" in prompts[1] and "以南区为准" not in prompts[1]
+
+
+def test_book_selection_survives_preview_and_chapter_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
+    prompts = []
+
+    async def generate(target, *, schema_name, user_prompt, **kwargs):
+        prompts.append(user_prompt)
+        payload = ({"title": "课程", "chapters": [{"title": "电路"}, {"title": "力学"}]}
+                   if schema_name == "forge_book_outline" else _mock_chapter_payload("电路"))
+        return ForgeLLMResult(text=json.dumps(payload), generation_mode="llm",
+                              provider_name="Synthetic", model=target.model_id)
+
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", generate)
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        ws = app.state.workspace
+        assert Path(ws.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
+        nb = client.post("/api/v1/notebooks", json={"title": "课程"}, headers=WRITE).json()["id"]
+        _configure_mock_provider(ws)
+        ids = [_seed_source(ws, nb, f"课件{i}.md", f"资料编号{i}。" + "复习。" * 400) for i in range(18)]
+        base = f"/api/v1/notebooks/{nb}/forge/books"
+        from backend.workspace.forge.grounding import GroundingBudget
+        monkeypatch.setattr(book_service, "resolve_target_grounding_budget",
+                            lambda *a: GroundingBudget(5, 3600, 8192, "32k"))
+        book = client.post(f"{base}/outline", json={"source_ids": ids}, headers=WRITE).json()
+        assert book["source_ids"] == ids
+        assert len(book["meta"]["outline_source_ids"]) < 18
+        monkeypatch.setattr(book_service, "resolve_target_grounding_budget",
+                            lambda *a: GroundingBudget(108, 54000, 128000, "128k"))
+        url = f"{base}/{book['id']}/chapters/{book['chapters'][0]['id']}/compile"
+        assert client.post(url, json={"source_ids": ["other"]}, headers=WRITE).status_code == 400
+        result = client.post(url, json={"source_ids": ids[:1]}, headers=WRITE)
+        assert result.status_code == 200, result.text
+        assert result.json()["source_ids"] == ids
+        evidence = result.json()["meta"]["chapter_evidence"][book["chapters"][0]["id"]]
+        assert evidence["sources"][0]["version"] == 1 and evidence["gaps"]
+        assert "资料编号0。" in prompts[-1] and "资料编号1。" not in prompts[-1]
+        with ws.lease() as store, store.transaction(write=True) as conn:
+            conn.execute("UPDATE sources SET version=2 WHERE id=?", (ids[0],))
+            conn.execute("UPDATE source_chunks SET source_version=2 WHERE source_id=?", (ids[0],))
+        assert client.post(url, json={"force": True}, headers=WRITE).status_code == 409
+        assert len(prompts) == 2
+        update = {"source_ids": ids, "chapters": book["chapters"]}
+        patch_url = f"{base}/{book['id']}/outline"
+        assert client.patch(patch_url, json=update, headers=WRITE).status_code == 409
+        update["source_versions"] = {sid: 1 for sid in ids}
+        update["source_versions"][ids[0]] = 2
+        confirmed = client.patch(patch_url, json=update, headers=WRITE)
+        assert confirmed.status_code == 200, confirmed.text
+        old = confirmed.json()["meta"]["chapter_evidence"][book["chapters"][0]["id"]]
+        assert old["sources"][0]["version"] == 1
+        fresh = client.post(url, json={"force": True, "source_ids": ids[:1]}, headers=WRITE)
+        assert fresh.status_code == 200, fresh.text
+        assert fresh.json()["meta"]["chapter_evidence"][book["chapters"][0]["id"]]["sources"][0]["version"] == 2
+
+
+def test_chapter_keeps_example_together_and_avoids_unrelated_slides():
+    from backend.workspace.forge.grounding import _chapter_files, _chapter_rows
+
+    texts = ["例3 计算定价。", "已知本金为五百元。", "解：终值公式为 F=P(1+i)。", "所以结果是六百元。",
+             "例4 计算摊销。", "解：终值公式为 F=P(1+i)。"]
+    rows = [{"id": str(i), "text": t, "ordinal": i+1, "locator_json": json.dumps({"kind": "pdf", "page": i+1})}
+            for i, t in enumerate(texts)]
+    entries = [{"id": "a", "all_rows": rows, "filename": "教材"},
+               {"id": "b", "all_rows": [rows[4]], "filename": "摊销"}]
+    assert _chapter_files(entries, "终值", "终值公式", {}, {}, False, "") == entries[:1]
+    gaps = []
+    def select(limit):
+        return _chapter_rows(rows, [rows[2], rows[5]], "终值", "终值公式", limit, 1500, "教材", gaps,
+                             concepts=[], outline=[])
+    assert select(4) == rows[:4]
+    assert not gaps
+    assert not select(1)
+    assert gaps
+
+
+def test_legacy_book_requires_explicit_confirmation_and_missing_topic_has_no_fake_refs(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
+    requests = []
+
+    async def generate(target, *, schema_name, user_prompt, **kwargs):
+        requests.append(user_prompt)
+        if schema_name == "forge_book_outline":
+            payload = {"title": "天文", "chapters": [{"title": "光谱分析"}, {"title": "宇宙射线材料研究", "key_concepts": ["磁层粒子"]}]}
+        else:
+            payload = _mock_chapter_payload("天文")
+            for block in payload["blocks"]:
+                block["source_refs"] = ["S999", "虚构手册.pdf 第 999 页", "S1"]
+        return ForgeLLMResult(text=json.dumps(payload), generation_mode="llm",
+                              provider_name="Synthetic", model=target.model_id)
+
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", generate)
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        ws = app.state.workspace
+        assert Path(ws.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
+        nb = client.post("/api/v1/notebooks", json={"title": "天文"}, headers=WRITE).json()["id"]
+        sid = _seed_source(ws, nb, "讲义.md", "光谱分析的核心材料。")
+        _configure_mock_provider(ws)
+        base = f"/api/v1/notebooks/{nb}/forge/books"
+        stale = client.post(f"{base}/outline", json={"source_ids": [sid], "source_versions": {sid: 2}}, headers=WRITE)
+        assert stale.status_code == 409 and not requests
+        book = client.post(f"{base}/outline", json={"source_ids": [sid]}, headers=WRITE).json()
+        path = f"{base}/{book['id']}"
+        first, second = [f"{path}/chapters/{ch['id']}/compile" for ch in book["chapters"]]
+        with ws.lease() as store, store.transaction(write=True) as conn:
+            conn.execute("UPDATE forge_books SET meta_json='{}' WHERE id=?", (book["id"],))
+    with TestClient(app, base_url="http://127.0.0.1:8146") as client:
+        assert Path(app.state.workspace.settings()["path"]).resolve().is_relative_to(tmp_path.resolve())
+        for _ in range(2):
+            assert client.post(first, json={"force": True}, headers=WRITE).status_code == 409
+        assert len(requests) == 1
+        update = {"source_ids": [sid], "chapters": book["chapters"]}
+        assert client.patch(path + "/outline", json=update, headers=WRITE).status_code == 409
+        update["source_versions"] = {sid: 1}
+        assert client.patch(path + "/outline", json=update, headers=WRITE).status_code == 200
+        ready = client.post(first, json={}, headers=WRITE).json()
+        refs = ready["chapters"][0]["blocks"][0]["source_refs"]
+        assert len(refs) == 1 and "讲义.md" in refs[0] and "999" not in refs[0]
+        empty = client.post(second, json={}, headers=WRITE).json()
+        assert "核心材料" not in requests[-1]
+        assert "【资料缺口】" in requests[-1] and "磁层粒子" in requests[-1]
+        assert "已移除无法对应" not in requests[-1]
+        assert not any(b["source_refs"] for b in empty["chapters"][1]["blocks"])
+        evidence = empty["meta"]["chapter_evidence"][book["chapters"][1]["id"]]
+        assert not evidence["sources"] and evidence["gaps"]
+
+
+def _chapter_fixture(texts, topic, concepts, *, required=False, limit=32, gaps=None):
+    from backend.workspace.forge.grounding import _chapter_rows
+    rows = [{"id": str(i), "text": t, "ordinal": i + 1, "locator_json": "{}"} for i, t in enumerate(texts)]
+    kwargs = {"required": True} if required else {}
+    return [r["ordinal"] for r in _chapter_rows(
+        rows, rows, topic, " ".join([topic, *concepts]), limit, 18000, "讲义", gaps if gaps is not None else [],
+        concepts=concepts, outline=[], **kwargs,
+    )]
+
+
+def test_markdown_example_avoids_contents_and_stops_at_next_topic():
+    texts = ["目 录\n能量守恒 ............... 12", "[单元一]\n### 例题 7.3 能量守恒",
+             "（承上页）第二步，代入初速", "表 7-3（续）各时刻速度", "## 例题 7.4 动量"]
+    assert _chapter_fixture(texts, "能量守恒", [], limit=3) == [2, 3, 4]
+
+
+def test_generic_concept_yields_to_specific_conditions_but_single_topic_survives():
+    texts = [f"storage 基础知识 {i}" for i in range(12)] + ["storage checksum", "storage recovery"]
+    assert _chapter_fixture(texts, "校验和恢复", ["storage", "checksum", "recovery"]) == [13, 14]
+    assert len(_chapter_fixture(texts, "storage", ["storage"])) == len(texts)
+
+
+def test_required_chapter_material_uses_space_and_marks_overflow():
+    texts = [f"操作注意事项 {i}" for i in range(12)]
+    assert _chapter_fixture(texts, "光学", [], required=True) == list(range(1, 13))
+    gaps = []
+    assert len(_chapter_fixture(texts, "光学", [], required=True, limit=5, gaps=gaps)) == 5
+    assert gaps
+
+def test_chapter_semantic_leader_needs_support_and_never_expands_required_sources():
+    from backend.workspace.forge.grounding import _chapter_files
+
+    def select(scores, required=False, body="坏账核销时冲减准备。"):
+        entries = [{"id": "a", "filename": "讲义", "total_chars": 80,
+                    "all_rows": [{"id": "x", "text": body}, {"id": "y", "text": "欠款登记"}]},
+                   {"id": "b", "filename": "练习", "total_chars": 10,
+                    "all_rows": [{"id": "z", "text": "发票号码"}]}]
+        return _chapter_files(entries, "欠款无法追回", "欠款无法追回", {}, scores, required, "")
+
+    scores = {"x": .75, "y": .69, "z": .4}
+    assert select(scores)[0]["semantic_leader"] == "x"
+    assert not select({})
+    assert not select({"x": .4, "y": .3})
+    assert not select({"x": .76, "z": .70, "y": .4})
+    assert not select({"x": .75, "y": .75})
+    assert not select(scores, body="目录 …… 22")
+    required = select(scores, required=True)
+    assert [e["id"] for e in required] == ["b", "a"]
+    assert all("semantic_leader" not in e for e in required)
+
+
+def test_chapter_semantic_supplement_is_last_and_limited_to_one_passage():
+    from backend.workspace.forge.grounding import _chapter_files
+
+    entries = [{"id": "a", "filename": "课件", "all_rows": [{"id": "x", "text": "销售折扣计算"}]},
+               {"id": "b", "filename": "大纲", "all_rows": [{"id": "y", "text": "销售与折扣的考点"},
+                                                            {"id": "z", "text": "其他要求"}]}]
+    found = _chapter_files(entries, "销售折扣计算", "销售折扣计算", {}, {"x": .65, "y": .78}, False, "")
+    assert [e["id"] for e in found] == ["a", "b"]
+    assert "semantic_leader" not in found[0]
+    assert found[1]["semantic_leader"] == "y"
+
+
+def test_chapter_explicit_acronym_beats_substring_without_guessing_aliases():
+    from backend.workspace.forge.grounding import _chapter_files, _chapter_rows
+
+    texts = ["XABCLOUD 归档。", "注册费用率与价格。", "ABC：填表后提交。"]
+    rows = [{"id": str(i), "text": t, "ordinal": i + 1, "locator_json": "{}"} for i, t in enumerate(texts)]
+    entry = {"id": "a", "filename": "教材", "all_rows": rows[:1]}
+    assert not _chapter_files([entry], "ABC", "ABC", {}, {}, False, "")
+    assert _chapter_rows(rows, rows, "注册费用", "注册费用 ABC 操作", 3, 500,
+                         "教材", [], concepts=[], outline=[]) == rows[2:]
+    assert _chapter_rows(rows, rows, "注册费用", "注册费用", 3, 500,
+                         "教材", [], concepts=[], outline=[]) == rows[1:2]
+
+
+def test_chapter_directory_offset_requires_consistent_anchors_and_preserves_example():
+    from backend.workspace.forge.grounding import _chapter_rows
+
+    texts = ["目录\n开端说明 …… 1\n结清规则 …… 3\n附注索引 …… 7", "开端说明。", "无关记录。",
+             "例8 余额为五。", "解：减去二。", "所以剩三。", "其他章节。", "附注索引。"]
+    rows = [{"id": str(i), "text": t, "ordinal": i + 1,
+             "locator_json": json.dumps({"kind": "parsed", "page": i + 1})} for i, t in enumerate(texts)]
+
+    def locate():
+        return _chapter_rows(rows, rows[:1], "结清规则", "结清规则", 5, 1000, "教材", [], concepts=[], outline=[])
+
+    assert locate() == rows[3:6]
+    rows[0]["text"] += "\n结清规则 …… 6"
+    assert not locate()
+    rows[0]["text"] = texts[0].replace("索引 …… 7", "索引 …… 6")
+    assert not locate()
+
+
+def test_chapter_directory_only_uses_corroborated_page_or_outline():
+    from backend.workspace.forge.grounding import _chapter_rows
+
+    rows = [{"id": str(i), "text": text, "ordinal": i + 1,
+             "locator_json": json.dumps({"kind": "pdf", "page": i + 1})}
+            for i, text in enumerate(["目录 成本分配 …… 3", "相邻材料。", "折算依据。", "其他材料。"])]
+
+    def locate(outline, semantic):
+        return _chapter_rows(rows, rows, "成本分配", "成本分配", 5, 1000, "教材", [],
+                             concepts=[], outline=outline, semantic=semantic)
+
+    assert not locate([], {})
+    assert not locate([], {"1": .8, "2": .4})
+    assert locate([], {"0": .9, "2": .8}) == [rows[2]]
+    assert locate([{"title": "成本分配", "chunk_start": 2, "chunk_end": 3}], {}) == rows[1:3]
+
+
+def test_chapter_directory_is_not_required_body_and_instruction_is_not_an_alias():
+    from backend.workspace.forge.grounding import _chapter_rows
+
+    assert _chapter_fixture(["目录 折算 …… 9", "说明正文。"], "折算", [], required=True) == [2]
+    rows = [{"id": str(i), "text": text, "ordinal": i + 1, "locator_json": "{}"}
+            for i, text in enumerate(["折算规则需要核实。", "PDF 格式说明。"])]
+    assert _chapter_rows(rows, rows, "折算规则", "折算规则 请按 PDF 输出", 8, 500, "讲义", [],
+                         concepts=[], outline=[], instruction="请按 PDF 输出") == rows[:1]
+
+
+def test_chapter_acronym_context_and_paired_answer():
+    texts = ["RMS 设备管理", "均方根（RMS）用于评定振动幅值。"]
+    assert _chapter_fixture(texts, "振动测量（RMS）", ["均方根", "RMS"]) == [2]
+    exam = ["第 8 题 RMS 振动测量", "第 8 题 参考答案与解析。读数为二。", "第 9 题 参考答案。"]
+    assert _chapter_fixture(exam, "振动测量（RMS）", ["均方根", "RMS"]) == [1, 2]
+
+
+def test_chapter_conflicting_directory_preserves_body_not_arbitrary_neighbors():
+    toc = "目录\n桥面受力 …… 7\n桥面受力 …… 12"
+    assert _chapter_fixture([toc, "无关附录。", "根据挠度推算载荷极限。"], "桥面受力",
+                            ["挠度与载荷"]) == [3]
+    assert not _chapter_fixture([toc, "无关附录。"], "桥面受力", ["挠度与载荷"])
+
+
+def test_chapter_derivation_stops_at_next_section():
+    from backend.workspace.forge.grounding import _chapter_rows
+
+    texts = ["热量守恒。", "推导：代入温差。", "推导方法的历史。"]
+    rows = [{"id": str(i), "text": t, "ordinal": i + 1, "locator_json": "{}"} for i, t in enumerate(texts)]
+    assert _chapter_rows(rows, rows[:1], "热量守恒", "热量守恒", 5, 800, "教材", [],
+                         concepts=[], outline=[{"title": "推导方法", "chunk_start": 3}]) == rows[:2]
+
+
+def test_chapter_outline_keeps_complementary_slides():
+    from backend.workspace.forge.grounding import _chapter_rows
+
+    texts = ["ABC 课件封面", "ABC 校准步骤与操作。", "Offset 参数修正。", "小结：ABC"]
+    rows = [{"id": str(i), "text": t, "ordinal": i + 1, "locator_json": "{}"} for i, t in enumerate(texts)]
+    assert _chapter_rows(rows, rows, "测量方法", "测量方法 ABC 校准步骤 Offset 参数修正", 6, 900,
+                         "课件", [], concepts=["ABC 校准步骤", "Offset 参数修正"],
+                         outline=[{"title": "ABC 校准步骤", "chunk_start": 2, "chunk_end": 3}]) == rows[1:3]
+
+
+def test_chapter_weak_fallback_does_not_expand_neighboring_exam():
+    from backend.workspace.forge.grounding import _chapter_rows
+
+    texts = ["第 2 题 设备采购", "第 2 题详析：购入新机器。"]
+    rows = [{"id": str(i), "text": t, "ordinal": i + 1, "locator_json": "{}"} for i, t in enumerate(texts)]
+    assert _chapter_rows(rows, rows[:1], "设备折旧", "设备折旧", 5, 800, "教材", [],
+                         concepts=[], outline=[]) == rows[:1]
+
+
+def test_chapter_preview_personal_route_only():
+    from backend.cloud.routes import permitted
+
+    path = "/api/v1/notebooks/nb-1/forge/books/book-2/chapters/ch-3/preview"
+    assert permitted("POST", path, personal=True)
+    assert not permitted("POST", path, personal=False)
+    for method in ("GET", "HEAD", "PATCH", "PUT", "DELETE"):
+        assert not permitted(method, path, personal=True)
+    for suffix in ("/", "/confirm", "/rerank", "-extended"):
+        assert not permitted("POST", path + suffix, personal=True)
+
+
+def test_chapter_preview_read_only_confirmed_once(tmp_path, monkeypatch):
+    from backend.workspace.forge import chapter_preview
+    from backend.workspace.providers import crypto
+
+    monkeypatch.delenv("EXAMNOTEBOOK_SECRET_KEY", raising=False)
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
+    port = "EXAMNOTEBOOK_PREVIEW_RERANK_PORT"
+    model = "EXAMNOTEBOOK_PREVIEW_RERANK_MODEL"
+    monkeypatch.delenv(port, raising=False)
+    monkeypatch.delenv(model, raising=False)
+    calls, prompts = [], []
+
+    async def generate(target, *, user_prompt, schema_name, **kwargs):
+        prompts.append(user_prompt)
+        result = ({"title": "课程", "chapters": [{"title": "电路"}, {"title": "力学"}]}
+                  if schema_name == "forge_book_outline" else _mock_chapter_payload("电路"))
+        return ForgeLLMResult(text=json.dumps(result), generation_mode="llm",
+                              provider_name="Synthetic", model=target.model_id)
+
+    async def rank(recipient, title, documents):
+        calls.append((recipient, title, documents))
+        return [1, 0]
+
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", generate)
+    monkeypatch.setattr(chapter_preview, "_rank", rank)
+    with TestClient(app, base_url=WRITE["Origin"], client=("127.0.0.1", 54321)) as client:
+        ws = app.state.workspace
+        nb = client.post("/api/v1/notebooks", json={"title": "课程"}, headers=WRITE).json()["id"]
+        _configure_mock_provider(ws)
+        ids = [_seed_source(ws, nb, f"文件{i}.md", f"电路资料{i}" + "电阻。" * 90) for i in range(4)]
+        base = f"/api/v1/notebooks/{nb}/forge/books"
+        book = client.post(base + "/outline", json={"source_ids": ids[:3]}, headers=WRITE).json()
+        bid, cid = book["id"], book["chapters"][0]["id"]
+        path = f"{base}/{bid}/chapters/{cid}"
+        selection = {"source_ids": ids[:2]}
+
+        def preview(ticket=None, confirmed=False, scope=selection):
+            return client.post(path + "/preview", headers=WRITE,
+                               json={"selection": scope, "ticket": ticket, "confirmed": confirmed})
+
+        initial = client.get(f"{base}/{bid}").json()
+        assert client.post(path + "/preview", json={"selection": selection}).status_code == 403
+        assert preview(scope={"source_ids": ids[3:]}).status_code == 400
+        baseline = preview().json()
+        assert len(baseline["sources"]) == 2 and "ticket" not in baseline
+        assert set(baseline["versions"]) == set(ids[:2])
+        assert "文件2" not in json.dumps(baseline, ensure_ascii=False)
+        monkeypatch.setenv(port, "29462")
+        assert "ticket" not in preview().json()
+        monkeypatch.setenv(model, "local")
+        # Personal gateways forward from loopback even when a local ranker is configured.
+        with monkeypatch.context() as cloud:
+            cloud.setattr(crypto, "_personal_key", crypto._load_or_create_master_key())
+            cloud.setenv("EXAMNOTEBOOK_CLOUD", "1")
+            cloud.setenv("EXAM_CLOUD_PROFILE", "personal")
+            pending = dict(chapter_preview._pending)
+            assert preview().json() == baseline
+            for flags in ({"expanded": True}, {"confirmed": True}, {"ticket": "x" * 32}):
+                denied = client.post(path + "/preview", headers=WRITE, json={"selection": selection, **flags})
+                assert denied.status_code == 403
+            cloud.setenv("EXAM_CLOUD_PROFILE", "strict")
+            assert preview().status_code == 403
+            assert chapter_preview._pending == pending and not calls
+            assert client.get(f"{base}/{bid}").json() == initial
+        token = preview().json()["ticket"]
+        assert preview(token).status_code == 200
+        assert preview(token, True).status_code == 409
+        for key, value in [(port, "29001"), (model, "other")]:
+            token = preview().json()["ticket"]
+            with monkeypatch.context() as patch:
+                patch.setenv(key, value)
+                assert preview(token, True).status_code == 409
+        assert preview(preview().json()["ticket"], True, {"source_ids": ids[1:3]}).status_code == 409
+        token = preview().json()["ticket"]
+        with ws.lease() as store, store.transaction(write=True) as conn:
+            conn.execute("UPDATE source_chunks SET text='电路更新' WHERE source_id=?", (ids[0],))
+        assert preview(token, True).status_code == 409
+        baseline = preview().json()
+        assert not calls
+        token = preview().json()["ticket"]
+        assert preview(token, True).json()["order"] == [1, 0]
+        assert preview(token, True).status_code == 409
+        assert len(calls) == 1 and calls[0][1:] == ("电路", [s["excerpt"] for s in baseline["sources"]])
+        assert len(prompts) == 1 and client.get(f"{base}/{bid}").json() == initial
+        result = client.post(path + "/compile", headers=WRITE, json=selection).json()
+        assert result["meta"]["chapter_evidence"][cid]["sources"] == baseline["sources"]
+        assert all(s["excerpt"] in prompts[-1] for s in baseline["sources"])
+        auto = preview(scope={}).json()
+        compiled = client.post(path + "/compile", headers=WRITE, json={"force": True}).json()
+        actual = compiled["meta"]["chapter_evidence"][cid]
+        assert actual["sources"] == auto["sources"]
+        # Output reference validation can append warnings only after generation.
+        assert all(gap in prompts[-1] and gap in actual["gaps"] for gap in auto["gaps"])
+        assert all(s["excerpt"] in prompts[-1] for s in auto["sources"])
+        assert len(calls) == 1
+
+        async def timeout(*args):
+            raise TimeoutError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(chapter_preview, "_rank", timeout)
+            failed = preview(preview().json()["ticket"], True).json()
+            assert failed["warning"] and "order" not in failed and failed["sources"] == baseline["sources"]
+        token = preview().json()["ticket"]
+        with ws.lease() as store, store.transaction(write=True) as conn:
+            conn.execute("UPDATE sources SET version=2 WHERE id=?", (ids[0],))
+            conn.execute("UPDATE source_chunks SET source_version=2 WHERE source_id=?", (ids[0],))
+        assert preview(token, True).status_code == 409
+        assert preview().status_code == 409 and len(calls) == 1
+
+
+def test_chapter_preview_embedding_cache_miss_is_offline_and_does_not_block_generation(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from backend.workspace.knowledge import embeddings
+
+    calls = []
+
+    def missing(**options):
+        calls.append(options)
+        raise FileNotFoundError
+
+    monkeypatch.setitem(sys.modules, "fastembed", SimpleNamespace(TextEmbedding=missing))
+    monkeypatch.setenv(embeddings.MODEL_CACHE_DIR_ENV, str(tmp_path))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv(embeddings.DISABLE_EMBEDDINGS_ENV, raising=False)
+    (tmp_path / "partial").touch()
+    name = "synthetic-preview"
+    assert embeddings.embed_query("电路", model_name=name, cache_only=True) is None
+    assert len(calls) == 1 and calls[0]["local_files_only"] is True
+    assert name not in embeddings._UNAVAILABLE_FINGERPRINTS and name not in embeddings._FAILED_MODELS
+
+
+def test_chapter_expanded_preview_scope_binding_and_page_tradeoff(tmp_path, monkeypatch):
+    from backend.workspace.forge import chapter_preview
+    from backend.workspace.forge.grounding import GroundingBudget
+
+    monkeypatch.setenv("EXAMNOTEBOOK_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXAMNOTEBOOK_CONFIG_DIR", str(tmp_path / "config"))
+    port = "EXAMNOTEBOOK_PREVIEW_RERANK_PORT"
+    monkeypatch.delenv(port, raising=False)
+    monkeypatch.setenv("EXAMNOTEBOOK_PREVIEW_RERANK_MODEL", "mock")
+    calls = []
+
+    async def generate(target, **kwargs):
+        return ForgeLLMResult(text=json.dumps({"title": "物理", "chapters": [
+            {"title": "光线折射", "goal": "介质界面"}, {"title": "光线反射"}]}),
+            generation_mode="llm", provider_name="Synthetic", model=target.model_id)
+
+    async def rank(recipient, title, documents):
+        calls.append((title, documents))
+        return list(reversed(range(len(documents))))
+
+    monkeypatch.setattr(llm_bridge, "call_forge_llm_with_runtime", generate)
+    monkeypatch.setattr(chapter_preview, "_rank", rank)
+    with TestClient(app, base_url=WRITE["Origin"], client=("127.0.0.1", 54321)) as client:
+        ws = app.state.workspace
+        nb = client.post("/api/v1/notebooks", json={"title": "物理"}, headers=WRITE).json()["id"]
+        _configure_mock_provider(ws)
+        sid = _seed_source(ws, nb, "光学.pdf", "光线折射定义")
+        other = _seed_source(ws, nb, "未选.pdf", "光线折射未选")
+        with ws.lease() as store, store.transaction(write=True) as conn:
+            conn.execute("UPDATE source_chunks SET locator_json=? WHERE source_id=?",
+                         (json.dumps({"kind": "pdf", "page": 1}), sid))
+            for n, content in enumerate(["光线折射定律", "介质界面折射", "介质界面折射"], 2):
+                conn.execute("INSERT INTO source_chunks(id, notebook_id, source_id, source_version, index_version, "
+                             "ordinal, locator_json, text) VALUES(?,?,?,1,1,?,?,?)",
+                             (str(uuid.uuid4()), nb, sid, n, json.dumps({"kind": "pdf", "page": n}), content))
+        base = f"/api/v1/notebooks/{nb}/forge/books"
+        book = client.post(base + "/outline", json={"source_ids": [sid]}, headers=WRITE).json()
+        path = base + "/" + book["id"] + "/chapters/"
+        monkeypatch.setattr(book_service, "resolve_target_grounding_budget",
+                            lambda *a: GroundingBudget(2, 3600, None, "test"))
+
+        def preview(ticket=None, expanded=True, confirmed=False, chapter=0, selection=None):
+            url = path + book["chapters"][chapter]["id"] + "/preview"
+            return client.post(url, headers=WRITE, json=dict(selection=selection or {}, expanded=expanded,
+                                                              ticket=ticket, confirmed=confirmed))
+
+        assert "extra" not in preview().json()
+        monkeypatch.setenv(port, "29472")
+        assert preview(selection={"source_ids": [other]}).status_code == 400
+        ordinary = preview(expanded=False).json()
+        assert preview(ordinary["ticket"], confirmed=True).status_code == 409
+        pool = preview().json()
+        assert len(pool["extra"]) == 1 and len(pool["sources"]) == 2
+        assert all(s["id"] == sid and len(s["excerpt"]) < s["length"] for s in pool["sources"] + pool["extra"])
+        assert preview(pool["ticket"], expanded=False, confirmed=True).status_code == 409
+        assert preview(preview().json()["ticket"], chapter=1, confirmed=True).status_code == 409
+        token = preview().json()["ticket"]
+        assert preview(token).json()["cancelled"]
+        assert preview(token, confirmed=True).status_code == 409
+        token = preview().json()["ticket"]
+        with monkeypatch.context() as patch:
+            patch.setenv(port, "29473")
+            assert preview(token, confirmed=True).status_code == 409
+        token = preview().json()["ticket"]
+        with monkeypatch.context() as patch:
+            patch.setattr(book_service, "resolve_target_grounding_budget",
+                          lambda *a: GroundingBudget(2, 3601, None, "test"))
+            assert preview(token, confirmed=True).status_code == 409
+        assert not calls
+        token = preview().json()["ticket"]
+        comparison = preview(token, confirmed=True).json()["comparison"]
+        assert comparison == {"selected": [2, 1], "gained": [2], "lost": [0]}
+        assert preview(token, confirmed=True).status_code == 409
+        assert calls == [("光线折射", [s["excerpt"] for s in pool["sources"] + pool["extra"]])]
+        mandatory = {"source_ids": [sid]}
+        fixed = preview(selection=mandatory).json()
+        assert all(s["fixed"] for s in fixed["sources"])
+        result = preview(fixed["ticket"], confirmed=True, selection=mandatory).json()
+        assert result["comparison"] == {"selected": [0, 1], "gained": [], "lost": []}
+        token = preview().json()["ticket"]
+        with ws.lease() as store, store.transaction(write=True) as conn:
+            conn.execute("UPDATE sources SET version=2 WHERE id=?", (sid,))
+            conn.execute("UPDATE source_chunks SET source_version=2 WHERE source_id=?", (sid,))
+        assert preview(token, confirmed=True).status_code == 409 and len(calls) == 2
+
+
+def test_chapter_preview_round_robin_group_lock_and_full_cost():
+    from backend.workspace.forge.grounding import CourseEvidenceBundle, GroundingBudget
+    from backend.workspace.forge.preview_candidates import CandidateTrace
+
+    trace = CandidateTrace(True)
+    chunks = []
+    snapshot = {"sources": [], "versions": {"a": 1, "b": 2}}
+    for sid in ("a", "b"):
+        texts = ["例题" + sid, "续：" + sid, "可替换" + sid, "长" * 600 + sid, "另题" + sid,
+                 "证明：不可拆" + sid] + [f"材料{sid}{i}" for i in range(50)]
+        rows = [dict(id=f"{sid}{n}", text=text, locator_json=json.dumps({"kind": "pdf", "page": n + 1}))
+                for n, text in enumerate(texts)]
+        trace.ranked(sid, sid, rows, rows, 3, 500, 1000)
+        for row in rows[:3]:
+            key, chunk = trace._item(sid, sid, row)
+            trace.selected.append(key)
+            chunks.append(chunk)
+            snapshot["sources"].append({"id": sid})
+    bundle = CourseEvidenceBundle("nb", "课", "default", 10, ["a", "b"], ["a", "b"], [],
+                                  chunks, [], False, "")
+    trace.bind(bundle, GroundingBudget(6, 1200, None, "test"), {}, "", "")
+    assert trace.prepare(snapshot, False) is None
+    assert len(trace.pool) == 80 and trace.fixed == [0, 1, 3, 4]
+    assert [c.source_id for _, c in trace.pool[6:]] == ["a", "b"] * 37
+    assert not any(c.text.startswith(("另题", "证明")) for _, c in trace.pool)
+    # Even though the first extra documents have short previews, their full
+    # passages exceed the file allowance. Preserve both pairs and take the next two.
+    result = trace.compare(list(range(6, 80)) + list(range(6)))
+    assert result["selected"] == [0, 1, 3, 4, 8, 9]
+    trace.selected = ["repeat"] * 81
+    assert "80" in trace.prepare({}, False)

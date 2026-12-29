@@ -5,11 +5,12 @@ const tokens={access_token:"initial",refresh_token:"rotate",expires_in:300}
 const json=(data:unknown,status=200)=>new Response(JSON.stringify(data),{status})
 afterEach(()=>{vi.unstubAllGlobals();vi.resetModules()})
 
-async function setup(handle:(path:string,init:RequestInit)=>Promise<Response>|Response, me=()=>({name:"alice",allow_web_search:0})){
+async function setup(handle:(path:string,init:RequestInit)=>Promise<Response>|Response, me=()=>({name:"alice",allow_web_search:0}), sessionStorage?:object){
   const reload=vi.fn()
   vi.stubGlobal("location",{origin:base,reload})
   vi.stubGlobal("document",{querySelector:(selector:string)=>selector.includes("exam-gateway") ? {getAttribute:()=>base} : null,body:{replaceChildren:vi.fn()}})
   vi.stubGlobal("window",new EventTarget())
+  if(sessionStorage) Object.assign(window,{sessionStorage})
   vi.stubGlobal("fetch",vi.fn(async (url:string,init:RequestInit)=>{
     expect(new URL(url).origin).toBe(base)
     expect(init.redirect).toBe("error")
@@ -241,6 +242,74 @@ it("revoking search clears only current account consents",async()=>{
   expect(c.canSearch()).toBe(false)
   expect(data[key]).toBeUndefined()
   expect(data[other]).toBe("yes")
+})
+
+const reviewOwner={account_id:"alice",account_generation:"one",workspace_id:"a".repeat(64)}
+const unavailable={account_id:undefined,account_generation:undefined,workspace_id:undefined}
+it.each(["reload","direct","incomplete","same","unverified"])("reconciles tab review generations on %s",async mode=>{
+  const prefix='exam:'+JSON.stringify([base,"alice"])+':edit:fsrs:'
+  const key=(generation:string|null,workspace="a")=>prefix+"v2:"+JSON.stringify(["alice",generation,workspace.repeat(64),"course"])
+  const old=key("one"), current=key("two"), otherWorkspace=key("two","b")
+  const legacy=prefix+"course"
+  const foreign=old.replace('"alice"','"bob"')
+  const raw:Record<string,unknown>={[legacy]:"legacy",[foreign]:"foreign",[current]:"current",[otherWorkspace]:"other"}
+  if(mode==="unverified") raw[key(null)]="unverified"
+  else if(mode!=="same") raw[old]="old"
+  if(mode==="direct"){
+    delete raw[current]
+    delete raw[otherWorkspace]
+  }
+  const me={name:"alice",profile:"personal",capabilities:["forge"],allow_web_search:0,...reviewOwner,
+    account_generation:mode==="direct"?"one":mode==="incomplete"?undefined:"two"}
+  const client=await setup(()=>json({}),()=>me,Object.assign(raw,{removeItem:(key:string)=>{delete raw[key]}}))
+  if(mode==="direct"){
+    raw[current]="current"
+    raw[otherWorkspace]="other"
+    me.account_generation="two"
+    await expect(client.syncAccount()).rejects.toThrow("账号不匹配")
+  }
+  expect(raw[old]).toBe(mode==="incomplete"?"old":undefined)
+  expect(raw[legacy]).toBe(mode==="direct" || mode==="reload"?undefined:"legacy")
+  expect(raw[current]).toBe("current")
+  expect(raw[otherWorkspace]).toBe("other")
+  expect(raw[foreign]).toBe("foreign")
+  if(mode==="unverified") expect(raw[key(null)]).toBe("unverified")
+})
+it.each([
+  ["workspace",{workspace_id:"b".repeat(64)},true],
+  ["invalid",{workspace_id:"unknown"},true],
+  ["missing workspace",{workspace_id:undefined},true],
+  ["missing identity",unavailable,true],
+  ["generation without account",{...unavailable,account_generation:"two"},true],
+  ["restored",reviewOwner,true],
+  ["missing generation",{account_generation:undefined},true],
+  ["generation",{workspace_id:undefined,account_generation:"two"},false],
+  ["account",{...unavailable,name:"bob"},false],
+  ["account id",{workspace_id:undefined,account_id:"bob"},false],
+  ["logout",null,false],
+  ["capabilities",{...unavailable,capabilities:[]},false],
+  ["profile",{...unavailable,profile:"shared"},false],
+] as const)("parks review queues only without a confirmed identity or access change: %s",async(change,update,keep)=>{
+  const me={name:"alice",profile:"personal",capabilities:["forge"],allow_web_search:0,
+    ...(change==="restored"?unavailable:reviewOwner)}
+  const client=await setup(()=>new Response(null,{status:204}),()=>me)
+  const raw:Record<string,unknown>={}
+  Object.assign(window,{sessionStorage:Object.assign(raw,{
+    setItem:(key:string,value:string)=>{raw[key]=value},
+    removeItem:(key:string)=>{delete raw[key]},
+  })})
+  const key=client.storageKey("edit:fsrs:v2:original")
+  const old=client.storageKey("edit:fsrs:legacy")
+  raw[key]="pending"
+  raw[old]="unknown"
+  if(!update) await client.logoutAll()
+  else {
+    Object.assign(me,update)
+    await expect(client.syncAccount()).rejects.toThrow("账号不匹配")
+  }
+  expect(client.reload).toHaveBeenCalledOnce()
+  expect(raw[key]).toBe(keep?"pending":undefined)
+  expect(raw[old]).toBe(keep?"unknown":undefined)
 })
 
 it("logout and account change lock an unverified legacy pack without destroying it",async()=>{

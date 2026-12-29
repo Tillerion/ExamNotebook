@@ -10,7 +10,12 @@ from pydantic import BaseModel, Field
 
 from .folders import require_folder
 from .models import MistakeResponse
-from .quiz_service import canonical_retry_answer, serialize_mistakes
+from .quiz_service import (
+    canonical_retry_answer,
+    is_mistake_disputed_unresolved,
+    load_mistake_key_reviews,
+    serialize_mistakes,
+)
 
 _DIMENSIONS = {
     "types": "effective_type",
@@ -106,15 +111,24 @@ def browse_mistakes(conn: sqlite3.Connection, notebook_id: str, req: MistakeBrow
         [*parameters, req.limit, req.offset],
     ).fetchall()
     count = conn.execute(f"SELECT COUNT(*) FROM {source} WHERE {sql_filter}", parameters).fetchone()[0]
-    retry_ids = [row["id"] for row in conn.execute(
-        f"SELECT id FROM {source} WHERE {sql_filter} AND effective_type <> 'review_only' ORDER BY {order}",
-        parameters,
-    )]
-    default_retryable = conn.execute(
-        f"SELECT COUNT(*) FROM {source} WHERE {base} AND effective_type <> 'review_only' "
+    key_reviews = load_mistake_key_reviews(conn, notebook_id)
+    disputed_unresolved = {
+        mid for mid, rev in key_reviews.items() if is_mistake_disputed_unresolved(rev)
+    }
+    retry_ids = [
+        row["id"]
+        for row in conn.execute(
+            f"SELECT id FROM {source} WHERE {sql_filter} AND effective_type <> 'review_only' ORDER BY {order}",
+            parameters,
+        )
+        if str(row["id"]) not in disputed_unresolved
+    ]
+    default_retryable_rows = conn.execute(
+        f"SELECT id FROM {source} WHERE {base} AND effective_type <> 'review_only' "
         "AND (saved_as_good = 0 OR wrong_count > wrong_count_offset OR exam_origin_json IS NOT NULL)",
         base_params,
-    ).fetchone()[0]
+    ).fetchall()
+    default_retryable = sum(1 for row in default_retryable_rows if str(row["id"]) not in disputed_unresolved)
 
     facets: dict[str, list[MistakeOption]] = {}
     for key, column in _DIMENSIONS.items():

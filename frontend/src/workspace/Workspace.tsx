@@ -11,6 +11,7 @@ import {sweepEmpty,holdConversation} from "./journal/emptyConversation"
 import {actions,commands,chord,Shortcuts} from "./Shortcuts"
 import "./polish.css"
 import "./desktop21.css"
+import "./components/settingsPrimitives.css"
 import { ConnectionSettings } from "../cloud/Access"
 import { ensureNoteDraft } from "../cloud/drafts"
 import { account, isPersonalCloud, remote, supports, apiFetch as fetch, storage as bookStorage } from "../cloud/client"
@@ -230,6 +231,7 @@ import { SplitReadOnlyNoteView } from "./tabs/SplitReadOnlyNoteView"
 import { usePresence } from "./usePresence"
 import { WorkspaceScaleProvider } from "./workspaceScaleContext"
 import "../styles/theme-v2.css"
+import { SettingSwitch } from "./components"
 import { GradingContext, ReadingActions, StudyPreferences, useResolvedTheme } from "./StudyPreferences"
 import { getFontPreferenceCssVars } from "./fonts/fontCatalog"
 import "./study.css"
@@ -5253,13 +5255,16 @@ export function Workspace({
           </p>
         </div>
 
-        <label className="sn-appearance-row">
+        <label className="sn-appearance-row" style={{ cursor: "pointer" }}>
           <span className="sn-appearance-label">已生成内容用新标签页打开</span>
-          <input type="checkbox" checked={prefs.forgeNewTab}
+          <SettingSwitch
+            testId="appearance-forge-new-tab"
+            checked={prefs.forgeNewTab}
             onChange={(event) => {
               setForgePreview(undefined)
               updatePrefs({ forgeNewTab: event.target.checked })
-            }} />
+            }}
+          />
         </label>
 
         <div className="sn-appearance-row sn-appearance-row-stack">

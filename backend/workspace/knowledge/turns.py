@@ -237,6 +237,7 @@ RETRYABLE_ERROR_CODES = frozenset(
         "provider_stream_interrupted",
         "web_search_failed",
         "vision_relay_failed",
+        "vision_relay_truncated",
         "workspace_changed",
         "migration_in_progress",
     }
@@ -314,6 +315,8 @@ class _ActiveRun:
     backup_runtime: Any = None
     backup_model: str | None = None
     vision_helper: tuple[Any, str] | None = None
+    used_subscription: bool = False
+    expected_subscription_login: Any = None
     failover_notice: str | None = None
     vision_relay_notice: str | None = None
     cancel_flag: threading.Event = field(default_factory=threading.Event)
@@ -1092,7 +1095,7 @@ def _hub_chat_target(conn: sqlite3.Connection, provider_id: str | None, model: s
         if not enabled:
             raise ProviderUnavailableError("尚未配置可用的模型厂商，请先在「设置 → 模型与厂商」中添加并启用。")
         runtime = get_provider_runtime(conn, enabled[0].id, require_enabled=True)
-    model = model or (runtime.models[0].id if runtime.models else None)
+    model = model or next((m.id for m in runtime.models if m.enabled), None)
     entry = runtime.find_model(model) if model else None
     if not entry or not entry.enabled:
         if web_search:
@@ -1473,8 +1476,17 @@ class TurnService:
                 "真实订阅回答通道当前未启用或未授权，请先启用并完成本机授权。"
             )
         backup_unavailable = False
+        expected_subscription_login: Any = None
         if is_live_provider(provider):
+            from ... import subscription as _sub
             from ..providers.registry import get_codex_slot_model, has_slot_binding
+
+            try:
+                expected_subscription_login = _sub.current_request_login()
+            except _sub.AuthorizationRequired as exc:
+                if provider == "responses":
+                    raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
+                expected_subscription_login = None
 
             with manager.lease() as store, store.transaction(write=False) as conn:
                 if provider == "responses":
@@ -1647,6 +1659,8 @@ class TurnService:
                         backup_runtime=backup_runtime,
                         backup_model=backup_model,
                         vision_helper=vision_helper,
+                        used_subscription=(provider == "responses"),
+                        expected_subscription_login=expected_subscription_login,
                         prefetched_chunks=prefetched_chunks,
                         prefetched_budget_error=prefetched_budget_error,
                         learning_aids=normalized_aids,
@@ -2094,8 +2108,17 @@ class TurnService:
                 "真实订阅回答通道当前未启用或未授权，请先启用并完成本机授权。"
             )
         backup_unavailable = False
+        expected_subscription_login: Any = None
         if is_live_provider(provider):
+            from ... import subscription as _sub
             from ..providers.registry import get_codex_slot_model, has_slot_binding
+
+            try:
+                expected_subscription_login = _sub.current_request_login()
+            except _sub.AuthorizationRequired as exc:
+                if provider == "responses":
+                    raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
+                expected_subscription_login = None
 
             with manager.lease() as store, store.transaction(write=False) as conn:
                 if provider == "responses":
@@ -2205,6 +2228,8 @@ class TurnService:
                 backup_runtime=backup_runtime,
                 backup_model=backup_model,
                 vision_helper=vision_helper,
+                used_subscription=(provider == "responses"),
+                expected_subscription_login=expected_subscription_login,
                 prefetched_chunks=prefetched_chunks,
                 prefetched_budget_error=prefetched_budget_error,
                 learning_aids=normalized_aids,
@@ -2662,6 +2687,15 @@ class TurnService:
                 elif run.vision_helper is not None:
                     await self._emit_status(run, "retrieving")
                     vision_rt, vision_mod = run.vision_helper
+                    if isinstance(vision_rt, SubscriptionRecipient):
+                        from ... import subscription as _sub
+
+                        run.used_subscription = True
+                        if run.expected_subscription_login is None:
+                            try:
+                                run.expected_subscription_login = _sub.current_request_login()
+                            except _sub.AuthorizationRequired as exc:
+                                raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
                     _check_chat_recipient(manager, vision_rt, vision_mod)
                     with bind_recipient_check(check_recipient):
                         transcribed, relay_notice = await transcribe_images_with_vision_relay(
@@ -2888,6 +2922,14 @@ class TurnService:
             if run.web_target or run.native_search:
                 references = run.web_citations or list(run.resolved_metadata.get("web_citations", ()))
                 validated = validated.model_copy(update={"web_citations": references, "web_search": True})
+
+            if run.used_subscription:
+                from ... import subscription as _sub
+
+                try:
+                    _sub.verify_commit_login(run.expected_subscription_login)
+                except _sub.AuthorizationRequired as exc:
+                    raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
 
             # Atomically claim commit permission; cannot cancel once in "committing".
             with self._lock:
@@ -4272,12 +4314,90 @@ class TurnService:
             return "服务暂时不可用"
         return None
 
+    @staticmethod
+    def _normalize_endpoint_url(raw_url: str) -> str:
+        from urllib.parse import urlsplit
+
+        text = (raw_url or "").strip()
+        if not text:
+            return ""
+        parsed = urlsplit(text)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if not scheme or not host:
+            return text.rstrip("/").lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+            port = None
+        host_part = f"[{host}]" if ":" in host else host
+        netloc = f"{host_part}:{port}" if port is not None else host_part
+        path = (parsed.path or "").rstrip("/")
+        query = f"?{parsed.query}" if parsed.query else ""
+        return f"{scheme}://{netloc}{path}{query}"
+
+    @classmethod
+    def _normalized_target_key(
+        cls,
+        provider: str,
+        runtime: Any,
+        model: str | None,
+        *,
+        provider_id: str | None = None,
+        resolved_model: str | None = None,
+    ) -> tuple[str, ...]:
+        clean_model = (model or "").strip() or (resolved_model or "").strip()
+        if provider == "responses" or isinstance(runtime, SubscriptionRecipient):
+            return ("codex_siwc", clean_model)
+        if runtime is not None:
+            proto = str(getattr(runtime, "protocol", "") or "").strip().lower()
+            pid = str(getattr(runtime, "id", None) or provider_id or "").strip()
+            norm_url = cls._normalize_endpoint_url(str(getattr(runtime, "base_url", "") or ""))
+            raw_key = str(getattr(runtime, "api_key", "") or "").strip()
+            key_digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+            eff_model = clean_model or next(
+                (m.id for m in (getattr(runtime, "models", ()) or ()) if getattr(m, "enabled", True)),
+                "",
+            )
+            if norm_url:
+                return ("hub", proto, norm_url, key_digest, eff_model)
+            return ("hub", proto, pid, key_digest, eff_model)
+        return (provider, str(provider_id or "").strip(), clean_model)
+
     async def _run_provider_stage(
         self,
         run: _ActiveRun,
         evidence: list[ProviderEvidence],
         deadline: float,
         *,
+        visual_attachments: Sequence[ProviderVisualAttachment] = (),
+        image_citation_ids: Sequence[str] = (),
+    ) -> AnswerDraft | AnswerDraftV3 | None:
+        from ..providers.adapters import DEFAULT_MAX_HTTP_ATTEMPTS, bind_http_attempt_budget
+
+        with bind_http_attempt_budget(max_attempts=DEFAULT_MAX_HTTP_ATTEMPTS) as http_budget:
+            try:
+                return await self._run_provider_stage_bounded(
+                    run,
+                    evidence,
+                    deadline,
+                    http_budget=http_budget,
+                    visual_attachments=visual_attachments,
+                    image_citation_ids=image_citation_ids,
+                )
+            finally:
+                if http_budget.http_attempts > 0:
+                    run.resolved_metadata["http_attempts"] = http_budget.http_attempts
+
+    async def _run_provider_stage_bounded(
+        self,
+        run: _ActiveRun,
+        evidence: list[ProviderEvidence],
+        deadline: float,
+        *,
+        http_budget: Any,
         visual_attachments: Sequence[ProviderVisualAttachment] = (),
         image_citation_ids: Sequence[str] = (),
     ) -> AnswerDraft | AnswerDraftV3 | None:
@@ -4357,12 +4477,34 @@ class TurnService:
             )
             if can_failover and run.backup_unavailable:
                 raise WorkspaceError(422, "model_selection_invalid", "主模型请求失败，备用模型不可用，请重新选择。")
-            if (
-                can_failover and run.backup_runtime is not None and run.backup_model
-                and (
-                    run.backup_runtime.id != run.provider_id
-                    or run.backup_model != run.selected_model
+            primary_key = self._normalized_target_key(
+                run.provider,
+                run.hub_runtime,
+                run.selected_model,
+                provider_id=run.provider_id,
+                resolved_model=(
+                    str(run.resolved_metadata.get("model") or "")
+                    if isinstance(run.resolved_metadata, Mapping)
+                    else None
+                ),
+            )
+            backup_provider = "responses" if isinstance(run.backup_runtime, SubscriptionRecipient) else "hub"
+            backup_key = (
+                self._normalized_target_key(
+                    backup_provider,
+                    run.backup_runtime,
+                    run.backup_model,
+                    provider_id=getattr(run.backup_runtime, "id", None),
                 )
+                if run.backup_runtime is not None and run.backup_model
+                else None
+            )
+            if (
+                can_failover
+                and run.backup_runtime is not None
+                and run.backup_model
+                and backup_key != primary_key
+                and http_budget.can_attempt()
             ):
                 backup_rt = run.backup_runtime
                 backup_mod = run.backup_model
@@ -4374,8 +4516,16 @@ class TurnService:
                     run.recent_context = []
                     run.course_memories_text = None
                 if isinstance(backup_rt, SubscriptionRecipient):
+                    from ... import subscription as _sub
+
                     run.provider = "responses"
                     run.hub_runtime = None
+                    run.used_subscription = True
+                    if run.expected_subscription_login is None:
+                        try:
+                            run.expected_subscription_login = _sub.current_request_login()
+                        except _sub.AuthorizationRequired as exc:
+                            raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
                 else:
                     run.provider = "hub"
                     run.hub_runtime = backup_rt
@@ -4395,6 +4545,15 @@ class TurnService:
                             "主模型请求失败，备用模型无法读取图片。请切换支持视觉的模型后重试。",
                         )
                     v_rt, v_mod = run.vision_helper
+                    if isinstance(v_rt, SubscriptionRecipient):
+                        from ... import subscription as _sub
+
+                        run.used_subscription = True
+                        if run.expected_subscription_login is None:
+                            try:
+                                run.expected_subscription_login = _sub.current_request_login()
+                            except _sub.AuthorizationRequired as exc:
+                                raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
                     _check_chat_recipient(self.workspace_manager, v_rt, v_mod)
                     try:
                         transcribed, r_notice = await transcribe_images_with_vision_relay(
@@ -4404,6 +4563,13 @@ class TurnService:
                             user_question=run.question,
                             timeout_seconds=35.0,
                         )
+                    except WorkspaceError as exc:
+                        if exc.code in ("vision_relay_truncated", "provider_authorization_required"):
+                            raise
+                        raise WorkspaceError(
+                            503, "vision_relay_failed",
+                            "备用模型需要的图片转写未完成，本次回答未保存，请重试。",
+                        ) from None
                     except Exception:
                         raise WorkspaceError(
                             503, "vision_relay_failed",
@@ -4432,6 +4598,8 @@ class TurnService:
 
         if draft is None or self._abort_if_stopped(run):
             return None
+        if http_budget.http_attempts > 0:
+            run.resolved_metadata["http_attempts"] = http_budget.http_attempts
         return draft
 
     def _validate_answer_strict(
@@ -4584,6 +4752,13 @@ class TurnService:
             assistant_content_json = json.dumps(stored_answer, ensure_ascii=False)
 
             with store.transaction(write=True) as conn:
+                if run.used_subscription:
+                    from ... import subscription as _sub
+
+                    try:
+                        _sub.verify_commit_login(run.expected_subscription_login)
+                    except _sub.AuthorizationRequired as exc:
+                        raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
                 require_notebook(conn, run.notebook_id)
                 _require_conversation(conn, run.notebook_id, run.conversation_id)
                 if run.sorted_source_ids:

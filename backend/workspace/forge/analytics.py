@@ -9,6 +9,7 @@ from typing import Any
 import pandas as pd
 
 from .flashcard_service import compute_due_flashcards_snapshot
+from .quiz_service import excluded_tainted_mistake_context
 
 
 def compute_course_analytics(
@@ -35,25 +36,42 @@ def compute_course_analytics(
         ).fetchone()[0]
     )
 
+    excluded_mistakes, tainted_attempts, regraded_correct = excluded_tainted_mistake_context(
+        conn, notebook_id
+    )
+
     attempt_rows = conn.execute(
         """
-        SELECT question_type, knowledge_point, is_correct, elapsed_ms, created_at
+        SELECT id, question_type, knowledge_point, is_correct, elapsed_ms, created_at
         FROM forge_quiz_attempts
         WHERE notebook_id = ? AND created_at >= ?
         ORDER BY created_at ASC
         """,
         (notebook_id, since_iso),
     ).fetchall()
+    filtered_attempts: list[dict[str, Any]] = []
+    for r in attempt_rows:
+        aid = str(r["id"])
+        if aid in tainted_attempts:
+            continue
+        item = dict(r)
+        if aid in regraded_correct:
+            item["is_correct"] = 1
+        filtered_attempts.append(item)
 
-    mistake_rows = conn.execute(
-        """
-        SELECT knowledge_point, question_type,
-               wrong_count - wrong_count_offset AS wrong_count, retry_correct_count
-        FROM forge_mistakes
-        WHERE notebook_id = ? AND is_removed = 0 AND (saved_as_good = 0 OR wrong_count > wrong_count_offset)
-        """,
-        (notebook_id,),
-    ).fetchall()
+    mistake_rows = [
+        r
+        for r in conn.execute(
+            """
+            SELECT id, knowledge_point, question_type,
+                   wrong_count - wrong_count_offset AS wrong_count, retry_correct_count
+            FROM forge_mistakes
+            WHERE notebook_id = ? AND is_removed = 0 AND (saved_as_good = 0 OR wrong_count > wrong_count_offset)
+            """,
+            (notebook_id,),
+        ).fetchall()
+        if str(r["id"]) not in excluded_mistakes
+    ]
 
     card_rows = conn.execute(
         """
@@ -76,7 +94,7 @@ def compute_course_analytics(
 
     # 1. Pandas DataFrame for quiz attempts & accuracy trend
     attempts_df = pd.DataFrame(
-        [dict(r) for r in attempt_rows],
+        filtered_attempts,
         columns=["question_type", "knowledge_point", "is_correct", "elapsed_ms", "created_at"],
     )
     total_attempts = int(len(attempts_df))

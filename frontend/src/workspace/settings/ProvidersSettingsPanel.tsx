@@ -1,6 +1,6 @@
 import {ModelOption} from "./ModelOption"
 import {effortTitle,formatReasoningEffortLabel} from "../efforts"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch, type SelectDropdownOption } from "../components"
 import { isPersonalCloud, remote, supports } from "../../cloud/client"
 import { CodexLogin } from "./CodexLogin"
 import { PROVIDER_HUB_CHANGED_EVENT } from "./providerHubApi"
@@ -36,7 +36,7 @@ import {
 } from "./learningPersonalizationApi"
 import { ModelCapabilityBadges } from "./ModelCapabilityBadges"
 import { ProviderBrandIcon } from "./ProviderBrandIcon"
-import { SecretPasswordInput, TagPicker } from "../motion"
+import { NotchSlider, SecretPasswordInput, TagPicker } from "../motion"
 import {
   autoSelectMainstreamModels,
   createProviderConfig,
@@ -941,37 +941,34 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
               </div>
               <div className="sn-mhub-cap-row">
                 <span className="sn-mhub-cap-label">推理扩展</span>
-                <div className="sn-mhub-cap-checks">
-                  <label className="sn-mhub-cap-chip">
-                    <input
-                      type="checkbox"
+                <div className="sn-mhub-cap-switches">
+                  <label className="sn-mhub-cap-switch-item">
+                    <span>深度推理</span>
+                    <SettingSwitch
                       checked={modelDraft.supports_reasoning}
                       onChange={(e) =>
                         setModelDraft({ ...modelDraft, supports_reasoning: e.target.checked })
                       }
                     />
-                    <span>深度推理</span>
                   </label>
-                  <label className="sn-mhub-cap-chip">
-                    <input
-                      type="checkbox"
+                  <label className="sn-mhub-cap-switch-item">
+                    <span>工具调用</span>
+                    <SettingSwitch
                       checked={Boolean(modelDraft.supports_tools)}
                       onChange={(e) =>
                         setModelDraft({ ...modelDraft, supports_tools: e.target.checked })
                       }
                     />
-                    <span>工具调用</span>
                   </label>
-                  <label className="sn-mhub-cap-chip">
-                    <input
-                      type="checkbox"
+                  <label className="sn-mhub-cap-switch-item">
+                    <span>联网搜索</span>
+                    <SettingSwitch
                       disabled={modelDraft.web_search_mode === "native"}
                       checked={Boolean(modelDraft.supports_web_search)}
                       onChange={(e) =>
                         setModelDraft({ ...modelDraft, supports_web_search: e.target.checked, web_search_mode: e.target.checked ? "optional" : "none" })
                       }
                     />
-                    <span>联网搜索</span>
                   </label>
                 </div>
               </div>
@@ -1028,16 +1025,13 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
 
           {!personalMode && (
             <div className="sn-mhub-detail-ops">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={provider.enabled}
-                className={`sn-mhub-switch${provider.enabled ? " is-on" : ""}`}
-                onClick={() => void handleToggleProviderEnabled(provider)}
+              <SettingSwitch
+                checked={provider.enabled}
+                aria-label={provider.enabled ? "停用该平台" : "启用该平台"}
                 title={provider.enabled ? "停用该平台" : "启用该平台"}
-              >
-                <span className="sn-mhub-switch-thumb" />
-              </button>
+                testId={`provider-enabled-switch-${provider.id}`}
+                onChange={() => void handleToggleProviderEnabled(provider)}
+              />
             </div>
           )}
         </div>
@@ -1140,19 +1134,19 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
             </label>
             {provider.protocol !== "local_cli" && (
               <>
-                <label className="sn-v2-field">
+                <div className="sn-v2-field">
                   <span>接口协议</span>
-                  <Choice
+                  <SelectDropdown<ProviderProtocol>
+                    ariaLabel="接口协议"
+                    width="full"
+                    options={EDITABLE_PROTOCOLS.map((proto) => ({
+                      value: proto.id,
+                      label: proto.label,
+                    }))}
                     value={editProtocol}
-                    onChange={(e) => setEditProtocol(e.target.value as ProviderProtocol)}
-                  >
-                    {EDITABLE_PROTOCOLS.map((proto) => (
-                      <option key={proto.id} value={proto.id}>
-                        {proto.label}
-                      </option>
-                    ))}
-                  </Choice>
-                </label>
+                    onChange={(val) => setEditProtocol(val)}
+                  />
+                </div>
                 <label className="sn-v2-field">
                   <span>API 地址</span>
                   <input value={editBaseUrl} onChange={(e) => setEditBaseUrl(e.target.value)} />
@@ -1388,19 +1382,20 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
           <span>显示名称</span>
           <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="例如 OpenRouter / 智谱 Coding Plan" />
         </label>
-        <label className="sn-v2-field">
+        <div className="sn-v2-field">
           <span>接口协议</span>
-          <Choice
+          <SelectDropdown<ProviderProtocol>
+            ariaLabel="接口协议"
+            triggerTestId="add-provider-protocol-select"
+            width="full"
+            options={EDITABLE_PROTOCOLS.map((proto) => ({
+              value: proto.id,
+              label: proto.label,
+            }))}
             value={newProtocol}
-            onChange={(e) => setNewProtocol(e.target.value as ProviderProtocol)}
-          >
-            {EDITABLE_PROTOCOLS.map((proto) => (
-              <option key={proto.id} value={proto.id}>
-                {proto.label}
-              </option>
-            ))}
-          </Choice>
-        </label>
+            onChange={(val) => setNewProtocol(val)}
+          />
+        </div>
         <label className="sn-v2-field">
           <span>API 地址</span>
           <input value={newBaseUrl} onChange={(e) => setNewBaseUrl(e.target.value)} placeholder="https://..." />
@@ -1475,21 +1470,16 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
         )}
         {!personalMode && !remote && cli.preset_id === "agy_cli" && (
           <div className="sn-mhub-cli-sharing" data-testid="agy-personal-sharing-box">
-            <div className="sn-mhub-cli-sharing-head">
+            <label className="sn-mhub-cli-sharing-head">
               <span className="sn-mhub-cli-sharing-title">允许个人联网（手机端）共享使用</span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={Boolean(overview?.allow_personal_agy_cli)}
+              <SettingSwitch
                 aria-label="允许个人联网（手机端）共享使用"
                 disabled={savingAgySharing}
-                className={`sn-mhub-switch${overview?.allow_personal_agy_cli ? " is-on" : ""}`}
-                onClick={() => void handleTogglePersonalAgySharing(!overview?.allow_personal_agy_cli)}
-                data-testid="agy-personal-sharing-switch"
-              >
-                <span className="sn-mhub-switch-thumb" />
-              </button>
-            </div>
+                checked={Boolean(overview?.allow_personal_agy_cli)}
+                onChange={(e) => void handleTogglePersonalAgySharing(e.target.checked)}
+                testId="agy-personal-sharing-switch"
+              />
+            </label>
             <p className="sn-mhub-cli-sharing-desc">
               开启后，你的手机和个人联网客户端可只读调用本机已登录的 Antigravity 纯文本模型与查看余额（仍保留全部防工具沙箱隔离与并发保护；公共云端始终禁用）。
             </p>
@@ -2017,6 +2007,38 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                         ? "跟随主模型（推荐）"
                         : "自动选择（未指定）"
 
+          const slotOptions: SelectDropdownOption<string>[] = [
+            { value: "", label: emptyLabel },
+            ...(unavailableMemory
+              ? [
+                  {
+                    value: "unavailable",
+                    label: `原选择不可用，已暂停整理（${slotItem.model_id || "请重选"}）`,
+                    disabled: true,
+                  },
+                ]
+              : []),
+            ...groupedCandidates.flatMap((group) =>
+              group.items.map((c) => {
+                const provider = allProviders.find((item) => item.id === c.providerId)
+                const m = provider?.models.find((item) => item.id === c.modelId)
+                return {
+                  value: c.value,
+                  label: c.label,
+                  group: group.groupLabel,
+                  icon: (
+                    <ModelOption
+                      model={m}
+                      presetId={provider?.preset_id ?? "codex_siwc"}
+                      modelId={c.modelId}
+                      size={16}
+                    />
+                  ),
+                }
+              }),
+            ),
+          ]
+
           return (
             <div key={slotKey} className="sn-v2-slot-row" data-slot={slotKey}>
               <div className="sn-v2-slot-info">
@@ -2025,19 +2047,15 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                   ? "自动与手动整理会发送本课问答片段、错题和盲区。留空跟随默认主模型，接收方不可用时暂停。"
                   : meta.description}</span>
               </div>
-              <Choice
-                decorate={value=>{
-                  const c=candidates.find(item=>item.value===value)
-                  if(!c)return null
-                  const provider=allProviders.find(item=>item.id===c.providerId)
-                  const m=provider?.models.find(item=>item.id===c.modelId)
-                  return <ModelOption model={m} presetId={provider?.preset_id??"codex_siwc"} modelId={c.modelId} size={16}/>
-                }}
-                aria-label={meta.label}
+              <SelectDropdown<string>
+                ariaLabel={meta.label}
+                triggerTestId={`slot-select-${slotKey}`}
+                width="wide"
                 disabled={savingSlots}
+                options={slotOptions}
                 value={unavailableMemory ? "unavailable" : candidates.some((c) => c.value === currentVal) ? currentVal : ""}
-                onChange={(e) => {
-                  const candidate = candidates.find((item) => item.value === e.target.value)
+                onChange={(nextVal) => {
+                  const candidate = candidates.find((item) => item.value === nextVal)
                   void handleSlotChange(
                     slotKey,
                     candidate?.providerId ?? null,
@@ -2045,19 +2063,7 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                     candidate?.providerKind,
                   )
                 }}
-              >
-                <option value="">{emptyLabel}</option>
-                {unavailableMemory && <option disabled value="unavailable">原选择不可用，已暂停整理（{slotItem.model_id || "请重选"}）</option>}
-                {groupedCandidates.map((group) => (
-                  <optgroup key={group.groupLabel} label={group.groupLabel}>
-                    {group.items.map((c) => (
-                      <option key={c.value} value={c.value}>
-                        {c.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </Choice>
+              />
             </div>
           )
         }
@@ -2077,23 +2083,35 @@ export function ProvidersSettingsPanel({initialTab = "api", guided = false}: {in
                 <div className="sn-v2-slot-row" data-slot="default_reasoning_effort">
                   <div className="sn-v2-slot-info">
                     <strong>{effortTitle(owner?.preset_id,chat?.model_id,tiers)}</strong>
-                    <span>新对话默认采用的推理档位；支持原厂多档的模型仍保留原厂细粒度档位。</span>
+                    <span>新对话默认采用的推理档位；支持原厂多档的模型保留细粒度档位。</span>
                   </div>
-                  <div className="sn-v2-seg-group" role="radiogroup" aria-label="默认思考档位">
-                    {["auto",...tiers.filter(e=>e!=="auto"&&e!=="default")].map(id=>({id,label:formatReasoningEffortLabel(id)})).map(opt=>(
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={currentDefaultEffort === opt.id}
-                        disabled={savingGenDefaults || !globalPrefs}
-                        className={`sn-v2-seg-btn${currentDefaultEffort === opt.id ? " is-active" : ""}`}
-                        onClick={() => void persistGenDefaults({ default_reasoning_effort: opt.id })}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
+                  {(() => {
+                    const effortOpts = ["auto", ...tiers.filter((e) => e !== "auto" && e !== "default")].map((id) => ({
+                      value: id,
+                      label: formatReasoningEffortLabel(id),
+                    }))
+                    if (effortOpts.length >= 2) {
+                      return (
+                        <div className="sn-v2-effort-slider">
+                          <NotchSlider<string>
+                            compact
+                            mode="track"
+                            ariaLabel="默认思考档位"
+                            testId="default-reasoning-effort-slider"
+                            disabled={savingGenDefaults || !globalPrefs}
+                            value={currentDefaultEffort ?? "auto"}
+                            options={effortOpts}
+                            onChange={(next) => void persistGenDefaults({ default_reasoning_effort: next })}
+                          />
+                        </div>
+                      )
+                    }
+                    return (
+                      <span className="sn-v2-pill" role="status" aria-label="默认思考档位">
+                        {formatReasoningEffortLabel(currentDefaultEffort ?? "auto")}
+                      </span>
+                    )
+                  })()}
                 </div>
 
                 <details className="sn-v2-gen-advanced" data-testid="settings-generation-params">

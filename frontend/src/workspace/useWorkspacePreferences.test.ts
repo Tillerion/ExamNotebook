@@ -399,3 +399,34 @@ it("clears uncommitted edits when crossing the 640px deviceProfile boundary", as
 
   Object.defineProperty(window, "innerWidth", { configurable: true, value: origInnerWidth })
 })
+
+it("persists readingWeight and gracefully strips only readingWeight on 422 from legacy backends", async () => {
+  request
+    .mockResolvedValueOnce(
+      Response.json({
+        scope: "course",
+        revision: 2,
+        preferences: { ...DEFAULT_PREFERENCES, themeMode: "light" },
+      }),
+    )
+    // First PUT carrying readingWeight gets 422 from an older backend with extra=forbid
+    .mockResolvedValueOnce(new Response("Extra inputs are not permitted", { status: 422 }))
+    // Automatic retry strips only readingWeight and succeeds
+    .mockResolvedValueOnce(Response.json({ scope: "course", revision: 3 }))
+
+  root = createRoot(document.createElement("div"))
+  await act(async () => root.render(createElement(Probe)))
+  expect(state.prefs.readingWeight).toBeUndefined()
+
+  await act(async () => {
+    state.updatePrefs({ themeMode: "dark", readingWeight: 500 })
+  })
+
+  expect(state.preferenceStatus).toBe("saved")
+  const putPayloads = writes()
+  expect(putPayloads).toHaveLength(2)
+  expect(putPayloads[0].preferences.readingWeight).toBe(500)
+  expect(putPayloads[0].preferences.themeMode).toBe("dark")
+  expect("readingWeight" in putPayloads[1].preferences).toBe(false)
+  expect(putPayloads[1].preferences.themeMode).toBe("dark")
+})

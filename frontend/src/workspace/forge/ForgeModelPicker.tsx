@@ -648,6 +648,7 @@ export function ForgeModelPicker({
           <span className="sn-forge-model-label">{effortTitle(activeOption?.preset_id,activeOption?.model_id,efforts)}</span>
           <NotchSlider
             compact
+            mode="track"
             ariaLabel="选择推理强度"
             disabled={disabled}
             value={efforts.includes(selectedEffort) ? selectedEffort : (efforts[0] ?? "")}

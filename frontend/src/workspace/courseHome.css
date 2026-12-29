@@ -21,6 +21,10 @@
   border: 1px solid color-mix(in srgb, var(--sn-accent) 15%, var(--sn-border));
   border-radius: var(--sn-radius-panel);
 }
+.sn-workspace[data-theme="dark"] .sn-start-hub-resume {
+  background: var(--sn-surface-elevated);
+  border-color: var(--sn-border);
+}
 .sn-start-hub-resume > div { flex: 1; min-width: 0; padding: var(--sn-space-6) 4% var(--sn-space-6) 0; overflow-wrap: anywhere; }
 .sn-start-hub-resume span { color: var(--sn-accent); font-size: var(--sn-type-label); }
 .sn-start-hub-resume h2 { margin: 12px 0 6px; font: 650 calc(26px * var(--sn-scale))/1.4 var(--sn-font-serif); }
@@ -60,6 +64,7 @@
   border: 1px solid var(--sn-border); border-radius: 18px; overflow-wrap: anywhere;
 }
 .sn-reader-cache::backdrop {background: #10282560}
+.sn-workspace[data-theme="dark"] .sn-reader-cache::backdrop {background: rgba(0, 0, 0, 0.62)}
 .sn-reader-cache > :is(header,div) {display:flex;align-items:center;flex-wrap:wrap;gap:12px}
 .sn-reader-cache header {justify-content:space-between}
 .sn-reader-cache :is(h3,p) {margin-block:12px}

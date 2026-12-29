@@ -1,7 +1,7 @@
-import { Choice } from "./../Choice"
 import { useEffect, useState } from "react"
 import { BookMarked, ExternalLink, Loader2, RefreshCw, Settings, X } from "lucide-react"
 import { Button } from "../../components/ui/button"
+import { SelectDropdown, SettingSwitch } from "../components"
 import {
   getCourseObsidianBinding,
   getObsidianVaultStructure,
@@ -216,32 +216,31 @@ export function ObsidianMountDialog({
             </div>
           ) : (
             <>
-              <label className="sn-obs-field">
+              <div className="sn-obs-field">
                 <span>选择 Obsidian 笔记库</span>
-                <Choice
-                  className="sn-obs-select"
+                <SelectDropdown<string>
+                  ariaLabel="选择 Obsidian 笔记库"
+                  triggerTestId="obsidian-mount-vault-select"
+                  size="compact"
+                  width="full"
                   disabled={saving}
+                  options={vaults.map((v) => ({
+                    value: v.id,
+                    label: `${v.name}（${v.note_count} 篇）`,
+                  }))}
                   value={selectedVaultId}
-                  onChange={(e) => setSelectedVaultId(e.target.value)}
-                  data-testid="obsidian-mount-vault-select"
-                >
-                  {vaults.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.name}（{v.note_count} 篇）
-                    </option>
-                  ))}
-                </Choice>
-              </label>
+                  onChange={(val) => setSelectedVaultId(val)}
+                />
+              </div>
 
-              <label className="sn-obs-check-row">
-                <input
-                  type="checkbox"
+              <label className="sn-obs-switch-row">
+                <span>启用只读活来源挂载（参与联合检索与双链扩召回，绝不改写原笔记）</span>
+                <SettingSwitch
                   disabled={saving}
                   checked={mountEnabled}
                   onChange={(e) => setMountEnabled(e.target.checked)}
-                  data-testid="obsidian-mount-enabled-checkbox"
+                  testId="obsidian-mount-enabled-checkbox"
                 />
-                <span>启用只读活来源挂载（参与本课联合检索与 [[双链]] 1 跳扩召回，绝不改写原笔记）</span>
               </label>
 
               {mountEnabled && (

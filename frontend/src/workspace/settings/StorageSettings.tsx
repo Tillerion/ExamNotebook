@@ -316,7 +316,7 @@ export function StorageSettings({ onChanged, confirmDraftDiscard, useExisting, h
 
   if (loading) {
     return (
-      <section className="sn-storage" aria-label="存储设置">
+      <section className="sn-storage sn-setting-page" aria-label="存储设置">
         <div className="sn-storage-state" role="status">
           <span className="sn-storage-spinner" aria-hidden="true" />
           <span>正在读取存储设置…</span>
@@ -327,7 +327,7 @@ export function StorageSettings({ onChanged, confirmDraftDiscard, useExisting, h
 
   if (loadError || !settings) {
     return (
-      <section className="sn-storage" aria-label="存储设置">
+      <section className="sn-storage sn-setting-page" aria-label="存储设置">
         <div className="sn-storage-alert sn-storage-alert-error" role="alert">
           <p>{loadError ?? "未能读取存储设置。"}</p>
           <button
@@ -347,7 +347,7 @@ export function StorageSettings({ onChanged, confirmDraftDiscard, useExisting, h
     : null
 
   return (
-    <section className="sn-storage" aria-label="存储设置">
+    <section className="sn-storage sn-setting-page" aria-label="存储设置">
       <dl className="sn-storage-summary">
         <div className="sn-storage-row">
           <dt>当前数据目录</dt>

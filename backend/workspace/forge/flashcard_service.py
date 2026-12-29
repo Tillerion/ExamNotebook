@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
 from ..preferences import resolve_effective_learning_profile
+from .evidence_citations import generated_citations, source_names
 from .grounding import (
     ConfirmedSources,
     CONDENSED_TYPESETTING_RULES,
@@ -384,6 +385,25 @@ def review_flashcard(
         raise WorkspaceError(404, "flashcard_not_found", "未找到对应的闪卡。")
 
     now_dt = datetime.now(timezone.utc)
+    # The review row is also the receipt. Its indexed text key retains the
+    # original version; reviewed_at is the resulting card version. The write
+    # transaction serializes prefix lookup and insert, including concurrent retries.
+    if req.request_id:
+        prefix = f"offline:{req.request_id}:"
+        review_id = prefix + str(req.base_updated_at)
+        receipt = conn.execute(
+            "SELECT id, notebook_id, card_id, rating, elapsed_ms, reviewed_at "
+            "FROM forge_flashcard_reviews WHERE id GLOB ?", (prefix + "*",),
+        ).fetchone()
+        if receipt is not None:
+            if (receipt["id"], receipt["notebook_id"], receipt["card_id"], receipt["rating"],
+                    receipt["elapsed_ms"]) != (review_id, notebook_id, card_id, req.rating, req.elapsed_ms):
+                raise WorkspaceError(409, "review_request_conflict", "此请求号已用于其他评分，请核对。")
+            if receipt["reviewed_at"] != row["updated_at"]:
+                raise WorkspaceError(409, "flashcard_changed", "评分已保存，但闪卡随后有更新，请核对。")
+            return _row_to_flashcard(row, now_dt=now_dt, with_intervals=True)
+    else:
+        review_id = str(uuid.uuid4())
     if req.base_updated_at is not None and req.base_updated_at != row["updated_at"]:
         raise WorkspaceError(409, "flashcard_changed", "闪卡已更新，请重新核对后操作。")
     card = _load_fsrs_card(row)
@@ -422,7 +442,7 @@ def review_flashcard(
             id, card_id, notebook_id, rating, elapsed_ms, reviewed_at
         ) VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (str(uuid.uuid4()), card_id, notebook_id, req.rating, req.elapsed_ms, now_iso),
+        (review_id, card_id, notebook_id, req.rating, req.elapsed_ms, now_iso),
     )
     updated = conn.execute("SELECT * FROM forge_flashcards WHERE id = ?", (card_id,)).fetchone()
     assert updated is not None
@@ -484,10 +504,12 @@ async def generate_flashcards_batch(
             confirmed_sources=confirmed_sources,
             follow_source=(req.count_mode == "auto"),
             query_hint=fc_query or None,
+            coverage_hint=req.extra_prompt.strip(),
         )
         if target_err is not None:
             raise target_err
         assert runtime_target is not None
+        names = source_names(conn, notebook_id)
         weakness_prompt = ""
         if req.focus_weak_points:
             from ..learning_profile import build_forge_weakness_focus_prompt
@@ -620,6 +642,7 @@ async def generate_flashcards_batch(
         raw_cards = parsed.get("cards")
         has_more = parsed.get("has_more", False)
         drafts: list[FlashcardCreateRequest] = []
+        references = []
         if isinstance(raw_cards, list) and not llm_res.truncated and isinstance(has_more, bool):
             for item in raw_cards:
                 if not isinstance(item, dict) or item.get("card_type") not in req.card_types:
@@ -627,7 +650,7 @@ async def generate_flashcards_batch(
                 try:
                     draft = FlashcardCreateRequest(
                         card_type=item["card_type"], front=item.get("front"), back=item.get("back"),
-                        source_citation=item.get("source_citation", ""), tags=item.get("tags", []),
+                        tags=item.get("tags", []),
                         difficulty=bundle.effective_difficulty,
                     )
                     _validate_card_text(draft.card_type, draft.front, draft.back)
@@ -639,6 +662,8 @@ async def generate_flashcards_batch(
                 seen_fronts.add(key)
                 generated_fronts_preview.append(draft.front.strip()[:60])
                 draft.hint = clean_flashcard_hint(item.get("hint"), draft.front, draft.back)
+                raw = item.get("source_citation")
+                references.append(raw if isinstance(raw, str) and len(raw) <= 300 else "")
                 drafts.append(draft)
                 if len(drafts) == batch_request_count:
                     break
@@ -653,6 +678,11 @@ async def generate_flashcards_batch(
 
         finished = batch_idx == max_batches or (is_auto and (not has_more or len(drafts) < 3))
         with store.transaction(write=True) as conn:
+            llm_bridge.require_commit_login(llm_res)
+            resolve = generated_citations(conn, bundle, evidence_ctx, names)
+            for draft, raw in zip(drafts, references):
+                citation = resolve(raw)
+                draft.source_citation = citation if len(citation) <= 300 else ""
             batch = [create_flashcard(conn, notebook_id, draft) for draft in drafts]
             # The persistent queue must commit ownership and cards together, even on process loss.
             if on_batch_write:

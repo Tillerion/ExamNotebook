@@ -4,7 +4,7 @@ import { CustomOptions } from "./CustomOptions"
 import { LayoutTemplate, Settings2 } from "lucide-react"
 import {ReaderDelete, ReaderSlot, useTouchWorkspace} from "../ReaderBar"
 import { usePaneActive } from "./paneActive"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch } from "../components"
 import { WorkspaceLink } from "../../cloud/Media"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -601,22 +601,24 @@ export function InteractiveHtmlView({
             />
             <section className="sn-core-option">
             <h3><LayoutTemplate size={17} aria-hidden="true"/>网页类型</h3>
-              <div className="sn-html-type-grid" role="radiogroup" aria-label="网页类型">
+              <div className="sn-html-type-strip" role="radiogroup" aria-label="网页类型">
                 {PAGE_TYPE_OPTIONS.map((opt) => (
                   <button
                     key={opt.value}
                     type="button"
                     role="radio"
                     aria-checked={pageType === opt.value}
-                    className={`sn-html-type-card${pageType === opt.value ? " is-active" : ""}`}
+                    className={`sn-html-type-pill${pageType === opt.value ? " is-active" : ""}`}
                     onClick={() => setPageType(opt.value)}
                     data-testid={`html-type-${opt.value}`}
                   >
                     <strong>{opt.label}</strong>
-                    <span>{opt.hint}</span>
                   </button>
                 ))}
               </div>
+              <p className="sn-book-depth-hint">
+                {PAGE_TYPE_OPTIONS.find((opt) => opt.value === pageType)?.hint}
+              </p>
             </section>
             <section className="sn-core-option secondary">
             <h3><Settings2 size={17} aria-hidden="true"/>内容深度</h3>
@@ -704,29 +706,31 @@ export function InteractiveHtmlView({
             </div>
 
 
-            <div className="sn-html-toggles-row">
-              <label className="sn-html-check-label">
-                <input
-                  type="checkbox"
+            <div className="sn-html-toggles-stack">
+              <label className="sn-forge-switch-row">
+                <span className="sn-forge-switch-copy">
+                  <strong>允许自由命题（不限课程资料）</strong>
+                  <small>无需课程资料，按主题与要求直接生成交互网页</small>
+                </span>
+                <SettingSwitch
                   checked={allowFreeGen}
                   onChange={(e) => {
                     setAllowFreeGen(e.target.checked)
                     if (e.target.checked) setSelectedSourceIds([])
                   }}
                 />
-                <span>
-                  允许自由命题（不限已有课程资料）
-                </span>
               </label>
 
-              <label className="sn-html-check-label">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row">
+                <span className="sn-forge-switch-copy">
+                  <strong>生成后离线检查</strong>
+                  <small>自动检测并仅修复阻断性运行错误</small>
+                </span>
+                <SettingSwitch
                   checked={autoVerify}
                   onChange={(e) => setAutoVerify(e.target.checked)}
-                  data-testid="html-auto-verify-toggle"
+                  testId="html-auto-verify-toggle"
                 />
-                <span>生成后离线检查，仅修复阻断性错误</span>
               </label>
             </div>
 
@@ -774,12 +778,19 @@ export function InteractiveHtmlView({
           </h2>
 
           {activeArtifact.versions.length > 0 && (
-            <Choice
+            <SelectDropdown<string>
+              ariaLabel="切换网页版本"
+              triggerTestId="html-version-select"
+              size="compact"
+              width="auto"
               className="sn-html-rev-select"
-              aria-label="切换网页版本"
-              value={activeArtifact.current_revision}
-              onChange={(e) => {
-                const rev = Number(e.target.value)
+              options={activeArtifact.versions.map((v) => ({
+                value: String(v.revision),
+                label: `v${v.revision}${v.revision === latestRevision ? "（最新）" : ""}`,
+              }))}
+              value={String(activeArtifact.current_revision)}
+              onChange={(raw) => {
+                const rev = Number(raw)
                 void loadArtifactDetail(
                   activeArtifact.id,
                   rev === latestRevision ? null : rev,
@@ -787,15 +798,7 @@ export function InteractiveHtmlView({
                   setError(err instanceof Error ? err.message : "加载交互式网页详情失败。")
                 })
               }}
-              data-testid="html-version-select"
-            >
-              {activeArtifact.versions.map((v) => (
-                <option key={v.id} value={v.revision}>
-                  v{v.revision}
-                  {v.revision === latestRevision ? "（最新）" : ""}
-                </option>
-              ))}
-            </Choice>
+            />
           )}
 
           {isInspectingOldRev && (

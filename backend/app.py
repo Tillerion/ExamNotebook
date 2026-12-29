@@ -34,6 +34,7 @@ from .workspace.sandbox_host import (
 from .workspace.conversations import router as conversations_router
 from .workspace.db import WorkspaceManager
 from .workspace.forge.batch_service import recover_interrupted_forge_batches
+from .workspace.forge.book_service import recover_interrupted_study_books
 from .workspace.forge.router import router as forge_router
 from .workspace.knowledge.answer import validate_answer
 from .workspace.knowledge.index_queue import attach_index_service
@@ -106,6 +107,7 @@ async def lifespan(app: FastAPI):
         try:
             with app.state.workspace.lease() as store:
                 recover_interrupted_forge_batches(store)
+                recover_interrupted_study_books(store)
         except Exception:
             pass
     try:

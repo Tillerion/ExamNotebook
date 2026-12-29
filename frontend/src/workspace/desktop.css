@@ -65,6 +65,7 @@
   max-height: 74dvh;
 }
 .sn-course-search::backdrop { background: #0b242348; backdrop-filter: blur(3px); }
+.sn-workspace[data-theme="dark"] .sn-course-search::backdrop { background: rgba(0, 0, 0, 0.62); }
 .sn-course-search section {
   padding: var(--sn-space-4);
   display: grid;
@@ -133,6 +134,9 @@
 .sn-workspace .sn-tabbar .sn-browser-tab.is-active {
   border-color: var(--sn-border-strong); background: var(--sn-surface-elevated); box-shadow: 0 2px 4px #001f1610;
 }
+.sn-workspace[data-theme="dark"] .sn-tabbar .sn-browser-tab.is-active {
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.36);
+}
 .sn-workspace .sn-sources-row, .sn-workspace .sn-conv-drawer .sn-journal-item-btn { border-radius: 7px; min-height: var(--sn-control-comfortable); }
 .sn-workspace .sn-sources-row.is-selected { background: var(--sn-accent-soft); }
 .sn-workspace .sn-sources-filename { font-size: var(--sn-type-row); }
@@ -181,6 +185,7 @@
   .sn-journal-messages-wrap .sn-journal-message-markdown, .sn-forge-exam-sheet .sn-rich-markdown) {
   font-family: var(--sn-font-serif);
   font-size: var(--sn-study-font);
+  font-weight: var(--sn-reading-weight-effective, 400);
   line-height: var(--sn-study-leading);
   font-synthesis-weight: var(--sn-reading-font-synthesis, none);
   font-variant-numeric: var(--sn-reading-font-numeric, normal);
@@ -278,6 +283,7 @@
   background: var(--sn-surface-canvas); color: var(--sn-ink); font-family: var(--sn-font-sans);
 }
 .sn-publication::backdrop { background: #0b24234a; backdrop-filter: blur(3px); }
+.sn-workspace[data-theme="dark"] .sn-publication::backdrop { background: rgba(0, 0, 0, 0.62); }
 .sn-publication > section {
   width: min(420px, calc(100vw - 24px)); display: flex; flex-direction: column;
   padding: 18px; gap: 12px; font-size: var(--sn-type-ui);
@@ -311,11 +317,31 @@
   --sn-book-ink: var(--sn-ink);
   --sn-book-stage-bg: var(--sn-reader-stage-bg);
 }
+.sn-workspace[data-theme="dark"] .sn-book-view {
+  --sn-book-paper-subtle: var(--sn-surface-elevated);
+}
 .sn-workspace .sn-book-paper :is(.sn-book-paper-prose, .sn-book-callout-body, .sn-book-paper-lead, .sn-book-qa-body),
-.sn-workspace .sn-book-paper-prose :is(p, li, blockquote, th, td, .sn-rich-markdown):not(:where(foreignObject *, .sn-v4-block *)),
-.sn-workspace .sn-journal-message-markdown :is(th,td) {
+.sn-workspace .sn-book-paper-prose :is(p, li, blockquote, td, .sn-rich-markdown):not(:where(foreignObject *, .sn-v4-block *)) {
   font-family: var(--sn-font-serif);
   font-size: var(--sn-study-font);
+  font-weight: var(--sn-reading-weight-effective, 500);
+  line-height: var(--sn-study-leading);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+  font-variant-numeric: var(--sn-reading-font-numeric, normal);
+}
+.sn-workspace .sn-book-paper-prose th:not(:where(foreignObject *, .sn-v4-block *)),
+.sn-workspace .sn-journal-message-markdown th {
+  font-family: var(--sn-font-serif);
+  font-size: var(--sn-study-font);
+  font-weight: 600;
+  line-height: var(--sn-study-leading);
+  font-synthesis-weight: var(--sn-reading-font-synthesis, none);
+  font-variant-numeric: var(--sn-reading-font-numeric, normal);
+}
+.sn-workspace .sn-journal-message-markdown td {
+  font-family: var(--sn-font-serif);
+  font-size: var(--sn-study-font);
+  font-weight: var(--sn-reading-weight-effective, 400);
   line-height: var(--sn-study-leading);
   font-synthesis-weight: var(--sn-reading-font-synthesis, none);
   font-variant-numeric: var(--sn-reading-font-numeric, normal);
@@ -331,6 +357,9 @@
 }
 .sn-workspace :is(.sn-book-paper-prose, .sn-journal-message-markdown) th {
   background: var(--sn-accent-soft); color: var(--sn-ink);
+}
+.sn-workspace[data-theme="dark"] :is(.sn-book-paper-prose, .sn-journal-message-markdown) th {
+  background: var(--sn-surface-elevated);
 }
 .sn-workspace .sn-chart-scroll { overflow-x: auto; max-width: 100%; overscroll-behavior-x: contain; }
 .sn-workspace .sn-chart-axis {

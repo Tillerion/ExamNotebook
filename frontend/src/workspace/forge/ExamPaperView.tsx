@@ -5,7 +5,7 @@ import {ReaderSlot} from "../ReaderBar"
 import {ActionPanel} from "../TouchOptions"
 import {useTouchWorkspace} from "../ReaderBar"
 import { useTabWork } from "../tabs/tabProtection"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch } from "../components"
 import { checkExamReferences } from "./forgeApi"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -34,6 +34,7 @@ import { DraftCardSkeleton, HoldConfirmButton, NotchSlider, SplitActionButton } 
 import { ReaderSelectionToolbar } from "./ReaderSelectionToolbar"
 import { PublishForgeSourceButton } from "./PublishForgeSourceButton"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
+import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { NumberStepper } from "./NumberStepper"
 import { ExamPaperWebSheet } from "./ExamPaperWebSheet"
 import { ExamQuestionSelector } from "./ExamQuestionSelector"
@@ -187,6 +188,7 @@ export function ExamPaperView({
   )
 
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
+  const selectedReadySources = sources.filter((source) => selectedSourceIds.includes(source.id))
 
   // Builder form state
   const [title, setTitle] = useState("")
@@ -653,6 +655,18 @@ export function ExamPaperView({
                 selectedSourceIds={selectedSourceIds}
                 onChange={setSelectedSourceIds}
               />
+            {selectedReadySources.length === selectedSourceIds.length && (
+              <EvidenceCoverageNotice
+                key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
+                notebookId={notebookId}
+                toolKind="exam_paper"
+                sourceIds={selectedSourceIds}
+                allowFreeGeneration={allowFreeGen}
+                followSource={structureMode === "mimic_past_exam" && creativityLevel === 1}
+                queryHint={[title.trim(), extraPrompt.trim()].filter(Boolean).join(" ")}
+                modelSelection={modelSelection}
+              />
+            )}
 
             <ForgeHandoffBanner
               intent={launchIntent}
@@ -718,11 +732,17 @@ export function ExamPaperView({
                   <div className="sn-forge-sections-list">
                     {sections.map((sec, idx) => (
                       <div key={`${sec.type}-${idx}`} className="sn-forge-section-row">
-                        <Choice
-                          className="sn-forge-select sn-forge-select-sm"
+                        <SelectDropdown<ExamQuestionType>
+                          ariaLabel="题型类别"
+                          size="compact"
+                          width="auto"
+                          className="sn-forge-select-sm"
+                          options={QUESTION_TYPE_PRESETS.map((p) => ({
+                            value: p.type,
+                            label: p.defaultLabel,
+                          }))}
                           value={sec.type}
-                          onChange={(e) => {
-                            const t = e.target.value as ExamQuestionType
+                          onChange={(t) => {
                             const found = QUESTION_TYPE_PRESETS.find((p) => p.type === t)
                             updateSection(idx, {
                               type: t,
@@ -732,13 +752,7 @@ export function ExamPaperView({
                                   : (found?.defaultLabel ?? sec.label),
                             })
                           }}
-                        >
-                          {QUESTION_TYPE_PRESETS.map((p) => (
-                            <option key={p.type} value={p.type}>
-                              {p.defaultLabel}
-                            </option>
-                          ))}
-                        </Choice>
+                        />
                         <input
                           type="text"
                           className="sn-forge-input"
@@ -803,11 +817,15 @@ export function ExamPaperView({
               <div className="sn-forge-form-grid">
                 <div className="sn-forge-field" style={{gridColumn:"1 / -1"}}>
                   <span>整体难度 · {forgeDifficultyLabel(difficulty)}</span>
-                  <div className="sn-exam-levels" role="group" aria-label="整体难度档位" data-testid="exam-difficulty-select">
-                    {FORGE_DIFFICULTY_OPTIONS.map(opt => <button key={opt.value} type="button"
-                      aria-pressed={difficulty === opt.value} title={opt.hint}
-                      onClick={() => setDifficulty(opt.value)}>{opt.shortLabel}</button>)}
-                  </div>
+                  <NotchSlider
+                    showHint
+                    mode="track"
+                    ariaLabel="整体难度档位"
+                    testId="exam-difficulty-select"
+                    value={difficulty}
+                    options={FORGE_DIFFICULTY_OPTIONS}
+                    onChange={(next) => setDifficulty(next)}
+                  />
                 </div>
                 <div className="sn-forge-field">
                   <span>建议考试时长</span>
@@ -825,9 +843,12 @@ export function ExamPaperView({
             </div>
             </section>
             <CustomOptions error={error} preview={blueprintDraft} tags={[allowFreeGen && "自由命题",!!title && "标题",paperCount!==1 && "平行卷",examStyle!=="training" && "全真卷",answerMode!=="blank_plus_key" && "教师版",smartWhitespace!=="standard" && "留白",qualityMode!=="standard" && "命题质量",confirmBlueprintFirst && "先看蓝图",!!extraPrompt && "补充要求",creativityLevel!==2 && "发散度",focusWeakPoints && "薄弱点"]}>
-              <label className="sn-forge-free-toggle" data-testid="exam-free-gen-toggle">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row" data-testid="exam-free-gen-toggle">
+                <span className="sn-forge-switch-copy">
+                  <strong>自由命题（不限课程资料）</strong>
+                  <small>无需课程资料，按主题与补充要求直接出卷</small>
+                </span>
+                <SettingSwitch
                   checked={allowFreeGen}
                   onChange={(e) => {
                     const next = e.target.checked
@@ -835,10 +856,6 @@ export function ExamPaperView({
                     if (next) setSelectedSourceIds([])
                   }}
                 />
-                <span>
-                  <strong>自由命题（不限课程资料）</strong>
-
-                </span>
               </label>
                 <label className="sn-forge-field" style={{gridColumn:"1 / -1"}}>
                   <span>试卷标题（可选）</span>
@@ -916,6 +933,7 @@ export function ExamPaperView({
                   <span>智能留白</span>
                   <NotchSlider
                     compact
+                    mode="track"
                     ariaLabel="智能留白"
                     testId="exam-create-whitespace-select"
                     disabled={answerMode === "teacher_annotated"}
@@ -972,6 +990,7 @@ export function ExamPaperView({
               <span>思维发散度</span>
               <NotchSlider
                 showHint
+                mode="track"
                 ariaLabel="思维发散度"
                 testId="exam-creativity-select"
                 value={creativityLevel}
@@ -984,16 +1003,15 @@ export function ExamPaperView({
                 onChange={(next) => setCreativityLevel(next)}
               />
             </div>
-              <label className="sn-forge-free-toggle" data-testid="exam-focus-weak-toggle">
-                <input
-                  type="checkbox"
+              <label className="sn-forge-switch-row" data-testid="exam-focus-weak-toggle">
+                <span className="sn-forge-switch-copy">
+                  <strong>优先强化本课薄弱考点与对话盲区</strong>
+                  <small>自动提高置顶盲区与高频错题考点的出题覆盖权重</small>
+                </span>
+                <SettingSwitch
                   checked={focusWeakPoints}
                   onChange={(e) => setFocusWeakPoints(e.target.checked)}
                 />
-                <span>
-                  <strong>优先强化本课薄弱考点与对话盲区</strong>
-                  <small>开启后自动提高本课 L2 置顶盲区与高频错题考点的出题覆盖权重</small>
-                </span>
               </label>
             </CustomOptions>
             <div className="sn-plan-submit sn-forge-form-footer">
@@ -1131,37 +1149,41 @@ export function ExamPaperView({
                   PDF 预览
                 </button>
               </div>
-              <Choice
-                className="sn-forge-select sn-forge-select-sm sn-exam-pdf-mode-select"
-                aria-label="试卷版本"
-                data-testid="exam-pdf-mode-select"
-                title={pdfExportMode === "student" ? "空白答题卷" : "完整版，含答案与解析"}
+              <SelectDropdown<ExamPdfExportMode>
+                ariaLabel="试卷版本"
+                triggerTestId="exam-pdf-mode-select"
+                size="compact"
+                width="auto"
+                className="sn-exam-pdf-mode-select"
+                options={[
+                  {
+                    value: "auto",
+                    label:
+                      activePaper.config.answer_mode === "teacher_annotated"
+                        ? "完整解析版"
+                        : "完整版",
+                  },
+                  { value: "student", label: "空白答题卷" },
+                ]}
                 value={pdfExportMode}
-                onChange={(e) => setPdfExportMode(e.target.value as ExamPdfExportMode)}
-              >
-                <option value="auto">
-                  {activePaper.config.answer_mode === "teacher_annotated"
-                    ? "完整解析版"
-                    : "完整版"}
-                </option>
-                <option value="student">空白答题卷</option>
-              </Choice>
-              <Choice
-                className="sn-forge-select sn-forge-select-sm sn-exam-pdf-mode-select"
-                aria-label="智能留白"
-                data-testid="exam-preview-whitespace-select"
-                title={canUseWhitespace ? "智能留白" : "选择空白答题卷以设置留白"}
-                value={canUseWhitespace ? activeWhitespace : "off"}
+                onChange={(val) => setPdfExportMode(val)}
+              />
+              <SelectDropdown<ExamSmartWhitespace>
+                ariaLabel="智能留白"
+                triggerTestId="exam-preview-whitespace-select"
+                size="compact"
+                width="auto"
+                className="sn-exam-pdf-mode-select"
                 disabled={!canUseWhitespace}
-                onChange={(event) => {
-                  const value = event.target.value as ExamSmartWhitespace
+                options={WHITESPACE_OPTIONS.map((option) => ({
+                  value: option.value,
+                  label: option.label,
+                }))}
+                value={canUseWhitespace ? activeWhitespace : "off"}
+                onChange={(value) => {
                   setPreviewWhitespace((prev) => ({ ...prev, [activePaper.id]: value }))
                 }}
-              >
-                {WHITESPACE_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
-                ))}
-              </Choice>
+              />
               <ReaderSlot group="manage"><SplitActionButton
                 variant="default"
                 size="sm"
@@ -1289,24 +1311,28 @@ export function ExamPaperView({
             </div>}
             <ForgeModelPicker compact disabled={refining} onChange={handleModelChange} />
             <div className="sn-forge-refine-toggles">
-              <Choice
-                className="sn-forge-select sn-forge-select-sm"
+              <SelectDropdown<ExamStyle>
+                ariaLabel="切换试卷外观"
+                size="compact"
+                width="auto"
+                options={[
+                  { value: "training", label: "模拟训练卷" },
+                  { value: "standard", label: "全真标准卷" },
+                ]}
                 value={refineStyle}
-                onChange={(e) => setRefineStyle(e.target.value as ExamStyle)}
-                aria-label="切换试卷外观"
-              >
-                <option value="training">模拟训练卷</option>
-                <option value="standard">全真标准卷</option>
-              </Choice>
-              <Choice
-                className="sn-forge-select sn-forge-select-sm"
+                onChange={(val) => setRefineStyle(val)}
+              />
+              <SelectDropdown<ExamAnswerMode>
+                ariaLabel="切换答题卷形式"
+                size="compact"
+                width="auto"
+                options={[
+                  { value: "blank_plus_key", label: "空白卷 + 文末答案" },
+                  { value: "teacher_annotated", label: "教师解析版" },
+                ]}
                 value={refineAnswerMode}
-                onChange={(e) => setRefineAnswerMode(e.target.value as ExamAnswerMode)}
-                aria-label="切换答题卷形式"
-              >
-                <option value="blank_plus_key">空白卷 + 文末答案</option>
-                <option value="teacher_annotated">教师解析版</option>
-              </Choice>
+                onChange={(val) => setRefineAnswerMode(val)}
+              />
             </div>
             <div className="sn-forge-refine-input-row">
               <AutoGrowTextarea

@@ -366,9 +366,13 @@ async def generate_notebook_overview(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> NotebookResponse:
     """Auto-generate concise course description & inferred subject category from uploaded sources."""
+    from .. import subscription as _sub
     from .forge.llm_bridge import (
         call_forge_llm_with_runtime,
+        is_fatal_auth_error,
+        require_commit_login,
         resolve_forge_provider_runtime,
+        verify_subscription_commit_login,
     )
 
     nb_id = str(notebook_id)
@@ -423,8 +427,15 @@ async def generate_notebook_overview(
     generated_desc = ""
     generated_cat = ""
     overview_source = "fallback"
+    llm_res = None
+    expected_sub_login = None
 
     if runtime is not None:
+        if runtime.kind == "codex_siwc":
+            try:
+                expected_sub_login = _sub.current_request_login()
+            except _sub.AuthorizationRequired as exc:
+                raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
         schema = {
             "type": "object",
             "properties": {
@@ -446,7 +457,7 @@ async def generate_notebook_overview(
             f"资料节选：\n{joined_excerpt or '（暂无索引正文，请依据课程名称与资料文件名概括）'}"
         )
         try:
-            res = await call_forge_llm_with_runtime(
+            llm_res = await call_forge_llm_with_runtime(
                 runtime,
                 system_instructions=sys_prompt,
                 user_prompt=user_prompt,
@@ -454,12 +465,18 @@ async def generate_notebook_overview(
                 schema_name="course_overview_summary",
                 timeout_seconds=90.0,
             )
-            parsed = _parse_overview_json(res.text)
+            parsed = _parse_overview_json(llm_res.text)
             generated_desc = str(parsed.get("description") or "").strip()[:MAX_DESCRIPTION_LENGTH]
             generated_cat = str(parsed.get("subject_category") or "").strip()[:MAX_SUBJECT_CATEGORY_LENGTH]
             if generated_desc:
                 overview_source = "ai"
-        except Exception:
+        except _sub.AuthorizationRequired as exc:
+            raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
+        except Exception as exc:
+            if is_fatal_auth_error(exc):
+                raise
+            if expected_sub_login is not None:
+                verify_subscription_commit_login(expected_sub_login)
             generated_desc = ""
 
     if not generated_desc:
@@ -477,6 +494,9 @@ async def generate_notebook_overview(
 
     now = utc_now()
     with store.transaction(write=True) as conn:
+        require_commit_login(llm_res)
+        if expected_sub_login is not None:
+            verify_subscription_commit_login(expected_sub_login)
         conn.execute(
             "UPDATE notebooks "
             "SET description = ?, subject_category = ?, updated_at = ? "

@@ -37,7 +37,7 @@ test("私人安卓锁屏 Keystore 托管、390px 三态明暗截图、离线冷�
   test.setTimeout(180000)
   page.setDefaultTimeout(9000)
 
-  const pyExe = process.env.EXAMNOTEBOOK_TEST_PYTHON || "F:\\Code\\Project Repository\\StudyNotebook\\.venv\\Scripts\\python.exe"
+  const pyExe = process.env.EXAMNOTEBOOK_TEST_PYTHON || fileURLToPath(new URL("../../.venv/Scripts/python.exe", import.meta.url))
   const server = spawn(pyExe, ["-u", "-m", "backend.tests.reader_gateway"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)),
     stdio: ["pipe", "pipe", "inherit"],

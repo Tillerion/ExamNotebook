@@ -1,7 +1,7 @@
 import { SafeMarkdownContent } from "../markdown/SafeMarkdownContent"
 import { AutoGrowTextarea } from "../components/AutoGrowTextarea"
 import { BookOpen, PencilLine, Sparkles, Calculator, BrainCircuit, BriefcaseBusiness, FlaskConical, CodeXml, TrendingUp, Cpu, Landmark, Languages, Scale, Workflow, Sigma, Stethoscope, Atom, ChartColumn, type LucideIcon } from "lucide-react"
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch, type SelectDropdownOption } from "../components"
 import { isPersonalCloud, remote } from "../../cloud/client"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
@@ -36,6 +36,12 @@ function SubjectIcon({id}: {id: string}) {
   const [Icon, color] = subjects[id.replace(/^builtin:discipline-/, "")] ?? [BookOpen, "#278172"]
   return <Icon aria-hidden color={color} />
 }
+
+const SKILL_CATEGORY_OPTIONS: readonly SelectDropdownOption<SkillCategory>[] = [
+  { value: "style", label: "增效风格", description: "默认关闭，按需叠加到对话与出题" },
+  { value: "discipline", label: "学科思维", description: "可按课程绑定为主/辅学科" },
+  { value: "task", label: "任务专项", description: "用于特定学习任务模板" },
+]
 
 const SCOPE_LABELS: Record<SkillScope, string> = {
   chat: "对话",
@@ -277,7 +283,7 @@ export function SkillsSettingsPanel() {
   }
 
   return (
-    <div className="sn-skills-panel" data-testid="skills-settings-panel">
+    <div className="sn-skills-panel sn-setting-page" data-testid="skills-settings-panel">
       <div className="sn-skills-header">
         <div>
 
@@ -400,12 +406,12 @@ export function SkillsSettingsPanel() {
                       className="sn-skill-global-toggle"
                       title="全局默认开启后，所有课程默认叠加此增效 Skill（默认关闭）"
                     >
-                      <input
-                        type="checkbox"
+                      <span>全局默认</span>
+                      <SettingSwitch
+                        testId={`skill-global-switch-${skill.slug}`}
                         checked={skill.enabled_global}
                         onChange={() => void handleToggleGlobal(skill)}
                       />
-                      <span>全局默认</span>
                     </label>
                   )}
                 </div>
@@ -492,19 +498,19 @@ export function SkillsSettingsPanel() {
                     onChange={(e) => setEditing({ ...editing, name: e.target.value })}
                   />
                 </label>
-                <label className="sn-skill-field">
+                <div className="sn-skill-field">
                   <span>类型</span>
-                  <Choice
+                  <SelectDropdown<SkillCategory>
+                    ariaLabel="Skill 类型"
+                    triggerTestId="skill-category-select"
+                    width="full"
+                    options={SKILL_CATEGORY_OPTIONS}
                     value={editing.category}
-                    onChange={(e) =>
-                      setEditing({ ...editing, category: e.target.value as SkillCategory })
+                    onChange={(next) =>
+                      setEditing({ ...editing, category: next })
                     }
-                  >
-                    <option value="style">增效风格（默认关，按需叠加）</option>
-                    <option value="discipline">学科思维（可绑定到课程）</option>
-                    <option value="task">任务专项</option>
-                  </Choice>
-                </label>
+                  />
+                </div>
               </div>
 
               <label className="sn-skill-field">

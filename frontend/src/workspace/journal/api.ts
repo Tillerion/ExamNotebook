@@ -429,10 +429,11 @@ export function getNote(
   notebookId: string,
   noteId: string,
   signal?: AbortSignal,
+  workspace?: string,
 ): Promise<Note> {
   return requestJson<Note>(
     `/notebooks/${encodeSegment(notebookId)}/notes/${encodeSegment(noteId)}`,
-    { method: "GET", signal },
+    { method: "GET", signal, workspace },
   )
 }
 
@@ -605,7 +606,7 @@ export function updateNote(
   input: UpdateNoteInput,
   signal?: AbortSignal,
   workspace?: string,
-): Promise<Note> {
+): Promise<Note & { attachment_rewrites?: { from: string; to: string }[] }> {
   const payload: UpdateNoteInput = {}
   if (input.title !== undefined) {
     payload.title = input.title

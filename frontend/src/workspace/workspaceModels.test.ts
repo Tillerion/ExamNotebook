@@ -1,9 +1,11 @@
 import { describe, expect, test } from "vitest"
 import {
   contrastRatio,
+  CUSTOM_ACCENT_SWATCHES,
   deriveCustomAccentTokens,
   normalizeHexColor,
   parseHexRgb,
+  rgbToOklch,
 } from "./accentColor"
 import {
   clampPaneWidths,
@@ -324,8 +326,8 @@ describe("custom accent contrast tokens", () => {
     const samples = ["#ffffff", "#ffff00", "#000000", "#0f172a", "#ec4899", "#145c52"]
     const lightCanvas = parseHexRgb("#fafbfa")!
     const lightRail = parseHexRgb("#f1f3f2")!
-    const darkCanvas = parseHexRgb("#1a1f23")!
-    const darkElevated = parseHexRgb("#22282d")!
+    const darkCanvas = parseHexRgb("#1f1f1f")!
+    const darkElevated = parseHexRgb("#252526")!
 
     for (const hex of samples) {
       const lightTokens = deriveCustomAccentTokens(hex, "light")
@@ -345,6 +347,56 @@ describe("custom accent contrast tokens", () => {
       expect(contrastRatio(darkAccent, darkElevated)).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(darkFill, darkElevated)).toBeGreaterThanOrEqual(3.0)
       expect(contrastRatio(darkFill, darkInk)).toBeGreaterThanOrEqual(4.5)
+    }
+  })
+
+  test("OKLCH dark derivation preserves hue, white button ink for all 6 official presets, and dark ink for bright yellow", () => {
+    const darkRail = parseHexRgb("#181818")!
+    const darkCanvas = parseHexRgb("#1f1f1f")!
+    const darkElevated = parseHexRgb("#252526")!
+    const hueDistance = (a: number, b: number) => {
+      const diff = Math.abs(a - b) % 360
+      return Math.min(diff, 360 - diff)
+    }
+
+    for (const preset of CUSTOM_ACCENT_SWATCHES) {
+      const baseRgb = parseHexRgb(preset.hex)!
+      const baseLch = rgbToOklch(baseRgb)
+      const tokens = deriveCustomAccentTokens(preset.hex, "dark")
+      const accentRgb = parseHexRgb(tokens.accent)!
+      const fillRgb = parseHexRgb(tokens.accentFill)!
+      const hoverRgb = parseHexRgb(tokens.accentFillHover)!
+      const softRgb = parseHexRgb(tokens.accentSoft)!
+      const inkRgb = parseHexRgb(tokens.accentInk)!
+
+      // All 6 medium/dark official presets must keep rich saturated fills with #ffffff ink (never bleached!)
+      expect(tokens.accentInk).toBe("#ffffff")
+      expect(contrastRatio(accentRgb, darkRail)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(accentRgb, darkCanvas)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(accentRgb, darkElevated)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(accentRgb, softRgb)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(fillRgb, inkRgb)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(hoverRgb, inkRgb)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(fillRgb, darkElevated)).toBeGreaterThanOrEqual(3.0)
+
+      // Strict OKLCH hue preservation (no crimson->pink washout or blue->purple drift)
+      if (baseLch.C >= 0.015) {
+        const accentLch = rgbToOklch(accentRgb)
+        const fillLch = rgbToOklch(fillRgb)
+        expect(hueDistance(baseLch.H, accentLch.H)).toBeLessThanOrEqual(3.0)
+        expect(hueDistance(baseLch.H, fillLch.H)).toBeLessThanOrEqual(3.0)
+      }
+    }
+
+    // Inherently bright yellow / cyan colors naturally use dark ink (#111518) with high readability
+    for (const brightHex of ["#facc15", "#67e8f9"]) {
+      const tokens = deriveCustomAccentTokens(brightHex, "dark")
+      const fillRgb = parseHexRgb(tokens.accentFill)!
+      const hoverRgb = parseHexRgb(tokens.accentFillHover)!
+      const inkRgb = parseHexRgb(tokens.accentInk)!
+      expect(tokens.accentInk).toBe("#111518")
+      expect(contrastRatio(fillRgb, inkRgb)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(hoverRgb, inkRgb)).toBeGreaterThanOrEqual(4.5)
     }
   })
 })

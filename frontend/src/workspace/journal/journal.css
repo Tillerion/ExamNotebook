@@ -1602,6 +1602,18 @@
   background: color-mix(in srgb, #10b981 10%, var(--journal-surface-elevated));
 }
 
+.sn-workspace[data-theme="dark"] .sn-composer-model-badge.is-cli {
+  color: #c4b5fd;
+}
+
+.sn-workspace[data-theme="dark"] .sn-composer-model-badge.is-plan {
+  color: #7dd3fc;
+}
+
+.sn-workspace[data-theme="dark"] .sn-composer-model-badge.is-sub {
+  color: #6ee7b7;
+}
+
 .sn-composer-send-btn {
   appearance: none;
   display: inline-flex;
@@ -1648,6 +1660,7 @@
   overscroll-behavior: contain;
 }
 .sn-journal dialog::backdrop { background: #0a272751; backdrop-filter: blur(3px); }
+.sn-workspace[data-theme="dark"] .sn-journal dialog::backdrop { background: rgba(0, 0, 0, 0.62); }
 .sn-journal dialog > * { flex-shrink: 0; min-width: 0; }
 .sn-journal dialog.sn-thread-menu { width: min(94vw,320px); }
 .sn-thread-menu .sn-journal-btn { justify-content: flex-start; border: 0; gap: calc(8px * var(--sn-scale, 1)); }
@@ -1878,6 +1891,203 @@
   font-size: calc(12px * var(--sn-scale, 1));
   line-height: 1.45;
   word-break: break-word;
+}
+
+/* ---------- Backup Model Notice 3s Auto-Dismiss & Peek Popover (Item 133 1B) ---------- */
+
+.sn-backup-notice-slot {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0ms linear 220ms;
+}
+
+.sn-backup-notice-slot.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0ms linear 0ms;
+}
+
+.sn-backup-notice-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.sn-backup-notice-pill {
+  position: relative;
+  justify-content: space-between;
+  gap: 10px;
+  overflow: hidden;
+  border-radius: 8px;
+  border-color: var(--sn-border);
+  background: var(--sn-surface-rail);
+  color: var(--sn-text-secondary, var(--journal-text));
+  margin-bottom: 4px;
+}
+
+.sn-backup-notice-pill.is-persistent {
+  border-color: var(--journal-accent);
+  background: var(--journal-surface-active);
+  color: var(--journal-text);
+}
+
+.sn-backup-notice-pill:focus-visible {
+  outline: 2px solid var(--sn-accent);
+  outline-offset: -2px;
+}
+
+.sn-backup-notice-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.sn-backup-notice-close {
+  appearance: none;
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--sn-ink-muted);
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: calc(12px * var(--sn-scale, 1));
+  line-height: 1;
+}
+
+.sn-backup-notice-close:hover {
+  background: var(--sn-surface-hover);
+  color: var(--sn-ink);
+}
+
+.sn-backup-notice-close:focus-visible {
+  outline: 2px solid var(--sn-accent);
+  outline-offset: 1px;
+}
+
+@keyframes sn-backup-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.sn-backup-notice-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--sn-accent);
+  transform-origin: left center;
+  animation: sn-backup-countdown var(--sn-backup-duration, 3000ms) linear forwards;
+  pointer-events: none;
+}
+
+.sn-composer-backup-peek {
+  appearance: none;
+  flex: none;
+  width: calc(24px * var(--sn-scale, 1));
+  height: calc(24px * var(--sn-scale, 1));
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--sn-border);
+  background: var(--sn-surface-rail);
+  color: var(--sn-ink-muted);
+  font-family: var(--sn-font-sans);
+  font-size: calc(11px * var(--sn-scale, 1));
+  font-weight: 600;
+  line-height: 1;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.sn-composer-backup-peek:hover:not(:disabled),
+.sn-composer-backup-peek[aria-expanded="true"] {
+  border-color: var(--sn-accent);
+  color: var(--sn-accent);
+  background: var(--sn-accent-soft);
+}
+
+.sn-composer-backup-peek:focus-visible {
+  outline: 2px solid var(--sn-accent);
+  outline-offset: 2px;
+}
+
+.sn-composer-backup-peek:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.sn-composer-backup-popover {
+  position: fixed;
+  z-index: 420;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--sn-surface-elevated, var(--sn-surface-canvas));
+  border: 1px solid var(--sn-border-strong);
+  box-shadow:
+    0 12px 30px rgba(10, 32, 28, 0.14),
+    0 1px 3px rgba(10, 32, 28, 0.08);
+  font-family: var(--sn-font-sans);
+  color: var(--sn-ink);
+}
+
+.sn-workspace[data-theme="dark"] .sn-composer-backup-popover {
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.52),
+    0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.sn-composer-backup-popover-title {
+  display: block;
+  font-size: calc(12.5px * var(--sn-scale, 1));
+  font-weight: 650;
+  color: var(--sn-ink);
+  margin-bottom: 4px;
+}
+
+.sn-composer-backup-popover-body {
+  margin: 0;
+  font-size: calc(12px * var(--sn-scale, 1));
+  line-height: 1.5;
+  color: var(--sn-ink-muted);
+}
+
+.sn-workspace[data-fusion="mobile"] .sn-composer-backup-peek {
+  min-width: 36px;
+  min-height: 36px;
+  width: 36px;
+  height: 36px;
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sn-backup-notice-slot,
+  .sn-backup-notice-slot.is-open,
+  .sn-composer-backup-peek {
+    transition: none !important;
+  }
+  .sn-backup-notice-progress {
+    animation: none !important;
+    display: none;
+  }
 }
 
 .sn-journal-selected-chips {

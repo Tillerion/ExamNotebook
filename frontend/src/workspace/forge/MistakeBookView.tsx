@@ -6,7 +6,7 @@ import { WorkspaceImage } from "../../cloud/Media"
 import { storage as scopedStorage } from "../../cloud/client"
 import { useDeferredValue, useEffect, useRef, useState } from "react"
 import { ChatImagePreview } from "../journal/ChatImagePreview"
-import { Check, RefreshCw, Save, Trash2, XCircle } from "lucide-react"
+import { Check, Copy, RefreshCw, Save, Trash2, XCircle } from "lucide-react"
 import { Badge } from "../../components/ui/badge"
 import { Button } from "../../components/ui/button"
 import { StudyQuestionTutor } from "./StudyQuestionTutor"
@@ -30,6 +30,7 @@ import { ForgeFolderDialog, type FolderAction } from "./ForgeFolderDialog"
 import {
   browseMistakes,
   createQuizSession,
+  extractConflictMistake,
   fetchExamPaper,
   listForgeFolders,
   moveMistakesToFolder,
@@ -51,7 +52,8 @@ const DISPLAY_FIELDS = [["answer", "显示答案"], ["explanation", "显示解�
 const FULL_DISPLAY = { answer: true, explanation: true, editor: true }
 const COMPACT_DISPLAY = { answer: false, explanation: false, editor: false }
 const lastViewByCourse = new Map<string, { filters: MistakeFilters; offset: number; folderMode: boolean; folderId?: string }>()
-type MistakeDraft = MistakeEditableFields & { base: MistakeEditableFields }
+type MistakeDraft = MistakeEditableFields & { base: MistakeEditableFields; base_updated_at?: string }
+type TopicConflict = { attempted: string; latest: MistakeItem }
 const mistakeDraftCache = new Map<string, Record<string, MistakeDraft>>()
 const draftKey = (notebookId: string) => `sn:mistake-drafts:${notebookId}`
 const editableFields = (item: MistakeItem): MistakeEditableFields => ({
@@ -138,6 +140,8 @@ export function MistakeBookView({
   const [error, setError] = useState<string | null>(null)
   const [drafts, setDrafts] = useState(() => mistakeDraftCache.get(notebookId) ?? {})
   const [recoverable, setRecoverable] = useState(() => readDrafts(notebookId))
+  const [topicConflicts, setTopicConflicts] = useState<Record<string, TopicConflict>>({})
+  const [copiedConflictId, setCopiedConflictId] = useState<string | null>(null)
   const [savingId, setSavingId] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
   const [lastRemoved, setLastRemoved] = useState<Pick<MistakeItem, "id" | "updated_at"> | null>(null)
@@ -237,6 +241,28 @@ export function MistakeBookView({
     return () => controller.abort()
   }, [notebookId, folderMode, movingIds.length, folderId, reload, refreshNonce])
 
+  const applyLatestMistake = (latest: MistakeItem) => {
+    setPage((current) =>
+      current
+        ? { ...current, items: current.items.map((item) => (item.id === latest.id ? latest : item)) }
+        : current,
+    )
+  }
+
+  const copyConflictText = async (key: string, text: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      }
+      setCopiedConflictId(key)
+      window.setTimeout(() => {
+        setCopiedConflictId((cur) => (cur === key ? null : cur))
+      }, 2200)
+    } catch {
+      setError("复制失败，请直接选中文本框内的内容手动复制。")
+    }
+  }
+
   const handleSaveNote = async (mistake: MistakeItem, draft: MistakeDraft) => {
     if (savingId) return
     if (((mistake.user_note && !draft.user_note.trim()) || (mistake.tags.length && !draft.tags.length)
@@ -246,14 +272,29 @@ export function MistakeBookView({
     setError(null)
     try {
       const updated = await updateMistake(notebookId, mistake.id, {
-        user_note: draft.user_note, tags: draft.tags, reasons: draft.reasons, expected: draft.base,
+        user_note: draft.user_note,
+        tags: draft.tags,
+        reasons: draft.reasons,
+        expected: draft.base,
+        base_updated_at: draft.base_updated_at ?? mistake.updated_at,
       })
-      setPage((current) => current && { ...current, items: current.items.map((item) => item.id === updated.id ? updated : item) })
+      applyLatestMistake(updated)
       setDraft(mistake.id)
+      setTopicConflicts((prev) => {
+        if (!(mistake.id in prev)) return prev
+        const next = { ...prev }
+        delete next[mistake.id]
+        return next
+      })
       setReload((value) => value + 1)
     } catch (err) {
+      const latest = extractConflictMistake(err)
+      if (latest) {
+        applyLatestMistake(latest)
+      } else {
+        setReload((value) => value + 1)
+      }
       setError(err instanceof Error ? err.message : "保存备注失败")
-      setReload((value) => value + 1)
     } finally {
       setSavingId(null)
     }
@@ -311,15 +352,92 @@ export function MistakeBookView({
     }
   }
 
+  async function saveTopic(mistake: MistakeItem, nextTopic: string) {
+    setError(null)
+    try {
+      const updated = await updateMistake(notebookId, mistake.id, {
+        knowledge_point: nextTopic,
+        base_updated_at: mistake.updated_at,
+        expected_knowledge_point: mistake.knowledge_point,
+      })
+      applyLatestMistake(updated)
+      setTopicConflicts((prev) => {
+        if (!(mistake.id in prev)) return prev
+        const next = { ...prev }
+        delete next[mistake.id]
+        return next
+      })
+      setReload((value) => value + 1)
+    } catch (err) {
+      const latest = extractConflictMistake(err)
+      if (latest) {
+        applyLatestMistake(latest)
+        setTopicConflicts((prev) => ({ ...prev, [mistake.id]: { attempted: nextTopic, latest } }))
+      } else {
+        setReload((value) => value + 1)
+      }
+      setError(err instanceof Error ? err.message : "无法更新知识板块")
+    }
+  }
+
   async function updateTopic(mistake: MistakeItem) {
     const topic = window.prompt("知识板块（最多 40 字）", mistake.knowledge_point)
     if (topic === null) return
+    await saveTopic(mistake, topic.trim())
+  }
+
+  async function toggleAnswerDispute(mistake: MistakeItem) {
+    const nextDisputed = !mistake.answer_disputed
+    let reason = mistake.dispute_reason || ""
+    if (nextDisputed) {
+      const input = window.prompt("请简述答案争议依据（可选，标记后将暂停重练与薄弱点统计）：", reason)
+      if (input === null) return
+      reason = input.trim()
+    }
     setError(null)
     try {
-      await updateMistake(notebookId, mistake.id, { knowledge_point: topic.trim() })
+      await updateMistake(notebookId, mistake.id, {
+        answer_disputed: nextDisputed,
+        dispute_reason: nextDisputed ? reason : "",
+      })
       setReload((value) => value + 1)
+      onForgeDataChanged?.()
     } catch (err) {
-      setError(err instanceof Error ? err.message : "无法更新知识板块")
+      setError(err instanceof Error ? err.message : "更新答案争议状态失败")
+    }
+  }
+
+  async function correctMistakeAnswer(mistake: MistakeItem) {
+    const currentText = formatMistakeAnswer(mistake.answer)
+    const hint =
+      mistake.question_type === "single_choice"
+        ? "输入正确选项字母（如 B），留空则恢复原题钥："
+        : mistake.question_type === "multiple_choice"
+          ? "输入正确选项字母并用逗号分隔（如 A,C），留空则恢复原题钥："
+          : mistake.question_type === "true_false"
+            ? "输入 正确 或 错误，留空则恢复原题钥："
+            : "输入更正后的参考答案，留空则恢复原题钥："
+    const raw = window.prompt(hint, currentText)
+    if (raw === null) return
+    const trimmed = raw.trim()
+    let corrected: unknown = null
+    if (trimmed) {
+      if (mistake.question_type === "multiple_choice") {
+        corrected = trimmed.split(/[\s,，、/]+/).filter(Boolean)
+      } else {
+        corrected = trimmed
+      }
+    }
+    setError(null)
+    try {
+      await updateMistake(notebookId, mistake.id, {
+        corrected_answer: corrected,
+        ...(trimmed ? { answer_disputed: false } : {}),
+      })
+      setReload((value) => value + 1)
+      onForgeDataChanged?.()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "更正答案失败")
     }
   }
 
@@ -490,7 +608,9 @@ export function MistakeBookView({
             const original = editableFields(m)
             const draft = drafts[m.id]
             const dirty = Boolean(draft && !sameFields(draft, original))
-            const conflict = dirty && draft && !sameFields(draft.base, original)
+            const stampChanged = Boolean(draft?.base_updated_at && draft.base_updated_at !== m.updated_at)
+            const conflict = Boolean(dirty && draft && (!sameFields(draft.base, original) || stampChanged))
+            const topicConflict = topicConflicts[m.id]
             const stored = recoverable[m.id]
             return (
             <article
@@ -512,6 +632,16 @@ export function MistakeBookView({
                     <span><XCircle size={13} />{m.wrong_count}</span>
                   </span>
                   {m.saved_as_good ? <Badge variant="accent">好题</Badge> : null}
+                  {m.answer_disputed ? (
+                    <Badge variant="secondary" className="sn-quiz-status-badge" title={m.dispute_reason || "已标记答案存疑，暂停重练与薄弱点统计"}>
+                      答案存疑 · 已暂停重练
+                    </Badge>
+                  ) : null}
+                  {m.corrected_answer != null ? (
+                    <Badge variant="accent" className="sn-quiz-status-badge" title={`原题钥：${formatMistakeAnswer(m.original_answer)}`}>
+                      已更正答案（原：{formatMistakeAnswer(m.original_answer)}）
+                    </Badge>
+                  ) : null}
                   <Button size="sm" variant="ghost" className="sn-quiz-status-badge"
                     aria-label={`编辑知识板块 ${m.knowledge_point || "未标注"}`} onClick={() => void updateTopic(m)}>
                     {m.knowledge_point || "未标注"}
@@ -526,7 +656,9 @@ export function MistakeBookView({
                 {!selecting && <div className="sn-mistake-card-actions">
                   <StudySourceLink citation={m.source_citation} sources={notebookSources} onOpenSource={onOpenSource} />
                   {m.question_type !== "review_only" && <Button type="button" size="sm" variant="outline"
-                    disabled={retrying} onClick={() => void handleStartRetry([m.id])}>
+                    disabled={retrying || Boolean(m.answer_disputed)}
+                    title={m.answer_disputed ? "答案存疑已暂停重练，请先更正答案" : undefined}
+                    onClick={() => void handleStartRetry([m.id])}>
                     <RefreshCw size={13} /> 再练此题
                   </Button>}
                   {onAskTutor && <StudyQuestionTutor
@@ -537,6 +669,14 @@ export function MistakeBookView({
                   <details className="sn-mistake-display">
                     <summary>更多</summary>
                     <div>
+                    <Button size="sm" variant="ghost" onClick={(event) => {
+                      event.currentTarget.closest("details")?.removeAttribute("open")
+                      void toggleAnswerDispute(m)
+                    }}>{m.answer_disputed ? "取消答案存疑" : "标记答案有误"}</Button>
+                    <Button size="sm" variant="ghost" onClick={(event) => {
+                      event.currentTarget.closest("details")?.removeAttribute("open")
+                      void correctMistakeAnswer(m)
+                    }}>{m.corrected_answer != null ? "修改更正答案" : "更正参考答案"}</Button>
                     <Button size="sm" variant="ghost" onClick={(event) => {
                       event.currentTarget.closest("details")?.removeAttribute("open")
                       startMove([m.id], m.folder_id)
@@ -642,22 +782,101 @@ export function MistakeBookView({
                 })()}
               </div>}
 
+              {topicConflict && (
+                <div className="sn-mistake-conflict" role="alert" data-testid={`mistake-topic-conflict-${m.id}`}>
+                  <strong>知识板块已在其他窗口更新，未覆盖最新内容</strong>
+                  <span>服务端最新板块：{topicConflict.latest.knowledge_point || "未标注"}</span>
+                  <span>你刚尝试保存的板块：{topicConflict.attempted || "（清空）"}</span>
+                  <div className="sn-mistake-conflict-actions">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void copyConflictText(`topic:${m.id}`, topicConflict.attempted)}
+                    >
+                      <Copy size={12} /> {copiedConflictId === `topic:${m.id}` ? "已复制" : "复制我的修改"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setTopicConflicts((prev) => {
+                          const next = { ...prev }
+                          delete next[m.id]
+                          return next
+                        })
+                      }}
+                    >
+                      采用最新板块
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void saveTopic(m, topicConflict.attempted)}
+                    >
+                      仍改为「{topicConflict.attempted || "未标注"}」
+                    </Button>
+                  </div>
+                </div>
+              )}
+
               {display.editor && <EditorGroup className="mistake-details">
               {touchWorkspace && <summary>错因、标签与备注{conflict ? " · 内容有更新" : dirty ? " · 未保存" : stored && !sameFields(stored,original) ? " · 可恢复草稿" : ""}</summary>}
               <MistakeDetailsEditor notebookId={notebookId} value={draft ?? original} showReasons={m.wrong_count > 0 || !m.saved_as_good}
                 disabled={savingId === m.id} onChange={(next) => setDraft(m.id, sameFields(next, original)
-                  ? undefined : { ...next, base: draft?.base ?? original })} />
+                  ? undefined : { ...next, base: draft?.base ?? original, base_updated_at: draft?.base_updated_at ?? m.updated_at })} />
               <div className="sn-mistake-draft-fields">
                 {!draft && stored && !sameFields(stored, original) && (
                   <Button type="button" size="sm" variant="outline" onClick={() => setDraft(m.id, stored)}>恢复未保存改动</Button>
                 )}
-                {conflict && <div className="sn-mistake-conflict" role="alert">
-                  <strong>其他窗口保存了新内容</strong>
-                  <span>已保存的错因 {original.reasons.join("、") || "–"} · 标签 {original.tags.join("、") || "–"}</span>
-                  <span>已保存的提醒 {original.user_note || "–"}</span>
-                  <Button size="sm" variant="outline" onClick={() => setDraft(m.id, { ...draft, base: original })}>
-                    保留当前草稿
-                  </Button>
+                {conflict && draft && <div className="sn-mistake-conflict" role="alert" data-testid={`mistake-conflict-${m.id}`}>
+                  <strong>其他窗口保存了新内容，已保留你的未保存草稿</strong>
+                  <span>服务端最新 · 板块：{m.knowledge_point || "未标注"} · 错因：{original.reasons.join("、") || "–"} · 标签：{original.tags.join("、") || "–"}</span>
+                  <span>服务端最新提醒：{original.user_note || "–"}</span>
+                  <span>你的未保存草稿 · 错因：{draft.reasons.join("、") || "–"} · 标签：{draft.tags.join("、") || "–"} · 提醒：{draft.user_note || "–"}</span>
+                  <div className="sn-mistake-conflict-actions">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const text = [
+                          draft.reasons.length ? `错因：${draft.reasons.join("、")}` : "",
+                          draft.tags.length ? `标签：${draft.tags.join("、")}` : "",
+                          draft.user_note ? `提醒：${draft.user_note}` : "",
+                        ].filter(Boolean).join("\n")
+                        void copyConflictText(`draft:${m.id}`, text)
+                      }}
+                    >
+                      <Copy size={12} /> {copiedConflictId === `draft:${m.id}` ? "已复制草稿" : "复制我的草稿"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setDraft(m.id)}
+                    >
+                      采用最新内容
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setReload((value) => value + 1)}
+                    >
+                      刷新最新内容
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setDraft(m.id, { ...draft, base: original, base_updated_at: m.updated_at })}
+                    >
+                      保留当前草稿
+                    </Button>
+                  </div>
                 </div>}
                 {dirty && <div className="sn-mistake-draft-status">
                   <span role="status">未保存</span>

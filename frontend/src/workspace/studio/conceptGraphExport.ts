@@ -87,14 +87,14 @@ export function resolveExportTheme(el: HTMLElement | null): ExportThemeColors {
   const pick = (prop: string, fb: string) => cs.getPropertyValue(prop).trim() || fb
   if (isDark) {
     return {
-      bg: pick("--sn-surface", "#0f172a"),
-      cardBg: pick("--sn-surface-elevated", "#1e293b"),
-      cardBorder: pick("--sn-border-strong", "#334155"),
-      text: pick("--sn-text", "#f1f5f9"),
-      muted: pick("--sn-text-muted", "#94a3b8"),
-      accent: pick("--sn-accent", "#60a5fa"),
-      accentSoft: "rgba(59, 130, 246, 0.18)",
-      chipBg: "rgba(148, 163, 184, 0.16)",
+      bg: pick("--sn-surface", "#1f1f1f"),
+      cardBg: pick("--sn-surface-elevated", "#252526"),
+      cardBorder: pick("--sn-border-strong", "#3e3e42"),
+      text: pick("--sn-text", "#e6e6e6"),
+      muted: pick("--sn-text-muted", "#9e9e9e"),
+      accent: pick("--sn-accent", "#83d6bb"),
+      accentSoft: pick("--sn-accent-soft", "rgba(86, 203, 184, 0.16)"),
+      chipBg: "rgba(255, 255, 255, 0.08)",
       contrastStroke: "#f59e0b",
     }
   }

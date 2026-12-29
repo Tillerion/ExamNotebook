@@ -124,6 +124,7 @@ POST /notebooks/:id/forge/books/:id/chapters/:id/blocks/:id/rewrite
 POST /notebooks/:id/forge/books/:id/chapters/:id/blocks/:id/widgets/:id/generate
 POST /notebooks/:id/forge/books/:id/chapters/:id/compile
 POST /notebooks/:id/forge/books/:id/chapters/:id/looseleaf
+POST /notebooks/:id/forge/books/:id/chapters/:id/preview
 POST /notebooks/:id/forge/books/:id/chapters/:id/style-version
 POST /notebooks/:id/forge/books/:id/compile-all
 PATCH /notebooks/:id/forge/books/:id/config

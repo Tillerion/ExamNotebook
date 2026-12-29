@@ -1,4 +1,4 @@
-import { Choice } from "./../Choice"
+import { SelectDropdown, SettingSwitch, type SelectDropdownOption } from "../components"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   getNotebookSkills,
@@ -165,9 +165,9 @@ export function CourseSkillBadge({
           )}
 
           <label className="sn-course-skill-switch">
-            <input
-              type="checkbox"
-              data-testid="course-skill-enable-toggle"
+            <span>启用本课程学科 Skill（对对话与 Forge 出题生效）</span>
+            <SettingSwitch
+              testId="course-skill-enable-toggle"
               checked={binding.discipline_enabled}
               disabled={saving}
               onChange={(e) => {
@@ -180,57 +180,66 @@ export function CourseSkillBadge({
                 })
               }}
             />
-            <span>启用本课程学科 Skill（对对话与 Forge 出题生效）</span>
           </label>
 
-          {binding.discipline_enabled && (
-            <div className="sn-course-skill-selects">
-              <label className="sn-skill-field">
-                <span>主学科</span>
-                <Choice
-                  data-testid="course-skill-primary-select"
-                  value={binding.primary_skill_id ?? ""}
-                  disabled={saving}
-                  onChange={(e) =>
-                    void applyPatch({
-                      discipline_enabled: true,
-                      primary_skill_id: e.target.value || null,
-                    })
-                  }
-                >
-                  <option value="">不指定</option>
-                  {disciplineSkills.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.icon} {s.name}
-                    </option>
-                  ))}
-                </Choice>
-              </label>
+          {binding.discipline_enabled && (() => {
+            const primaryOpts: SelectDropdownOption<string>[] = [
+              { value: "", label: "不指定" },
+              ...disciplineSkills.map((s) => ({
+                value: s.id,
+                label: `${s.icon ? `${s.icon} ` : ""}${s.name}`,
+              })),
+            ]
+            const secondaryOpts: SelectDropdownOption<string>[] = [
+              { value: "", label: "无（单学科）" },
+              ...disciplineSkills
+                .filter((s) => s.id !== binding.primary_skill_id)
+                .map((s) => ({
+                  value: s.id,
+                  label: `${s.icon ? `${s.icon} ` : ""}${s.name}`,
+                })),
+            ]
+            return (
+              <div className="sn-course-skill-selects">
+                <div className="sn-skill-field">
+                  <span>主学科</span>
+                  <SelectDropdown<string>
+                    ariaLabel="主学科"
+                    triggerTestId="course-skill-primary-select"
+                    size="compact"
+                    width="full"
+                    options={primaryOpts}
+                    value={binding.primary_skill_id ?? ""}
+                    disabled={saving}
+                    onChange={(val) =>
+                      void applyPatch({
+                        discipline_enabled: true,
+                        primary_skill_id: val || null,
+                      })
+                    }
+                  />
+                </div>
 
-              <label className="sn-skill-field">
-                <span>辅学科（交叉课程可选）</span>
-                <Choice
-                  data-testid="course-skill-secondary-select"
-                  value={binding.secondary_skill_id ?? ""}
-                  disabled={saving}
-                  onChange={(e) =>
-                    void applyPatch({
-                      secondary_skill_id: e.target.value || null,
-                    })
-                  }
-                >
-                  <option value="">无（单学科）</option>
-                  {disciplineSkills
-                    .filter((s) => s.id !== binding.primary_skill_id)
-                    .map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.icon} {s.name}
-                      </option>
-                    ))}
-                </Choice>
-              </label>
-            </div>
-          )}
+                <div className="sn-skill-field">
+                  <span>辅学科（交叉课程可选）</span>
+                  <SelectDropdown<string>
+                    ariaLabel="辅学科"
+                    triggerTestId="course-skill-secondary-select"
+                    size="compact"
+                    width="full"
+                    options={secondaryOpts}
+                    value={binding.secondary_skill_id ?? ""}
+                    disabled={saving}
+                    onChange={(val) =>
+                      void applyPatch({
+                        secondary_skill_id: val || null,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            )
+          })()}
 
           {extraSkillChoices.length > 0 && (
             <div className="sn-course-skill-extras">

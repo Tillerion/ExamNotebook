@@ -75,15 +75,15 @@ export function Market({
     const palette =
       variant === "workspace" && isDark
         ? {
-            axisLine: "#5e6d78",
-            axisLabel: "#b4c0ca",
-            axisName: "#d2dce4",
-            splitLine: "#313940",
+            axisLine: "#5e5e62",
+            axisLabel: "#a8a8ad",
+            axisName: "#d4d4d8",
+            splitLine: "#2b2b2b",
             demand: "#56cbb8",
             supply: "#e08b6f",
-            dotFill: "#edf1f4",
-            dotBorder: "#1a1f23",
-            dotLabel: "#edf1f4",
+            dotFill: "#e6e6e6",
+            dotBorder: "#1f1f1f",
+            dotLabel: "#e6e6e6",
           }
         : {
             axisLine: "#9baca6",

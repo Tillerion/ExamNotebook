@@ -4,6 +4,7 @@ import { MoreHorizontal } from "lucide-react"
 import { StudioKindIcon } from "../icons"
 import type { StudioItemKind } from "../studio/studioModel"
 import { ForgeFeedActions, type ForgeMenuTarget } from "./ForgeFeedActions"
+import { ForgeNoticeBanner } from "./ForgeNoticeBanner"
 import type { ForgeFeedItem, ForgeFeedKind } from "./forgeApi"
 
 const KIND_ICONS: Record<ForgeFeedKind, StudioItemKind> = {
@@ -46,6 +47,7 @@ export function ForgeFeedList({
   testId?: string
 }) {
   const [menu, setMenu] = useState<ForgeMenuTarget>()
+  const [exportNotice, setExportNotice] = useState<string | null>(null)
   function openActions(entry: ForgeFeedItem, trigger: HTMLElement, left?: number, top?: number) {
     if (!onOpen || !onOpenSource || !onChanged) return
     const rect = trigger.getBoundingClientRect()
@@ -53,6 +55,7 @@ export function ForgeFeedList({
   }
   return (
     <>
+      {exportNotice && <ForgeNoticeBanner tone="error" message={exportNotice} onDismiss={() => setExportNotice(null)} />}
       <ul className="sn-forge-feed-list" data-testid={testId}>
         {entries.map((entry) => (
           <li key={`${entry.kind}:${entry.id}`} className="sn-forge-feed-item-wrap">
@@ -89,7 +92,7 @@ export function ForgeFeedList({
       </ul>
       {menu && onOpen && onOpenSource && onChanged && createPortal(
         <ForgeFeedActions key={menu.entry.id} notebookId={notebookId} target={menu} onDismiss={() => setMenu(undefined)}
-          onOpen={onOpen} onOpenSource={onOpenSource} onChanged={onChanged} />,
+          onOpen={onOpen} onOpenSource={onOpenSource} onChanged={onChanged} onExportNotice={setExportNotice} />,
         menu.trigger.closest(".sn-workspace") ?? document.body,
       )}
     </>

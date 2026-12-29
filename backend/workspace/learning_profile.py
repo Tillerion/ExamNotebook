@@ -257,6 +257,59 @@ def days_until_exam_date(exam_date: str | None, *, now: datetime | None = None) 
     return (target - today).days
 
 
+def _normalized_event_ts_key(ts: str | None) -> tuple[int, str]:
+    dt = _parse_iso_datetime(ts)
+    if dt is not None:
+        return (1, dt.astimezone(timezone.utc).isoformat())
+    return (0, str(ts or "").strip())
+
+
+def compute_timestamped_mastery(events: list[tuple[str, bool]]) -> tuple[float, bool]:
+    """Compute recency-weighted mastery invariant to ordering within identical timestamps.
+
+    Events with the same timestamp share the average recency weight of the trailing
+    slots they occupy, so simultaneous submissions (e.g. batch mock-quiz answers)
+    produce identical scores regardless of row/UUID ordering. Distinct timestamps
+    produce the exact same result as ``compute_mastery``.
+    """
+    n = len(events)
+    if n == 0:
+        return 0.0, False
+
+    grouped: dict[tuple[int, str], list[int]] = {}
+    for ts, ok in events:
+        key = _normalized_event_ts_key(ts)
+        entry = grouped.get(key)
+        if entry is None:
+            grouped[key] = [1, 1 if ok else 0]
+        else:
+            entry[0] += 1
+            if ok:
+                entry[1] += 1
+
+    ordered = sorted(grouped.items(), key=lambda kv: kv[0])
+    window_size = min(n, len(MASTERY_RECENCY_WEIGHTS))
+    weights = MASTERY_RECENCY_WEIGHTS[-window_size:]
+    cursor = window_size
+    weighted_sum = 0.0
+    total_weight = 0.0
+
+    for _, (cnt, correct_cnt) in reversed(ordered):
+        if cursor <= 0:
+            break
+        take = min(cursor, cnt)
+        group_weight = sum(weights[cursor - take : cursor])
+        weighted_sum += group_weight * (correct_cnt / cnt)
+        total_weight += group_weight
+        cursor -= take
+
+    raw_score = weighted_sum / total_weight if total_weight > 0 else 0.0
+    cap = MASTERY_LOW_SAMPLE_CAPS.get(n)
+    if cap is not None and raw_score > cap:
+        return round(cap, 4), True
+    return round(max(0.0, min(1.0, raw_score)), 4), False
+
+
 def compute_mastery(outcomes: list[bool]) -> tuple[float, bool]:
     """Compute recency-weighted mastery score with low-sample confidence capping.
 
@@ -474,6 +527,12 @@ def compute_course_topic_masteries(
             bucket = {
                 "topic": clean,
                 "events": [],  # list[(iso_ts, is_correct)]
+                "quiz_wrong": 0,
+                "quiz_correct": 0,
+                "mistake_wrong_total": 0,
+                "mistake_retry_total": 0,
+                "mistake_wrong_ts": [],
+                "mistake_retry_ts": [],
                 "mistake_count": 0,
                 "due_flashcard_count": 0,
                 "reasons": {},  # reason -> count
@@ -486,10 +545,16 @@ def compute_course_topic_masteries(
         if ts and (bucket["latest_ts"] is None or str(ts) > str(bucket["latest_ts"])):
             bucket["latest_ts"] = str(ts)
 
+    from .forge.quiz_service import excluded_tainted_mistake_context
+
+    excluded_mistakes, tainted_attempts, regraded_correct = excluded_tainted_mistake_context(
+        conn, notebook_id
+    )
+
     # 1. Quiz attempts (chronological)
     try:
         quiz_rows = conn.execute(
-            "SELECT knowledge_point, is_correct, created_at "
+            "SELECT id, knowledge_point, is_correct, created_at "
             "FROM forge_quiz_attempts "
             "WHERE notebook_id = ? "
             "ORDER BY created_at ASC, id ASC",
@@ -498,27 +563,43 @@ def compute_course_topic_masteries(
     except sqlite3.OperationalError:
         quiz_rows = []
     for row in quiz_rows:
+        aid = str(row["id"])
+        if aid in tainted_attempts:
+            continue
         kp = str(row["knowledge_point"] or "").strip()
         bucket = _get_bucket(kp)
         if bucket is None:
             continue
         ts = str(row["created_at"] or "")
-        bucket["events"].append((ts, bool(row["is_correct"])))
+        is_ok = True if aid in regraded_correct else bool(row["is_correct"])
+        bucket["events"].append((ts, is_ok))
+        if is_ok:
+            bucket["quiz_correct"] += 1
+        else:
+            bucket["quiz_wrong"] += 1
         _touch_ts(bucket, ts)
 
-    # 2. Active mistakes (real wrong count + retry successes + 4-char reasons)
+    # 2. Active mistakes (real wrong count + 4-char reasons; avoid double-counting quiz attempts
+    # and never let note/tag updated_at edits perturb event timestamps or mastery scores)
     try:
         mistake_rows = conn.execute(
-            "SELECT knowledge_point, tags_json, reasons_json, wrong_count, wrong_count_offset, "
-            "       retry_correct_count, updated_at, created_at "
+            "SELECT id, knowledge_point, tags_json, reasons_json, wrong_count, wrong_count_offset, "
+            "       retry_correct_count, saved_as_good, created_at "
             "FROM forge_mistakes "
             "WHERE notebook_id = ? AND is_removed = 0 "
-            "ORDER BY updated_at ASC",
+            "ORDER BY created_at ASC, id ASC",
             (notebook_id,),
         ).fetchall()
     except sqlite3.OperationalError:
         mistake_rows = []
     for row in mistake_rows:
+        if str(row["id"]) in excluded_mistakes:
+            continue
+        real_wrong = max(0, int(row["wrong_count"] or 0) - int(row["wrong_count_offset"] or 0))
+        retry_ok = max(0, int(row["retry_correct_count"] or 0))
+        # Saved-as-good bookmarks with zero real errors and zero retries are not learning failures.
+        if real_wrong <= 0 and retry_ok <= 0:
+            continue
         kp = str(row["knowledge_point"] or "").strip()
         if not kp:
             tags = [str(t).strip() for t in _parse_json_list(row["tags_json"]) if str(t).strip()]
@@ -526,22 +607,34 @@ def compute_course_topic_masteries(
         bucket = _get_bucket(kp)
         if bucket is None:
             continue
-        real_wrong = max(0, int(row["wrong_count"] or 0) - int(row["wrong_count_offset"] or 0))
-        retry_ok = max(0, int(row["retry_correct_count"] or 0))
-        ts = str(row["updated_at"] or row["created_at"] or "")
+        created_ts = str(row["created_at"] or "")
         if real_wrong > 0:
             bucket["mistake_count"] += 1
+            bucket["mistake_wrong_total"] += real_wrong
             for _ in range(min(3, real_wrong)):
-                bucket["events"].append((str(row["created_at"] or ts), False))
-        for _ in range(min(3, retry_ok)):
-            bucket["events"].append((ts, True))
+                bucket["mistake_wrong_ts"].append(created_ts)
+        if retry_ok > 0:
+            bucket["mistake_retry_total"] += retry_ok
+            for _ in range(min(3, retry_ok)):
+                bucket["mistake_retry_ts"].append(created_ts)
         for reason in _parse_json_list(row["reasons_json"]):
             r_str = str(reason).strip()
             if r_str:
                 bucket["reasons"][r_str] = bucket["reasons"].get(r_str, 0) + 1
-        _touch_ts(bucket, ts)
 
-    # 3. FSRS flashcard reviews + due cards
+    # Add only unrecorded mistake/retry events (e.g. standalone book/chat/deleted-session mistakes)
+    # so quiz attempts + mistake rows are never double-counted.
+    for bucket in buckets.values():
+        unrecorded_wrong = max(0, bucket["mistake_wrong_total"] - bucket["quiz_wrong"])
+        for ts in bucket["mistake_wrong_ts"][: min(3, unrecorded_wrong)]:
+            bucket["events"].append((ts, False))
+            _touch_ts(bucket, ts)
+        unrecorded_retry = max(0, bucket["mistake_retry_total"] - bucket["quiz_correct"])
+        for ts in bucket["mistake_retry_ts"][: min(3, unrecorded_retry)]:
+            bucket["events"].append((ts, True))
+            _touch_ts(bucket, ts)
+
+    # 3. FSRS flashcard reviews + due reviewed cards (unstudied reps == 0 cards never count as 0% weakness)
     now_iso = ref_now.isoformat().replace("+00:00", "Z")
     try:
         fc_rows = conn.execute(
@@ -559,16 +652,17 @@ def compute_course_topic_masteries(
         if not topic:
             continue
         card_topic_map[str(row["id"])] = topic
-        bucket = _get_bucket(topic)
-        if bucket is not None and str(row["due_at"] or "") <= now_iso:
-            bucket["due_flashcard_count"] += 1
+        if int(row["reps"] or 0) > 0 and str(row["due_at"] or "") <= now_iso:
+            bucket = _get_bucket(topic)
+            if bucket is not None:
+                bucket["due_flashcard_count"] += 1
 
     try:
         review_rows = conn.execute(
             "SELECT card_id, rating, reviewed_at "
             "FROM forge_flashcard_reviews "
             "WHERE notebook_id = ? "
-            "ORDER BY reviewed_at ASC",
+            "ORDER BY reviewed_at ASC, id ASC",
             (notebook_id,),
         ).fetchall()
     except sqlite3.OperationalError:
@@ -587,9 +681,8 @@ def compute_course_topic_masteries(
 
     items: list[TopicMasteryItem] = []
     for bucket in buckets.values():
-        events = sorted(bucket["events"], key=lambda item: item[0])
-        outcomes = [ok for _, ok in events]
-        score, is_capped = compute_mastery(outcomes)
+        events = bucket["events"]
+        score, is_capped = compute_timestamped_mastery(events)
         top_reasons = [
             k for k, _ in sorted(bucket["reasons"].items(), key=lambda kv: (-kv[1], kv[0]))[:3]
         ]
@@ -597,7 +690,7 @@ def compute_course_topic_masteries(
         days_since = days_since_iso(bucket["latest_ts"], now=ref_now)
         r_state, r_evidence = resolve_concept_radar_state(
             mastery_score=score,
-            attempt_count=len(outcomes),
+            attempt_count=len(events),
             mistake_count=int(bucket["mistake_count"]),
             due_flashcard_count=int(bucket["due_flashcard_count"]),
             days_ago=days_since,
@@ -606,8 +699,8 @@ def compute_course_topic_masteries(
             TopicMasteryItem(
                 topic=bucket["topic"],
                 mastery_score=score,
-                attempt_count=len(outcomes),
-                correct_count=sum(1 for ok in outcomes if ok),
+                attempt_count=len(events),
+                correct_count=sum(1 for _, ok in events if ok),
                 mistake_count=int(bucket["mistake_count"]),
                 due_flashcard_count=int(bucket["due_flashcard_count"]),
                 top_reasons=top_reasons,
@@ -619,8 +712,16 @@ def compute_course_topic_masteries(
             )
         )
 
-    # Sort weakest & most mistake-prone first
-    items.sort(key=lambda x: (x.mastery_score, -x.mistake_count, -x.attempt_count, x.topic))
+    # Sort empirically tested / mistake-bearing weak topics ahead of untested buckets
+    items.sort(
+        key=lambda x: (
+            0 if (x.attempt_count > 0 or x.mistake_count > 0) else 1,
+            x.mastery_score,
+            -x.mistake_count,
+            -x.attempt_count,
+            x.topic,
+        )
+    )
     return items
 
 
@@ -796,7 +897,10 @@ def rebuild_course_profile_summary(
             recency = f"{f.days_ago} 天前" if f.days_ago > 0 else "今日"
             lines.append(f"- {tag}**{f.topic}**：{f.fact_text}（{recency} · {f.evidence_count} 条证据）")
 
-    weak_topics = [m for m in masteries if m.radar_state in ("gap", "fuzzy") and (m.mistake_count > 0 or m.mastery_score < 0.70)][:5]
+    weak_topics = [
+        m for m in masteries
+        if m.radar_state in ("gap", "fuzzy") and (m.mistake_count > 0 or (m.attempt_count > 0 and m.mastery_score < 0.70))
+    ][:5]
     if weak_topics:
         lines.append("")
         lines.append("### 实测暴露的薄弱与待巩固考点")
@@ -1575,7 +1679,10 @@ def build_course_memory_prompt_context(
         return "", []
 
     active_facts = [f for f in profile.facts if f.status in ("pinned", "active")]
-    weak_topics = [m for m in profile.topic_masteries if m.mastery_score < 0.70 or m.mistake_count > 0][:4]
+    weak_topics = [
+        m for m in profile.topic_masteries
+        if m.mistake_count > 0 or (m.attempt_count > 0 and m.mastery_score < 0.70)
+    ][:4]
     summary_md = profile.summary.summary_markdown.strip()
 
     if not active_facts and not weak_topics and not summary_md:
@@ -1634,7 +1741,7 @@ def build_forge_weakness_focus_prompt(conn: sqlite3.Connection, notebook_id: str
     ]
     masteries = [
         m for m in compute_course_topic_masteries(conn, notebook_id)
-        if m.mastery_score < 0.72 or m.mistake_count > 0
+        if m.mistake_count > 0 or (m.attempt_count > 0 and m.mastery_score < 0.72)
     ]
     if not facts and not masteries:
         return ""

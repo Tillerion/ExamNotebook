@@ -22,9 +22,9 @@
 }
 
 [data-theme="dark"] .sn-sel-action-bar {
-  background: var(--sn-surface-elevated, #22282d);
-  border-color: var(--sn-border-strong, #4b5762);
-  color: var(--sn-ink, #edf1f4);
+  background: var(--sn-surface-elevated, #252526);
+  border-color: var(--sn-border-strong, #3e3e42);
+  color: var(--sn-ink, #e6e6e6);
   box-shadow:
     0 12px 30px rgba(0, 0, 0, 0.44),
     0 2px 8px rgba(0, 0, 0, 0.28);

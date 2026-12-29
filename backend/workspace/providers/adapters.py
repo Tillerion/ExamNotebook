@@ -34,9 +34,67 @@ from .registry import (
 )
 
 DEFAULT_HUB_TRANSPORT: httpx.AsyncBaseTransport | None = None
+DEFAULT_MAX_HTTP_ATTEMPTS = 6
 _RECIPIENT_CHECK: ContextVar[Callable[[ProviderRuntimeConfig, str], None] | None] = ContextVar(
     "hub_recipient_check", default=None
 )
+
+
+@dataclass
+class HttpAttemptBudget:
+    """Tracks real outbound HTTP attempts and enforces a hard cap across retry layers."""
+
+    max_attempts: int = DEFAULT_MAX_HTTP_ATTEMPTS
+    http_attempts: int = 0
+    compat_retries: int = 0
+    transient_retries: int = 0
+    parent: HttpAttemptBudget | None = None
+
+    def can_attempt(self) -> bool:
+        if self.max_attempts > 0 and self.http_attempts >= self.max_attempts:
+            return False
+        if self.parent is not None and not self.parent.can_attempt():
+            return False
+        return True
+
+    def record_http(self, *, is_compat_retry: bool = False) -> None:
+        if not self.can_attempt():
+            raise WorkspaceError(
+                503,
+                "provider_retry_budget_exhausted",
+                f"单次请求已达上游 HTTP 尝试上限（{self.max_attempts} 次），已中止重试以避免重复请求，请检查模型配置后重试。",
+            )
+        curr: HttpAttemptBudget | None = self
+        while curr is not None:
+            curr.http_attempts += 1
+            if is_compat_retry:
+                curr.compat_retries += 1
+            curr = curr.parent
+
+
+_HTTP_ATTEMPT_BUDGET: ContextVar[HttpAttemptBudget | None] = ContextVar(
+    "hub_http_attempt_budget", default=None
+)
+
+
+def current_http_attempt_budget() -> HttpAttemptBudget | None:
+    return _HTTP_ATTEMPT_BUDGET.get()
+
+
+@contextmanager
+def bind_http_attempt_budget(
+    max_attempts: int = DEFAULT_MAX_HTTP_ATTEMPTS,
+    *,
+    parent: HttpAttemptBudget | None = None,
+):
+    """Bind a per-operation HTTP attempt budget (chaining automatically to an enclosing tracker)."""
+    resolved_parent = parent if parent is not None else _HTTP_ATTEMPT_BUDGET.get()
+    budget = HttpAttemptBudget(max_attempts=max_attempts, parent=resolved_parent)
+    token = _HTTP_ATTEMPT_BUDGET.set(budget)
+    try:
+        yield budget
+    finally:
+        _HTTP_ATTEMPT_BUDGET.reset(token)
 
 
 @contextmanager
@@ -79,6 +137,7 @@ class HubCompletionResult:
     finish_reason: str | None = None
     truncated: bool = False
     web_citations: tuple[WebCitation, ...] = ()
+    http_attempts: int = 1
 
 
 class _ModelReferences:
@@ -437,6 +496,97 @@ def _provider_stream_interrupted() -> WorkspaceError:
     )
 
 
+def _provider_stream_corrupt(provider_name: str) -> WorkspaceError:
+    return WorkspaceError(
+        502,
+        "provider_stream_interrupted",
+        f"模型厂商「{provider_name}」流式返回包含无法解析的损坏数据帧，为避免保存残缺内容已中止本次生成，请重试。",
+    )
+
+
+def _provider_content_filtered(provider_name: str, reason: str) -> WorkspaceError:
+    return WorkspaceError(
+        502,
+        "provider_content_filtered",
+        f"模型厂商「{provider_name}」因内容安全策略中止了输出（{reason}），未将残缺内容保存为完成结果，请调整提问或更换模型。",
+    )
+
+
+def _provider_abnormal_stop(provider_name: str, reason: str) -> WorkspaceError:
+    return WorkspaceError(
+        502,
+        "provider_stream_interrupted",
+        f"模型厂商「{provider_name}」以异常状态提前结束输出（{reason}），未将残缺内容保存为完成结果，请重试或更换模型。",
+    )
+
+
+def _raise_provider_inband_error(
+    cfg: ProviderRuntimeConfig,
+    err_obj: Any,
+    *,
+    optional_search: bool = False,
+) -> None:
+    if optional_search and _SEARCH_ERROR.search(str(err_obj)):
+        raise _search_rejected(cfg.preset_id)
+    if not isinstance(err_obj, dict):
+        err_obj = {}
+    raw_code = err_obj.get("code")
+    raw_type = str(err_obj.get("type") or "").strip().lower()
+    if raw_code in ("invalid_api_key", "authentication_error", "unauthorized") or raw_type == "authentication_error":
+        raise _map_http_error(401, cfg.name)
+    if raw_type == "rate_limit_error":
+        raise _map_http_error(429, cfg.name)
+    if raw_type == "overloaded_error":
+        raise _map_http_error(503, cfg.name)
+    if isinstance(raw_code, int) and 400 <= raw_code < 600:
+        raise _map_http_error(raw_code, cfg.name)
+    if isinstance(raw_code, str) and raw_code.isdigit() and 400 <= int(raw_code) < 600:
+        raise _map_http_error(int(raw_code), cfg.name)
+    raise WorkspaceError(
+        502,
+        "provider_unavailable",
+        f"模型厂商「{cfg.name}」在流式输出过程中返回了异常错误，已中止本次生成，请重试或更换模型。",
+    )
+
+
+_OPENAI_FILTER_REASONS = frozenset({"content_filter", "safety", "sensitive"})
+_OPENAI_ABNORMAL_STOP_REASONS = frozenset({"tool_calls", "function_call", "error", "failed", "cancelled", "recitation"})
+_ANTHROPIC_FILTER_REASONS = frozenset({"refusal", "content_filter", "safety"})
+_ANTHROPIC_ABNORMAL_STOP_REASONS = frozenset({"tool_use", "pause_turn", "error", "model_context_window_exceeded"})
+_GEMINI_FILTER_REASONS = frozenset(
+    {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY", "RECITATION"}
+)
+_GEMINI_ABNORMAL_STOP_REASONS = frozenset(
+    {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "LANGUAGE", "OTHER"}
+)
+
+
+def _check_abnormal_finish_reason(provider_name: str, protocol: str, reason: str | None) -> None:
+    if not reason:
+        return
+    clean = reason.strip()
+    if not clean:
+        return
+    if protocol == "openai_compat":
+        low = clean.lower()
+        if low in _OPENAI_FILTER_REASONS:
+            raise _provider_content_filtered(provider_name, clean)
+        if low in _OPENAI_ABNORMAL_STOP_REASONS:
+            raise _provider_abnormal_stop(provider_name, clean)
+    elif protocol == "anthropic":
+        low = clean.lower()
+        if low in _ANTHROPIC_FILTER_REASONS:
+            raise _provider_content_filtered(provider_name, clean)
+        if low in _ANTHROPIC_ABNORMAL_STOP_REASONS:
+            raise _provider_abnormal_stop(provider_name, clean)
+    elif protocol == "gemini":
+        up = clean.upper()
+        if up in _GEMINI_FILTER_REASONS:
+            raise _provider_content_filtered(provider_name, clean)
+        if up in _GEMINI_ABNORMAL_STOP_REASONS:
+            raise _provider_abnormal_stop(provider_name, clean)
+
+
 def _chat_search_params(preset_id: str) -> dict[str, Any]:
     if preset_id == "qwen":
         return {"enable_search": True, "search_options": {"enable_source": True, "search_strategy": "turbo"}}
@@ -746,22 +896,7 @@ async def _run_openai_compat(
     last_finish_reason: str | None = None
 
     def _raise_inband_error(err_obj: Any) -> None:
-        if optional_search and _SEARCH_ERROR.search(str(err_obj)):
-            raise _search_rejected(cfg.preset_id)
-        if not isinstance(err_obj, dict):
-            err_obj = {}
-        raw_code = err_obj.get("code")
-        if raw_code in ("invalid_api_key", "authentication_error", "unauthorized"):
-            raise _map_http_error(401, cfg.name)
-        if isinstance(raw_code, int) and 400 <= raw_code < 600:
-            raise _map_http_error(raw_code, cfg.name)
-        if isinstance(raw_code, str) and raw_code.isdigit() and 400 <= int(raw_code) < 600:
-            raise _map_http_error(int(raw_code), cfg.name)
-        raise WorkspaceError(
-            502,
-            "provider_unavailable",
-            f"模型厂商「{cfg.name}」在流式输出过程中返回了异常错误，已中止本次生成，请重试或更换模型。",
-        )
+        _raise_provider_inband_error(cfg, err_obj, optional_search=optional_search)
 
     def _check_frame(frame: dict, *, error_event: bool = False) -> None:
         if error_event or frame.get("error") is not None or frame.get("type") == "error":
@@ -776,8 +911,11 @@ async def _run_openai_compat(
                 _raise_inband_error({})
         references.collect_chat(frame)
 
-    async def _send(body: dict[str, Any]) -> tuple[int, str, int | None, int | None]:
-        nonlocal thinking_chars_seen, last_finish_reason, omit_stream_options
+    budget = current_http_attempt_budget() or HttpAttemptBudget(max_attempts=DEFAULT_MAX_HTTP_ATTEMPTS)
+    local_http_attempts = 0
+
+    async def _send(body: dict[str, Any], *, is_compat_retry: bool = False) -> tuple[int, str, int | None, int | None]:
+        nonlocal thinking_chars_seen, last_finish_reason, omit_stream_options, local_http_attempts
         thinking_chars_seen = 0
         last_finish_reason = None
         chunks: list[str] = []
@@ -790,13 +928,17 @@ async def _run_openai_compat(
             allow_local_ollama=_is_personal_local_ollama(cfg),
         ) as client:
             _before_send(cfg, model)
+            budget.record_http(is_compat_retry=is_compat_retry)
+            local_http_attempts += 1
             async with client.stream("POST", url, headers=headers, json=body) as resp:
                 if resp.status_code != 200:
-                    if optional_search and resp.status_code in (400, 403, 422):
+                    if resp.status_code in (400, 403, 422) and (
+                        optional_search or (resp.status_code == 400 and "stream_options" in body)
+                    ):
                         hint = await _error_hint(resp)
-                        if _SEARCH_ERROR.search(hint):
+                        if optional_search and _SEARCH_ERROR.search(hint):
                             raise _search_rejected(cfg.preset_id)
-                        if resp.status_code == 400 and "stream_options" in body and "stream_options" in hint:
+                        if resp.status_code == 400 and "stream_options" in body and "stream_options" in hint.lower():
                             omit_stream_options = True
                     return resp.status_code, "", None, None
                 ctype = (resp.headers.get("content-type") or "").lower()
@@ -829,12 +971,17 @@ async def _run_openai_compat(
                     if total_bytes > MAX_SSE_BYTES:
                         raise WorkspaceError(502, "invalid_provider_answer", "模型流式响应体积超出上限。")
                     stripped = line.strip()
+                    if not stripped:
+                        error_event = False
+                        continue
                     if stripped.startswith("event:"):
                         error_event = stripped[6:].strip() == "error"
                         continue
-                    if not stripped or not stripped.startswith("data:"):
+                    if not stripped.startswith("data:"):
                         continue
                     data_str = stripped[5:].strip()
+                    if not data_str:
+                        continue
                     if data_str == "[DONE]":
                         if error_event:
                             _raise_inband_error({})
@@ -844,7 +991,11 @@ async def _run_openai_compat(
                     except ValueError:
                         if error_event:
                             _raise_inband_error(data_str)
-                        continue
+                        raise _provider_stream_corrupt(cfg.name) from None
+                    if not isinstance(event_obj, dict):
+                        if error_event:
+                            _raise_inband_error(event_obj)
+                        raise _provider_stream_corrupt(cfg.name)
                     _check_frame(event_obj, error_event=error_event)
                     usage = event_obj.get("usage")
                     if isinstance(usage, dict):
@@ -879,13 +1030,15 @@ async def _run_openai_compat(
 
     omit_stream_options = False
 
-    async def _execute_once(body: dict[str, Any]) -> tuple[int, str, int | None, int | None]:
+    async def _execute_once(
+        body: dict[str, Any], *, is_compat_retry: bool = False
+    ) -> tuple[int, str, int | None, int | None]:
         if omit_stream_options:
             body.pop("stream_options", None)
-        result = await _send(body)
-        if omit_stream_options and "stream_options" in body:
+        result = await _send(body, is_compat_retry=is_compat_retry)
+        if omit_stream_options and "stream_options" in body and budget.can_attempt():
             body.pop("stream_options")
-            return await _send(body)
+            return await _send(body, is_compat_retry=True)
         return result
 
     effective_reasoning_effort: str | None = None
@@ -896,15 +1049,15 @@ async def _run_openai_compat(
         effective_reasoning_effort = sent_effort
         status, raw_text, in_tok, out_tok = await _execute_once(req_body)
         # First downgrade strict json_schema -> json_object while preserving user reasoning & sampling
-        if status == 400 and json_schema is not None and use_strict:
+        if status == 400 and json_schema is not None and use_strict and budget.can_attempt():
             messages[0]["content"] = _build_schema_reinforced_instructions(
                 instructions, json_schema, compact_contract_present=compact_contract
             )
             req_body, sent_effort, sent_sampling = _build_body(False, True, True, True)
             effective_reasoning_effort = sent_effort
-            status, raw_text, in_tok, out_tok = await _execute_once(req_body)
+            status, raw_text, in_tok, out_tok = await _execute_once(req_body, is_compat_retry=True)
         # Graceful downgrade if endpoint rejects custom sampling params (e.g., top_k or temp in thinking mode)
-        if status == 400 and sent_sampling:
+        if status == 400 and sent_sampling and budget.can_attempt():
             req_body, sent_effort, _ = _build_body(
                 False if (json_schema is not None and use_strict) else use_strict,
                 json_schema is not None,
@@ -912,9 +1065,9 @@ async def _run_openai_compat(
                 False,
             )
             effective_reasoning_effort = sent_effort
-            status, raw_text, in_tok, out_tok = await _execute_once(req_body)
+            status, raw_text, in_tok, out_tok = await _execute_once(req_body, is_compat_retry=True)
         # Graceful downgrade if endpoint rejects custom reasoning effort params
-        if status == 400 and sent_effort is not None:
+        if status == 400 and sent_effort is not None and budget.can_attempt():
             if (cfg.preset_id or "").strip().lower() in ("zhipu", "zhipu_coding") and sent_effort == "off":
                 effective_reasoning_effort = "low"
                 req_body, _, _ = _build_body(
@@ -924,8 +1077,8 @@ async def _run_openai_compat(
                     False,
                 )
                 req_body["reasoning_effort"] = "low"
-                status, raw_text, in_tok, out_tok = await _execute_once(req_body)
-            if status == 400:
+                status, raw_text, in_tok, out_tok = await _execute_once(req_body, is_compat_retry=True)
+            if status == 400 and budget.can_attempt():
                 effective_reasoning_effort = None
                 req_body, _, _ = _build_body(
                     False if (json_schema is not None and use_strict) else use_strict,
@@ -933,27 +1086,37 @@ async def _run_openai_compat(
                     False,
                     False,
                 )
-                status, raw_text, in_tok, out_tok = await _execute_once(req_body)
+                status, raw_text, in_tok, out_tok = await _execute_once(req_body, is_compat_retry=True)
         # Final downgrade: drop response_format entirely when schema is rejected
-        if status == 400 and json_schema is not None:
+        if status == 400 and json_schema is not None and budget.can_attempt():
             messages[0]["content"] = _build_schema_reinforced_instructions(
                 instructions, json_schema, compact_contract_present=compact_contract
             )
             effective_reasoning_effort = None
             req_body, _, _ = _build_body(False, False, False, False)
-            status, raw_text, in_tok, out_tok = await _execute_once(req_body)
+            status, raw_text, in_tok, out_tok = await _execute_once(req_body, is_compat_retry=True)
+    except WorkspaceError as err:
+        setattr(err, "http_attempts", local_http_attempts)
+        raise
     except httpx.TimeoutException:
-        raise WorkspaceError(504, "turn_timeout", f"模型厂商「{cfg.name}」请求超时，请重试。") from None
+        err = WorkspaceError(504, "turn_timeout", f"模型厂商「{cfg.name}」请求超时，请重试。")
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err from None
     except (ValueError, AttributeError, TypeError, KeyError, IndexError):
-        raise WorkspaceError(502, "invalid_provider_answer", "模型厂商返回了无效响应。") from None
+        err = WorkspaceError(502, "invalid_provider_answer", "模型厂商返回了无效响应。")
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err from None
     except (httpx.HTTPError, httpx.InvalidURL):
-        raise WorkspaceError(
-            503, "provider_unavailable", f"无法连接到模型厂商「{cfg.name}」。"
-        ) from None
+        err = WorkspaceError(503, "provider_unavailable", f"无法连接到模型厂商「{cfg.name}」。")
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err from None
 
     if status != 200:
-        raise _map_http_error(status, cfg.name)
+        err = _map_http_error(status, cfg.name)
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err
 
+    _check_abnormal_finish_reason(cfg.name, "openai_compat", last_finish_reason)
     final_text = _extract_json_payload(raw_text) if json_schema is not None else raw_text.strip()
     is_truncated = last_finish_reason == "length"
     if not final_text:
@@ -983,6 +1146,7 @@ async def _run_openai_compat(
         reasoning_effort=effective_reasoning_effort,
         finish_reason=last_finish_reason,
         truncated=is_truncated,
+        http_attempts=max(1, local_http_attempts),
     )
 
 
@@ -1131,11 +1295,13 @@ async def _run_anthropic(
 
     thinking_chars_seen = 0
     anth_stop_reason: str | None = None
+    budget = current_http_attempt_budget() or HttpAttemptBudget(max_attempts=DEFAULT_MAX_HTTP_ATTEMPTS)
+    local_http_attempts = 0
 
     async def _execute_anthropic_once(
-        req_body: dict[str, Any],
+        req_body: dict[str, Any], *, is_compat_retry: bool = False
     ) -> tuple[int, str, int | None, int | None]:
-        nonlocal thinking_chars_seen, anth_stop_reason
+        nonlocal thinking_chars_seen, anth_stop_reason, local_http_attempts
         thinking_chars_seen = 0
         anth_stop_reason = None
         loc_chunks: list[str] = []
@@ -1144,12 +1310,18 @@ async def _run_anthropic(
         total_b = 0
         async with _build_client(timeout_seconds=timeout_seconds, transport=transport) as client:
             _before_send(cfg, model)
+            budget.record_http(is_compat_retry=is_compat_retry)
+            local_http_attempts += 1
             async with client.stream("POST", url, headers=headers, json=req_body) as resp:
                 if resp.status_code != 200:
                     return resp.status_code, "", None, None
                 ctype = (resp.headers.get("content-type") or "").lower()
                 if "text/event-stream" not in ctype:
                     parsed = json.loads((await resp.aread()).decode("utf-8"))
+                    if not isinstance(parsed, dict):
+                        raise _provider_stream_corrupt(cfg.name)
+                    if parsed.get("type") == "error" or parsed.get("error") is not None:
+                        _raise_provider_inband_error(cfg, parsed.get("error") or parsed, optional_search=optional_search)
                     sr = parsed.get("stop_reason")
                     if isinstance(sr, str) and sr:
                         anth_stop_reason = sr
@@ -1170,21 +1342,42 @@ async def _run_anthropic(
                     in_tok = usage.get("input_tokens")
                     out_tok = usage.get("output_tokens")
                 else:
+                    error_event = False
                     async for line in resp.aiter_lines():
                         total_b += len(line.encode("utf-8", errors="ignore"))
                         if total_b > MAX_SSE_BYTES:
                             raise WorkspaceError(502, "invalid_provider_answer", "模型流式响应体积超出上限。")
                         stripped = line.strip()
+                        if not stripped:
+                            error_event = False
+                            continue
+                        if stripped.startswith("event:"):
+                            error_event = stripped[6:].strip() == "error"
+                            continue
                         if not stripped.startswith("data:"):
                             continue
                         data_str = stripped[5:].strip()
-                        if not data_str or data_str == "[DONE]":
+                        if not data_str:
+                            continue
+                        if data_str == "[DONE]":
+                            if error_event:
+                                _raise_provider_inband_error(cfg, {}, optional_search=optional_search)
                             continue
                         try:
                             event_obj = json.loads(data_str)
                         except ValueError:
-                            continue
+                            if error_event:
+                                _raise_provider_inband_error(cfg, data_str, optional_search=optional_search)
+                            raise _provider_stream_corrupt(cfg.name) from None
+                        if not isinstance(event_obj, dict):
+                            if error_event:
+                                _raise_provider_inband_error(cfg, event_obj, optional_search=optional_search)
+                            raise _provider_stream_corrupt(cfg.name)
                         etype = event_obj.get("type")
+                        if error_event or etype == "error" or event_obj.get("error") is not None:
+                            _raise_provider_inband_error(
+                                cfg, event_obj.get("error") or event_obj, optional_search=optional_search
+                            )
                         references.collect(event_obj.get("delta") or {})
                         references.collect(event_obj.get("content_block") or {})
                         if etype == "message_stop":
@@ -1225,28 +1418,40 @@ async def _run_anthropic(
         req_body, sent_effort, sent_sampling = _build_anthropic_body(True, True)
         effective_effort = sent_effort
         status, raw_text, input_tokens, output_tokens = await _execute_anthropic_once(req_body)
-        if status == 400 and sent_sampling:
+        if status == 400 and sent_sampling and budget.can_attempt():
             req_body, sent_effort, _ = _build_anthropic_body(True, False)
             effective_effort = sent_effort
-            status, raw_text, input_tokens, output_tokens = await _execute_anthropic_once(req_body)
-        if status == 400 and sent_effort is not None:
+            status, raw_text, input_tokens, output_tokens = await _execute_anthropic_once(
+                req_body, is_compat_retry=True
+            )
+        if status == 400 and sent_effort is not None and budget.can_attempt():
             effective_effort = None
             req_body, _, _ = _build_anthropic_body(False, False)
-            status, raw_text, input_tokens, output_tokens = await _execute_anthropic_once(req_body)
-    except WorkspaceError:
+            status, raw_text, input_tokens, output_tokens = await _execute_anthropic_once(
+                req_body, is_compat_retry=True
+            )
+    except WorkspaceError as err:
+        setattr(err, "http_attempts", local_http_attempts)
         raise
     except httpx.TimeoutException:
-        raise WorkspaceError(504, "turn_timeout", f"模型厂商「{cfg.name}」请求超时，请重试。") from None
+        err = WorkspaceError(504, "turn_timeout", f"模型厂商「{cfg.name}」请求超时，请重试。")
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err from None
     except (ValueError, AttributeError, TypeError, KeyError, IndexError):
-        raise WorkspaceError(502, "invalid_provider_answer", "模型厂商返回了无效响应。") from None
+        err = WorkspaceError(502, "invalid_provider_answer", "模型厂商返回了无效响应。")
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err from None
     except (httpx.HTTPError, httpx.InvalidURL):
-        raise WorkspaceError(
-            503, "provider_unavailable", f"无法连接到模型厂商「{cfg.name}」。"
-        ) from None
+        err = WorkspaceError(503, "provider_unavailable", f"无法连接到模型厂商「{cfg.name}」。")
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err from None
 
     if status != 200:
-        raise _map_http_error(status, cfg.name)
+        err = _map_http_error(status, cfg.name)
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err
 
+    _check_abnormal_finish_reason(cfg.name, "anthropic", anth_stop_reason)
     final_text = _extract_json_payload(raw_text) if json_schema is not None else raw_text.strip()
     anth_truncated = anth_stop_reason == "max_tokens"
     if not final_text:
@@ -1275,6 +1480,7 @@ async def _run_anthropic(
         reasoning_effort=effective_effort,
         finish_reason=anth_stop_reason,
         truncated=anth_truncated,
+        http_attempts=max(1, local_http_attempts),
     )
 
 
@@ -1425,11 +1631,13 @@ async def _run_gemini(
 
     thinking_chars_seen = 0
     gem_finish_reason: str | None = None
+    budget = current_http_attempt_budget() or HttpAttemptBudget(max_attempts=DEFAULT_MAX_HTTP_ATTEMPTS)
+    local_http_attempts = 0
 
     async def _execute_gemini_once(
-        req_body: dict[str, Any],
+        req_body: dict[str, Any], *, is_compat_retry: bool = False
     ) -> tuple[int, str, int | None, int | None]:
-        nonlocal thinking_chars_seen, gem_finish_reason
+        nonlocal thinking_chars_seen, gem_finish_reason, local_http_attempts
         thinking_chars_seen = 0
         gem_finish_reason = None
         loc_chunks: list[str] = []
@@ -1438,6 +1646,8 @@ async def _run_gemini(
         total_b = 0
         async with _build_client(timeout_seconds=timeout_seconds, transport=transport) as client:
             _before_send(cfg, model)
+            budget.record_http(is_compat_retry=is_compat_retry)
+            local_http_attempts += 1
             async with client.stream("POST", url, headers=headers, json=req_body) as resp:
                 if resp.status_code != 200:
                     return resp.status_code, "", None, None
@@ -1446,6 +1656,13 @@ async def _run_gemini(
                     parsed = json.loads((await resp.aread()).decode("utf-8"))
                     items = parsed if isinstance(parsed, list) else [parsed]
                     for entry in items:
+                        if not isinstance(entry, dict):
+                            raise _provider_stream_corrupt(cfg.name)
+                        if entry.get("error") is not None:
+                            _raise_provider_inband_error(cfg, entry["error"], optional_search=optional_search)
+                        pfb = entry.get("promptFeedback")
+                        if isinstance(pfb, dict) and pfb.get("blockReason"):
+                            raise _provider_content_filtered(cfg.name, str(pfb["blockReason"]))
                         cands = entry.get("candidates") or []
                         if cands:
                             references.collect(cands[0])
@@ -1470,20 +1687,46 @@ async def _run_gemini(
                         if isinstance(usage.get("candidatesTokenCount"), int):
                             out_tok = usage["candidatesTokenCount"]
                 else:
+                    error_event = False
                     async for line in resp.aiter_lines():
                         total_b += len(line.encode("utf-8", errors="ignore"))
                         if total_b > MAX_SSE_BYTES:
                             raise WorkspaceError(502, "invalid_provider_answer", "模型流式响应体积超出上限。")
                         stripped = line.strip()
+                        if not stripped:
+                            error_event = False
+                            continue
+                        if stripped.startswith("event:"):
+                            error_event = stripped[6:].strip() == "error"
+                            continue
                         if not stripped.startswith("data:"):
                             continue
                         data_str = stripped[5:].strip()
-                        if not data_str or data_str == "[DONE]":
+                        if not data_str:
+                            continue
+                        if data_str == "[DONE]":
+                            if error_event:
+                                _raise_provider_inband_error(cfg, {}, optional_search=optional_search)
+                            if loc_chunks:
+                                break
                             continue
                         try:
                             event_obj = json.loads(data_str)
                         except ValueError:
-                            continue
+                            if error_event:
+                                _raise_provider_inband_error(cfg, data_str, optional_search=optional_search)
+                            raise _provider_stream_corrupt(cfg.name) from None
+                        if not isinstance(event_obj, dict):
+                            if error_event:
+                                _raise_provider_inband_error(cfg, event_obj, optional_search=optional_search)
+                            raise _provider_stream_corrupt(cfg.name)
+                        if error_event or event_obj.get("error") is not None:
+                            _raise_provider_inband_error(
+                                cfg, event_obj.get("error") or event_obj, optional_search=optional_search
+                            )
+                        pfb = event_obj.get("promptFeedback")
+                        if isinstance(pfb, dict) and pfb.get("blockReason"):
+                            raise _provider_content_filtered(cfg.name, str(pfb["blockReason"]))
                         usage = event_obj.get("usageMetadata") or {}
                         if isinstance(usage.get("promptTokenCount"), int):
                             in_tok = usage["promptTokenCount"]
@@ -1508,8 +1751,9 @@ async def _run_gemini(
                                     loc_chunks.append(txt)
                                     if on_text_delta is not None:
                                         on_text_delta(txt)
-                    if gem_finish_reason is None:
-                        raise _provider_stream_interrupted()
+                    else:
+                        if gem_finish_reason is None:
+                            raise _provider_stream_interrupted()
         return 200, "".join(loc_chunks), in_tok, out_tok
 
     effective_effort: str | None = None
@@ -1517,28 +1761,40 @@ async def _run_gemini(
         req_body, sent_effort, sent_sampling = _build_gemini_body(True, True)
         effective_effort = sent_effort
         status, raw_text, input_tokens, output_tokens = await _execute_gemini_once(req_body)
-        if status == 400 and sent_sampling:
+        if status == 400 and sent_sampling and budget.can_attempt():
             req_body, sent_effort, _ = _build_gemini_body(True, False)
             effective_effort = sent_effort
-            status, raw_text, input_tokens, output_tokens = await _execute_gemini_once(req_body)
-        if status == 400 and sent_effort is not None:
+            status, raw_text, input_tokens, output_tokens = await _execute_gemini_once(
+                req_body, is_compat_retry=True
+            )
+        if status == 400 and sent_effort is not None and budget.can_attempt():
             effective_effort = None
             req_body, _, _ = _build_gemini_body(False, False)
-            status, raw_text, input_tokens, output_tokens = await _execute_gemini_once(req_body)
-    except WorkspaceError:
+            status, raw_text, input_tokens, output_tokens = await _execute_gemini_once(
+                req_body, is_compat_retry=True
+            )
+    except WorkspaceError as err:
+        setattr(err, "http_attempts", local_http_attempts)
         raise
     except httpx.TimeoutException:
-        raise WorkspaceError(504, "turn_timeout", f"模型厂商「{cfg.name}」请求超时，请重试。") from None
+        err = WorkspaceError(504, "turn_timeout", f"模型厂商「{cfg.name}」请求超时，请重试。")
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err from None
     except (ValueError, AttributeError, TypeError, KeyError, IndexError):
-        raise WorkspaceError(502, "invalid_provider_answer", "模型厂商返回了无效响应。") from None
+        err = WorkspaceError(502, "invalid_provider_answer", "模型厂商返回了无效响应。")
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err from None
     except (httpx.HTTPError, httpx.InvalidURL):
-        raise WorkspaceError(
-            503, "provider_unavailable", f"无法连接到模型厂商「{cfg.name}」。"
-        ) from None
+        err = WorkspaceError(503, "provider_unavailable", f"无法连接到模型厂商「{cfg.name}」。")
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err from None
 
     if status != 200:
-        raise _map_http_error(status, cfg.name)
+        err = _map_http_error(status, cfg.name)
+        setattr(err, "http_attempts", local_http_attempts)
+        raise err
 
+    _check_abnormal_finish_reason(cfg.name, "gemini", gem_finish_reason)
     final_text = _extract_json_payload(raw_text) if json_schema is not None else raw_text.strip()
     gem_truncated = gem_finish_reason == "MAX_TOKENS"
     if not final_text:
@@ -1567,6 +1823,7 @@ async def _run_gemini(
         reasoning_effort=effective_effort,
         finish_reason=gem_finish_reason,
         truncated=gem_truncated,
+        http_attempts=max(1, local_http_attempts),
     )
 
 
@@ -1597,15 +1854,28 @@ async def run_hub_completion(
     if (reasoning_effort or "").strip().lower() in ("", "auto", "default"):
         reasoning_effort = None
     if not cfg.enabled:
-        raise WorkspaceError(503, "provider_unavailable", f"模型厂商「{cfg.name}」当前已禁用。")
+        err = WorkspaceError(503, "provider_unavailable", f"模型厂商「{cfg.name}」当前已禁用。")
+        setattr(err, "http_attempts", 0)
+        raise err
+    model_entry = cfg.find_model(model)
+    if model_entry is not None and not model_entry.enabled:
+        err = WorkspaceError(
+            422,
+            "model_selection_invalid",
+            f"模型「{cfg.name} · {model}」已停用，请先重新启用或切换其他模型。",
+        )
+        setattr(err, "http_attempts", 0)
+        raise err
     preset = PRESET_BY_ID.get(cfg.preset_id)
     requires_key = preset.requires_api_key if preset is not None else True
     if requires_key and not cfg.api_key:
-        raise WorkspaceError(
+        err = WorkspaceError(
             401,
             "provider_authorization_required",
             f"模型厂商「{cfg.name}」尚未配置 API Key，请先在「设置 → 模型与厂商」中填写。",
         )
+        setattr(err, "http_attempts", 0)
+        raise err
 
     effective_delta_cb = on_text_delta
     effective_thinking_cb = on_thinking_delta
@@ -1730,6 +2000,13 @@ async def run_hub_embeddings(
         return []
     if not cfg.enabled:
         raise WorkspaceError(503, "provider_unavailable", f"向量厂商「{cfg.name}」已禁用。")
+    model_entry = cfg.find_model(model)
+    if model_entry is not None and not model_entry.enabled:
+        raise WorkspaceError(
+            422,
+            "model_selection_invalid",
+            f"向量模型「{cfg.name} · {model}」已停用，请先重新启用或切换其他模型。",
+        )
     cleaned = [t[:2_000] for t in texts]
 
     try:

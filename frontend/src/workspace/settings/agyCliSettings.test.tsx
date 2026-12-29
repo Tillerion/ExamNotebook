@@ -347,7 +347,10 @@ describe("Issue #5 Plan A ProvidersSettingsPanel UI", () => {
 
     const chatSlot = el.querySelector('[data-slot="chat"]')
     expect(chatSlot).not.toBeNull()
-    const groupLabels = Array.from(chatSlot!.querySelectorAll(".sn-choice-list small")).map(
+    const trigger = chatSlot!.querySelector('[role="combobox"]') as HTMLButtonElement
+    expect(trigger).not.toBeNull()
+    act(() => trigger.click())
+    const groupLabels = Array.from(document.querySelectorAll(".sn-select-group-label")).map(
       (g) => g.textContent,
     )
     expect(groupLabels).toContain("Antigravity CLI (agy) · 本机 CLI")

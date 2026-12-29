@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, StrictBool, model_validator
+from pydantic import BaseModel, Field, StrictBool, UUID4, model_validator
 
 from ..preferences import ForgeDifficulty, QuizQuestionCounts
 
@@ -210,6 +210,9 @@ class QuizQuestion(BaseModel):
     source_citation: str = ""
     mistake_id: str | None = None
     hint: str = ""
+    source_key_conflict: bool = False
+    source_key_conflict_reason: str = ""
+    source_key_evidence: str = ""
 
 
 class QuizCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
@@ -334,6 +337,10 @@ class MistakeResponse(BaseModel):
     folder_id: str | None = None
     hint: str = ""
     images: list[MistakeImageMeta] = Field(default_factory=list)
+    answer_disputed: bool = False
+    dispute_reason: str = ""
+    corrected_answer: Any = None
+    original_answer: Any = None
     is_removed: bool
     created_at: str
     updated_at: str
@@ -350,7 +357,13 @@ class MistakeUpdateRequest(BaseModel):
     tags: list[str] | None = Field(default=None, max_length=12)
     reasons: list[str] | None = Field(default=None, max_length=16)
     expected: MistakeEditableFields | None = None
+    base_updated_at: str | None = Field(default=None, min_length=1, max_length=64)
+    expected_updated_at: str | None = Field(default=None, min_length=1, max_length=64)
+    expected_knowledge_point: str | None = Field(default=None, max_length=40)
     knowledge_point: str | None = Field(default=None, max_length=40)
+    answer_disputed: bool | None = None
+    dispute_reason: str | None = Field(default=None, max_length=500)
+    corrected_answer: Any = None
 
 
 class MistakeRestoreRequest(BaseModel):
@@ -400,8 +413,15 @@ class FlashcardGenerateRequest(ForgeModelSelectionMixin):
 
 class FlashcardReviewRequest(BaseModel):
     base_updated_at: str | None = Field(default=None, min_length=1, max_length=64)
+    request_id: UUID4 | None = None
     rating: int = Field(ge=1, le=4)  # 1=Again, 2=Hard, 3=Good, 4=Easy
     elapsed_ms: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def require_review_version(self) -> FlashcardReviewRequest:
+        if self.request_id and not self.base_updated_at:
+            raise ValueError("带请求号的评分需要原卡片版本。")
+        return self
 
 
 class FlashcardResponse(BaseModel):
@@ -454,6 +474,7 @@ class ReportCreateRequest(ForgeModelSelectionMixin):
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
     extra_prompt: str = Field(default="", max_length=2000)
     allow_free_generation: StrictBool = False
+    client_request_id: str | None = Field(default=None, max_length=128)
 
 
 class ReportRefineRequest(ForgeModelSelectionMixin):
@@ -674,6 +695,7 @@ class ForgeJobCreateRequest(BaseModel):
     kind: ForgeJobKind
     title: str = Field(default="", max_length=120)
     payload: dict[str, Any] = Field(default_factory=dict)
+    client_request_id: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="before")
     @classmethod
