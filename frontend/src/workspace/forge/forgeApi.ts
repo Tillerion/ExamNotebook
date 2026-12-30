@@ -1,4 +1,5 @@
-import { remote, apiFetch as fetch } from "../../cloud/client"
+import { remote } from "../../cloud/client"
+import { fetchWithMessage as fetch } from "../networkError"
 import type { ForgeCourseSummary } from "../CourseStartHub"
 import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import type { SourceItem } from "../sources/types"
@@ -122,6 +123,8 @@ export interface ForgeVerificationSelection {
 }
 
 export interface ForgeModelOption {
+  supports_outline_routing?: boolean
+  outline_routing_unsupported_reason?: string | null
   key: string
   provider_kind: ForgeProviderKind
   provider_id: string | null
@@ -252,6 +255,7 @@ export interface ForgeJob {
 }
 
 export interface SourceCoverageItem {
+  scope_excluded?: boolean
   source_id: string
   title: string
   total_chars: number
@@ -262,16 +266,36 @@ export interface SourceCoverageItem {
   truncated: boolean
 }
 
+export type QuizBudgetTier = "standard" | "extended"
+
 export interface ForgeEvidenceCoverageRequest extends ForgeModelSelection {
+  budget_tier?: QuizBudgetTier
   tool_kind?: ForgeFeedKind
   source_ids?: string[]
   conversation_ids?: string[]
   allow_free_generation?: boolean
   follow_source?: boolean
   query_hint?: string
+  ranking_hint?: string
 }
 
 export interface ForgeEvidenceCoverageResponse {
+  routing_mode_used?: "local_scope" | "llm_outline"
+  routing_llm_calls?: number
+  routing_latency_ms?: number
+  selected_node_ids?: string[]
+  routing_reason?: string
+  budget_tier?: QuizBudgetTier | null
+  budget_tokens?: number | null
+  budget_note?: string
+  scope_mode?: string
+  scope_available_chars?: number | null
+  scope_source_count?: number | null
+  scope_note?: string
+  parse_warnings?: string[]
+  estimated_evidence_tokens?: number | null
+  model_warning?: string
+  chapter_gaps?: string[]
   source_count: number
   total_available_chars: number
   included_chars: number
@@ -348,7 +372,7 @@ export const FLASHCARD_FOCUS_OPTIONS: readonly {
   { id: "pitfalls", label: "易错辨析与细节" },
 ]
 
-export interface ExamPaperCreatePayload extends ForgeModelSelection, ForgeVerificationSelection {
+export interface ExamPaperCreatePayload extends ForgeSelectionPayload, ForgeVerificationSelection {
   title?: string
   source_ids?: string[]
   conversation_ids?: string[]
@@ -1049,6 +1073,8 @@ export interface FlashcardDeck {
   title?: string
   cards: FlashcardItem[]
   due_queue: FlashcardItem[]
+  study_day?: string
+  extra_today?: number
   daily_new_limit: number
   reviewed_today: number
   due_count: number
@@ -1071,7 +1097,18 @@ export function collectQuizQuestion(notebookId: string, quizId: string, index: n
 export type QuizCountMode = "fixed" | "auto"
 export type QuizAutoStrategy = "follow_source" | "coverage"
 
-export type QuizCreatePayload = ForgeModelSelection &
+export type SelectionTool = "presentation" | "audio_overview" | "interactive_html" | "exam_paper" | "quiz" | "report" | "mindmap" | "flashcards"
+const selectionPaths = { presentation: "presentations", audio_overview: "audio-overviews", interactive_html: "html-artifacts", exam_paper: "exams", quiz: "quizzes", report: "reports", mindmap: "mindmaps", flashcards: "flashcards" }
+
+export interface ForgeSelectionPayload extends ForgeModelSelection {
+  budget_tier?: QuizBudgetTier
+  grounding_strategy?: "budget_only" | "local_scope" | "llm_outline"
+  outline_selector?: { provider_id: string; recipient_revision: string; model: string; query: string }
+  outline_confirmation?: string
+  required_source_ids?: string[]
+}
+
+export type QuizCreatePayload = ForgeSelectionPayload &
   ForgeVerificationSelection & {
     title?: string
     mode: QuizMode
@@ -1088,6 +1125,31 @@ export type QuizCreatePayload = ForgeModelSelection &
     allow_free_generation?: boolean
     focus_weak_points?: boolean
   }
+
+export type QuizOutlinePreview = { request_body: null; reason: string; skipped_source_count?: number } | {
+  skipped_source_count?: number
+  request_body: string
+  preview_id: string
+  digest: string
+  expires_in: number
+  recipients: { generation: string; selection: string; critic?: string }
+  incomplete: boolean
+  estimated_tokens: number
+}
+
+export function previewQuizOutline(notebookId: string, payload: ForgeSelectionPayload, kind: SelectionTool = "quiz") {
+  return requestJson<QuizOutlinePreview>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/${selectionPaths[kind]}/outline-preview`,
+    { method: "POST", body: JSON.stringify(payload) },
+  )
+}
+
+export function confirmQuizOutline(notebookId: string, preview: Extract<QuizOutlinePreview, { request_body: string }>, kind: SelectionTool = "quiz") {
+  return requestJson<{ confirmation: string }>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/${selectionPaths[kind]}/outline-confirm`,
+    { method: "POST", body: JSON.stringify({ preview_id: preview.preview_id, digest: preview.digest, confirmed: true }) },
+  )
+}
 
 export function previewQuizBlueprint(
   notebookId: string,
@@ -1262,6 +1324,15 @@ export function fetchFlashcardDeck(notebookId: string, offline?: {signal:AbortSi
   )
 }
 
+export function updateFlashcardPlan(notebookId: string, deck: FlashcardDeck, choice: number | "extra") {
+  return requestJson<FlashcardDeck>(
+    `/api/v1/notebooks/${encodeURIComponent(notebookId)}/forge/flashcards/plan`,
+    { method: "POST", body: JSON.stringify({
+      day: deck.study_day, base_limit: deck.daily_new_limit, base_extra: deck.extra_today, choice,
+    }) },
+  )
+}
+
 export function createFlashcard(
   notebookId: string,
   payload: {
@@ -1285,7 +1356,7 @@ export type FlashcardCountMode = "fixed" | "auto"
 
 export function generateFlashcards(
   notebookId: string,
-  payload: ForgeModelSelection & {
+  payload: ForgeSelectionPayload & {
     count: number
     count_mode?: FlashcardCountMode
     focus_tags?: string[]
@@ -1395,7 +1466,7 @@ export function listReports(notebookId: string): Promise<ForgeAsset[]> {
 
 export function createReport(
   notebookId: string,
-  payload: ForgeModelSelection & {
+  payload: ForgeSelectionPayload & {
     title?: string
     preset: ReportPreset
     difficulty?: ForgeDifficulty
@@ -1440,7 +1511,7 @@ export function listMindMaps(notebookId: string, assetId?: string | null, signal
 
 export function createMindMap(
   notebookId: string,
-  payload: ForgeModelSelection & {
+  payload: ForgeSelectionPayload & {
     title?: string
     difficulty?: ForgeDifficulty
     layout?: string
@@ -2983,7 +3054,23 @@ export interface PreviewPassage {
   fixed?: boolean
 }
 
+export interface BookMaterialBudget {
+  book_tokens: number
+  chapter_tokens: number
+  chapter_count: number
+  used_tokens?: number
+  million_window: boolean
+}
+
+export function previewBookBudget(notebook: string, book: string, selection: ForgeModelSelection) {
+  return requestJson<BookMaterialBudget>(
+    `/api/v1/notebooks/${encodeURIComponent(notebook)}/forge/books/${encodeURIComponent(book)}/material-budget`,
+    { method: "POST", body: JSON.stringify(selection) },
+  )
+}
+
 export interface ChapterPreview {
+  budget?: BookMaterialBudget
   title: string
   sources: PreviewPassage[]
   can_expand?: boolean

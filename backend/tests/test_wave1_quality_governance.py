@@ -437,26 +437,86 @@ def test_forge_and_concept_graph_reject_oversized_id_lists(model_cls, field_name
     assert model_cls.model_validate({**extra, field_name: at_limit}) is not None
 
 
+def _audit_evidence_calls(tree, filename):
+    def name(expr):
+        return expr.id if isinstance(expr, ast.Name) else getattr(expr, "attr", "")
+
+    direct = shared = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = name(node.func)
+        where = f"{filename}:{node.lineno} calls {fn}"
+        if fn == "collect_course_evidence":
+            budget = next((kw.value for kw in node.keywords if kw.arg == "budget"), None)
+            assert budget is not None and not isinstance(budget, ast.Constant), f"{where} without budget="
+            direct += 1
+        elif fn == "collect_selection":
+            # Only count callers wired to the actual target and evidence resolvers.
+            assert [name(arg) for arg in node.args[3:5]] == [
+                "resolve_forge_provider_runtime", "collect_course_evidence"
+            ], f"{where} without the expected budget pipeline"
+            shared += 1
+    return direct, shared
+
+
 def test_all_forge_collect_course_evidence_calls_pass_budget():
     forge_dir = pathlib.Path(__file__).resolve().parents[1] / "workspace" / "forge"
-    calls_checked = 0
+    direct = shared = 0
     for py_file in sorted(forge_dir.glob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                fn = node.func
-                name = (
-                    fn.id
-                    if isinstance(fn, ast.Name)
-                    else (fn.attr if isinstance(fn, ast.Attribute) else "")
-                )
-                if name == "collect_course_evidence":
-                    kws = {kw.arg for kw in node.keywords}
-                    assert "budget" in kws, (
-                        f"{py_file.name}:{node.lineno} calls collect_course_evidence without budget="
-                    )
-                    calls_checked += 1
-    assert calls_checked >= 20
+        explicit, delegated = _audit_evidence_calls(tree, py_file.name)
+        direct += explicit
+        shared += delegated
+    assert direct + shared >= 21
+    assert shared >= 8
+
+
+@pytest.mark.parametrize("call", [
+    "collect_course_evidence(db, nb)",
+    "grounding.collect_course_evidence(db, nb, budget=None)",
+    "collect_selection(db, nb, req, resolve_forge_provider_runtime, unrelated)",
+])
+def test_evidence_audit_rejects_unbudgeted_calls(call):
+    with pytest.raises(AssertionError, match="without"):
+        _audit_evidence_calls(ast.parse(call), "synthetic.py")
+
+
+@pytest.mark.parametrize("request_type", [
+    PresentationCreateRequest, InteractiveHtmlCreateRequest, AudioOverviewCreateRequest,
+    QuizCreateRequest, ReportCreateRequest, FlashcardGenerateRequest, MindMapCreateRequest, ExamPaperCreateRequest,
+])
+def test_shared_selection_forwards_resolved_budget(monkeypatch, request_type):
+    from contextlib import nullcontext
+    from backend.workspace.forge import selection
+
+    req = request_type(grounding_strategy="llm_outline", budget_tier="extended")
+    target, expected, scope = object(), object(), SimpleNamespace(warnings=[])
+    calls = []
+
+    def resolve_budget(model, *args, **kwargs):
+        assert model is target
+        assert kwargs["tool_kind"] == req.tool_kind and kwargs["budget_tier"] == req.budget_tier
+        return expected
+
+    def collect(conn, notebook_id, *, budget, routed_scope=None, **kwargs):
+        assert budget is expected
+        calls.append(routed_scope)
+        return SimpleNamespace(chapter_gaps=[], parse_warnings=[])
+
+    async def route(budget):
+        assert budget is expected
+        return scope
+
+    monkeypatch.setattr(selection, "resolve_target_grounding_budget", resolve_budget)
+    _, budget, bundle, inputs = selection.collect_selection(
+        None, "nb", req, lambda *a, **kw: target, collect,
+    )
+    assert budget is expected
+    store = SimpleNamespace(transaction=lambda **kw: nullcontext())
+    routing = SimpleNamespace(resolve=route, check=lambda conn: None)
+    asyncio.run(selection.finish_selection(store, "nb", routing, bundle, inputs, collect))
+    assert calls == [None, scope]
 
 
 # ---------------------------------------------------------------------------

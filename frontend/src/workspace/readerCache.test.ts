@@ -80,6 +80,10 @@ it("revalidates only the matching PDF range and never replays a denied or retire
 it("keeps complex responses out of editors and the persisted hot preview",async()=>{
   const {prepareStudy}=await import("./hotContent")
   const rows=[{notebook_id:"a",title:"笔记",markdown:"内容"}]
+  const deck = {cards:[], due_queue:[], daily_new_limit:10, study_day:"2026-12-30", extra_today:20}
+  const cached = prepareStudy("forge/flashcards",deck,"a")
+  expect(cached.previewOnly).toBe(false)
+  expect(JSON.parse(await cached.data.text())).toEqual(deck)
   const plain=prepareStudy("notes",rows,"a")
   expect(plain.previewOnly).toBe(false)
   expect(JSON.parse(await plain.data.text())).toEqual(rows)

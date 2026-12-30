@@ -191,10 +191,24 @@ def register_workspace_errors(app: FastAPI) -> None:
         from ..cloud.policy import CLOUD
 
         message = sanitize_error_text(exc.message) if CLOUD else exc.message
-        return JSONResponse(
-            status_code=exc.status,
-            content={"detail": {"code": exc.code, "message": message}},
+        detail = {"code": exc.code, "message": message}
+        if exc.code == "quiz_scope_gap" and hasattr(exc, "quiz_routing"):
+            detail["routing"] = exc.quiz_routing
+        return JSONResponse(status_code=exc.status, content={"detail": detail})
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def handle_sqlite_error(request: Request, exc: sqlite3.OperationalError):
+        code = getattr(exc, "sqlite_errorcode", None)
+        # Extended SQLite codes carry their primary result in the low byte.
+        busy = (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) if code is not None else (
+            str(exc).lower() in {"database is locked", "database is busy", "database table is locked",
+                                 "database schema is locked"}
         )
+        if not busy:
+            raise exc
+        return await handle_workspace_error(request, WorkspaceError(
+            503, "workspace_busy", "工作区正忙，请稍后刷新核对，再重试。"
+        ))
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(

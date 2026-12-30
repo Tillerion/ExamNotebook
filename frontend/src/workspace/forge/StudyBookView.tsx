@@ -10,7 +10,7 @@ import {ReaderSlot} from "../ReaderBar"
 import {supports, storage as scopedBookStorage} from "../../cloud/client"
 import { CreationPlan, PlanSummary } from "./CreationPlan"
 import { BookPublication, hasHandout } from "./BookPublication"
-import { ChapterMaterialPreview } from "./ChapterMaterialPreview"
+import { BookBudgetPreview, ChapterMaterialPreview } from "./ChapterMaterialPreview"
 import { GradingContext, ReadingActions } from "../StudyPreferences"
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
@@ -252,7 +252,9 @@ function extractBookModelSelection(config?: Record<string, unknown> | null): For
     ? config.reasoning_effort.trim()
     : undefined
   if (!provider_kind && !provider_id && !model && !reasoning_effort) return null
-  return { provider_kind, provider_id, model, reasoning_effort }
+  const recipient_revision = typeof config.recipient_revision === "string"
+    ? config.recipient_revision.trim() || undefined : undefined
+  return { provider_kind, provider_id, model, reasoning_effort, recipient_revision }
 }
 
 export function StudyBookView({
@@ -4882,6 +4884,8 @@ export function StudyBookView({
               />
             </div>
 
+            <BookBudgetPreview key={JSON.stringify([activeBook.id, activeBook.revision, effectiveBookModelSelection])}
+              notebook={notebookId} book={activeBook.id} selection={effectiveBookModelSelection} />
             <div className="sn-book-batch-quick-bar">
               <span>已选 {batchSelectedChapterIds.length} 章</span>
               <div className="sn-book-batch-quick-btns">

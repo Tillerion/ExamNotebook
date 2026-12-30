@@ -55,6 +55,17 @@ export function ChatSheet({ dismiss, ...props }: ComponentPropsWithoutRef<"dialo
         dismiss()
         return
       }
+      if (event.key === "Tab" && event.currentTarget.querySelector(".sn-model-foot") &&
+          !event.currentTarget.querySelector(":popover-open")) {
+        const stops = [...event.currentTarget.querySelectorAll<HTMLElement>(
+          'button, input, select, textarea, summary, a[href], [tabindex]',
+        )].filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length && !el.closest("[inert]"))
+        const first = stops[0], last = stops[stops.length - 1]
+        if (first && last && event.target === (event.shiftKey ? first : last)) {
+          event.preventDefault()
+          ;(event.shiftKey ? last : first).focus()
+        }
+      }
       if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault()
     }}
     onClick={event => {

@@ -28,9 +28,11 @@ from ..providers.tts_adapter import (
     strip_id3_frames,
 )
 from . import llm_bridge
-from .grounding import collect_course_evidence, resolve_target_grounding_budget
+from .grounding import collect_course_evidence
 from .llm_bridge import resolve_forge_provider_runtime, try_parse_json_object
-from .models import ForgeModelSelectionMixin
+from .selection import collect_selection, finish_selection, selected_generation, selection_coverage
+from .quiz_budget import quiz_request
+from .models import ForgeModelSelectionMixin, GroundedCreateRequest
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,7 +82,8 @@ class AudioTtsConfig(BaseModel):
     instructions: str = Field(default="", max_length=300)
 
 
-class AudioOverviewCreateRequest(ForgeModelSelectionMixin):
+class AudioOverviewCreateRequest(GroundedCreateRequest):
+    tool_kind = "audio_overview"
     title: str = Field(default="", max_length=120)
     source_ids: list[str] | None = Field(default=None, max_length=200)
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
@@ -555,49 +558,26 @@ async def _generate_podcast_script(
     notebook_id: str,
     req: AudioOverviewCreateRequest,
     *,
+    routing,
     on_stage: Any = None,
-) -> tuple[AudioScriptPreviewResponse, Any, Any, str, str]:
+) -> tuple[AudioScriptPreviewResponse, Any, Any, str, str, Any]:
     if on_stage:
         on_stage("collecting", "正在提炼本课资料中的核心钩子与易错点…", 14, "")
     with store.transaction(write=False) as conn:
-        effective_source_ids = (
-            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
-        )
         query_hint = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
-        target_err: WorkspaceError | None = None
-        try:
-            target = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-                prefer_fast=True,
-            )
-        except WorkspaceError as exc:
-            target = None
-            target_err = exc
-        audio_budget = resolve_target_grounding_budget(target, 16, 7500)
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=effective_source_ids,
-            conversation_ids=req.conversation_ids,
-            requested_difficulty="default",
-            allow_empty_evidence=req.allow_free_generation,
-            budget=audio_budget,
-            query_hint=query_hint or None,
-            coverage_hint=req.extra_prompt.strip(),
+        target, audio_budget, bundle, selection = collect_selection(
+            conn, notebook_id, req, resolve_forge_provider_runtime, collect_course_evidence,
+            hint=query_hint, prefer_fast=True,
         )
-        if target_err is not None:
-            raise target_err
-        assert target is not None
+        routing.prepare(conn, target, None)
         weakness_prompt = ""
         if req.focus_weak_points:
             from ..learning_profile import build_forge_weakness_focus_prompt
 
             weakness_prompt = build_forge_weakness_focus_prompt(conn, notebook_id)
+
+    bundle = await finish_selection(store, notebook_id, routing, bundle, selection, collect_course_evidence)
+    routing.coverage = selection_coverage(bundle, routing, audio_budget)
 
     title = req.title.strip() or f"{bundle.notebook_title} · {'双人播客精讲' if req.format_mode == 'duo_podcast' else '单人语音串讲'}"
     target_turns = max(4, min(22, req.target_minutes * (5 if req.format_mode == "duo_podcast" else 3)))
@@ -657,7 +637,7 @@ async def _generate_podcast_script(
         step_max_tokens=12288,
         timeout_seconds=360.0,
     )
-    with llm_bridge.bind_forge_execution_plan(audio_plan):
+    with quiz_request(audio_budget), llm_bridge.bind_forge_execution_plan(audio_plan):
         res = await llm_bridge.call_forge_llm_with_runtime(
             target,
             system_instructions=sys_prompt,
@@ -667,6 +647,7 @@ async def _generate_podcast_script(
             timeout_seconds=audio_plan.timeout_seconds,
             generation_params=audio_plan.to_generation_params(),
         )
+    routing.check()
     parsed = try_parse_json_object(res.text) or {}
     turns: list[AudioScriptTurn] = []
     raw_turns = parsed.get("turns")
@@ -689,12 +670,14 @@ async def _generate_podcast_script(
     return preview, bundle, target, res.provider_name, res.model, res.subscription_login
 
 
+@selected_generation(preview=True)
 async def preview_audio_script(
     store: WorkspaceStore,
     notebook_id: str,
     req: AudioOverviewCreateRequest,
+    *, routing=None,
 ) -> AudioScriptPreviewResponse:
-    preview, _bundle, _target, _prov, _model, _sub_login = await _generate_podcast_script(store, notebook_id, req)
+    preview, _bundle, _target, _prov, _model, _sub_login = await _generate_podcast_script(store, notebook_id, req, routing=routing)
     return preview
 
 
@@ -721,11 +704,13 @@ def _new_recording(path: Path, content: bytes) -> Iterator[None]:
             _IN_FLIGHT_AUDIO_PATHS.discard(resolved)
 
 
+@selected_generation
 async def create_audio_overview(
     store: WorkspaceStore,
     notebook_id: str,
     req: AudioOverviewCreateRequest,
     *,
+    routing=None,
     on_stage: Any = None,
 ) -> AudioOverviewResponse:
     """End-to-end podcast generation: 2-stage human script (or user-confirmed script) -> concurrent TTS -> timestamped MP3."""
@@ -757,7 +742,7 @@ async def create_audio_overview(
             final_title = req.title.strip() or f"{nb['title']} · 音频概览"
     else:
         preview, bundle, _target, script_provider, script_model, script_subscription_login = await _generate_podcast_script(
-            store, notebook_id, req, on_stage=on_stage
+            store, notebook_id, req, routing=routing, on_stage=on_stage
         )
         turns = preview.turns
         final_title = preview.title
@@ -783,6 +768,15 @@ async def create_audio_overview(
 
     async def _synth_turn(turn: AudioScriptTurn) -> tuple[int, bytes, float]:
         voice = req.tts.guest_voice if turn.speaker == "guest" else req.tts.host_voice
+        if routing:
+            routing.check()
+        if tts_runtime_cfg:
+            with store.transaction(write=False) as conn:
+                latest = tts_adapter.resolve_selected_tts_provider(
+                    conn, req.tts.engine, req.tts.provider_id, req.tts.model_id,
+                )
+                if latest.recipient_revision != tts_runtime_cfg.recipient_revision:
+                    raise WorkspaceError(409, "tts_recipient_changed", "语音接收方已变化，请重新选择。")
         raw = await tts_adapter.synthesize_speech_bytes(
             None,
             engine=req.tts.engine,
@@ -794,6 +788,8 @@ async def create_audio_overview(
             instructions=req.tts.instructions,
             runtime_cfg=tts_runtime_cfg,
         )
+        if routing:
+            routing.check()
         duration = estimate_mp3_duration_seconds(raw)
         if duration <= 0:
             raise WorkspaceError(502, "tts_invalid_audio", f"第 {turn.index + 1} 段音频缺失或损坏，请重新合成。")
@@ -852,6 +848,8 @@ async def create_audio_overview(
     now = utc_now()
     llm_bridge.verify_subscription_commit_login(script_subscription_login)
     with _new_recording(out_path, full_mp3), store.transaction(write=True) as conn:
+        if routing:
+            routing.check(conn)
         llm_bridge.verify_subscription_commit_login(script_subscription_login)
         conn.execute(
             """
@@ -882,6 +880,7 @@ async def create_audio_overview(
                 ),
                 json.dumps(
                     {
+                        "evidence_coverage": routing.coverage if routing else {},
                         "script_provider": script_provider,
                         "script_model": script_model,
                         "tts_label": tts_label,

@@ -649,7 +649,7 @@ async def rebuild_index(
                 )
                 toc_source = (
                     "fallback_root"
-                    if len(outline) == 1 and outline[0].get("is_fallback_root")
+                    if outline and outline[0].get("is_fallback_root")
                     else "heuristic"
                 )
         embedded = None

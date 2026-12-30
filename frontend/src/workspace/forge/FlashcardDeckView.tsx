@@ -37,13 +37,13 @@ import { Button } from "../../components/ui/button"
 import { SafeMarkdownContent } from "../markdown"
 import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import { ForgeHandoffBanner, type ForgeLaunchIntent } from "./forgeLaunchIntent"
-import { ForgeModelPicker } from "./ForgeModelPicker"
+import { useForgeSelection } from "./ForgeSelection"
+import { ForgeModelPicker, type ForgeModelPickerMeta } from "./ForgeModelPicker"
 import { NotchSlider, TagPicker } from "../motion"
 import { ForgeActionDialog } from "./ForgeActionDialog"
 import { ForgeBatchModal } from "./ForgeBatchModal"
 import { PublishForgeSourceButton } from "./PublishForgeSourceButton"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
-import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { NumberStepper } from "./NumberStepper"
 import { stripInlineCitationNoise } from "./forgeTextFormat"
 import { SourceChip, useForgeShowSources } from "./SourceChip"
@@ -57,6 +57,7 @@ import {
   FORGE_DIFFICULTY_OPTIONS,
   generateFlashcards,
   reviewFlashcard,
+  updateFlashcardPlan,
   syncQueuedReview,
   updateFlashcard,
   type FlashcardCountMode,
@@ -216,12 +217,18 @@ export function FlashcardDeckView({
     else store.removeItem(key)
     setPending(items)
   }
-  const initialCached = flashcardDeckMemoryCache.get(notebookId) ?? null
+  const initialCached = pendingKey ? flashcardDeckMemoryCache.get(pendingKey) ?? null : null
   const [deck, setDeck] = useState<FlashcardDeck | null>(() => initialCached)
   const [tab, setTab] = useState<"review" | "manage" | "generate">(() =>
     focusMode === "create" ? "generate" : "review",
   )
   const [round, setRound] = useState<ReviewRound | null>(null)
+  const [expiredDay, setExpiredDay] = useState<string>()
+  const [browse, setBrowse] = useState(false)
+  const [tag, setTag] = useState("")
+  const [order, setOrder] = useState<string[]>([])
+  const [scoring, setScoring] = useState<string | null>(null)
+  const [browseRatings, setBrowseRatings] = useState<Record<string, number>>({})
   const [activeIndex, setActiveIndex] = useState(0)
   const [revealedVersion, setRevealedVersion] = useState<string | null>(null)
   const loadSequence = useRef(0)
@@ -232,14 +239,14 @@ export function FlashcardDeckView({
   const [showSources] = useForgeShowSources()
   const viewRef = useRef<HTMLDivElement>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
-  const [modelAvailable, setModelAvailable] = useState(false)
-  const [modelLabel, setModelLabel] = useState("")
+  const [modelMeta, setModelMeta] = useState<ForgeModelPickerMeta>({ available: false, label: "" })
+  const [budgetTier, setBudgetTier] = useState<"standard" | "extended">("standard")
+  const { available: modelAvailable, label: modelLabel } = modelMeta
   const [batchModalOpen, setBatchModalOpen] = useState(false)
   const handleModelChange = useCallback(
-    (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
+    (sel: ForgeModelSelection, meta: ForgeModelPickerMeta) => {
       setModelSelection(sel)
-      setModelAvailable(meta.available)
-      setModelLabel(meta.label)
+      setModelMeta(meta)
     },
     [],
   )
@@ -294,12 +301,13 @@ export function FlashcardDeckView({
   const loadDeck = useCallback(
     async (silent = false) => {
       const sequence = ++loadSequence.current
-      if (!silent && !flashcardDeckMemoryCache.has(notebookId)) setLoading(true)
+      if (!silent && (!pendingKey || !flashcardDeckMemoryCache.has(pendingKey))) setLoading(true)
       if (!silent) setError(null)
       try {
         const data = await fetchFlashcardDeck(notebookId)
         if (sequence !== loadSequence.current) return
-        flashcardDeckMemoryCache.set(notebookId, data)
+        if (pendingKey !== reviewQueueKey(notebookId)) return
+        if (pendingKey) flashcardDeckMemoryCache.set(pendingKey, data)
         setDeck(data)
       } catch (err) {
         if (sequence !== loadSequence.current) return
@@ -308,14 +316,32 @@ export function FlashcardDeckView({
         if (sequence === loadSequence.current) setLoading(false)
       }
     },
-    [notebookId],
+    [notebookId, pendingKey],
   )
 
   const lastRefreshNonceRef = useRef(refreshNonce)
 
   useEffect(() => {
     void loadDeck(false)
+    return () => { loadSequence.current++ }
   }, [loadDeck])
+
+  const stalePlan = !!deck?.study_day && deck.study_day === expiredDay
+  useEffect(() => {
+    if (!deck?.study_day) return
+    const nextDay = Date.parse(deck.study_day + "T00:00:00Z") + 86400000
+    if (!Number.isFinite(nextDay)) return
+    const refresh = () => {
+      if (Date.now() < nextDay) return
+      setExpiredDay(deck.study_day)
+      setRound(null)
+      setBrowseRatings({})
+      if (online) void loadDeck(true)
+    }
+    const timer = window.setTimeout(refresh, Math.max(0, nextDay - Date.now() + 500))
+    window.addEventListener("focus", refresh)
+    return () => { clearTimeout(timer); window.removeEventListener("focus", refresh) }
+  }, [deck?.study_day, loadDeck, online])
 
   useEffect(() => {
     if (refreshNonce > 0 && refreshNonce !== lastRefreshNonceRef.current) {
@@ -340,8 +366,16 @@ export function FlashcardDeckView({
     flyoutGhostsRef.current.clear()
   }, [])
   useEffect(() => clearFlyoutGhosts, [clearFlyoutGhosts, notebookId, tab])
+  const tags = useMemo(() => [...new Set(deck?.cards.flatMap(c => c.tags ?? []))], [deck])
   const queue = useMemo(() => {
     if (!deck) return []
+    if (browse) {
+      const positions = new Map(order.map((id, i) => [id, i]))
+      const cards = deck.cards.filter(c => !tag || c.tags?.includes(tag))
+      return order.length ? cards.sort((a, b) =>
+        (positions.get(a.id) ?? Infinity) - (positions.get(b.id) ?? Infinity)) : cards
+    }
+    if (stalePlan) return []
     if (!round) return deck.due_queue
     const all = new Map(deck.cards.map(card => [card.id, card]))
     const due = new Map(deck.due_queue.map(card => [card.id, card]))
@@ -349,21 +383,70 @@ export function FlashcardDeckView({
       const card = due.get(id) ?? (round.practice || round.ratings[id] ? all.get(id) : undefined)
       return card ? [card] : []
     })
-  }, [deck, round])
-  const done = queue.filter(card => round?.ratings[card.id]).length
+  }, [deck, round, browse, tag, order, stalePlan])
+  const done = browse ? 0 : queue.filter(card => round?.ratings[card.id]).length
   const weak = queue.filter(card => (round?.ratings[card.id] ?? 3) < 3)
-  const complete = queue.length > 0 && done === queue.length
+  const complete = !browse && queue.length > 0 && done === queue.length
   const safeIndex = Math.min(activeIndex, Math.max(queue.length - 1, 0))
   const currentCard = complete ? undefined : queue[safeIndex]
   const revealed = !!currentCard && revealedVersion === currentCard.id + currentCard.updated_at
-  const previousRating = currentCard && round?.ratings[currentCard.id]
+  const previousRating = currentCard && ((browse ? browseRatings[currentCard.id] : round?.ratings[currentCard.id])
+    ?? pending.find(item => item.id === currentCard.id)?.rating)
+  const canScore = !browse || scoring === currentCard?.id
+
+  function switchMode(all: boolean, filter = "", shuffle = false) {
+    if (ratingPending.current) return
+    const ids = shuffle ? queue.map(c => c.id) : []
+    for (let i = ids.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[ids[i], ids[j]] = [ids[j], ids[i]]
+    }
+    if (ids.length > 1 && ids.every((id, i) => id === queue[i].id)) ids.push(ids.shift()!)
+    setOrder(ids)
+    setTag(filter)
+    setBrowse(all)
+    setScoring(null)
+    setActiveIndex(0)
+    setRevealedVersion(null)
+    if (!all) setRound(null)
+    reviewPane.current?.focus({ preventScroll: true })
+  }
+
+  async function changePlan(choice: number | "extra") {
+    if (!online || stalePlan || !deck?.study_day || ratingPending.current) return
+    ratingPending.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      const key = currentQueue()
+      const updated = await updateFlashcardPlan(notebookId, deck, choice)
+      if (key !== reviewQueueKey(notebookId)) return
+      loadSequence.current++
+      flashcardDeckMemoryCache.set(key, updated)
+      setDeck(updated)
+      if (!browse) {
+        setRound(null)
+        setActiveIndex(0)
+        setRevealedVersion(null)
+      }
+      onForgeDataChanged?.()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "无法更新计划，请核对最新额度。")
+      await loadDeck(true)
+    } finally {
+      ratingPending.current = false
+      setBusy(false)
+    }
+  }
 
   function startRound(cards?: FlashcardItem[]) {
     if (ratingPending.current) return
+    setBrowse(false)
+    setScoring(null)
     setRound(cards ? { practice: true, ids: cards.map(c => c.id), ratings: {} } : null)
     setActiveIndex(0)
     setRevealedVersion(null)
-    reviewPane.current?.scrollTo(0, 0)
+    reviewPane.current?.scrollTo?.(0, 0)
     reviewPane.current?.focus({ preventScroll: true })
   }
 
@@ -379,7 +462,7 @@ export function FlashcardDeckView({
       slide.current.style.transition = ""
       slide.current.style.transform = ""
     }
-    if (!target || target.id !== currentCard?.id || !slide.current || prefersReducedMotion()) return
+    if (!target || target.id !== currentCard?.id || !slide.current?.animate || prefersReducedMotion()) return
     const keyframes: Keyframe[] = target.swipe
       ? [
           { transform: `scale(0.95) translate3d(${target.direction * 28}px, 0, 0)`, opacity: 0.45 },
@@ -404,8 +487,9 @@ export function FlashcardDeckView({
     if (ratingPending.current || next < 0 || next >= queue.length) return
     incoming.current = { id: queue[next].id, direction: Math.sign(next - safeIndex), swipe }
     setRevealedVersion(null)
+    setScoring(null)
     setActiveIndex(next)
-    reviewPane.current?.scrollTo(0, 0)
+    reviewPane.current?.scrollTo?.(0, 0)
     reviewPane.current?.focus({ preventScroll: true })
   }, [queue, safeIndex])
 
@@ -501,7 +585,7 @@ export function FlashcardDeckView({
 
   const flip = useCallback(() => {
     if (!currentCard || ratingPending.current) return
-    if (depthRef.current && !prefersReducedMotion()) {
+    if (depthRef.current?.animate && !prefersReducedMotion()) {
       flipPulseRef.current?.cancel()
       flipPulseRef.current = depthRef.current.animate(
         [
@@ -512,6 +596,7 @@ export function FlashcardDeckView({
         { duration: 380, easing: "cubic-bezier(0.32, 0.72, 0, 1)" },
       )
     }
+    setScoring(null)
     setRevealedVersion(revealed ? null : currentCard.id + currentCard.updated_at)
     reviewPane.current?.focus({ preventScroll: true })
   }, [currentCard, revealed])
@@ -580,7 +665,7 @@ export function FlashcardDeckView({
     }
   }
   const handleRate = async (rating: 1 | 2 | 3) => {
-    if (!currentCard || !revealed || previousRating || ratingPending.current) return
+    if (!currentCard || !revealed || !canScore || previousRating || ratingPending.current) return
     ratingPending.current = true
     setBusy(true)
     setError(null)
@@ -595,10 +680,17 @@ export function FlashcardDeckView({
       const ids = queue.map(card => card.id)
       // Present the next face and re-enable shortcuts together after refreshing FSRS.
       if (online) await loadDeck(true)
-      setRound({ practice: !!round?.practice, ids, ratings })
-      const next = ids.findIndex((id, index) => index > safeIndex && !ratings[id])
-      setActiveIndex(next >= 0 ? next : Math.max(0, ids.findIndex(id => !ratings[id])))
-      reviewPane.current?.scrollTo(0, 0)
+      setBrowseRatings(prev => ({ ...prev, [currentCard.id]: rating }))
+      if (browse) {
+        setScoring(null)
+        setOrder(ids)
+        setActiveIndex(Math.min(safeIndex + 1, ids.length - 1))
+      } else {
+        setRound({ practice: !!round?.practice, ids, ratings })
+        const next = ids.findIndex((id, index) => index > safeIndex && !ratings[id])
+        setActiveIndex(next >= 0 ? next : Math.max(0, ids.findIndex(id => !ratings[id])))
+      }
+      reviewPane.current?.scrollTo?.(0, 0)
       reviewPane.current?.focus({ preventScroll: true })
       if (online) onForgeDataChanged?.()
     } catch (err) {
@@ -636,23 +728,35 @@ export function FlashcardDeckView({
     }
   }
 
+  const basePayload = {
+    count: genCountMode === "auto" ? 200 : genCount,
+    count_mode: genCountMode,
+    focus_tags: genFocusTags,
+    card_types: ["qa", "cloze"] as FlashcardType[],
+    source_ids: selectedSourceIds,
+    difficulty: genDifficulty,
+    extra_prompt: genExtraPrompt.trim(),
+    allow_free_generation: genAllowFree,
+    focus_weak_points: genFocusWeakPoints,
+    budget_tier: budgetTier,
+    ...modelSelection,
+  }
+  const selection = useForgeSelection({
+    kind: "flashcards", notebookId, modelMeta, modelSelection, modelsReady: modelAvailable,
+    selectedReadySources, selectedSourceIds, creatingMode: tab === "generate", extraPrompt: genExtraPrompt,
+    allowFreeGen: genAllowFree, followSource: genCountMode === "auto",
+    rankingHint: genFocusTags.join(" "),
+    busy, setError, setNotice, budgetTier, setBudgetTier, payload: basePayload,
+  })
+
   const handleGenerate = async () => {
+    if (busy || !modelAvailable || !selection.canSubmit) return
     setBusy(true)
     setError(null)
     setNotice(null)
-    const payload = {
-      count: genCountMode === "auto" ? 200 : genCount,
-      count_mode: genCountMode,
-      focus_tags: genFocusTags,
-      card_types: ["qa", "cloze"] as FlashcardType[],
-      source_ids: selectedSourceIds,
-      difficulty: genDifficulty,
-      extra_prompt: genExtraPrompt.trim(),
-      allow_free_generation: genAllowFree,
-      focus_weak_points: genFocusWeakPoints,
-      ...modelSelection,
-    }
     try {
+      const payload = selection.separate ? await selection.authorize() : basePayload
+      if (!payload) return
       if (onStartForgeJob) {
         const countLabel = genCountMode === "auto" ? "AI 按需定数" : `${genCount} 张`
         await onStartForgeJob(
@@ -698,7 +802,7 @@ export function FlashcardDeckView({
         <div className="sn-forge-header-actions">
           {tab !== "review" && deck && (
             <Badge variant="accent" className="sn-mono">
-              待复习 {deck.due_count} · 今日已刷 {deck.reviewed_today} · 新卡上限 {deck.daily_new_limit}/天
+              待复习 {deck.due_count} · 今日已刷 {deck.reviewed_today} · 新卡上限 {deck.daily_new_limit || "不限"}/天
             </Badge>
           )}
           <div className="sn-forge-seg">
@@ -753,7 +857,7 @@ export function FlashcardDeckView({
         <HotPreview course={notebookId} resource="forge/flashcards"><div className="sn-forge-empty">正在加载闪卡盒…</div></HotPreview>
       ) : tab === "review" ? (
         <div className="sn-forge-body sn-study-body" ref={reviewPane} tabIndex={-1}>
-          {online && !pending.length && <ReaderSlot group="manage"><OfflinePack key={notebookId} course={notebookId} cards={queue.filter(c=>!round?.ratings[c.id])} refresh={()=>void loadDeck(true)} /></ReaderSlot>}
+          {!browse && online && !pending.length && <ReaderSlot group="manage"><OfflinePack key={notebookId} course={notebookId} cards={queue.filter(c=>!round?.ratings[c.id])} refresh={()=>void loadDeck(true)} /></ReaderSlot>}
           {hasLegacy && <p role="status">旧版评分无法确认所属工作区，已保留在本标签页，不会自动提交。请在原工作区核对。</p>}
           {(!online || pending.length>0) && <section role="status">
             {!online && "离线复习 · 请保持本页打开。"}待同步 {pending.length} 张
@@ -770,20 +874,36 @@ export function FlashcardDeckView({
           <div className="sn-study-doc sn-review" data-testid={currentCard ? "flashcard-review-card" : undefined}>
             <div className="sn-study-heading">
               <h3>{deck?.title || notebookTitle}</h3>
-              <span>已复习 {done} / {queue.length}</span>
+              <span>{browse ? "浏览 " + (queue.length ? safeIndex + 1 : 0) : "已复习 " + done} / {queue.length}</span>
             </div>
-            <progress className="sn-study-meter" aria-label="闪卡复习进度" value={done} max={queue.length || 1}/>
+            <div className="sn-deck-modes" role="group" aria-label="闪卡模式">
+              <button type="button" aria-pressed={!browse && !round?.practice} disabled={busy} onClick={() => switchMode(false)}>
+                今日计划 ({stalePlan ? "待刷新" : deck?.due_count ?? 0})
+              </button>
+              <button type="button" data-testid="deck-browse" aria-pressed={browse} disabled={busy} onClick={() => switchMode(true)}>
+                全部浏览 ({deck?.cards.length ?? 0})
+              </button>
+              {browse && <>
+                <select aria-label="按标签筛选" disabled={busy} value={tag} onChange={e => switchMode(true, e.target.value)}>
+                  <option value="">全部标签</option>
+                  {tags.filter(Boolean).map(t => <option key={t} value={t}>{t}</option>)}
+                </select>
+                <button type="button" disabled={busy || queue.length < 2} onClick={() => switchMode(true, tag, true)}>乱序</button>
+              </>}
+            </div>
+            <progress className="sn-study-meter" aria-label={browse ? "闪卡浏览位置" : "闪卡复习进度"}
+              value={browse ? (queue.length ? safeIndex + 1 : 0) : done} max={queue.length || 1}/>
             {!currentCard ? (
               <section className="sn-round-finish">
                 <span className="sn-study-seal"><CheckCircle2 size={28}/></span>
-                <h3>{complete ? "本轮复习完成" : deck?.due_count ? "本轮已结束，还有待复习的闪卡" : deck?.cards.length ? "今日到期闪卡已全部复习完成" : "本课还没有闪卡"}</h3>
+                <h3>{browse ? tag ? "该标签下暂无闪卡" : "本课还没有闪卡" : stalePlan ? "已跨学习日，请联网刷新今日计划" : complete ? "本轮复习完成" : deck?.due_count ? "本轮已结束，还有待复习的闪卡" : deck?.cards.length ? "今日到期闪卡已全部复习完成" : "本课还没有闪卡"}</h3>
                 {complete && <p className="sn-study-text">完全掌握 {done - weak.length} 张，待巩固 {weak.length} 张。</p>}
                 <div className="sn-study-actions">
                   {complete && weak.length > 0 && <Button type="button" disabled={busy} onClick={() => startRound(weak)}>
                     <Layers size={16}/>复习待巩固卡片</Button>}
-                  {!!deck?.cards.length && <Button type="button" variant="outline" disabled={busy}
-                    data-testid="flashcard-practice-all-btn" onClick={() => startRound(deck.cards)}>
-                    <RotateCw size={15}/>{complete ? "重练全部" : `浏览全部 ${deck.cards.length} 张闪卡`}</Button>}
+                  {!browse && !!deck?.cards.length && <Button type="button" variant="outline" disabled={busy}
+                    data-testid="flashcard-practice-all-btn" onClick={() => switchMode(true)}>
+                    <RotateCw size={15}/>{`浏览全部 ${deck.cards.length} 张闪卡`}</Button>}
                   {!complete && <>
                     <Button type="button" onClick={() => setTab("generate")}><Sparkles size={13}/>从资料批量生成闪卡</Button>
                     <Button type="button" variant="outline" onClick={() => setTab("manage")}><Plus size={13}/>手动添加闪卡</Button>
@@ -835,11 +955,11 @@ export function FlashcardDeckView({
                   aria-label="上一张闪卡" data-testid="flashcard-prev-btn"><ChevronLeft size={18}/></button>
                 <span aria-hidden="true">{queue.map((card, index) =>
                   Math.abs(index - safeIndex) <= 4 && <i key={card.id} data-current={index === safeIndex}
-                    data-rated={!!round?.ratings[card.id]}/>)}</span>
+                    data-rated={browse ? !!browseRatings[card.id] : !!round?.ratings[card.id]}/>)}</span>
                 <button type="button" disabled={busy || safeIndex + 1 >= queue.length} onClick={() => move(safeIndex + 1)}
                   aria-label="下一张闪卡" data-testid="flashcard-next-btn"><ChevronRight size={18}/></button>
               </nav>
-              {revealed && <div className="sn-card-mastery" data-testid="flashcard-mastery-bar">
+              {revealed && canScore && <div className="sn-card-mastery" data-testid="flashcard-mastery-bar">
                 {RATINGS.map(({ rating, label, Icon, state }) => <button key={rating} type="button"
                   disabled={busy || !!previousRating} aria-pressed={previousRating === rating} data-state={state}
                   onClick={() => void handleRate(rating)} data-testid={`flashcard-rate-${rating}`}>
@@ -849,7 +969,11 @@ export function FlashcardDeckView({
                 </button>)}
               </div>}
               <div className="sn-card-help">
-                {round?.practice ? <strong>加练评分也会更新复习计划</strong> : <>
+                {browse ? <>
+                  <strong>{previousRating ? "本次已打卡" : canScore ? "评分会更新复习计划" : "浏览不计分"}</strong>
+                  {revealed && !previousRating && <button type="button" disabled={busy} data-testid="browse-score"
+                    onClick={() => setScoring(canScore ? null : currentCard.id)}>{canScore ? "取消打卡" : "打卡记分"}</button>}
+                </> : round?.practice ? <strong>加练评分也会更新复习计划</strong> : <>
                   <span>空格翻面　·　← → 切换卡片</span>
                   <span className="sn-touch-help">点按翻面　·　左右滑动切换</span>
                 </>}
@@ -858,8 +982,18 @@ export function FlashcardDeckView({
               </div>
             </>}
             {!!deck && <div className="sn-study-row sn-study-stats">
-              <span>待复习 {deck.due_count} · 今日已刷 {deck.reviewed_today} · 新卡上限 {deck.daily_new_limit}/天</span>
-              {round && (round.practice || (!currentCard && deck.due_count > 0)) &&
+              {!stalePlan && <span>待复习 {deck.due_count} · 今日已刷 {deck.reviewed_today}</span>}
+              <label>每日新卡上限（所有课程）
+                <select aria-label="每日新卡上限（所有课程）" disabled={!online || stalePlan || busy || !deck.study_day || !pendingKey}
+                  value={deck.daily_new_limit} onChange={e => void changePlan(Number(e.target.value))}>
+                  {[...new Set([10, 20, 50, 100, 0, deck.daily_new_limit])].map(n =>
+                    <option key={n} value={n}>{n || "不限"}</option>)}
+                </select>
+              </label>
+              <button type="button" disabled={!online || stalePlan || busy || !deck.study_day || !pendingKey || !deck.daily_new_limit}
+                onClick={() => void changePlan("extra")}>今日加练 +20 张</button>
+              {!stalePlan && !!deck.extra_today && !!deck.daily_new_limit && <span>本课今日额外 +{deck.extra_today} 张</span>}
+              {!browse && round && (round.practice || (!currentCard && deck.due_count > 0)) &&
                 <button type="button" disabled={busy} onClick={() => startRound()}>切回待复习</button>}
             </div>}
           </div>
@@ -880,18 +1014,7 @@ export function FlashcardDeckView({
                 selectedSourceIds={selectedSourceIds}
                 onChange={setSelectedSourceIds}
               />
-            {selectedReadySources.length === selectedSourceIds.length && (
-              <EvidenceCoverageNotice
-                key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
-                notebookId={notebookId}
-                toolKind="flashcards"
-                sourceIds={selectedSourceIds}
-                allowFreeGeneration={genAllowFree}
-                followSource={genCountMode === "auto"}
-                queryHint={[...genFocusTags, genExtraPrompt.trim()].filter(Boolean).join(" ")}
-                modelSelection={modelSelection}
-              />
-            )}
+            {selection.budget}
             <ForgeHandoffBanner
               intent={launchIntent}
               target="flashcards"
@@ -1016,13 +1139,14 @@ export function FlashcardDeckView({
                 />
               </label>
             </CustomOptions>
+            {selection.controls}
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={genAllowFree} available={modelAvailable}>{genCountMode === "fixed" ? genCount + " 张" : "自动规划卡量"}</PlanSummary>
               <div className="sn-forge-form-footer-actions">
                 <Button
                   type="button"
                   variant="outline"
-                  disabled={busy || !modelAvailable}
+                  disabled={busy || !modelAvailable || selection.separate}
                   onClick={() => setBatchModalOpen(true)}
                   data-allow-without-source="true"
                   data-testid="flashcards-batch-open-btn"
@@ -1033,7 +1157,7 @@ export function FlashcardDeckView({
                 <Button
                   type="button"
                   variant="default"
-                  disabled={busy || !modelAvailable}
+                  disabled={busy || !modelAvailable || !selection.canSubmit}
                   onClick={() => void handleGenerate()}
                   data-testid="flashcard-generate-btn"
                 >
@@ -1052,6 +1176,7 @@ export function FlashcardDeckView({
             sources={sources}
             initialSourceIds={selectedSourceIds}
             sharedConfig={{
+              budget_tier: budgetTier,
               count: genCount,
               count_mode: genCountMode,
               focus_tags: genFocusTags,

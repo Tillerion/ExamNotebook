@@ -1,6 +1,6 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Button } from "../../components/ui/button"
-import { previewChapter, type ChapterPreview, type ForgeModelSelection, type PreviewPassage } from "./forgeApi"
+import { previewBookBudget, type BookMaterialBudget, previewChapter, type ChapterPreview, type ForgeModelSelection, type PreviewPassage } from "./forgeApi"
 
 function Passages({ items, prefix }: { items: PreviewPassage[]; prefix: string }) {
   return <ol style={{ maxHeight: "32vh", overflowY: "auto" }} tabIndex={0}>
@@ -10,6 +10,37 @@ function Passages({ items, prefix }: { items: PreviewPassage[]; prefix: string }
       <p style={{ whiteSpace: "pre-wrap" }}>{item.excerpt}</p>
     </li>)}
   </ol>
+}
+
+function BudgetNote({ budget }: { budget: BookMaterialBudget }) {
+  return <p role="status">原文及出处按 tokens 保守估算，全书上限 {budget.book_tokens.toLocaleString()}，
+    共 {budget.chapter_count} 章，每章上限 {budget.chapter_tokens.toLocaleString()}
+    {budget.used_tokens != null && <>，本章预计使用 {budget.used_tokens.toLocaleString()}</>}。
+    每章固定份额，重编沿用原份额，实际调用仍可能计费。</p>
+}
+
+export function BookBudgetPreview({ notebook, book, selection }: {
+  notebook: string; book: string; selection: ForgeModelSelection
+}) {
+  const [data, setData] = useState<BookMaterialBudget>()
+  const [error, setError] = useState(false)
+  useEffect(() => {
+    let active = true
+    setData(undefined)
+    setError(false)
+    // Legacy hub books predate recipient revisions. The picker resolves the
+    // current recipient asynchronously. Never ask the server to guess it.
+    if (selection.provider_kind === "hub" && !selection.recipient_revision?.trim()) {
+      const timer = window.setTimeout(() => setError(true), 5000)
+      return () => window.clearTimeout(timer)
+    }
+    previewBookBudget(notebook, book, selection).then(value => {
+      if (active) setData(value)
+    }).catch(() => { if (active) setError(true) })
+    return () => { active = false }
+  }, [notebook, book, selection])
+  if (error) return <p role="alert">无法核对全书资料额度，请检查编排模型。</p>
+  return data ? <BudgetNote budget={data} /> : <p role="status">正在核对编排模型与全书资料额度…</p>
 }
 
 export function ChapterMaterialPreview({ notebook, book, chapter, selection }: {
@@ -50,6 +81,7 @@ export function ChapterMaterialPreview({ notebook, book, chapter, selection }: {
     {error && <p role="alert">{error}</p>}
     {data && <>
       <p><strong>《{data.title}》基线已选 {count} 段</strong> · 上限 {data.max_chunks} 段、{data.max_chars} 字符</p>
+      {data.budget && <BudgetNote budget={data.budget} />}
       <p>每段显示前 120 字以内，不会编写或修改教材。</p>
       {data.gaps.map((gap, i) => <p key={i}>待核对 · {gap}</p>)}
       {!count && <p>没有可用的资料摘录。</p>}

@@ -39,18 +39,74 @@
  & .sn-sources-panel .sn-sources-list-scroll .is-in-folder .sn-sources-row{padding-inline-start:38px}
  & .sn-sources-folder-chevron{position:absolute;left:3px}
  & .sn-sources-panel :is(.sn-sources-folder-name,.sn-sources-filename){line-height:1.45;font-size:calc(14px * var(--sn-scale,1))}
- & .sn-sources-panel .sn-sources-list-scroll { column-gap:0 }
- & .sn-sources-panel .sn-sources-item-wrap:has(.is-selected) { background:var(--sn-accent-soft);border-radius:7px 0 0 7px }
- & .sn-sources-panel .sn-sources-row.is-selected { background:transparent }
- & .sn-sources-panel .sn-sources-index-slot.is-selected { background:var(--sn-accent-soft);border-radius:0 7px 7px 0 }
+ & .sn-sources-panel .sn-sources-list-scroll.has-index-actions {
+   grid-template-columns:minmax(0,1fr);
+   --row-action:max(28px,calc(26px * var(--sn-scale,1)));
+   --action-inset:13px;
+ }
+ &[data-layout=compact] .sn-sources-panel .sn-sources-list-scroll.has-index-actions {
+   --row-action:max(36px,calc(26px * var(--sn-scale,1)));
+ }
+ & .sn-sources-panel :is(.sn-sources-list,.sn-sources-index-col) { grid-area:1/1 }
+ & .sn-sources-panel .sn-sources-index-col {
+   align-items:flex-end;
+   pointer-events:none;
+   z-index:1;
+ }
+ & .sn-sources-panel .sn-sources-index-state[data-index-status=ready] { display:none }
+ & .sn-sources-panel .sn-sources-list-scroll :is([data-has-status],.sn-sources-folder-item) .sn-sources-row {
+   padding-inline-end:calc(2 * var(--row-action) + 8px + var(--action-inset));
+ }
+ & .sn-sources-panel .sn-sources-list-scroll [data-has-status][data-note-id] .sn-sources-row {
+   padding-inline-end:calc(3 * var(--row-action) + 10px + var(--action-inset));
+ }
+ & .sn-sources-panel .sn-sources-index-slot {
+   --action-bg:var(--sn-surface-hover);
+   position:relative;
+   border-radius:0 7px 7px 0;
+   padding-inline:16px var(--action-inset);
+   background:linear-gradient(var(--action-bg),var(--action-bg)),var(--sn-surface-rail);
+   mask-image:linear-gradient(to right,transparent,#000 16px);
+   opacity:0;
+ }
+ & .sn-sources-panel .sn-sources-index-slot.is-selected { --action-bg:var(--sn-accent-soft) }
+ & .sn-sources-panel .sn-sources-index-slot[data-multi] { --action-bg:color-mix(in srgb,var(--sn-accent-soft) 85%,var(--sn-accent) 15%) }
+ & .sn-sources-panel .sn-sources-index-slot button {
+   min-width:0;
+   width:var(--row-action);
+   height:var(--row-action);
+   padding:0;
+   opacity:0;
+   pointer-events:none;
+ }
+ & .sn-sources-panel .sn-sources-index-slot:has(.sn-sources-system-badge) { opacity:1;background:none;mask-image:none }
+ & .sn-sources-panel .sn-sources-index-slot[data-alert]:not(.is-selected,[data-multi],[data-row-hover],[data-row-focus],:has(:focus-visible)) {
+   --action-bg:transparent;
+   background:transparent;
+ }
+ & .sn-sources-panel .sn-sources-index-slot:is([data-row-hover],[data-row-focus],:has(:focus-visible),[data-alert]) {
+   opacity:1;
+   pointer-events:auto;
+   & button { opacity:1;pointer-events:auto }
+ }
  @media (hover:none), (pointer:coarse) {
-   & .sn-sources-panel .sn-sources-index-slot:not(.is-folder-slot,.is-selected,:focus-within,[data-alert]) button { opacity:0;pointer-events:none }
+   & .sn-sources-panel .sn-sources-list-scroll.has-index-actions {
+     --row-action:36px;
+     & .sn-sources-item-wrap { display:flex;align-items:center }
+     & .sn-sources-row { flex:1;min-width:0;padding-inline-end:4px }
+     & .source-options {
+       display:block;flex:none;width:36px;height:36px;margin-inline-end:var(--action-inset);
+       background:none;border:0;color:inherit;
+     }
+     & [data-system-kind=notes] .sn-sources-row { padding-inline-end:5em }
+     & .sn-sources-index-slot { pointer-events:none;background:none }
+     & .sn-sources-index-slot button { display:none }
+     & .sn-sources-index-slot:has(.sn-sources-system-badge) { padding-inline-end:calc(40px + var(--action-inset)) }
+   }
  }
- @media (hover:hover) and (pointer:fine) {
-   & .sn-sources-panel .sn-sources-index-slot:not(:hover,:focus-within,[data-row-hover],[data-alert]) button { opacity:0 }
-   & .sn-sources-panel .sn-sources-index-slot:is(:hover,:focus-within,[data-row-hover],[data-alert]) button { opacity:1 }
+ @media (prefers-reduced-motion:no-preference) {
+   & .sn-sources-panel .sn-sources-index-slot { transition:opacity 120ms ease-out }
  }
- & .sn-sources-panel .sn-sources-index-state[data-index-status=ready]{visibility:hidden}
  & .sn-forge-sources-box{padding:8px 12px;gap:6px}
  & .sn-forge-sources-head{flex-wrap:wrap;gap:6px}
 }

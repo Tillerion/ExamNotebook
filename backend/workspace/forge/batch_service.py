@@ -231,8 +231,14 @@ def _validate_retry_scope(raw_payload: str, *, allow_free: bool, split_mode: str
     # boolean with the whole course on the child. Never infer intent from that list.
     payload = _safe_json_loads(raw_payload)
     ids = payload.get("source_ids")
+    # Earlier quiz jobs serialized empty defaults. A durable split never
+    # carries per-generation approval, selector or additional required IDs.
+    if payload.get("required_source_ids") == []:
+        payload.pop("required_source_ids")
     if (
-        misplaced_scope(payload, {"source_ids", "conversation_ids", "allow_free_generation"})
+        payload.get("outline_selector") is not None or payload.get("outline_confirmation") is not None
+        or payload.get("grounding_strategy") == "llm_outline"
+        or misplaced_scope(payload, {"source_ids", "conversation_ids", "allow_free_generation"})
         or _batch_free_generation(payload) != allow_free
         or not isinstance(ids, list)
         or any(not isinstance(sid, str) or not sid.strip() for sid in ids)
@@ -308,8 +314,14 @@ def _retry_targets(
 
 def _whitelist_shared_config(kind: ForgeBatchKind, raw_config: dict[str, Any]) -> dict[str, Any]:
     allowed = _ALLOWED_SHARED_CONFIG_KEYS[kind]
-    normalized: dict[str, Any] = {}
     raw = raw_config if isinstance(raw_config, dict) else {}
+    if kind in {"quiz", "flashcards", "report", "exam_paper"}:
+        allowed = allowed | {"budget_tier"}
+        if raw.get("grounding_strategy") == "llm_outline" or any(
+            key in raw for key in ("outline_selector", "outline_confirmation")
+        ):
+            raise WorkspaceError(422, "invalid_input", "按资料拆分任务仅支持本地匹配。")
+    normalized: dict[str, Any] = {}
     for key in allowed:
         if key in raw and raw[key] is not None:
             normalized[key] = raw[key]
@@ -366,6 +378,11 @@ def _render_item_prompt(
     return rendered.strip()[:2000]
 
 
+def _tag_instruction(label: str) -> str:
+    tag = label[:40].strip()
+    return f"【专题标签：{tag}】请尽量在生成闪卡的 tags 中保留「{tag}」标签以便按章筛选。" if tag else ""
+
+
 def _build_validated_item_payload(
     *,
     kind: ForgeBatchKind,
@@ -396,7 +413,7 @@ def _build_validated_item_payload(
         if scope_tag and scope_tag not in focus_tags:
             focus_tags.append(scope_tag)
         item_payload["focus_tags"] = focus_tags[:10]
-        tag_hint = f"【专题标签：{scope_tag}】请尽量在生成闪卡的 tags 中保留「{scope_tag}」标签以便按章筛选。" if scope_tag else ""
+        tag_hint = _tag_instruction(label)
         combined = "\n".join(p for p in (rendered_prompt, tag_hint) if p).strip()[:2000]
         item_payload["extra_prompt"] = combined
     else:
@@ -412,7 +429,7 @@ def _build_validated_item_payload(
         first = exc.errors()[0] if exc.errors() else {}
         msg = first.get("msg") or "批量参数校验失败。"
         raise WorkspaceError(422, "invalid_input", f"批量参数校验失败：{sanitize_batch_text(msg, max_len=160)}") from exc
-    return validated.model_dump(mode="json")
+    return validated.model_dump(mode="json", exclude={"outline_selector", "outline_confirmation", "required_source_ids"})
 
 
 def _row_to_item_response(row: sqlite3.Row) -> ForgeBatchItemResponse:
@@ -793,6 +810,14 @@ async def _generate_item_cards(
     ):
         raise invalid
     req = FlashcardGenerateRequest.model_validate(payload)
+    # Generated tagging instructions and opaque list labels are not source
+    # requirements. Preserve the user's actual topic, chapter and restrictions.
+    from .local_scope import _GROUP, _STRICT, _terms
+
+    scope_hint = req.extra_prompt.removesuffix(_tag_instruction(label)).strip()
+    prefix = f"【范围限制：仅覆盖 {label}】"
+    if scope_hint.startswith(prefix) and not (_terms(label) or _GROUP.search(label) or _STRICT.search(label)):
+        scope_hint = scope_hint[len(prefix):].strip()
 
     def save_chunk(
         conn: sqlite3.Connection, cards: list[FlashcardResponse], fronts: frozenset[str], done: bool,
@@ -818,7 +843,8 @@ async def _generate_item_cards(
 
     if not finished:
         await generate_flashcards_batch(
-            store, notebook_id, req, saved_fronts=frozenset(hashes), on_batch_write=save_chunk, confirmed_sources=confirmed_sources,
+            store, notebook_id, req, saved_fronts=frozenset(hashes), on_batch_write=save_chunk,
+            confirmed_sources=confirmed_sources, batch_scope_hint=scope_hint,
         )
 
     # Deletion does not undo generation or authorize a replacement. Link only to a surviving card.
@@ -1485,6 +1511,12 @@ class ForgeBatchManager:
         *,
         confirmed_sources: ConfirmedSources | None = None,
     ) -> tuple[str | None, str, str, int]:
+        if kind in {"quiz", "report", "flashcards", "exam_paper"} and (
+            payload_dict.get("grounding_strategy") == "llm_outline"
+            or payload_dict.get("outline_selector") is not None
+            or payload_dict.get("outline_confirmation") is not None
+        ):
+            raise WorkspaceError(422, "invalid_input", "持久化批次不接受选材授权，请重新创建批次。")
         rec_pairs: list[tuple[str, str]] = []
         primary_rev = payload_dict.get("recipient_revision")
         primary_mod = str(payload_dict.get("model") or "").strip()

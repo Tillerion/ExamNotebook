@@ -1,4 +1,5 @@
-import { apiFetch as fetch } from "../../cloud/client"
+import { isTransportFailure, networkMessage } from "../networkError"
+import { account, apiFetch as fetch } from "../../cloud/client"
 import {
   DEFAULT_COL_PAGE_SIZE,
   DEFAULT_ROW_PAGE_SIZE,
@@ -368,24 +369,115 @@ export async function saveSourcePageAnnotations(
   return (await response.json()) as SourceAnnotationsResponse
 }
 
+export function deletionScope() {
+  const user = account()
+  return JSON.stringify([user?.workspace_id, user?.account_id, user?.account_generation, user?.name])
+}
+
+function absentFromList(notebookId: string, target: string) {
+  return (rows: unknown) => Array.isArray(rows) && rows.every(row =>
+    row?.notebook_id === notebookId && typeof row.id === "string" && row.id && row.id !== target)
+}
+
+// One deadline covers the original write, the single replay and reconciliation.
+// Some WebViews ignore abort while disconnected, so also bound the UI wait.
+async function deleteWithRecovery(
+  url: string, missing: string, listUrl: string, absent: (data: unknown) => boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  const scope = deletionScope()
+  const controller = new AbortController()
+  const stop = () => controller.abort(new DOMException("已停止等待，请刷新核对删除结果。", "AbortError"))
+  const guard = () => {
+    if (scope !== deletionScope()) stop()
+    controller.signal.throwIfAborted()
+  }
+  let finishPause: (() => void) | undefined
+  let pause: ReturnType<typeof setTimeout> | undefined
+  const deadline = setTimeout(() => controller.abort(new Error("等待删除超时，请刷新核对结果。")), 18000)
+  const cancelled = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true })
+  })
+  signal?.addEventListener("abort", stop, { once: true })
+  if (signal?.aborted) stop()
+  async function run() {
+    const init: RequestInit = { credentials: "same-origin", signal: controller.signal, redirect: "error" }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      guard()
+      let response: Response
+      try {
+        response = await fetch(url, {
+          ...init, method: "DELETE", headers: { "X-ExamNotebook-Action": "workspace" },
+        })
+      } catch (error) {
+        guard()
+        if (!isTransportFailure(error)) throw error
+        if (attempt) break
+        await new Promise<void>(resolve => {
+          finishPause = resolve
+          pause = setTimeout(resolve, 300)
+        })
+        continue
+      }
+      guard()
+      if (response.status === 204 && !response.redirected) return
+      const error = await parseErrorResponse(response, "删除失败，请刷新核对结果。")
+      guard()
+      if (error.status === 404 && error.code === "not_found" && error.message === missing) return
+      throw error
+    }
+    // Only unfiltered full-list endpoints can prove absence. Bypass inflight GETs.
+    guard()
+    try {
+      const list = await fetch(listUrl, { ...init, cache: "reload" })
+      guard()
+      const partial = ["content-range", "link", "x-next-page", "x-has-more", "x-page",
+        "x-total-pages", "x-page-size", "x-total-count", "x-filtered"].some(key => list.headers.has(key))
+      if (list.status === 200 && !list.redirected && !partial &&
+          (!list.url || new URL(list.url).pathname + new URL(list.url).search === listUrl)) {
+        const data = await list.json()
+        guard()
+        if (absent(data)) return
+      }
+    } catch (error) {
+      guard()
+      if (error instanceof Error && error.name === "AbortError") throw error
+    }
+    throw new Error(networkMessage)
+  }
+  try {
+    await Promise.race([run(), cancelled])
+    guard()
+  } finally {
+    clearTimeout(deadline)
+    clearTimeout(pause)
+    finishPause?.()
+    signal?.removeEventListener("abort", stop)
+  }
+}
+
 export async function deleteSourceAnnotations(
   notebookId: string,
   sourceId: string,
   pageNumber?: number,
+  signal?: AbortSignal,
+  expectedVersion?: number,
 ): Promise<void> {
   const base = `/api/v1/notebooks/${encodeURIComponent(notebookId)}/sources/${encodeURIComponent(sourceId)}/annotations`
   const url =
     pageNumber !== undefined
       ? `${base}?page_number=${encodeURIComponent(String(pageNumber))}`
       : base
-  const response = await fetch(url, {
-    method: "DELETE",
-    headers: { "X-ExamNotebook-Action": "workspace" },
-    credentials: "same-origin",
-  })
-  if (!response.ok) {
-    throw await parseErrorResponse(response, "清空页面批注失败。")
-  }
+  return deleteWithRecovery(url, "资料不存在或不属于当前课程。", base, data => {
+    const result = data as SourceAnnotationsResponse | null
+    if (!result || Object.keys(result).some(key => !["source_id", "source_version", "pages"].includes(key)) ||
+        (expectedVersion !== undefined && result.source_version !== expectedVersion) ||
+        result.source_id !== sourceId || !Number.isInteger(result.source_version) ||
+        !result.pages || typeof result.pages !== "object" || Array.isArray(result.pages)) return false
+    return Object.entries(result.pages).every(([page, items]) =>
+      /^[1-9]\d*$/.test(page) && Array.isArray(items) &&
+      ((pageNumber !== undefined && Number(page) !== pageNumber) || items.length === 0))
+  }, signal)
 }
 
 export function sourceAssetUrl(
@@ -539,17 +631,8 @@ export async function deleteSourceFolder(
   folderId: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const response = await fetch(sourceFolderUrl(notebookId, folderId), {
-    method: "DELETE",
-    headers: {
-      "X-ExamNotebook-Action": "workspace",
-    },
-    signal,
-    credentials: "same-origin",
-  })
-  if (!response.ok) {
-    throw await parseErrorResponse(response, "删除文件夹失败。")
-  }
+  return deleteWithRecovery(sourceFolderUrl(notebookId, folderId), "文件夹不存在或不属于当前课程。",
+    sourceFoldersUrl(notebookId), absentFromList(notebookId, folderId), signal)
 }
 
 export async function moveSources(
@@ -636,17 +719,8 @@ export async function deleteSource(
   sourceId: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const response = await fetch(sourceUrl(notebookId, sourceId), {
-    method: "DELETE",
-    headers: {
-      "X-ExamNotebook-Action": "workspace",
-    },
-    signal,
-    credentials: "same-origin",
-  })
-  if (!response.ok) {
-    throw await parseErrorResponse(response, "删除资料失败，请稍后重试。")
-  }
+  return deleteWithRecovery(sourceUrl(notebookId, sourceId), "资料不存在或不属于当前课程。",
+    sourcesUrl(notebookId), absentFromList(notebookId, sourceId), signal)
 }
 
 export async function fetchSourceText(
@@ -762,6 +836,7 @@ export function describeError(
   if (error instanceof WorkspaceRequestError) {
     return error.message
   }
+  if (isTransportFailure(error)) return networkMessage
   if (error instanceof Error && error.message) {
     return error.message
   }

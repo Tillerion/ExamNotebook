@@ -44,9 +44,9 @@ import { SafeMarkdownContent } from "../markdown"
 import { DraftCardSkeleton, NotchSlider, SplitActionButton } from "../motion"
 import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import { ForgeActionDialog } from "./ForgeActionDialog"
-import { ForgeModelPicker } from "./ForgeModelPicker"
+import { useForgeSelection } from "./ForgeSelection"
+import { ForgeModelPicker, type ForgeModelPickerMeta } from "./ForgeModelPicker"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
-import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { NumberStepper } from "./NumberStepper"
 import {
   convertPresentationOutline,
@@ -843,12 +843,14 @@ export function PresentationView({
   const [deleteTarget, setDeleteTarget] = useState<PresentationItem | null>(null)
   const [convertTheme, setConvertTheme] = useState<PptTheme>("academic_blue")
 
+  const [budgetTier, setBudgetTier] = useState<"standard" | "extended">("standard")
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
-  const [modelAvailable, setModelAvailable] = useState(false)
+  const [modelMeta, setModelMeta] = useState<ForgeModelPickerMeta>({ available: false, label: "" })
+  const modelAvailable = modelMeta.available
   const handleModelChange = useCallback(
-    (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
+    (sel: ForgeModelSelection, meta: ForgeModelPickerMeta) => {
       setModelSelection(sel)
-      setModelAvailable(meta.available)
+      setModelMeta(meta)
     },
     [],
   )
@@ -1108,12 +1110,22 @@ export function PresentationView({
       : lengthPreset === "custom"
         ? customSlideCount
         : null,
+    budget_tier: budgetTier,
     extra_prompt: extraPrompt.trim(),
     allow_free_generation: allowFreeGen,
     focus_weak_points: focusWeakPoints,
     ...(outputMode === "full_deck" && svgVisualMode !== "placeholder" ? { svg_visual_mode: svgVisualMode } : {}),
     outline: confirmedOutline ?? undefined,
     ...modelSelection,
+  })
+
+  const needsOutline = outputMode === "full_deck" && confirmOutlineFirst && !outlineDraft
+  const selection = useForgeSelection({
+    kind: "presentation", notebookId, modelMeta, modelSelection, modelsReady: modelAvailable,
+    selectedReadySources, selectedSourceIds, creatingMode, extraPrompt, allowFreeGen,
+    rankingHint: [title.trim(), extraPrompt.trim()].filter(Boolean).join(" "),
+    busy, setError, setNotice, budgetTier, setBudgetTier, disabled: needsOutline,
+    payload: buildPayload(outputMode === "full_deck" ? outlineDraft : null),
   })
 
   const handlePreviewOutline = async () => {
@@ -1141,9 +1153,10 @@ export function PresentationView({
     setBusy(true)
     setError(null)
     setNotice(null)
-    const payload = buildPayload(confirmedOutline)
     const isOutline = outputMode === "outline_only"
     try {
+      const payload = selection.separate ? await selection.authorize() : buildPayload(confirmedOutline)
+      if (!payload) return
       if (onStartForgeJob) {
         const displayTitle = title.trim() || `${notebookTitle} · ${isOutline ? "PPT 深度大纲" : "教学 PPT"}`
         await onStartForgeJob("presentation", displayTitle, payload as unknown as Record<string, unknown>)
@@ -1466,17 +1479,7 @@ export function PresentationView({
                 selectedSourceIds={selectedSourceIds}
                 onChange={setSelectedSourceIds}
               />
-            {selectedReadySources.length === selectedSourceIds.length && (
-              <EvidenceCoverageNotice
-                key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
-                notebookId={notebookId}
-                toolKind="presentation"
-                sourceIds={selectedSourceIds}
-                allowFreeGeneration={allowFreeGen}
-                queryHint={[title.trim(), extraPrompt.trim()].filter(Boolean).join(" ")}
-                modelSelection={modelSelection}
-              />
-            )}
+            {selection.budget}
             <section className="sn-core-option">
             <h3><LayoutTemplate size={17} aria-hidden="true"/>输出模式</h3>
               <div className="sn-ppt-mode-cards" role="radiogroup" aria-label="PPT 输出模式" data-testid="ppt-output-mode-selector">
@@ -1766,12 +1769,13 @@ export function PresentationView({
                 />
               </label>
             </CustomOptions>
+            {needsOutline ? <small>页序草案采用本地匹配，确认页序后可另选选材模型。</small> : selection.controls}
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{lengthPreset === "custom" ? customSlideCount + " 页" : PPT_LENGTH_OPTIONS.find(p => p.value === lengthPreset)?.rangeHint ?? "自动规划"}</PlanSummary>
               <Button
                 type="button"
                 variant="default"
-                disabled={busy || loadingOutline || !modelAvailable || Boolean(outlineDraft?.some((item) => !item.title.trim()))}
+                disabled={!selection.canSubmit || busy || loadingOutline || !modelAvailable || Boolean(outlineDraft?.some((item) => !item.title.trim()))}
                 onClick={() => {
                   if (outputMode === "full_deck" && confirmOutlineFirst && !outlineDraft) {
                     void handlePreviewOutline()

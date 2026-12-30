@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Literal
@@ -40,7 +42,7 @@ from .audio_service import (
     list_audio_overviews,
     preview_audio_script,
 )
-from .chapter_preview import PreviewRequest, preview_chapter
+from .chapter_preview import PreviewRequest, preview_book_budget, preview_chapter
 from .book_service import (
     BookBlockManualUpdateRequest,
     BookBlockRewriteRequest,
@@ -108,6 +110,7 @@ from .content_service import (
     refine_report,
 )
 from .exam_service import (
+    ExamBlueprint,
     compile_exam_paper_asset_pdf,
     create_exam_paper,
     delete_forge_asset,
@@ -117,7 +120,9 @@ from .exam_service import (
     preview_exam_blueprint,
     refine_exam_paper,
 )
+from .execution_plan import estimate_text_tokens
 from .flashcard_service import (
+    update_flashcard_plan,
     compute_due_flashcards_snapshot,
     create_flashcard,
     delete_flashcard,
@@ -151,6 +156,7 @@ from .library import ForgeLibraryPage, browse_library
 from .llm_bridge import list_selectable_forge_models_from_store, resolve_forge_provider_runtime
 from .mistake_browse import MistakeBrowseRequest, MistakePage, browse_mistakes
 from .models import (
+    SELECTION_TOOLS,
     BookmarkCreateRequest,
     BookmarkResponse,
     ExamPaperCreateRequest,
@@ -158,6 +164,7 @@ from .models import (
     ExamSmartWhitespace,
     FlashcardCreateRequest,
     FlashcardDeckResponse,
+    FlashcardPlanRequest,
     FlashcardGenerateRequest,
     FlashcardResponse,
     FlashcardReviewRequest,
@@ -192,6 +199,7 @@ from .models import (
     QuizBatchSubmitRequest,
     QuizCollectRequest,
     QuizCreateRequest,
+    QuizOutlineConfirm,
     QuizGradeResultResponse,
     QuizSessionResponse,
     ReportCreateRequest,
@@ -514,8 +522,12 @@ async def api_dismiss_forge_job(
     store: WorkspaceStore = Depends(get_workspace),
     jobs: ForgeJobManager = Depends(get_forge_job_manager),
 ) -> dict[str, bool]:
-    with store.transaction(write=False) as conn:
-        _ensure_notebook_exists(conn, notebook_id)
+    def validate():
+        with store.transaction(write=False) as conn:
+            _ensure_notebook_exists(conn, notebook_id)
+
+    # Task cancellation must still run on the owning event loop.
+    await asyncio.to_thread(validate)
     return {"dismissed": jobs.dismiss_job(notebook_id, job_id)}
 
 
@@ -793,21 +805,27 @@ def api_estimate_forge_evidence_coverage(
         _ensure_notebook_exists(conn, notebook_id)
         target = None
         model_label = ""
+        model_warning = ""
         try:
             target = resolve_forge_provider_runtime(
                 conn,
                 provider_kind=payload.provider_kind,
                 provider_id=payload.provider_id,
+                recipient_revision=payload.recipient_revision,
                 model=payload.model,
                 reasoning_effort=payload.reasoning_effort,
+                prefer_fast=payload.tool_kind in ("audio_overview", "interactive_html"),
             )
             model_label = target.display_label or target.model_id or ""
-        except WorkspaceError:
+        except WorkspaceError as exc:
+            model_warning = exc.message
             target = None
         budget = resolve_target_grounding_budget(
             target,
             base_chunks,
             base_chars,
+            tool_kind=payload.tool_kind,
+            budget_tier=payload.budget_tier if payload.tool_kind in SELECTION_TOOLS else None,
             follow_source=payload.follow_source,
         )
         effective_source_ids = (
@@ -820,12 +838,25 @@ def api_estimate_forge_evidence_coverage(
             conversation_ids=payload.conversation_ids,
             allow_empty_evidence=payload.allow_free_generation,
             budget=budget,
+            grounding_strategy=payload.grounding_strategy if payload.tool_kind in SELECTION_TOOLS else None,
+            required_source_ids=payload.required_source_ids if payload.tool_kind in SELECTION_TOOLS else None,
             follow_source=payload.follow_source,
-            query_hint=payload.query_hint.strip() or None,
+            query_hint=(payload.ranking_hint.strip() if payload.tool_kind in SELECTION_TOOLS else "")
+                       or payload.query_hint.strip() or None,
             coverage_hint=payload.query_hint.strip(),
+            scope_hint=payload.query_hint.strip(),
+            exam_selection=payload.tool_kind == "exam_paper",
+            cached_embeddings_only=True,
         )
     summary = bundle.coverage_summary()
     return ForgeEvidenceCoverageResponse(
+        scope_source_count=summary["scope_source_count"], scope_available_chars=summary["scope_available_chars"],
+        scope_mode=bundle.scope_mode, scope_note=bundle.scope_note, parse_warnings=bundle.parse_warnings,
+        budget_tokens=budget.token_limit, budget_note=budget.budget_note, budget_tier=budget.budget_tier,
+        estimated_evidence_tokens=(0 if not bundle.chunks and not bundle.conversation_excerpts else
+            (budget.counter.count if budget.counter else estimate_text_tokens)(bundle.render_prompt_context())),
+        model_warning=model_warning,
+        chapter_gaps=bundle.chapter_gaps,
         source_count=int(summary["source_count"]),
         total_available_chars=int(summary["total_available_chars"]),
         included_chars=int(summary["included_chars"]),
@@ -844,7 +875,7 @@ def api_estimate_forge_evidence_coverage(
 
 @router.post(
     "/notebooks/{notebook_id}/forge/exams/blueprint",
-    response_model=PropositionBlueprint,
+    response_model=ExamBlueprint,
     dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_preview_exam_blueprint(
@@ -861,11 +892,12 @@ async def api_preview_exam_blueprint(
     dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_exam(
+    request: Request,
     notebook_id: str,
     payload: ExamPaperCreateRequest,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ForgeAssetResponse:
-    return await create_exam_paper(store, notebook_id, payload)
+    return await _generate_connected(request, payload, lambda: create_exam_paper(store, notebook_id, payload))
 
 
 @router.get(
@@ -1068,17 +1100,167 @@ async def api_preview_quiz_blueprint(
     return await preview_quiz_blueprint(store, notebook_id, payload)
 
 
+@router.post("/notebooks/{notebook_id}/forge/exams/outline-preview",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def preview_exam_outline(notebook_id: str, payload: ExamPaperCreateRequest,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import preview
+    return preview(store, notebook_id, payload)
+
+
+@router.post("/notebooks/{notebook_id}/forge/exams/outline-confirm",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def confirm_exam_outline(notebook_id: str, payload: QuizOutlineConfirm,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import confirm
+    return confirm(store, notebook_id, payload, "exam_paper")
+
+
+@router.post("/notebooks/{notebook_id}/forge/html-artifacts/outline-preview",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def preview_interactive_html_outline(notebook_id: str, payload: InteractiveHtmlCreateRequest,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import preview
+    return preview(store, notebook_id, payload)
+
+
+@router.post("/notebooks/{notebook_id}/forge/html-artifacts/outline-confirm",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def confirm_interactive_html_outline(notebook_id: str, payload: QuizOutlineConfirm,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import confirm
+    return confirm(store, notebook_id, payload, "interactive_html")
+
+
+@router.post("/notebooks/{notebook_id}/forge/presentations/outline-preview",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def preview_presentation_selection(notebook_id: str, payload: PresentationCreateRequest,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import preview
+    return preview(store, notebook_id, payload)
+
+
+@router.post("/notebooks/{notebook_id}/forge/presentations/outline-confirm",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def confirm_presentation_selection(notebook_id: str, payload: QuizOutlineConfirm,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import confirm
+    return confirm(store, notebook_id, payload, "presentation")
+
+
+@router.post("/notebooks/{notebook_id}/forge/audio-overviews/outline-preview",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def preview_audio_overview_outline(notebook_id: str, payload: AudioOverviewCreateRequest,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import preview
+    return preview(store, notebook_id, payload)
+
+
+@router.post("/notebooks/{notebook_id}/forge/audio-overviews/outline-confirm",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def confirm_audio_overview_outline(notebook_id: str, payload: QuizOutlineConfirm,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import confirm
+    return confirm(store, notebook_id, payload, "audio_overview")
+
+
+@router.post("/notebooks/{notebook_id}/forge/reports/outline-preview",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def preview_report_outline(notebook_id: str, payload: ReportCreateRequest,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import preview
+    return preview(store, notebook_id, payload)
+
+
+@router.post("/notebooks/{notebook_id}/forge/reports/outline-confirm",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def confirm_report_outline(notebook_id: str, payload: QuizOutlineConfirm,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import confirm
+    return confirm(store, notebook_id, payload, "report")
+
+
+@router.post("/notebooks/{notebook_id}/forge/mindmaps/outline-preview",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def preview_mindmap_outline(notebook_id: str, payload: MindMapCreateRequest,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import preview
+    return preview(store, notebook_id, payload)
+
+
+@router.post("/notebooks/{notebook_id}/forge/mindmaps/outline-confirm",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def confirm_mindmap_outline(notebook_id: str, payload: QuizOutlineConfirm,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import confirm
+    return confirm(store, notebook_id, payload, "mindmap")
+
+
+@router.post("/notebooks/{notebook_id}/forge/flashcards/outline-preview",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def preview_flashcards_outline(notebook_id: str, payload: FlashcardGenerateRequest,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import preview
+    return preview(store, notebook_id, payload)
+
+
+@router.post("/notebooks/{notebook_id}/forge/flashcards/outline-confirm",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def confirm_flashcards_outline(notebook_id: str, payload: QuizOutlineConfirm,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import confirm
+    return confirm(store, notebook_id, payload, "flashcards")
+
+
+@router.post("/notebooks/{notebook_id}/forge/quizzes/outline-preview",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def preview_quiz_outline(notebook_id: str, payload: QuizCreateRequest,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import preview
+    return preview(store, notebook_id, payload)
+
+
+@router.post("/notebooks/{notebook_id}/forge/quizzes/outline-confirm",
+             dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)])
+async def confirm_quiz_outline(notebook_id: str, payload: QuizOutlineConfirm,
+                               store: WorkspaceStore = Depends(get_workspace)):
+    from .outline_router import confirm
+    return confirm(store, notebook_id, payload)
+
+
 @router.post(
     "/notebooks/{notebook_id}/forge/quizzes",
     response_model=QuizSessionResponse,
     dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_quiz(
+    request: Request,
     notebook_id: str,
     payload: QuizCreateRequest,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> QuizSessionResponse:
-    return await create_quiz_session(store, notebook_id, payload)
+    return await _generate_connected(request, payload, lambda: create_quiz_session(store, notebook_id, payload))
+
+
+async def _generate_connected(request, payload, generate):
+    if payload.grounding_strategy != "llm_outline":
+        return await generate()
+    # Direct requests have no job handle. Cancel the same coroutine that owns
+    # the upstream stream, including the window between routing and generation.
+    owner = asyncio.current_task()
+
+    async def watch_disconnect():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        owner.cancel()
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        return await generate()
+    finally:
+        watcher.cancel()
+        with suppress(asyncio.CancelledError):
+            await watcher
 
 
 @router.post(
@@ -1312,6 +1494,21 @@ def api_get_flashcards(
 
 
 @router.post(
+    "/notebooks/{notebook_id}/forge/flashcards/plan",
+    response_model=FlashcardDeckResponse,
+    dependencies=[Depends(verify_workspace_action)],
+)
+def api_update_flashcard_plan(
+    notebook_id: str,
+    payload: FlashcardPlanRequest,
+    store: WorkspaceStore = Depends(get_workspace),
+) -> FlashcardDeckResponse:
+    with store.transaction(write=True) as conn:
+        _ensure_notebook_exists(conn, notebook_id)
+        return update_flashcard_plan(conn, notebook_id, payload)
+
+
+@router.post(
     "/notebooks/{notebook_id}/forge/flashcards",
     response_model=FlashcardResponse,
     dependencies=[Depends(verify_workspace_action)],
@@ -1332,11 +1529,12 @@ def api_create_flashcard(
     dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_generate_flashcards(
+    request: Request,
     notebook_id: str,
     payload: FlashcardGenerateRequest,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> list[FlashcardResponse]:
-    return await generate_flashcards_batch(store, notebook_id, payload)
+    return await _generate_connected(request, payload, lambda: generate_flashcards_batch(store, notebook_id, payload))
 
 
 @router.patch(
@@ -1405,6 +1603,7 @@ def api_list_reports(
     dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_report(
+    request: Request,
     notebook_id: str,
     payload: ReportCreateRequest,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -1412,7 +1611,7 @@ async def api_create_report(
 ) -> ForgeAssetResponse:
     if not payload.client_request_id and idempotency_key:
         payload = payload.model_copy(update={"client_request_id": idempotency_key})
-    return await create_report(store, notebook_id, payload)
+    return await _generate_connected(request, payload, lambda: create_report(store, notebook_id, payload))
 
 
 @router.post(
@@ -1492,11 +1691,12 @@ def api_list_mindmaps(
     dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_mindmap(
+    request: Request,
     notebook_id: str,
     payload: MindMapCreateRequest,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> ForgeAssetResponse:
-    return await create_mindmap(store, notebook_id, payload)
+    return await _generate_connected(request, payload, lambda: create_mindmap(store, notebook_id, payload))
 
 
 @router.post(
@@ -1606,11 +1806,12 @@ def api_list_html_artifacts(
     dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_html_artifact(
+    request: Request,
     notebook_id: str,
     payload: InteractiveHtmlCreateRequest,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> InteractiveHtmlArtifactResponse:
-    return await create_interactive_html_artifact(store, notebook_id, payload)
+    return await _generate_connected(request, payload, lambda: create_interactive_html_artifact(store, notebook_id, payload))
 
 
 @router.get(
@@ -1781,11 +1982,12 @@ async def api_preview_presentation_outline(
     dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_presentation(
+    request: Request,
     notebook_id: str,
     payload: PresentationCreateRequest,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> PresentationResponse:
-    return await create_presentation(store, notebook_id, payload)
+    return await _generate_connected(request, payload, lambda: create_presentation(store, notebook_id, payload))
 
 
 @router.post(
@@ -2010,11 +2212,12 @@ async def api_preview_audio_script(
     dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
 )
 async def api_create_audio_overview(
+    request: Request,
     notebook_id: str,
     payload: AudioOverviewCreateRequest,
     store: WorkspaceStore = Depends(get_workspace),
 ) -> AudioOverviewResponse:
-    return await create_audio_overview(store, notebook_id, payload)
+    return await _generate_connected(request, payload, lambda: create_audio_overview(store, notebook_id, payload))
 
 
 @router.get("/notebooks/{notebook_id}/forge/audio-overviews/{audio_id}/stream")
@@ -2168,6 +2371,15 @@ async def api_confirm_study_book_outline(
     store: WorkspaceStore = Depends(get_workspace),
 ) -> BookDetailResponse:
     return await confirm_book_outline(store, notebook_id, book_id, payload)
+
+
+@router.post(
+    "/notebooks/{notebook_id}/forge/books/{book_id}/material-budget",
+    dependencies=[Depends(verify_workspace_action), Depends(_reject_scope_query)],
+)
+def api_book_material_budget(notebook_id: str, book_id: str, payload: BookChapterCompileRequest,
+                             store: WorkspaceStore = Depends(get_workspace)):
+    return preview_book_budget(store, notebook_id, book_id, payload)
 
 
 @router.post(

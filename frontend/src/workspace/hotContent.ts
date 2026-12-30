@@ -7,7 +7,7 @@ const fields=new Set((
   "id notebook_id title created_at updated_at markdown kind difficulty generation_mode content_markdown "+
   "source_ids conversation_ids parent_asset_id revision layout style_mode "+
   "conversation_id position role active_version_index versions content_json version_index style text exam_context exam_image_count "+
-  "cards due_queue daily_new_limit reviewed_today due_count new_count card_type front back hint "+
+  "cards due_queue daily_new_limit study_day extra_today reviewed_today due_count new_count card_type front back hint "+
   "source_citation source_id tags due_at reps lapses state is_due next_intervals "+
   "mode questions score total_count correct_count status completed_at collected_indices in_mistake_book_indices "+
   "index type stem options answer explanation knowledge_point mistake_id "+

@@ -23,7 +23,8 @@ from ..preferences import (
     build_tutor_and_personalization_instructions,
     resolve_effective_learning_profile,
 )
-from .execution_plan import assemble_forge_prompt, estimate_text_tokens
+from .execution_plan import assemble_forge_prompt, estimate_text_tokens, profile_output_ceiling
+from .quiz_budget import EstimatedCounter, _input_limit, quiz_request, with_quiz_budget
 from .flashcard_service import create_flashcard
 from .grounding import (
     CONDENSED_TYPESETTING_RULES,
@@ -1706,6 +1707,9 @@ async def create_book_outline(
             target = None
             target_err = exc
         outline_budget = resolve_target_grounding_budget(target, 26, 11000)
+        outline_wire = with_quiz_budget(
+            outline_budget, target, "standard", ceiling=profile_output_ceiling("long_document"),
+        ) if target else None
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -1781,7 +1785,7 @@ async def create_book_outline(
         step_max_tokens=12288,
         timeout_seconds=180.0,
     )
-    with llm_bridge.bind_forge_execution_plan(outline_plan):
+    with quiz_request(outline_wire), llm_bridge.bind_forge_execution_plan(outline_plan):
         llm_res = await llm_bridge.call_forge_llm_with_runtime(
             target,
             system_instructions=sys_prompt,
@@ -1834,6 +1838,7 @@ async def create_book_outline(
         "source_filenames": [selected[sid]["filename"] for sid in scope],
         "source_versions": {sid: selected[sid]["version"] for sid in scope},
         "outline_source_ids": bundle.source_ids,
+        "material_pool": 400000 if outline_wire and outline_wire.token_limit else 200000,
         "consecutive_failures": 0,
         "editorial_version": 2,
     }
@@ -2036,6 +2041,7 @@ def update_book_outline(
             ch_styles = dict(bmeta.get("chapter_styles") or {})
             ch_variants = dict(bmeta.get("chapter_style_variants") or {})
             for rid in removed_ids:
+                bmeta.get("material_usage", {}).pop(rid, None)
                 ch_styles.pop(rid, None)
                 ch_variants.pop(rid, None)
             bmeta["chapter_styles"] = ch_styles
@@ -2334,7 +2340,7 @@ _BOOK_TARGET_DELETED_CODES: frozenset[str] = frozenset({
 
 @contextmanager
 def _chapter_publish_transaction(
-    store: WorkspaceStore, chapter: BookChapterResponse, style: BookWritingStyle,
+    store: WorkspaceStore, chapter: BookChapterResponse, style: BookWritingStyle, *, roster: set[str],
 ) -> Iterator[tuple[sqlite3.Connection, dict, dict, dict, list[dict[str, Any]]]]:
     """Compare and replace under the same write lock, without holding it during generation."""
     with store.transaction(write=True) as conn:
@@ -2355,7 +2361,12 @@ def _chapter_publish_transaction(
         active = _normalize_writing_style(styles.get(chapter.id) or config.get("writing_style"))
         blocks = _serialize_chapter_blocks_snapshot(conn, chapter.id)
         # A different style keeps the latest active blocks in their own switchable snapshot.
-        if active != style or {b["id"]: b["revision"] for b in blocks} == _block_versions(chapter):
+        current_ids = {r[0] for r in conn.execute(
+            "SELECT id FROM forge_book_chapters WHERE book_id = ?", (chapter.book_id,)
+        )}
+        if current_ids == roster and (
+            active != style or {b["id"]: b["revision"] for b in blocks} == _block_versions(chapter)
+        ):
             yield conn, config, meta, styles, blocks
             return
         conn.execute(
@@ -2415,6 +2426,46 @@ async def compile_book_chapter(
         )
 
 
+def _chapter_allowance(total: int, count: int, million: bool, previous=()) -> int:
+    # Stable slots including skipped chapters. Subsets, retries and parallel
+    # workers cannot borrow another chapter's share of the manuscript.
+    # On outline expansion protect the largest saved version of each chapter
+    # before sharing the remainder. Writes within these slots cannot shrink
+    # a concurrent chapter's allocation, regardless of completion order.
+    remaining, slots = total, max(1, count)
+    for used in sorted(previous, reverse=True):
+        if used <= remaining // slots:
+            break
+        remaining -= used
+        slots -= 1
+        if not slots:
+            return 0
+    return min(remaining // slots, 100000 if million else 50000,
+               (400000 if million else 200000) // max(1, count))
+
+
+def chapter_material_budget(book, target):
+    base = resolve_target_grounding_budget(target, 20, 12000)
+    wire = with_quiz_budget(base, target, "extended", ceiling=profile_output_ceiling("long_document"))
+    million = wire.token_limit is not None
+    # Older books lack the outline model attestation. Keep a conservative pool.
+    total = 400000 if book.meta.get("material_pool") == 400000 else 200000
+    count = len(book.chapters)
+    usage = book.meta.get("material_usage", {})
+    previous = [usage.get(ch.id, 0) for ch in book.chapters]
+    limit = _chapter_allowance(total, count, million, previous)
+    limit = min(limit, wire.token_limit or limit, _input_limit(getattr(target, "cfg", None), limit))
+    if limit < 1024:
+        raise WorkspaceError(422, "book_budget_exceeded", "本章资料额度不足，请缩小目录或更换模型。")
+    # Include citation labels (1.25 x 1.25 with rounding). Keep chapter selection
+    # atomic instead of pruning individual chunks after grouping examples.
+    budget = replace(base, max_chars=min(base.max_chars, (limit - 4) * 16 // 25))
+    return budget, replace(wire, token_limit=limit), dict(
+        book_tokens=total, chapter_tokens=limit, chapter_count=count,
+        million_window=million, method="conservative_estimate",
+    )
+
+
 async def _chapter_operation(
     store: WorkspaceStore, notebook_id: str, book_id: str, chapter_id: str,
     req: BookChapterCompileRequest | None, *, preview: bool,
@@ -2439,7 +2490,7 @@ async def _chapter_operation(
         query_hint = " ".join(
             p for p in (chapter.title, chapter.goal, " ".join(chapter.key_concepts), instruction) if p
         )
-        ch_budget = resolve_target_grounding_budget(target, 20, 12000)
+        ch_budget, chapter_wire, allowance = chapter_material_budget(book, target)
         effective_style = _normalize_writing_style(req.writing_style or book.config.get("writing_style"))
         effective_custom_note = (
             req.custom_style_note
@@ -2549,6 +2600,9 @@ async def _chapter_operation(
             coverage_hint=instruction,
         )
     context = bundle.render_prompt_context(max_chars=ch_budget.max_chars)
+    allowance["used_tokens"] = EstimatedCounter.estimate(context)
+    if allowance["used_tokens"] > allowance["chapter_tokens"]:
+        raise WorkspaceError(422, "book_budget_exceeded", "本章资料及出处超过额度，请缩小范围。")
     versions = book.meta.get("source_versions", {})
     evidence = []
     for number, chunk in enumerate(bundle.chunks, 1):
@@ -2586,6 +2640,7 @@ async def _chapter_operation(
         return {
             "title": chapter.title, "revision": book.revision, "sources": evidence, "gaps": gaps,
             "versions": {sid: versions[sid] for sid in scope},
+            "budget": allowance,
             "max_chars": ch_budget.max_chars, "max_chunks": ch_budget.max_chunks,
         }
 
@@ -2638,6 +2693,7 @@ async def _chapter_operation(
             remaining_calls = max(1, max_chapter_attempts - total_attempts_used)
             retry_limit_for_call = max(0, remaining_calls - 1)
             with (
+                quiz_request(chapter_wire),
                 llm_bridge.bind_forge_execution_plan(chapter_plan),
                 llm_bridge.bind_forge_retry_limit(retry_limit_for_call),
             ):
@@ -2714,9 +2770,13 @@ async def _chapter_operation(
 
     now = utc_now()
     compiled_model_label = f"{llm_res.provider_name} · {llm_res.model}"
-    with _chapter_publish_transaction(store, chapter, effective_style) as tx:
+    with _chapter_publish_transaction(
+        store, chapter, effective_style, roster={c.id for c in book.chapters},
+    ) as tx:
         llm_bridge.require_commit_login(llm_res)
         conn, bcfg, bmeta, ch_styles, prev_blocks_snap = tx
+        usage = bmeta.setdefault("material_usage", {})
+        usage[chapter_id] = max(usage.get(chapter_id, 0), allowance["used_tokens"])
         # Preserve previous style version as a switchable snapshot BEFORE replacing active blocks!
         if prev_blocks_snap:
             prev_style = _normalize_writing_style(ch_styles.get(chapter_id) or bcfg.get("writing_style"))
@@ -2818,7 +2878,7 @@ async def _chapter_operation(
             updated_at=now,
         )
         bmeta.setdefault("chapter_evidence", {}).setdefault(chapter_id, {})[effective_style] = {
-            "sources": evidence, "gaps": gaps, "selection": req.source_ids,
+            "sources": evidence, "gaps": gaps, "selection": req.source_ids, "budget": allowance,
         }
         ch_styles[chapter_id] = effective_style
         bmeta["chapter_styles"] = ch_styles

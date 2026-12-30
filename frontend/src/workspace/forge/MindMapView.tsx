@@ -38,7 +38,8 @@ import { Button } from "../../components/ui/button"
 import { SafePlainMathContent } from "../markdown"
 import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import { ForgeHandoffBanner, type ForgeLaunchIntent } from "./forgeLaunchIntent"
-import { ForgeModelPicker } from "./ForgeModelPicker"
+import { useForgeSelection } from "./ForgeSelection"
+import { ForgeModelPicker, type ForgeModelPickerMeta } from "./ForgeModelPicker"
 import { PublishForgeSourceDialog } from "./PublishForgeSourceButton"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
 import { useForgeContentZoom } from "./useForgeContentZoom"
@@ -238,7 +239,9 @@ export function MindMapView({
   const [outlineOpen,setOutlineOpen]=useState(false)
   const [selectedNodeText, setSelectedNodeText] = useState<string | null>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
-  const [modelAvailable, setModelAvailable] = useState(false)
+  const [modelMeta, setModelMeta] = useState<ForgeModelPickerMeta>({ available: false, label: "" })
+  const [budgetTier, setBudgetTier] = useState<"standard" | "extended">("standard")
+  const { available: modelAvailable } = modelMeta
 
   // XMind-style layout & visual style preferences (persisted locally)
   const initialPrefs = useMemo(() => loadMindMapPrefs(), [])
@@ -246,9 +249,9 @@ export function MindMapView({
   const [styleMode, setStyleMode] = useState<MindMapStyleMode>(initialPrefs.styleMode)
 
   const handleModelChange = useCallback(
-    (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
+    (sel: ForgeModelSelection, meta: ForgeModelPickerMeta) => {
       setModelSelection(sel)
-      setModelAvailable(meta.available)
+      setModelMeta(meta)
     },
     [],
   )
@@ -299,6 +302,7 @@ export function MindMapView({
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
   const [title, setTitle] = useState("")
   const [difficulty, setDifficulty] = useState<ForgeDifficulty>(defaultDifficulty)
+  const selectedReadySources = sources.filter(source => selectedSourceIds.includes(source.id))
   const [extraPrompt, setExtraPrompt] = useState("")
   const [allowFreeGen, setAllowFreeGen] = useState(false)
   const [refineText, setRefineText] = useState("")
@@ -869,21 +873,32 @@ export function MindMapView({
     setNarrowZoomHint(false)
   }
 
+  const basePayload = {
+    title: title.trim() || undefined,
+    difficulty,
+    layout,
+    style_mode: styleMode,
+    source_ids: selectedSourceIds,
+    extra_prompt: extraPrompt.trim(),
+    allow_free_generation: allowFreeGen,
+    budget_tier: budgetTier,
+    ...modelSelection,
+  }
+  const selection = useForgeSelection({
+    kind: "mindmap", notebookId, modelMeta, modelSelection, modelsReady: modelAvailable,
+    selectedReadySources, selectedSourceIds, creatingMode, extraPrompt, allowFreeGen,
+    rankingHint: title.trim(),
+    busy, setError, setNotice, budgetTier, setBudgetTier, payload: basePayload,
+  })
+
   const handleGenerate = async () => {
+    if (busy || !modelAvailable || !selection.canSubmit) return
     setBusy(true)
     setError(null)
     setNotice(null)
-    const payload = {
-      title: title.trim() || undefined,
-      difficulty,
-      layout,
-      style_mode: styleMode,
-      source_ids: selectedSourceIds,
-      extra_prompt: extraPrompt.trim(),
-      allow_free_generation: allowFreeGen,
-      ...modelSelection,
-    }
     try {
+      const payload = selection.separate ? await selection.authorize() : basePayload
+      if (!payload) return
       if (onStartForgeJob) {
         await onStartForgeJob(
           "mindmap",
@@ -1140,6 +1155,7 @@ export function MindMapView({
               selectedSourceIds={selectedSourceIds}
               onChange={setSelectedSourceIds}
             />
+            {selection.budget}
             <ForgeHandoffBanner
               intent={launchIntent}
               target="mindmap"
@@ -1249,12 +1265,13 @@ export function MindMapView({
             </label>
 
             </CustomOptions>
+            {selection.controls}
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{MINDMAP_LAYOUT_OPTIONS.find(opt => opt.id === layout)?.label ?? "导图"}</PlanSummary>
               <Button
                 type="button"
                 variant="default"
-                disabled={busy || !modelAvailable}
+                disabled={busy || !modelAvailable || !selection.canSubmit}
                 onClick={() => void handleGenerate()}
                 data-testid="mindmap-generate-btn"
               >

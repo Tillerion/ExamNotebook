@@ -711,6 +711,9 @@ def test_evidence_coverage_api_and_personal_route_allowlist(tmp_path: Path, monk
         assert resp.status_code == 200
         body = resp.json()
         assert body["source_count"] == 2
+        assert body["estimated_evidence_tokens"] > 0
+        assert body["model_context_window"] is None
+        assert body["model_warning"]
         assert body["total_available_chars"] > 20_000
         assert body["truncated"] is True
         assert body["pairing_active"] is True
@@ -719,6 +722,16 @@ def test_evidence_coverage_api_and_personal_route_allowlist(tmp_path: Path, monk
         assert str(tmp_path) not in raw_json
         assert "storage_key" not in raw_json
         assert "originals" not in raw_json
+
+        import importlib
+        module = importlib.import_module("backend.workspace.forge.router")
+        monkeypatch.setattr(module, "resolve_forge_provider_runtime", lambda *args, **kwargs: _fake_runtime_target())
+        estimated = client.post(
+            f"/api/v1/notebooks/{nb_id}/forge/evidence-coverage",
+            json={"tool_kind": "quiz", "source_ids": ["src-s1"]}, headers=write_headers,
+        ).json()
+        assert estimated["model_context_window"] == 128_000
+        assert estimated["estimated_evidence_tokens"] > 0 and not estimated["model_warning"]
 
     # Cloud route allowlist: allowed in personal mode, denied in strict mode
     assert permitted("POST", "/api/v1/notebooks/nb_123/forge/evidence-coverage", personal=True) is True
@@ -1749,3 +1762,273 @@ def test_item136_p1_ascii_word_boundary_toc_filtering_clause_coverage_and_exampl
         assert "第三章 采样定理" not in ex2_texts
 
 
+
+
+def _verified_quiz(tmp_path, monkeypatch, *, limit=700000, ctx=1000000):
+    from dataclasses import replace
+    import hashlib
+    import time
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    target = _fake_runtime_target(context_window=ctx)
+    target = replace(target, cfg=replace(target.cfg, recipient_revision="r1"))
+    tokenizer = Tokenizer(models.WordLevel({"?": 0}, unk_token="?"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split("", behavior="isolated")
+    data = tokenizer.to_str().encode()
+    (tmp_path / "tokenizer.json").write_bytes(data)
+    (tmp_path / "profile.json").write_text(json.dumps({
+        "model": target.model_id, "recipient_revision": "r1", "verified_until": time.time()+600,
+        "context_window": ctx, "model_input": 800000, "gateway_input": limit,
+        "tokenizer_sha256": hashlib.sha256(data).hexdigest(), "framing_tokens": 256,
+    }))
+    monkeypatch.setenv("EXAMNOTEBOOK_QUIZ_PROFILE_DIR",str(tmp_path))
+    return target
+
+
+def test_quiz_verified_budget_requires_both_proofs(tmp_path, monkeypatch):
+    from backend.workspace.forge.grounding import resolve_target_grounding_budget
+    def budget(t, tier="standard"):
+        return resolve_target_grounding_budget(t,16,7500,budget_tier=tier)
+    target = _verified_quiz(tmp_path,monkeypatch)
+    assert budget(target).token_limit == 200000
+    assert budget(target,"extended").token_limit == 400000
+    low = _verified_quiz(tmp_path,monkeypatch,limit=88000)
+    assert 0 < budget(low).token_limit < 88000
+    (tmp_path / "tokenizer.json").write_bytes(b"broken")
+    assert budget(target,"extended").max_chars == 108000
+    assert budget(target).token_limit is None
+    assert budget(_verified_quiz(tmp_path,monkeypatch,ctx=200000),"extended").max_chars == 86000
+    assert budget(None,"extended").max_chars == 7500
+    assert budget(_fake_runtime_target(context_window=None)).token_limit is None
+
+
+@pytest.mark.parametrize("tier", ["standard", "extended"])
+@pytest.mark.parametrize("strategy", ["budget_only", "local_scope"])
+def test_quiz_budget_preview_to_wire(tmp_path, monkeypatch, tier, strategy):
+    import httpx
+    import importlib
+    from backend.workspace.providers import adapters
+    router = importlib.import_module("backend.workspace.forge.router")
+    target = _verified_quiz(tmp_path, monkeypatch)
+    monkeypatch.setattr(router,"resolve_forge_provider_runtime",lambda *a,**k:target)
+    monkeypatch.setattr(quiz_service,"resolve_forge_provider_runtime",lambda *a,**k:target)
+    sent = []
+    from backend.workspace.forge import quiz_budget
+    checked = []
+    original_check = quiz_budget.check_wire
+    def observe(body, plan, cfg, model):
+        original_check(body, plan, cfg, model)
+        checked.append(body)
+    monkeypatch.setattr(quiz_budget, "check_wire", observe)
+    def capture(req):
+        sent.append(json.loads(req.content))
+        data = json.dumps({"title":"课堂测验","questions":[_make_mcq(1)]},ensure_ascii=False)
+        event = json.dumps({"choices":[{"delta":{"content":data},"finish_reason":"stop"}]})
+        return httpx.Response(200,text="data: "+event+"\n\ndata: [DONE]\n\n",headers={"content-type":"text/event-stream"})
+    monkeypatch.setattr(adapters,"_build_client",lambda **kw:httpx.AsyncClient(transport=httpx.MockTransport(capture)))
+    headers = {"Origin":"http://127.0.0.1:8146","X-ExamNotebook-Action":"workspace"}
+    with TestClient(app, base_url=headers["Origin"]) as client:
+        nb = client.post("/api/v1/notebooks",json={"title":"物理"},headers=headers).json()["id"]
+        with app.state.workspace.lease() as store:
+            _seed_source_with_chunks(store,nb,source_id="x",filename="电学.pdf",kind="pdf",
+                chunks=[(i,"电"*1200,{"kind":"pdf","page":i}) for i in range(1,356)])
+            _seed_source_with_chunks(store,nb,source_id="y",filename="热力学.pdf",kind="pdf",
+                chunks=[(1,"非目标标记",{"kind":"pdf","page":1})])
+            args = dict(source_ids=["x","y"],budget_tier=tier,grounding_strategy=strategy)
+            hint = "只考电学"
+            preview = client.post(f"/api/v1/notebooks/{nb}/forge/evidence-coverage",
+                                  json=dict(args,query_hint=hint),headers=headers).json()
+            assert not sent
+            assert preview["budget_tokens"] == (200000 if tier=="standard" else 400000)
+            create = f"/api/v1/notebooks/{nb}/forge/quizzes"
+            if strategy == "local_scope":
+                assert preview["scope_mode"] == "strict_scope"
+                for extra in (dict(extra_prompt="只考第八章"), dict(extra_prompt=hint, required_source_ids=["y"])):
+                    rejection = client.post(create,json=dict(args,counts={"single_choice":1},**extra),headers=headers)
+                    assert rejection.status_code == 422 and "quiz_scope_gap" in rejection.text
+                    assert not sent
+            result = client.post(create,json=dict(args,extra_prompt=hint,counts={"single_choice":1}),headers=headers)
+            assert result.status_code == 200, result.text[:400]
+            text = sent[0]["messages"][-1]["content"]
+            assert ("非目标标记" in text) == (strategy == "budget_only")
+            assert preview["included_chars"] == text.count("电"*100)*100 + text.count("非目标标记")*5
+            assert preview["budget_tokens"]*.9 < preview["included_chars"] <= preview["budget_tokens"]
+            assert len(sent)==1 and sent[0]["model"]==target.model_id
+            assert checked == sent
+
+
+def test_quiz_wire_rejects_overflow_before_http(tmp_path, monkeypatch):
+    from backend.workspace.forge.grounding import resolve_target_grounding_budget
+    from backend.workspace.forge.quiz_budget import quiz_request, check_wire
+    from backend.workspace.common import WorkspaceError
+    target = _verified_quiz(tmp_path,monkeypatch,limit=30000)
+    budget = resolve_target_grounding_budget(target,16,7500,budget_tier="extended")
+    plan = llm_bridge.plan_forge_execution(target,task_profile="batched_list")
+    with quiz_request(budget):
+        check_wire({"messages":[{"content":"电"*10000}]},plan)
+        with pytest.raises(WorkspaceError,match="超过输入上限"):
+            check_wire({"messages":[{"content":"电"*10000}],"tools":["接口"*10000]},plan)
+        with pytest.raises(WorkspaceError,match="已变更"):
+            check_wire({"messages":[{"content":"test"}]}, plan, target.cfg, "other-model")
+        with pytest.raises(WorkspaceError,match="多媒体"):
+            check_wire({"messages":[{"content":[{"image_url":"fixture"}]}]},plan)
+
+
+@pytest.mark.parametrize("hint", ["只考第五、六章 电学与波动", "严格限于五六章（电学、波动）", "只考第5章和第六章 电学 波动"])
+def test_scope_filters_before_fit_and_preserves_denominator(tmp_path,hint):
+    store,nb = _make_store_and_notebook(tmp_path)
+    for sid,name,lines in [
+        ("a","电学基础.pdf",["第四章 结构\n危险前文\n第五章 电学\n正电荷","负电荷\n第七章 气体\n危险后文"]),
+        ("b","第六讲 波动（上）.pptx",["简谐振动","相位"]),
+        ("c","第6讲 波动（下）.pptx",["振幅","波长"]),
+        ("d","第五章 热力学.pdf",["同号诱饵"]),
+        ("e","电学补充.pdf",["先修概念\n电荷守恒"]),
+    ]:
+        _seed_source_with_chunks(store,nb,source_id=sid,filename=name,kind="pdf",
+                                 chunks=[(i,t,{"kind":"pdf","page":i}) for i,t in enumerate(lines,1)])
+    with store.transaction() as conn:
+        def get(q,strategy="local_scope",**kwargs):
+            return collect_course_evidence(conn,nb,source_ids=["a","b","c","d","e"],
+                query_hint=q,coverage_hint=q,grounding_strategy=strategy,max_chars=86000,**kwargs)
+        balanced=get(hint,"budget_only")
+        chapter_only=get(hint)
+        assert chapter_only.chapter_gaps and set(chapter_only.source_ids)=={"a"}
+        strict=get(hint.replace("五、六章", "五章和第六讲").replace("五六章", "五章和第六讲").replace("第六章", "第六讲"))
+        text=strict.render_prompt_context()
+        assert set(strict.source_ids)=={"a","b","c"}
+        assert all(s in text for s in ("正电荷","负电荷","相位","波长"))
+        assert all(s not in text for s in ("危险","诱饵","先修","热力学"))
+        assert balanced.total_available_chars==strict.total_available_chars
+        assert len(balanced.source_ids)==5 and len(get("").source_ids)==5
+        assert strict.scope_mode=="strict_scope" and not strict.chapter_gaps
+        assert get("只考第五章和第六讲 电学与波动",required_sources=True).chapter_gaps
+        missing=get("只考第十五章 超导量子干涉")
+        assert not missing.chunks and missing.chapter_gaps
+        assert not get("重点考查超导量子干涉原理与计算方法").chunks
+        with pytest.raises(Exception,match="变更"):
+            get(hint,confirmed_sources={"a":("电学基础.pdf",1)})
+
+
+def test_scope_scans_local_text_and_distinguishes_missing_page(tmp_path):
+    store,nb = _make_store_and_notebook(tmp_path)
+    _seed_source_with_chunks(store,nb,source_id="scan",filename="扫描.pdf",kind="pdf",
+        chunks=[(1,"无关题目",{"kind":"pdf","page":1}),
+                (2,"静电屏蔽\n导体内部",{"kind":"pdf","page":2}),
+                (4,"其他材料",{"kind":"pdf","page":4})])
+    with store.transaction() as conn:
+        bundle=collect_course_evidence(conn,nb,source_ids=["scan"],query_hint="只考静电屏蔽",grounding_strategy="local_scope")
+        assert bundle.parse_warnings and not bundle.chapter_gaps
+        assert [c.text for c in bundle.chunks]==["静电屏蔽\n导体内部"]
+
+
+def test_scope_priority_same_file_prereq_and_gaps(tmp_path):
+    store,nb = _make_store_and_notebook(tmp_path)
+    chunks = [(1,"第四章 基本电荷\n"+"先"*880,{"page":1})]
+    chunks += [(i,("第五章 静电场\n" if i==2 else "")+"目"*850,{"page":i}) for i in range(2,30)]
+    chunks.append((30,"第六章 磁场\n越界",{"page":30}))
+    _seed_source_with_chunks(store,nb,source_id="physics",filename="物理.pdf",kind="pdf",chunks=chunks)
+    with store.transaction() as conn:
+        def select(query):
+            return collect_course_evidence(conn,nb,source_ids=["physics"],max_chars=8400,max_chunks=30,
+                query_hint=query,grounding_strategy="local_scope")
+        focus=select("重点第五章，先修第四章")
+        text=focus.render_prompt_context()
+        assert focus.scope_mode=="focus_with_prereq" and "越界" not in text
+        assert "先先" in text and text.count("目")>=.7*8400
+        assert "先先" not in select("只考第五章，先修第四章").render_prompt_context()
+        assert not select("只考第五章《超导量子干涉》").chunks
+        assert select("重点第四章").scope_note
+        assert select("只考第九章").chapter_gaps
+        assert select("只考第五章").scope_mode=="strict_scope"
+
+
+def test_quiz_long_digest_reaches_each_selected_source(tmp_path,monkeypatch):
+    from backend.workspace.forge import grounding
+    store,nb = _make_store_and_notebook(tmp_path)
+    outlines={}
+    for i in range(18):
+        sid=f"lesson{i:02}"
+        _seed_source_with_chunks(store,nb,source_id=sid,filename=sid+".pdf",kind="pdf",
+            chunks=[(j,"正文"*200,{"page":j}) for j in range(1,26)])
+        outlines[sid]=[dict(title=f"第{j}单元 例题与推导过程详解",level=1,chunk_start=j) for j in range(1,26)]
+    outlines["lesson17"][-1]["title"]="第25单元 光谱分裂"
+    monkeypatch.setattr(grounding,"_load_usable_source_outlines",lambda *args:outlines)
+    with store.transaction() as conn:
+        def get(hint,strategy):
+            return collect_course_evidence(conn,nb,source_ids=list(outlines),max_chars=86000,
+                query_hint=hint,grounding_strategy=strategy)
+        for strategy in ("local_scope","budget_only"):
+            all_docs=get("",strategy)
+            assert len(all_docs.outline_digest)>1800
+            assert all(sid in all_docs.outline_digest for sid in outlines)
+            assert len(all_docs.render_prompt_context())<=86000
+        assert get("只考光谱分裂","local_scope").source_ids==["lesson17"]
+
+
+def test_scope_named_prerequisite_and_title_collision(tmp_path):
+    store, nb = _make_store_and_notebook(tmp_path)
+    for sid, name, chapter in [
+        ("book", "主教材.pdf", "第五章 数值积分\n本章使用青松引理。\n第六章 矩阵\n其他章"),
+        ("slides", "第5讲_数值积分(上).pptx", "复合求积"),
+        ("prereq", "第二讲_预备知识.pptx", "青松引理\n引理证明"),
+        ("trap", "第五章_图论.pdf", "其他章，例题证明、计算、定理、定义、公式和模型"),
+    ]:
+        _seed_source_with_chunks(store,nb,source_id=sid,filename=name,kind="pdf",
+                                 chunks=[(1,chapter,{"page":1})])
+    with store.transaction() as conn:
+        def go(prompt):
+            return collect_course_evidence(conn,nb,source_ids=["book","slides","prereq","trap"],
+                query_hint=prompt,grounding_strategy="local_scope",max_chars=64000)
+        focused=go("重点考查第 5 章数值积分，允许相关先修")
+        assert set(focused.source_ids)=={"book","slides","prereq"}
+        assert "其他章" not in focused.render_prompt_context()
+        assert "slides" in focused.prerequisite_ids
+        assert set(go("只考第五章数值积分，先修第二章").source_ids)=={"book"}
+        assert set(go("只考第五章和第五讲数值积分").source_ids)=={"book","slides"}
+        assert go("只考第五章").chapter_gaps
+        assert not go("重点考察天体测量的公式、证明与计算方法").chunks
+
+
+def test_quiz_explicit_free_batch_preserved_but_strict_never_falls_back(tmp_path):
+    store, nb = _make_store_and_notebook(tmp_path)
+    with store.transaction() as conn:
+        def free(hint):
+            return collect_course_evidence(conn,nb,source_ids=[],allow_empty_evidence=True,
+                                           query_hint=hint,grounding_strategy="local_scope")
+        assert free("第一章").free_generation
+        assert not free("只考第一章").free_generation
+        assert free("只考第一章").chapter_gaps
+
+
+def test_quiz_verified_tokenizer_binding_and_degenerate_counter(tmp_path, monkeypatch):
+    from backend.workspace.forge.grounding import resolve_target_grounding_budget
+    import hashlib
+    from tokenizers import Tokenizer, models
+    def budget(t):
+        return resolve_target_grounding_budget(t,16,7500,budget_tier="extended",follow_source=True)
+    target = _verified_quiz(tmp_path,monkeypatch)
+    path = tmp_path / "profile.json"
+    profile = json.loads(path.read_text())
+    for patch in ({"verified_until":1},{"model":"unbound"},{"recipient_revision":"unconfirmed"},
+                  {"gateway_input":0},{"context_window":200000}):
+        path.write_text(json.dumps({**profile,**patch}))
+        assert budget(target).token_limit is None and budget(target).max_chars==120000
+    data = Tokenizer(models.WordLevel({"?": 0},unk_token="?")).to_str().encode()
+    (tmp_path/"tokenizer.json").write_bytes(data)
+    path.write_text(json.dumps(dict(profile, tokenizer_sha256=hashlib.sha256(data).hexdigest())))
+    assert budget(target).token_limit is None
+
+
+def test_quiz_scope_hierarchy_and_section_in_mixed_block(tmp_path):
+    store, nb = _make_store_and_notebook(tmp_path)
+    _seed_source_with_chunks(store,nb,source_id="s",filename="教材.pdf",kind="pdf",chunks=[
+        (1,"第五章 电场\n第一讲 基础\n5.1 电荷\n电荷正文\n5.2 电势\n电势正文",{"page":1}),
+        (2,"第二讲 应用\n应力习题\n第六章 磁场\n磁场正文",{"page":2}),
+    ])
+    with store.transaction() as conn:
+        def get(prompt):
+            return collect_course_evidence(conn,nb,source_ids=["s"],query_hint=prompt,
+                grounding_strategy="local_scope",max_chars=8000).render_prompt_context()
+        chapter=get("只考第五章")
+        assert "磁场正文" not in chapter and "应力习题" in chapter and "电荷正文" in chapter
+        section=get("只考5.1 节")
+        assert "电荷正文" in section and "电势正文" not in section and "磁场正文" not in section

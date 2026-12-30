@@ -9,6 +9,7 @@ import {
 } from "react"
 import {
   deleteSourceAnnotations,
+  describeError,
   fetchSourceAnnotations,
   saveSourcePageAnnotations,
   type EllipseAnnotation,
@@ -245,6 +246,8 @@ export interface PdfAnnotationsController {
   updatePageItems: (pageNumber: number, items: SourceAnnotationItem[]) => void
   clearPage: (pageNumber: number) => void
   clearAll: () => void
+  cancelClear?: () => void
+  clearNotice?: string
 }
 
 interface HistoryEntry {
@@ -275,11 +278,26 @@ export function usePdfAnnotations(
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([])
   const [redoStack, setRedoStack] = useState<HistoryEntry[]>([])
 
+  const clearRef = useRef<AbortController | null>(null)
+  const editVersion = useRef(0)
+  const [clearing, setClearing] = useState(false)
+  const [clearNotice, setClearNotice] = useState("")
+  const cancelClear = useCallback(() => {
+    if (!clearRef.current) return
+    clearRef.current.abort()
+    clearRef.current = null
+    setClearing(false)
+    setSaveState("idle")
+    setClearNotice("已停止等待，批注可能已清空，请刷新核对。")
+  }, [])
   const pagesMapRef = useRef(pagesMap)
   pagesMapRef.current = pagesMap
   const timersRef = useRef(new Map<number, {tid:number; flush:()=>void}>())
 
   useEffect(() => {
+    const version = ++editVersion.current
+    setClearNotice("")
+    setClearing(false)
     setPagesMap({})
     setUndoStack([])
     setRedoStack([])
@@ -298,13 +316,16 @@ export function usePdfAnnotations(
             next[num] = items
           }
         }
-        setPagesMap(next)
+        if (!controller.signal.aborted && version === editVersion.current) setPagesMap(next)
       })
       .catch(() => {
         // Non-blocking: annotations fail gracefully without hindering reading.
       })
     return () => {
       controller.abort()
+      editVersion.current++
+      clearRef.current?.abort()
+      clearRef.current = null
       // A hidden PDF pane may unmount before the debounce expires. Flush
       // against the original notebook/source captured when the edit was made.
       for (const {tid,flush} of timersRef.current.values()) {
@@ -318,6 +339,8 @@ export function usePdfAnnotations(
   const persistPage = useCallback(
     (pageNumber: number, items: SourceAnnotationItem[]) => {
       if (!notebookId || !sourceId) return
+      cancelClear()
+      const version = ++editVersion.current
       const existing = timersRef.current.get(pageNumber)
       if (existing !== undefined) {
         window.clearTimeout(existing.tid)
@@ -326,13 +349,13 @@ export function usePdfAnnotations(
       const persist = (report:boolean) => {
         timersRef.current.delete(pageNumber)
         saveSourcePageAnnotations(notebookId, sourceId, pageNumber, items)
-          .then(() => {if(report)setSaveState("saved")})
-          .catch(() => {if(report)setSaveState("error")})
+          .then(() => {if(report && version === editVersion.current)setSaveState("saved")})
+          .catch(() => {if(report && version === editVersion.current)setSaveState("error")})
       }
       const tid=window.setTimeout(()=>persist(true),450)
       timersRef.current.set(pageNumber, {tid,flush:()=>persist(false)})
     },
-    [notebookId, sourceId],
+    [notebookId, sourceId, cancelClear],
   )
 
   const updatePageItems = useCallback(
@@ -405,17 +428,34 @@ export function usePdfAnnotations(
   )
 
   const clearAll = useCallback(() => {
-    if (!notebookId || !sourceId) return
-    setPagesMap({})
-    setUndoStack([])
-    setRedoStack([])
-    for(const {tid} of timersRef.current.values())window.clearTimeout(tid)
-    timersRef.current.clear()
+    if (!notebookId || !sourceId || clearRef.current) return
+    const controller = new AbortController()
+    clearRef.current = controller
+    editVersion.current++
+    setClearNotice("")
+    setClearing(true)
     setSaveState("saving")
-    deleteSourceAnnotations(notebookId, sourceId)
-      .then(() => setSaveState("saved"))
-      .catch(() => setSaveState("error"))
-  }, [notebookId, sourceId])
+    for (const { tid } of timersRef.current.values()) window.clearTimeout(tid)
+    timersRef.current.clear()
+    deleteSourceAnnotations(notebookId, sourceId, undefined, controller.signal, sourceVersion)
+      .then(() => {
+        if (clearRef.current !== controller) return
+        setPagesMap({})
+        setUndoStack([])
+        setRedoStack([])
+        setSaveState("saved")
+      })
+      .catch(error => {
+        if (clearRef.current !== controller) return
+        setClearNotice(describeError(error, "清空结果未知，请刷新核对。"))
+        setSaveState("error")
+      })
+      .finally(() => {
+        if (clearRef.current !== controller) return
+        clearRef.current = null
+        setClearing(false)
+      })
+  }, [notebookId, sourceId, sourceVersion])
 
   const setTool = useCallback((nextTool: AnnotationTool) => {
     setToolState(nextTool)
@@ -468,6 +508,8 @@ export function usePdfAnnotations(
     updatePageItems,
     clearPage,
     clearAll,
+    cancelClear: clearing ? cancelClear : undefined,
+    clearNotice,
   }
 }
 
@@ -660,11 +702,13 @@ export function PdfAnnotationToolbar({
         >
           {controller.visible ? "隐藏批注" : "显示批注"}
         </button>
-        {controller.totalCount > 0 && (
+        {controller.cancelClear ? (
+          <button type="button" onClick={controller.cancelClear}>停止等待</button>
+        ) : controller.totalCount > 0 && (
           <HoldConfirmButton
             label="清空全部"
             holdingLabel="松手取消…"
-            doneLabel="已清空"
+            doneLabel="正在清空…"
             hintText="长按以清空当前文档全部叠加批注"
             onConfirm={() => controller.clearAll()}
           />
@@ -680,13 +724,13 @@ export function PdfAnnotationToolbar({
           }}
           data-testid="annotation-save-status"
         >
-          {controller.saveState === "saving"
+          {controller.clearNotice || (controller.saveState === "saving"
             ? "保存中…"
             : controller.saveState === "saved"
               ? "已保存（不影响原件）"
               : controller.saveState === "error"
                 ? "保存失败"
-                : "叠加批注层 · 不修改原件"}
+                : "叠加批注层 · 不修改原件")}
         </span>
       </div>
     </div>

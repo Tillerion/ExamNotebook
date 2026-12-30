@@ -293,6 +293,30 @@ describe("Wave 3 · W3-01 Forge views never get stuck on loading skeleton when r
     expect(spy).toHaveBeenCalledTimes(1)
   })
 
+  it("browses cards outside today's queue without scheduling a review until explicitly requested", async () => {
+    const cards = ["欧姆定律", "串联电路"].map((front,i) => ({
+      id: String(i), front, back: "合成答案", tags: ["知识点"+i], card_type: "basic",
+      next_intervals: {}, updated_at: "v1", reps: 1,
+    })) as unknown as forgeApi.FlashcardItem[]
+    vi.spyOn(forgeApi,"fetchFlashcardDeck").mockResolvedValue({
+      title: "合成闪卡", cards, due_queue: [], daily_new_limit: 20, reviewed_today: 0, due_count: 0, new_count: 0,
+    })
+    const post = vi.spyOn(forgeApi,"reviewFlashcard").mockResolvedValue(cards[0])
+    const click = (id:string) => container.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!.click()
+    await act(async () => root.render(<FlashcardDeckView notebookId="browse-test" notebookTitle="电路" />))
+    expect(container.textContent).toContain("今日计划 (0)")
+    act(() => click("deck-browse"))
+    expect(container.textContent).toContain("欧姆定律")
+    act(() => click("flashcard-next-btn"))
+    act(() => click("flashcard-reveal-btn"))
+    expect(container.textContent).toContain("串联电路")
+    expect(container.querySelector('[data-testid="flashcard-rate-1"]')).toBeNull()
+    expect(post).not.toHaveBeenCalled()
+    act(() => click("browse-score"))
+    await act(async () => { click("flashcard-rate-3"); click("flashcard-rate-3") })
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
   it("FlashcardDeckView does not fire duplicate fetch on mount when refreshNonce > 0 and finishes loading cleanly (AUD-P2-01)", async () => {
     const nb = `nb-w3-fc-${Math.random().toString(36).slice(2)}`
     const d1 = createDeferred<forgeApi.FlashcardDeck>()

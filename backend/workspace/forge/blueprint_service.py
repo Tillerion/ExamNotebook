@@ -277,7 +277,7 @@ async def generate_exam_blueprint(
     if on_stage:
         on_stage("blueprint", "正在规划命题蓝图与考点分布…", 18, target.display_label)
 
-    has_syllabus = bool(bundle.has_past_exam_hint)
+    has_syllabus = req.structure_mode == "mimic_past_exam" and bool(bundle.has_past_exam_hint)
     sec_lines = "\n".join(
         f"- {s.label or s.type}（{s.type}）：{s.count} 题，每题 {s.points_each:g} 分"
         for s in sections
@@ -301,6 +301,8 @@ async def generate_exam_blueprint(
         f"是否检测到考纲/题型说明：{'是（最高优先级按考纲结构规划）' if has_syllabus else '否'}",
         f"参考大题结构：\n{sec_lines}",
     ]
+    if req.structure_mode == "custom":
+        sys_prompt += "\n自定义结构优先于参考卷，请严格遵循指定的题型、题数与每题分值。"
     if req.extra_prompt.strip():
         user_parts.append(f"用户补充要求：{req.extra_prompt.strip()}")
     user_parts.append(bundle.render_prompt_context(max_chars=bundle.budget_chars or 6500))

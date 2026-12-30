@@ -95,7 +95,11 @@ class CandidateTrace:
 
     @staticmethod
     def _item(sid, name, row):
-        return row["id"], GroundedChunk(sid, name, _format_locator(row["locator_json"]), row["text"].strip())
+        return row["id"], GroundedChunk(
+            sid, name, _format_locator(row["locator_json"]), row["text"].strip(),
+            source_version=row["source_version"] if "source_version" in row.keys() else 0,
+            chunk_id=row["id"],
+        )
 
     def _extras(self, sid, name, ranked, selected):
         for row in ranked:

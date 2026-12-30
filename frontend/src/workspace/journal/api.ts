@@ -1,3 +1,4 @@
+import { isTransportFailure, networkMessage } from "../networkError"
 import { supports, remote, apiFetch as fetch } from "../../cloud/client"
 import { formatLocatorLabel } from "../sources/formatters"
 import type {
@@ -346,6 +347,7 @@ export function formatErrorMessage(error: unknown, fallback = "请求失败，�
   if (error instanceof JournalApiError && error.message.trim().length > 0) {
     return error.message
   }
+  if (isTransportFailure(error)) return networkMessage
   if (error instanceof Error && error.message.trim().length > 0) {
     return error.message
   }

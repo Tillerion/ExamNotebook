@@ -10,6 +10,8 @@ import threading
 from typing import Any
 import uuid
 
+from .selection import collect_selection, finish_selection, selected_generation, selection_coverage
+from .quiz_budget import quiz_request
 from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
 from .exam_service import _row_to_asset
@@ -163,11 +165,13 @@ async def create_report(
                     _INFLIGHT_REPORTS.pop(inflight_key, None)
 
 
+@selected_generation
 async def _create_report_impl(
     store: WorkspaceStore,
     notebook_id: str,
     req: ReportCreateRequest,
     *,
+    routing=None,
     req_key: str | None,
     batch_provenance: tuple[str, str] | None = None,
     on_stage: Any = None,
@@ -176,43 +180,18 @@ async def _create_report_impl(
     if on_stage:
         on_stage("collecting", "正在读取课程资料…", 18, "")
     with store.transaction(write=False) as conn:
-        effective_source_ids = (
-            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
-        )
         report_query = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
-        target_err: WorkspaceError | None = None
-        try:
-            runtime_target = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-            )
-        except WorkspaceError as exc:
-            runtime_target = None
-            target_err = exc
-        report_budget = resolve_target_grounding_budget(runtime_target, 18, 8500)
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=effective_source_ids,
-            conversation_ids=req.conversation_ids,
-            requested_difficulty=req.difficulty,
-            allow_empty_evidence=req.allow_free_generation,
-            budget=report_budget,
-            confirmed_sources=confirmed_sources,
-            query_hint=report_query or None,
-            coverage_hint=req.extra_prompt.strip(),
+        runtime_target, report_budget, bundle, selection = collect_selection(
+            conn, notebook_id, req, resolve_forge_provider_runtime, collect_course_evidence,
+            hint=report_query, confirmed_sources=confirmed_sources,
         )
-        if target_err is not None:
-            raise target_err
-        assert runtime_target is not None
+        if routing:
+            routing.prepare(conn, runtime_target, None)
         from ..skills import resolve_skills_prompt
 
         report_skills = resolve_skills_prompt(conn, notebook_id, scope="report")
 
+    bundle = await finish_selection(store, notebook_id, routing, bundle, selection, collect_course_evidence)
     preset_label, preset_goal = REPORT_PRESET_SPECS[req.preset]
     title = req.title.strip() or f"{bundle.notebook_title} · {preset_label}"
     diff_desc = DIFFICULTY_DESCRIPTIONS.get(
@@ -220,7 +199,7 @@ async def _create_report_impl(
     )
     report_grounding = (
         "自由撰写模式（最高优先级）：用户已开启不限课程资料的自由生成模式，请直接围绕报告标题与用户补充说明撰写权威、凝练的研习报告；严禁以资料不匹配为由拒答。"
-        if req.allow_free_generation
+        if req.allow_free_generation and bundle.scope_mode == "balanced"
         else "严禁虚空编造！所有知识点、公式与对比必须严格出自下方课程资料或对话记录。"
     )
     sys_prompt = (
@@ -249,22 +228,23 @@ async def _create_report_impl(
     if on_stage:
         on_stage("generating", f"正在由 {runtime_target.display_label} 撰写报告…", 48, runtime_target.display_label)
 
-    report_plan = llm_bridge.plan_forge_execution(
-        runtime_target,
-        task_profile="long_document",
-        system_instructions=sys_prompt,
-        user_prompt=user_prompt,
-        estimated_content_tokens=9000,
-        timeout_seconds=600.0,
-    )
-    with llm_bridge.bind_forge_execution_plan(report_plan):
-        llm_res = await call_forge_llm_with_runtime(
+    with quiz_request(report_budget):
+        report_plan = llm_bridge.plan_forge_execution(
             runtime_target,
+            task_profile="long_document",
             system_instructions=sys_prompt,
             user_prompt=user_prompt,
-            timeout_seconds=report_plan.timeout_seconds,
-            generation_params=report_plan.to_generation_params(),
+            estimated_content_tokens=9000,
+            timeout_seconds=600.0,
         )
+        with llm_bridge.bind_forge_execution_plan(report_plan):
+            llm_res = await call_forge_llm_with_runtime(
+                runtime_target,
+                system_instructions=sys_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=report_plan.timeout_seconds,
+                generation_params=report_plan.to_generation_params(),
+            )
 
     if on_stage:
         on_stage("saving", "正在保存研习报告…", 88, f"{llm_res.provider_name} · {llm_res.model}")
@@ -284,6 +264,8 @@ async def _create_report_impl(
         meta_payload["batch_item_id"] = batch_provenance[1]
     with store.transaction(write=True) as conn:
         llm_bridge.require_commit_login(llm_res)
+        if routing:
+            routing.check(conn)
         if req_key is not None:
             existing = find_report_by_client_request_id(conn, notebook_id, req_key)
             if existing is not None:
@@ -318,6 +300,7 @@ async def _create_report_impl(
                 json.dumps(
                     {
                         "preset": req.preset,
+                        "evidence_coverage": selection_coverage(bundle, routing, report_budget),
                         "extra_prompt": req.extra_prompt,
                         "allow_free_generation": req.allow_free_generation,
                         "provider_kind": req.provider_kind,
@@ -490,52 +473,30 @@ def _validate_mindmap(markdown: str) -> int:
     return len(lines)
 
 
+@selected_generation
 async def create_mindmap(
     store: WorkspaceStore,
     notebook_id: str,
     req: MindMapCreateRequest,
     *,
+    routing=None,
     on_stage: Any = None,
 ) -> ForgeAssetResponse:
     if on_stage:
         on_stage("collecting", "正在读取课程资料…", 18, "")
     with store.transaction(write=False) as conn:
-        effective_source_ids = (
-            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
-        )
         mm_query = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
-        target_err: WorkspaceError | None = None
-        try:
-            runtime_target = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-            )
-        except WorkspaceError as exc:
-            runtime_target = None
-            target_err = exc
-        mm_budget = resolve_target_grounding_budget(runtime_target, 16, 7500)
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=effective_source_ids,
-            conversation_ids=req.conversation_ids,
-            requested_difficulty=req.difficulty,
-            allow_empty_evidence=req.allow_free_generation,
-            budget=mm_budget,
-            query_hint=mm_query or None,
-            coverage_hint=req.extra_prompt.strip(),
+        runtime_target, mm_budget, bundle, selection = collect_selection(
+            conn, notebook_id, req, resolve_forge_provider_runtime, collect_course_evidence,
+            hint=mm_query,
         )
-        if target_err is not None:
-            raise target_err
-        assert runtime_target is not None
+        if routing:
+            routing.prepare(conn, runtime_target, None)
         from ..skills import resolve_skills_prompt
 
         report_skills = resolve_skills_prompt(conn, notebook_id, scope="report")
 
+    bundle = await finish_selection(store, notebook_id, routing, bundle, selection, collect_course_evidence)
     layout_key = req.layout or "mindMap"
     style_key = req.style_mode or "card"
     layout_name, layout_rule = MINDMAP_LAYOUT_PROMPTS.get(
@@ -544,7 +505,7 @@ async def create_mindmap(
     title = req.title.strip() or f"{bundle.notebook_title} · {layout_name.split('（')[0]}"
     mm_grounding = (
         "自由梳理模式（最高优先级）：用户已开启不限课程资料的自由生成模式，请直接围绕中心主题与补充说明构建完整导图，严禁以资料不匹配为由拒答。"
-        if req.allow_free_generation
+        if req.allow_free_generation and bundle.scope_mode == "balanced"
         else "严格立足于下方课程资料与对话，严禁虚空编造！"
     )
     sys_prompt = (
@@ -571,23 +532,24 @@ async def create_mindmap(
         on_stage("generating", f"正在由 {runtime_target.display_label} 梳理{layout_name.split('（')[0]}…", 48, runtime_target.display_label)
 
     # MindMap is sized by node/subtree count (compact Markdown heading tree)
-    mm_plan = llm_bridge.plan_forge_execution(
-        runtime_target,
-        task_profile="medium_content",
-        system_instructions=sys_prompt,
-        user_prompt=user_prompt,
-        estimated_content_tokens=3200,
-        step_max_tokens=16384,
-        timeout_seconds=600.0,
-    )
-    with llm_bridge.bind_forge_execution_plan(mm_plan):
-        llm_res = await call_forge_llm_with_runtime(
+    with quiz_request(mm_budget):
+        mm_plan = llm_bridge.plan_forge_execution(
             runtime_target,
+            task_profile="medium_content",
             system_instructions=sys_prompt,
             user_prompt=user_prompt,
-            timeout_seconds=mm_plan.timeout_seconds,
-            generation_params=mm_plan.to_generation_params(),
+            estimated_content_tokens=3200,
+            step_max_tokens=16384,
+            timeout_seconds=600.0,
         )
+        with llm_bridge.bind_forge_execution_plan(mm_plan):
+            llm_res = await call_forge_llm_with_runtime(
+                runtime_target,
+                system_instructions=sys_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=mm_plan.timeout_seconds,
+                generation_params=mm_plan.to_generation_params(),
+            )
     node_count = _validate_mindmap(llm_res.text)
 
     if on_stage:
@@ -597,6 +559,8 @@ async def create_mindmap(
     now = utc_now()
     with store.transaction(write=True) as conn:
         llm_bridge.require_commit_login(llm_res)
+        if routing:
+            routing.check(conn)
         conn.execute(
             """
             INSERT INTO forge_assets (
@@ -615,6 +579,7 @@ async def create_mindmap(
                     {
                         "layout": layout_key,
                         "style_mode": style_key,
+                        "evidence_coverage": selection_coverage(bundle, routing, mm_budget),
                         "extra_prompt": req.extra_prompt,
                         "allow_free_generation": req.allow_free_generation,
                         "provider_kind": req.provider_kind,

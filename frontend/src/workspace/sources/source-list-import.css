@@ -739,6 +739,17 @@
   gap: calc(8px * var(--sn-scale, 1));
 }
 
+.sn-sources-panel { --delete-hit: 28px }
+.sn-workspace[data-layout=compact] .sn-sources-panel { --delete-hit: 36px }
+@media (hover:none), (pointer:coarse) {
+  .sn-sources-panel { --delete-hit: 36px }
+}
+
+.sn-sources-panel :is(.sn-sources-delete-actions button, .sn-sources-delete-close, .sn-sources-batch-action-btn) {
+  min-width: var(--delete-hit);
+  min-height: var(--delete-hit);
+}
+
 .sn-sources-panel .sn-sources-confirm-delete-btn {
   background: var(--sn-danger, #b42318);
   border-color: var(--sn-danger, #b42318);

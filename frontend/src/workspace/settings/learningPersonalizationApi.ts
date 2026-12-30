@@ -228,8 +228,8 @@ export async function updateGlobalLearningSettings(
   const res = await fetch("/api/v1/settings/learning", {
     method: "PUT",
     headers: WRITE_HEADERS,
-    // Style, composer and model saves must not restore stale consent from another tab.
-    body: JSON.stringify({ ...payload, memory_enabled: undefined, memory_auto_extract_enabled: undefined, ...memoryChanges }),
+    // Style and composer saves must not restore another tab’s stale consent or new-card limit.
+    body: JSON.stringify({ ...payload, flashcard_daily_new_limit: undefined, memory_enabled: undefined, memory_auto_extract_enabled: undefined, ...memoryChanges }),
   })
   const saved = await parseJsonOrThrow<GlobalLearningSettings>(res)
   notifyLearningSettingsChanged(null)

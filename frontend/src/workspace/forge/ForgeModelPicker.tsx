@@ -108,13 +108,17 @@ interface ProviderSubgroup {
   models: ForgeModelOption[]
 }
 
+export type ForgeModelPickerMeta = Pick<ForgeModelOption,
+  "supports_outline_routing" | "outline_routing_unsupported_reason" | "preset_id"
+> & { available: boolean; label: string; outlineOptions?: ForgeModelOption[] }
+
 export interface ForgeModelPickerProps {
   disabled?: boolean
   compact?: boolean
   preferFastEffort?: boolean
   preferredSelection?: ForgeModelSelection | null
   preferredKey?: string
-  onChange: (selection: ForgeModelSelection, meta: { available: boolean; label: string }) => void
+  onChange: (selection: ForgeModelSelection, meta: ForgeModelPickerMeta) => void
 }
 
 function resolveInitialModel(
@@ -361,7 +365,8 @@ export function ForgeModelPicker({
     }
   }, [catalog, searchQuery])
 
-  useEffect(() => {
+  // A new model label and the permissions for its recipient must paint together.
+  useLayoutEffect(() => {
     if (loading || !catalog?.available || !activeOption) {
       onChange({}, { available: false, label: "" })
       return
@@ -383,6 +388,12 @@ export function ForgeModelPicker({
       },
       {
         available: true,
+        preset_id: activeOption.preset_id,
+        outlineOptions: catalog?.models.filter(option => option.supports_outline_routing === true &&
+          !option.outline_routing_unsupported_reason && option.provider_kind === "hub" &&
+          option.provider_id && option.recipient_revision),
+        supports_outline_routing: activeOption.supports_outline_routing,
+        outline_routing_unsupported_reason: activeOption.outline_routing_unsupported_reason,
         label: `${activeOption.provider_name} · ${modelLabel(activeOption.display_name || activeOption.model_id)}`,
       },
     )

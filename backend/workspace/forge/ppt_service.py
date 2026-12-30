@@ -31,11 +31,12 @@ from .grounding import (
 )
 from . import llm_bridge
 from .llm_bridge import (
-    ForgeRuntimeTarget,
     resolve_forge_provider_runtime,
     try_parse_json_object,
 )
-from .models import ForgeModelSelectionMixin
+from .selection import collect_selection, finish_selection, selected_generation, selection_coverage
+from .quiz_budget import quiz_request
+from .models import ForgeModelSelectionMixin, GroundedCreateRequest
 from .visual_rasterizer import sanitize_svg_markup
 
 _LOGGER = logging.getLogger(__name__)
@@ -238,7 +239,8 @@ class PresentationOutlineResponse(BaseModel):
     slides: list[PresentationOutlineItem] = Field(default_factory=list)
 
 
-class PresentationCreateRequest(ForgeModelSelectionMixin):
+class PresentationCreateRequest(GroundedCreateRequest):
+    tool_kind = "presentation"
     title: str = Field(default="", max_length=120)
     source_ids: list[str] | None = Field(default=None, max_length=200)
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
@@ -1299,45 +1301,21 @@ async def convert_outline_to_deck(
         return get_presentation(conn, notebook_id, pres_id)
 
 
+@selected_generation(preview=True)
 async def preview_presentation_outline(
     store: WorkspaceStore,
     notebook_id: str,
     req: PresentationCreateRequest,
+    *, routing=None,
 ) -> PresentationOutlineResponse:
     with store.transaction(write=False) as conn:
-        effective_source_ids = (
-            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
-        )
         query_hint = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
-        target_err: WorkspaceError | None = None
-        try:
-            target = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-                prefer_fast=True,
-            )
-        except WorkspaceError as exc:
-            target = None
-            target_err = exc
-        budget = resolve_target_grounding_budget(target, 18, 6500)
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=effective_source_ids,
-            conversation_ids=req.conversation_ids,
-            requested_difficulty=req.difficulty,
-            allow_empty_evidence=req.allow_free_generation,
-            budget=budget,
-            query_hint=query_hint or None,
-            coverage_hint=req.extra_prompt.strip(),
+        target, budget, bundle, selection = collect_selection(
+            conn, notebook_id, req, resolve_forge_provider_runtime, collect_course_evidence,
+            hint=query_hint, prefer_fast=True, defaults=(18, 6500),
         )
-        if target_err is not None:
-            raise target_err
-        assert target is not None
+        routing.prepare(conn, target, None)
+    bundle = await finish_selection(store, notebook_id, routing, bundle, selection, collect_course_evidence)
 
     purpose_meta = PPT_PURPOSE_META.get(req.purpose, PPT_PURPOSE_META["lecture"])
     density_meta = PPT_DENSITY_META.get(req.density, PPT_DENSITY_META["balanced"])
@@ -1374,7 +1352,7 @@ async def preview_presentation_outline(
         step_max_tokens=10240,
         timeout_seconds=180.0,
     )
-    with llm_bridge.bind_forge_execution_plan(ol_plan):
+    with quiz_request(budget), llm_bridge.bind_forge_execution_plan(ol_plan):
         res = await llm_bridge.call_forge_llm_with_runtime(
             target,
             system_instructions=sys_prompt,
@@ -1384,6 +1362,7 @@ async def preview_presentation_outline(
             timeout_seconds=ol_plan.timeout_seconds,
             generation_params=ol_plan.to_generation_params(),
         )
+    routing.check()
     parsed = try_parse_json_object(res.text) or {}
     items = _parse_outline_items(_checked_pages(res, parsed.get("slides"), min_n, max_n))
     raw_outline_title = str(parsed.get("title") or "").strip()
@@ -1517,17 +1496,18 @@ def _planning_evidence(bundle: CourseEvidenceBundle, rendered: str, query: str) 
     return prefix + "\n\n".join(entries[k] for k in sorted(selected))
 
 
+@selected_generation
 async def create_presentation(
     store: WorkspaceStore,
     notebook_id: str,
     req: PresentationCreateRequest,
     *,
+    routing=None,
     on_stage: Any = None,
     on_presentation_saved: Callable[[PresentationResponse], None] | None = None,
 ) -> PresentationResponse:
     is_outline_only = req.output_mode == "outline_only"
     min_n, max_n, range_label = _resolve_slide_range(req)
-    is_long_deck_eligible = max_n > PPT_BATCH_THRESHOLD or (req.outline is not None and len(req.outline) > PPT_BATCH_THRESHOLD)
     if on_stage:
         on_stage(
             "collecting",
@@ -1537,40 +1517,12 @@ async def create_presentation(
         )
 
     with store.transaction(write=False) as conn:
-        effective_source_ids = (
-            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
-        )
         query_hint = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
-        target_err: WorkspaceError | None = None
-        try:
-            target: ForgeRuntimeTarget | None = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-            )
-        except WorkspaceError as exc:
-            target = None
-            target_err = exc
-        base_chunks = 32 if (is_outline_only or is_long_deck_eligible) else 20
-        base_chars = 15000 if (is_outline_only or is_long_deck_eligible) else 9500
-        budget = resolve_target_grounding_budget(target, base_chunks, base_chars)
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=effective_source_ids,
-            conversation_ids=req.conversation_ids,
-            requested_difficulty=req.difficulty,
-            allow_empty_evidence=req.allow_free_generation,
-            budget=budget,
-            query_hint=query_hint or None,
-            coverage_hint=req.extra_prompt.strip(),
+        target, budget, bundle, selection = collect_selection(
+            conn, notebook_id, req, resolve_forge_provider_runtime, collect_course_evidence,
+            hint=query_hint,
         )
-        if target_err is not None:
-            raise target_err
-        assert target is not None
+        routing.prepare(conn, target, None)
         names = source_names(conn, notebook_id)
         conv_titles = _resolve_conversation_titles(conn, notebook_id, bundle.conversation_ids)
         weakness_prompt = ""
@@ -1578,6 +1530,9 @@ async def create_presentation(
             from ..learning_profile import build_forge_weakness_focus_prompt
 
             weakness_prompt = build_forge_weakness_focus_prompt(conn, notebook_id)
+
+    bundle = await finish_selection(store, notebook_id, routing, bundle, selection, collect_course_evidence)
+    coverage = selection_coverage(bundle, routing, budget)
 
     purpose_meta = PPT_PURPOSE_META.get(req.purpose, PPT_PURPOSE_META["lecture"])
     density_meta = PPT_DENSITY_META.get(req.density, PPT_DENSITY_META["balanced"])
@@ -1676,7 +1631,7 @@ async def create_presentation(
             step_max_tokens=10240,
             timeout_seconds=180.0,
         )
-        with llm_bridge.bind_forge_execution_plan(bp_plan):
+        with quiz_request(budget), llm_bridge.bind_forge_execution_plan(bp_plan):
             plan_res = await llm_bridge.call_forge_llm_with_runtime(
                 target,
                 system_instructions=plan_sys,
@@ -1686,6 +1641,7 @@ async def create_presentation(
                 timeout_seconds=bp_plan.timeout_seconds,
                 generation_params=bp_plan.to_generation_params(),
             )
+        routing.check()
         plan_parsed = try_parse_json_object(plan_res.text) or {}
         master_plan = _parse_outline_items(_checked_pages(plan_res, plan_parsed.get("slides"), min_n, max_n))
         planned_title = (
@@ -1753,7 +1709,7 @@ async def create_presentation(
                 timeout_seconds=600.0,
                 compact_schema_contract=not use_strict_deck,
             )
-            with llm_bridge.bind_forge_execution_plan(batch_plan):
+            with quiz_request(budget), llm_bridge.bind_forge_execution_plan(batch_plan):
                 llm_res = await llm_bridge.call_forge_llm_with_runtime(
                     target,
                     system_instructions=batch_sys,
@@ -1763,6 +1719,7 @@ async def create_presentation(
                     timeout_seconds=batch_plan.timeout_seconds,
                     generation_params=batch_plan.to_generation_params(),
                 )
+            routing.check()
             parsed_batch = try_parse_json_object(llm_res.text) or {}
             if b_idx == 1 and not req.title.strip():
                 cand_t = reconcile_generated_title_count(str(parsed_batch.get("title") or ""), unit="页")
@@ -1812,7 +1769,7 @@ async def create_presentation(
             timeout_seconds=600.0,
             compact_schema_contract=not use_strict_deck,
         )
-        with llm_bridge.bind_forge_execution_plan(deck_plan):
+        with quiz_request(budget), llm_bridge.bind_forge_execution_plan(deck_plan):
             llm_res = await llm_bridge.call_forge_llm_with_runtime(
                 target,
                 system_instructions=sys_prompt,
@@ -1822,6 +1779,7 @@ async def create_presentation(
                 timeout_seconds=deck_plan.timeout_seconds,
                 generation_params=deck_plan.to_generation_params(),
             )
+        routing.check()
         parsed = try_parse_json_object(llm_res.text)
         lo, hi = (len(master_plan), len(master_plan)) if master_plan else (min_n, max_n)
         slides = _normalize_slides(_checked_pages(llm_res, (parsed or {}).get("slides"), lo, hi), planned_title)
@@ -1863,6 +1821,7 @@ async def create_presentation(
         "reasoning_effort": req.reasoning_effort,
     }
     meta_payload = {
+        "evidence_coverage": coverage,
         "provider": llm_res.provider_name,
         "model": llm_res.model,
         "source_filenames": bundle.source_filenames,
@@ -1872,6 +1831,7 @@ async def create_presentation(
         "refine_history": [],
     }
     with store.transaction(write=True) as conn:
+        routing.check(conn)
         llm_bridge.require_commit_login(llm_res)
         # All expansion batches receive the same evidence_text. The shorter
         # planning prompt only supplies the outline, never slide references.
@@ -1916,9 +1876,10 @@ async def create_presentation(
             req,
             on_stage=on_stage,
             target_label=target.display_label,
-            auto_snapshot=created,
+            auto_snapshot=created, routing=routing,
         )
 
+    routing.check()
     return created
 
 
@@ -1945,6 +1906,7 @@ async def complete_pending_presentation_visuals(
     on_stage: Any = None,
     target_label: str = "",
     auto_snapshot: PresentationResponse | None = None,
+    routing=None,
 ) -> PresentationResponse:
     """Complete only pending/failed decoupled SVG visuals on an already-saved presentation without rewriting slides."""
     with store.transaction(write=False) as conn:
@@ -1999,11 +1961,13 @@ async def complete_pending_presentation_visuals(
                 slide_no,
                 vis_req,
                 fail_soft=True,
-                auto_snapshot=original,
+                auto_snapshot=original, routing=routing,
             )
         except asyncio.CancelledError:
             raise
         except WorkspaceError as ws_exc:
+            if ws_exc.status in (401, 403, 409) or ws_exc.code == "forge_context_budget_exceeded":
+                raise
             if ws_exc.code in _PPT_TARGET_DELETED_CODES:
                 raise WorkspaceError(404, "forge_target_deleted", ws_exc.message or "目标演示文稿或幻灯片已被删除，配图任务已中止。") from ws_exc
             _LOGGER.warning("Optional PPT SVG for slide %s skipped: %s", slide_no, ws_exc)
@@ -2029,6 +1993,7 @@ async def generate_presentation_slide_visual(
     *,
     fail_soft: bool = False,
     auto_snapshot: PresentationResponse | None = None,
+    routing=None,
 ) -> PresentationResponse:
     """Independently generate, sanitize, and attach a decoupled SVG diagram for one slide."""
     req = req or PresentationVisualGenerateRequest()
@@ -2112,7 +2077,8 @@ async def generate_presentation_slide_visual(
             raise WorkspaceError(401, "provider_authorization_required", str(exc)) from exc
 
     try:
-        with llm_bridge.bind_forge_execution_plan(svg_plan):
+        svg_budget = resolve_target_grounding_budget(target, 1, 1000, budget_tier="standard", tool_kind="presentation")
+        with quiz_request(svg_budget), llm_bridge.bind_forge_execution_plan(svg_plan):
             llm_res = await llm_bridge.call_forge_llm_with_runtime(
                 target,
                 system_instructions=sys_prompt,
@@ -2121,6 +2087,8 @@ async def generate_presentation_slide_visual(
                 timeout_seconds=svg_plan.timeout_seconds,
                 generation_params=svg_plan.to_generation_params(),
             )
+        if routing:
+            routing.check()
         cleaned_svg = sanitize_svg_markup(llm_res.text)
         if not cleaned_svg:
             raise WorkspaceError(502, "forge_invalid_model_output", "模型未返回合法的 SVG 矢量图示，请重试。")
@@ -2128,6 +2096,8 @@ async def generate_presentation_slide_visual(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if isinstance(exc, WorkspaceError) and (exc.status in (401, 403, 409) or exc.code == "forge_context_budget_exceeded"):
+            raise
         if llm_bridge.is_fatal_auth_error(exc):
             raise
         if isinstance(exc, WorkspaceError) and exc.code in _PPT_TARGET_DELETED_CODES:
@@ -2140,6 +2110,8 @@ async def generate_presentation_slide_visual(
 
     # Check success and failure in the same write transaction as the update.
     with store.transaction(write=True) as conn:
+        if routing:
+            routing.check(conn)
         if llm_res is not None:
             llm_bridge.require_commit_login(llm_res)
         if expected_sub_login is not None:

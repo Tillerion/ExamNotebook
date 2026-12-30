@@ -67,6 +67,16 @@ async def _rank(recipient, title, documents):
     return sorted(range(len(documents)), key=lambda i: -scores[i])
 
 
+def preview_book_budget(store, notebook_id, book_id, selection):
+    from .book_service import chapter_material_budget, get_book_detail, resolve_book_runtime_target
+
+    with store.transaction(write=False) as conn:
+        book = get_book_detail(conn, notebook_id, book_id)
+        target = resolve_book_runtime_target(conn, book.config, selection, prefer_fast=False)
+        _, _, allowance = chapter_material_budget(book, target)
+        return allowance
+
+
 async def preview_chapter(request, store, notebook_id, book_id, chapter_id, payload: PreviewRequest):
     # The personal gateway itself connects over loopback. Never enter the local
     # ranking flow (including ticket lookup and expanded candidates) in cloud mode.

@@ -270,6 +270,12 @@ def strip_answers_for_blind_solve(markdown: str) -> str:
                 skipping_inline_ans = False
             else:
                 continue
+        inline = re.search(r"(?:\*\*)?(?:(?:参考答案|标准答案|答案|解析|详解)\s*(?:\*\*)?\s*[：:]|【(?:答案|解析|详解)】)", ln)
+        if inline:
+            if prefix := ln[:inline.start()].rstrip():
+                out.append(prefix)
+            skipping_inline_ans = True
+            continue
         out.append(ln)
     return "\n".join(out).strip()
 
@@ -971,6 +977,7 @@ async def _run_l3_blind_critic_exam(
     markdown: str,
     critic_target: ForgeRuntimeTarget,
     outcome: VerificationOutcome,
+    review_target: ForgeRuntimeTarget | None = None,
 ) -> list[VerificationIssue]:
     """Independent blind solve on answer-stripped exam stems, then compare against original answers."""
     outcome._reviewed.clear()
@@ -1001,6 +1008,10 @@ async def _run_l3_blind_critic_exam(
     )
     try:
         blind_user = stems_only[:20_000]
+        from .grounding import resolve_target_grounding_budget
+        from .quiz_budget import quiz_request
+        blind_budget = resolve_target_grounding_budget(critic_target, 24, 10000, budget_tier="standard",
+                                                        tool_kind="exam_paper")
         blind_plan = llm_bridge.plan_forge_execution(
             critic_target,
             task_profile="medium_content",
@@ -1010,7 +1021,7 @@ async def _run_l3_blind_critic_exam(
             step_max_tokens=16384,
             timeout_seconds=300.0,
         )
-        with llm_bridge.bind_forge_execution_plan(blind_plan):
+        with quiz_request(blind_budget), llm_bridge.bind_forge_execution_plan(blind_plan):
             blind_res = await llm_bridge.call_forge_llm_with_runtime(
                 critic_target,
                 system_instructions=blind_sys,
@@ -1061,7 +1072,7 @@ async def _run_l3_blind_critic_exam(
         )
         try:
             cmp_plan = llm_bridge.plan_forge_execution(
-                critic_target,
+                review_target or critic_target,
                 task_profile="short_structured",
                 system_instructions=cmp_sys,
                 user_prompt=cmp_user,
@@ -1071,7 +1082,7 @@ async def _run_l3_blind_critic_exam(
             )
             with llm_bridge.bind_forge_execution_plan(cmp_plan):
                 cmp_res = await llm_bridge.call_forge_llm_with_runtime(
-                    critic_target,
+                    review_target or critic_target,
                     system_instructions=cmp_sys,
                     user_prompt=cmp_user,
                     schema_name="forge_l3_reconcile",
@@ -1821,7 +1832,7 @@ async def verify_and_repair_exam_paper(
     if quality_mode == "deep":
         if on_stage:
             on_stage("critic", "正在由独立审题视角进行无答案盲解核验…", 80, effective_critic.display_label)
-        l3_issues = await _run_l3_blind_critic_exam(current_md, effective_critic, outcome)
+        l3_issues = await _run_l3_blind_critic_exam(current_md, effective_critic, outcome, gen_target)
         issues.extend(l3_issues)
 
     # Targeted local repair (up to 1 round for standard, 2 for deep; 0 calls when clean!)
@@ -1852,7 +1863,7 @@ async def verify_and_repair_exam_paper(
                 await _run_l2_sandbox_verification(current_md, modalities, gen_target, outcome, max_checks=6)
             )
         if quality_mode == "deep":
-            new_issues.extend(await _run_l3_blind_critic_exam(current_md, effective_critic, outcome))
+            new_issues.extend(await _run_l3_blind_critic_exam(current_md, effective_critic, outcome, gen_target))
         pending = _unrechecked_conflicts(issues, new_issues, outcome)
         issues = new_issues + pending
         if pending:

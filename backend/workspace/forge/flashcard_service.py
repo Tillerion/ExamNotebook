@@ -14,9 +14,11 @@ import uuid
 from fsrs import Card, Rating, Scheduler, State
 from pydantic import ValidationError
 
+from .selection import collect_selection, finish_selection, selected_generation, selection_coverage
+from .quiz_budget import quiz_request
 from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
-from ..preferences import resolve_effective_learning_profile
+from ..preferences import load_global_learning_settings, resolve_effective_learning_profile, save_global_learning_settings
 from .evidence_citations import generated_citations, source_names
 from .grounding import (
     ConfirmedSources,
@@ -35,6 +37,7 @@ from .llm_bridge import (
 from .models import (
     FlashcardCreateRequest,
     FlashcardDeckResponse,
+    FlashcardPlanRequest,
     FlashcardGenerateRequest,
     FlashcardResponse,
     FlashcardReviewRequest,
@@ -168,6 +171,41 @@ def _row_to_flashcard(row: sqlite3.Row, *, now_dt: datetime, with_intervals: boo
     )
 
 
+def _extra_today(conn: sqlite3.Connection, notebook_id: str, day: str) -> int:
+    row = conn.execute("SELECT value_json FROM workspace_settings WHERE key = ?",
+                       ("flashcard_extra:" + notebook_id,)).fetchone()
+    if row:
+        data = json.loads(row["value_json"])
+        if data["day"] == day:
+            return data["extra"]
+    return 0
+
+
+def update_flashcard_plan(
+    conn: sqlite3.Connection, notebook_id: str, request: FlashcardPlanRequest,
+) -> FlashcardDeckResponse:
+    # Compare and write in the same BEGIN IMMEDIATE transaction. Replaying +20
+    # (including after a lost response) must never grant another twenty cards.
+    now = datetime.now(timezone.utc)
+    day = now.date().isoformat()
+    settings = load_global_learning_settings(conn)
+    limit = settings.flashcard_daily_new_limit
+    extra = _extra_today(conn, notebook_id, day)
+    if (day, limit, extra) != (request.day, request.base_limit, request.base_extra):
+        raise WorkspaceError(409, "plan_changed", "学习日或额度已变化，请核对最新计划。")
+    if request.choice == "extra":
+        if not limit:
+            raise WorkspaceError(409, "unlimited", "当前新卡不限量，无需加练。")
+        conn.execute(
+            "INSERT OR REPLACE INTO workspace_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
+            ("flashcard_extra:" + notebook_id, json.dumps({"day": day, "extra": extra + 20}), utc_now()),
+        )
+    else:
+        settings.flashcard_daily_new_limit = request.choice
+        save_global_learning_settings(conn, settings)
+    return get_flashcard_deck(conn, notebook_id, now_dt=now)
+
+
 def compute_due_flashcards_snapshot(
     conn: sqlite3.Connection,
     notebook_id: str,
@@ -205,7 +243,8 @@ def compute_due_flashcards_snapshot(
             (notebook_id, today_start),
         ).fetchone()[0]
     )
-    remaining_new_quota = max(0, daily_new_limit - introduced_today)
+    extra = _extra_today(conn, notebook_id, now_dt.date().isoformat())
+    remaining_new_quota = max(0, daily_new_limit + extra - introduced_today) if daily_new_limit else None
 
     rows = conn.execute(
         """
@@ -229,8 +268,11 @@ def flashcard_deck_title(conn: sqlite3.Connection, notebook_id: str) -> str:
     return str(row["forge_deck_title"] or f"{row['title']} · FSRS 闪卡盒")
 
 
-def get_flashcard_deck(conn: sqlite3.Connection, notebook_id: str) -> FlashcardDeckResponse:
-    now_dt = datetime.now(timezone.utc)
+def get_flashcard_deck(
+    conn: sqlite3.Connection, notebook_id: str, *, now_dt: datetime | None = None,
+) -> FlashcardDeckResponse:
+    now_dt = now_dt or datetime.now(timezone.utc)
+    day = now_dt.date().isoformat()
     rows, due_queue_rows, new_rows, daily_new_limit, reviewed_today = compute_due_flashcards_snapshot(
         conn, notebook_id, now_dt=now_dt
     )
@@ -239,6 +281,8 @@ def get_flashcard_deck(conn: sqlite3.Connection, notebook_id: str) -> FlashcardD
     all_cards = [_row_to_flashcard(r, now_dt=now_dt, with_intervals=False) for r in rows]
 
     return FlashcardDeckResponse(
+        study_day=day,
+        extra_today=_extra_today(conn, notebook_id, day),
         title=flashcard_deck_title(conn, notebook_id),
         cards=all_cards,
         due_queue=due_queue,
@@ -454,11 +498,15 @@ def _card_front_digest(front: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+@selected_generation
 async def generate_flashcards_batch(
     store: WorkspaceStore,
     notebook_id: str,
     req: FlashcardGenerateRequest,
     *,
+    routing=None,
+    on_coverage: Callable[[dict[str, Any]], None] | None = None,
+    batch_scope_hint: str | None = None,
     on_stage: Any = None,
     confirmed_sources: ConfirmedSources | None = None,
     saved_fronts: frozenset[str] = frozenset(),
@@ -468,47 +516,15 @@ async def generate_flashcards_batch(
     if on_stage:
         on_stage("collecting", "正在读取课程资料…", 18, "")
     with store.transaction(write=False) as conn:
-        effective_source_ids = (
-            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
-        )
         fc_query = " ".join(
             p for p in (*(req.focus_tags or []), req.extra_prompt.strip()) if str(p).strip()
         )
-        target_err: WorkspaceError | None = None
-        try:
-            runtime_target = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-            )
-        except WorkspaceError as exc:
-            runtime_target = None
-            target_err = exc
-        fc_budget = resolve_target_grounding_budget(
-            runtime_target,
-            16,
-            7500,
-            follow_source=(req.count_mode == "auto"),
+        runtime_target, fc_budget, bundle, selection = collect_selection(
+            conn, notebook_id, req, resolve_forge_provider_runtime, collect_course_evidence,
+            hint=fc_query, scope_hint=batch_scope_hint, follow_source=req.count_mode == "auto", confirmed_sources=confirmed_sources,
         )
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=effective_source_ids,
-            conversation_ids=req.conversation_ids,
-            requested_difficulty=req.difficulty,
-            allow_empty_evidence=req.allow_free_generation,
-            budget=fc_budget,
-            confirmed_sources=confirmed_sources,
-            follow_source=(req.count_mode == "auto"),
-            query_hint=fc_query or None,
-            coverage_hint=req.extra_prompt.strip(),
-        )
-        if target_err is not None:
-            raise target_err
-        assert runtime_target is not None
+        if routing:
+            routing.prepare(conn, runtime_target, None)
         names = source_names(conn, notebook_id)
         weakness_prompt = ""
         if req.focus_weak_points:
@@ -516,6 +532,9 @@ async def generate_flashcards_batch(
 
             weakness_prompt = build_forge_weakness_focus_prompt(conn, notebook_id)
 
+    bundle = await finish_selection(store, notebook_id, routing, bundle, selection, collect_course_evidence)
+    if on_coverage:
+        on_coverage(selection_coverage(bundle, routing, fc_budget))
     diff_desc = DIFFICULTY_DESCRIPTIONS.get(
         bundle.effective_difficulty, DIFFICULTY_DESCRIPTIONS["default"]
     )
@@ -531,7 +550,7 @@ async def generate_flashcards_batch(
     )
     card_grounding_rule = (
         "自由制卡模式（最高优先级）：用户已显式开启不限课程资料的自由生成模式，请直接依据课程名称与用户补充提示词制作高质量闪卡；严禁以资料不匹配为由拒答。"
-        if req.allow_free_generation
+        if req.allow_free_generation and bundle.scope_mode == "balanced"
         else "严格要求：所有闪卡必须来源于下方提供的本课已索引资料或会话，禁止虚空编造。"
     )
     sys_prompt = (
@@ -545,7 +564,7 @@ async def generate_flashcards_batch(
         f"{STUDY_HINT_INSTRUCTION}\n"
         "请在 JSON 字段 `has_more` 中如实标记：若资料中仍有尚未覆盖的重要考点值得继续出卡则设为 `true`，若本批已基本覆盖完毕则设为 `false`。"
     )
-    if weakness_prompt:
+    if weakness_prompt and bundle.scope_mode == "balanced":
         sys_prompt = f"{sys_prompt}\n\n{weakness_prompt}"
 
     is_auto = req.count_mode == "auto"
@@ -615,24 +634,25 @@ async def generate_flashcards_batch(
             on_stage("generating", stage_msg, 48, runtime_target.display_label)
 
         try:
-            fc_plan = llm_bridge.plan_forge_execution(
-                runtime_target,
-                task_profile="batched_list",
-                system_instructions=sys_prompt,
-                user_prompt=user_prompt,
-                estimated_content_tokens=max(1800, min(6000, batch_request_count * 200)),
-                timeout_seconds=600.0,
-            )
-            with llm_bridge.bind_forge_execution_plan(fc_plan):
-                llm_res = await call_forge_llm_with_runtime(
+            with quiz_request(fc_budget):
+                fc_plan = llm_bridge.plan_forge_execution(
                     runtime_target,
+                    task_profile="batched_list",
                     system_instructions=sys_prompt,
                     user_prompt=user_prompt,
-                    json_schema=FLASHCARD_JSON_SCHEMA,
-                    schema_name="forge_flashcards_batch",
-                    timeout_seconds=fc_plan.timeout_seconds,
-                    generation_params=fc_plan.to_generation_params(),
+                    estimated_content_tokens=max(1800, min(6000, batch_request_count * 200)),
+                    timeout_seconds=600.0,
                 )
+                with llm_bridge.bind_forge_execution_plan(fc_plan):
+                    llm_res = await call_forge_llm_with_runtime(
+                        runtime_target,
+                        system_instructions=sys_prompt,
+                        user_prompt=user_prompt,
+                        json_schema=FLASHCARD_JSON_SCHEMA,
+                        schema_name="forge_flashcards_batch",
+                        timeout_seconds=fc_plan.timeout_seconds,
+                        generation_params=fc_plan.to_generation_params(),
+                    )
         except WorkspaceError as exc:
             if not seen_fronts:
                 raise
@@ -679,6 +699,8 @@ async def generate_flashcards_batch(
         finished = batch_idx == max_batches or (is_auto and (not has_more or len(drafts) < 3))
         with store.transaction(write=True) as conn:
             llm_bridge.require_commit_login(llm_res)
+            if routing:
+                routing.check(conn)
             resolve = generated_citations(conn, bundle, evidence_ctx, names)
             for draft, raw in zip(drafts, references):
                 citation = resolve(raw)

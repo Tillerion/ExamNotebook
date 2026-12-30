@@ -17,11 +17,11 @@ import { RichMarkdownDocument } from "../journal/v4/RichMarkdownDocument"
 import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import { ForgeBatchModal } from "./ForgeBatchModal"
 import { ForgeHandoffBanner, type ForgeLaunchIntent } from "./forgeLaunchIntent"
-import { ForgeModelPicker } from "./ForgeModelPicker"
+import { useForgeSelection, reportRequestId } from "./ForgeSelection"
+import { ForgeModelPicker, type ForgeModelPickerMeta } from "./ForgeModelPicker"
 import { DraftCardSkeleton, NotchSlider, SplitActionButton } from "../motion"
 import { PublishForgeSourceButton } from "./PublishForgeSourceButton"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
-import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
 import { useForgeContentZoom } from "./useForgeContentZoom"
 import {
   createReport,
@@ -111,14 +111,14 @@ export function CuratedReportView({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
-  const [modelAvailable, setModelAvailable] = useState(false)
-  const [modelLabel, setModelLabel] = useState("")
+  const [modelMeta, setModelMeta] = useState<ForgeModelPickerMeta>({ available: false, label: "" })
+  const [budgetTier, setBudgetTier] = useState<"standard" | "extended">("standard")
+  const { available: modelAvailable, label: modelLabel } = modelMeta
   const [batchModalOpen, setBatchModalOpen] = useState(false)
   const handleModelChange = useCallback(
-    (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
+    (sel: ForgeModelSelection, meta: ForgeModelPickerMeta) => {
       setModelSelection(sel)
-      setModelAvailable(meta.available)
-      setModelLabel(meta.label)
+      setModelMeta(meta)
     },
     [],
   )
@@ -240,35 +240,38 @@ export function CuratedReportView({
     if (focusAssetId && active) onTargetTitle?.(active.title)
   }, [focusAssetId, active, onTargetTitle])
 
+  const basePayload = {
+    title: title.trim() || undefined,
+    preset,
+    difficulty,
+    source_ids: selectedSourceIds,
+    extra_prompt: extraPrompt.trim(),
+    allow_free_generation: allowFreeGen,
+    budget_tier: budgetTier,
+    ...modelSelection,
+  }
+  const selection = useForgeSelection({
+    kind: "report", notebookId, modelMeta, modelSelection, modelsReady: modelAvailable,
+    selectedReadySources, selectedSourceIds, creatingMode, extraPrompt, allowFreeGen,
+    rankingHint: title.trim(),
+    busy, setError, setNotice, budgetTier, setBudgetTier, payload: basePayload,
+  })
+  const localPayload = () => {
+    const fingerprint = JSON.stringify({ notebookId, ...basePayload })
+    if (pendingRequestRef.current?.fingerprint !== fingerprint) {
+      pendingRequestRef.current = { fingerprint, key: reportRequestId() }
+    }
+    return { ...basePayload, client_request_id: pendingRequestRef.current.key }
+  }
+
   const handleGenerate = async () => {
+    if (busy || !modelAvailable || !selection.canSubmit) return
     setBusy(true)
     setError(null)
     setNotice(null)
-    const basePayload = {
-      title: title.trim() || undefined,
-      preset,
-      difficulty,
-      source_ids: selectedSourceIds,
-      extra_prompt: extraPrompt.trim(),
-      allow_free_generation: allowFreeGen,
-      ...modelSelection,
-    }
-    const fingerprint = JSON.stringify({ notebookId, ...basePayload })
-    let clientRequestId = pendingRequestRef.current?.fingerprint === fingerprint
-      ? pendingRequestRef.current.key
-      : ""
-    if (!clientRequestId) {
-      clientRequestId =
-        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? `rep_${crypto.randomUUID()}`
-          : `rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
-      pendingRequestRef.current = { fingerprint, key: clientRequestId }
-    }
-    const payload = {
-      ...basePayload,
-      client_request_id: clientRequestId,
-    }
     try {
+      const payload = selection.separate ? await selection.authorize() : localPayload()
+      if (!payload) return
       if (onStartForgeJob) {
         const presetLabel = REPORT_PRESETS.find((p) => p.value === preset)?.label ?? "精选报告"
         await onStartForgeJob(
@@ -439,17 +442,7 @@ export function CuratedReportView({
               selectedSourceIds={selectedSourceIds}
               onChange={setSelectedSourceIds}
             />
-            {selectedReadySources.length === selectedSourceIds.length && (
-              <EvidenceCoverageNotice
-                key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
-                notebookId={notebookId}
-                toolKind="report"
-                sourceIds={selectedSourceIds}
-                allowFreeGeneration={allowFreeGen}
-                queryHint={[title.trim(), extraPrompt.trim()].filter(Boolean).join(" ")}
-                modelSelection={modelSelection}
-              />
-            )}
+            {selection.budget}
             <ForgeHandoffBanner
               intent={launchIntent}
               target="report"
@@ -531,13 +524,14 @@ export function CuratedReportView({
             </label>
 
             </CustomOptions>
+            {selection.controls}
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{REPORT_PRESETS.find(p => p.value === preset)?.label ?? "报告大纲"}</PlanSummary>
               <div className="sn-forge-form-footer-actions">
                 <Button
                   type="button"
                   variant="outline"
-                  disabled={busy || !modelAvailable}
+                  disabled={busy || !modelAvailable || selection.separate}
                   onClick={() => setBatchModalOpen(true)}
                   data-allow-without-source="true"
                   data-testid="report-batch-open-btn"
@@ -548,7 +542,7 @@ export function CuratedReportView({
                 <Button
                   type="button"
                   variant="default"
-                  disabled={busy || !modelAvailable}
+                  disabled={busy || !modelAvailable || !selection.canSubmit}
                   onClick={() => void handleGenerate()}
                   data-testid="report-generate-btn"
                 >
@@ -567,6 +561,7 @@ export function CuratedReportView({
             sources={sources}
             initialSourceIds={selectedSourceIds}
             sharedConfig={{
+              budget_tier: budgetTier,
               preset,
               difficulty,
               allow_free_generation: allowFreeGen,

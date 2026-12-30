@@ -86,7 +86,7 @@ export function ModelSelectorBar({
               decorate={id=>{
                 const entry=models.find(m=>m.slug===id)
                 return entry?<><ProviderBrandIcon presetId="codex_siwc" size={16}/>
-                  {entry.supports_vision&&<small>视觉</small>}{entry.reasoning_efforts.length>0&&<small>推理</small>}</>:null
+                  {entry.supports_vision&&<small>视觉</small>}{entry.reasoning_efforts?.length>0&&<small>推理</small>}</>:null
               }}
               aria-label="选择订阅模型"
               disabled={!canInteractModelSelect}
@@ -154,13 +154,15 @@ export function ModelSelectorBar({
           ) : (
             <NotchSlider
               compact
+              mode="track"
+              commitOnRelease
+              key={activeSlug}
               ariaLabel="选择推理强度"
               disabled={disabled || loadingCatalog || !catalog?.available}
               value={availableEfforts.includes(activeEffort) ? activeEffort : availableEfforts[0]}
               options={availableEfforts.map((eff) => ({
                 value: eff,
-                label: formatReasoningEffortLabel(eff),
-                shortLabel: formatReasoningEffortLabel(eff),
+                label: eff === "auto" ? "自动" : formatReasoningEffortLabel(eff),
               }))}
               onChange={(eff) => onSelectEffort(eff)}
             />

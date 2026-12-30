@@ -28,6 +28,8 @@ from .llm_bridge import (
     is_high_reasoning_effort,
     resolve_forge_provider_runtime,
 )
+from .selection import collect_selection, finish_selection, selected_generation, selection_coverage
+from .quiz_budget import quiz_request
 from .models import (
     InteractiveHtmlArtifactResponse,
     InteractiveHtmlCreateRequest,
@@ -426,11 +428,13 @@ def _build_generation_system_prompt(
     return base
 
 
+@selected_generation
 async def create_interactive_html_artifact(
     store: WorkspaceStore,
     notebook_id: str,
     req: InteractiveHtmlCreateRequest,
     *,
+    routing=None,
     on_stage: Callable[[str, str, int, str], None] | None = None,
 ) -> InteractiveHtmlArtifactResponse:
     if on_stage:
@@ -443,39 +447,15 @@ async def create_interactive_html_artifact(
     with store.transaction(write=False) as conn:
         nb = require_notebook(conn, notebook_id)
         nb_title = str(nb["title"])
-        # Only legacy callers omitting both selectors use the course-wide default.
-        default_scope = not req.allow_free_generation and not (
-            {"source_ids", "conversation_ids"} & req.model_fields_set
+        target, html_budget, evidence, selection = collect_selection(
+            conn, notebook_id, req, resolve_forge_provider_runtime, collect_course_evidence,
+            hint=user_topic_hint, prefer_fast=True,
         )
-        target_err: WorkspaceError | None = None
-        try:
-            target = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-                prefer_fast=True,
-            )
-        except WorkspaceError as exc:
-            target = None
-            target_err = exc
-        html_budget = resolve_target_grounding_budget(target, 10, 5_000)
-        evidence = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=None if default_scope else req.source_ids,
-            conversation_ids=None if default_scope else req.conversation_ids,
-            allow_empty_evidence=req.allow_free_generation,
-            budget=html_budget,
-            query_hint=user_topic_hint or None,
-            coverage_hint=req.prompt.strip(),
-        )
-        if target_err is not None:
-            raise target_err
-        assert target is not None
+        routing.prepare(conn, target, None)
         skill_prompt = resolve_skills_prompt(conn, notebook_id, scope="html").prompt_block
+
+    evidence = await finish_selection(store, notebook_id, routing, evidence, selection, collect_course_evidence)
+    coverage = selection_coverage(evidence, routing, html_budget)
 
     system_instructions = _build_generation_system_prompt(
         skill_prompt, page_type=req.page_type, visual_style=visual_style
@@ -511,7 +491,7 @@ async def create_interactive_html_artifact(
         estimated_content_tokens=28000,
         timeout_seconds=html_timeout,
     )
-    with llm_bridge.bind_forge_execution_plan(html_plan):
+    with quiz_request(html_budget), llm_bridge.bind_forge_execution_plan(html_plan):
         llm_res = await call_forge_llm_with_runtime(
             target,
             system_instructions=system_instructions,
@@ -519,19 +499,22 @@ async def create_interactive_html_artifact(
             timeout_seconds=html_plan.timeout_seconds,
             generation_params=html_plan.to_generation_params(),
         )
+    routing.check()
     raw_html = extract_html_document(llm_res.text)
     if not raw_html or len(raw_html) < 120:
         raise WorkspaceError(502, "html_generation_empty", "模型未返回有效的 HTML 网页源码，请重试或更换模型。")
 
-    clean_html, verif_report = await _verify_and_auto_repair_html(
-        source_html=raw_html,
-        target=target,
-        system_instructions=system_instructions,
-        context_hint=user_topic,
-        auto_verify=req.auto_verify,
-        visual_style=visual_style,
-        on_stage=on_stage,
-    )
+    with quiz_request(html_budget):
+        clean_html, verif_report = await _verify_and_auto_repair_html(
+            source_html=raw_html,
+            target=target,
+            system_instructions=system_instructions,
+            context_hint=user_topic,
+            auto_verify=req.auto_verify,
+            visual_style=visual_style,
+            on_stage=on_stage,
+        )
+    routing.check()
     bundled = bundle_interactive_html(
         clean_html, mode="preview", initial_theme="light", visual_style=visual_style
     )
@@ -559,6 +542,7 @@ async def create_interactive_html_artifact(
         "reasoning_effort": target.reasoning_effort,
     }
     meta_dict = {
+        "evidence_coverage": coverage,
         "provider": llm_res.provider_name or target.display_label,
         "model": llm_res.model or target.model_id,
         "libs_inlined": bundled.libs_inlined,
@@ -568,6 +552,7 @@ async def create_interactive_html_artifact(
     verif_dict = verif_report.model_dump()
 
     with store.transaction(write=True) as conn:
+        routing.check(conn)
         llm_bridge.require_commit_login(llm_res)
         require_notebook(conn, notebook_id)
         conn.execute(

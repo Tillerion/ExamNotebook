@@ -23,6 +23,7 @@ export interface NotchSliderProps<T extends string | number = string> {
   compact?: boolean
   /** "track" always shows the draggable notched slider track; "auto" keeps legacy segmented bar for <=6 options. */
   mode?: "auto" | "track"
+  commitOnRelease?: boolean
   showHint?: boolean
   testId?: string
   className?: string
@@ -36,6 +37,7 @@ export function NotchSlider<T extends string | number = string>({
   disabled = false,
   compact = false,
   mode = "auto",
+  commitOnRelease = false,
   showHint = false,
   testId,
   className,
@@ -44,6 +46,7 @@ export function NotchSlider<T extends string | number = string>({
   const [dragRatio, setDragRatio] = useState<number | null>(null)
   const trackWrapRef = useRef<HTMLDivElement>(null)
   const activePointerIdRef = useRef<number | null>(null)
+  const touchStart = useRef<{ x: number; y: number; vertical: boolean } | null>(null)
   const rangeId = useId()
 
   if (options.length === 0) return null
@@ -53,7 +56,8 @@ export function NotchSlider<T extends string | number = string>({
   const maxIdx = Math.max(1, options.length - 1)
   const snappedRatio = options.length <= 1 ? 0 : activeIdx / maxIdx
   const visualRatio = dragRatio ?? snappedRatio
-  const activeOption = options[activeIdx] ?? options[0]
+  const previewIdx = commitOnRelease ? Math.round(visualRatio * (options.length - 1)) : activeIdx
+  const activeOption = options[previewIdx] ?? options[0]
 
   const selectIndex = (nextIdx: number) => {
     if (disabled) return
@@ -75,7 +79,7 @@ export function NotchSlider<T extends string | number = string>({
   }
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLInputElement>) => {
-    if (disabled || (event.pointerType === "mouse" && event.button !== 0)) return
+    if (disabled || activePointerIdRef.current !== null || (event.pointerType === "mouse" && event.button !== 0)) return
     event.preventDefault()
     event.currentTarget.focus({ preventScroll: true })
     try {
@@ -84,25 +88,38 @@ export function NotchSlider<T extends string | number = string>({
       /* synthetic events in jsdom may not register pointerId */
     }
     activePointerIdRef.current = event.pointerId
+    touchStart.current = commitOnRelease && event.pointerType === "touch"
+      ? { x: event.clientX, y: event.clientY, vertical: false } : null
     setDragging(true)
     const nextRatio = clientXToRatio(event.clientX)
     setDragRatio(nextRatio)
-    if (options.length > 1) {
+    if (!commitOnRelease && options.length > 1) {
       selectIndex(Math.round(nextRatio * (options.length - 1)))
     }
   }
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLInputElement>) => {
     if (activePointerIdRef.current !== event.pointerId || disabled) return
+    const start = touchStart.current
+    if (start && (start.vertical || Math.abs(event.clientY - start.y) > Math.max(7, Math.abs(event.clientX - start.x)))) {
+      start.vertical = true
+      setDragRatio(null)
+      return
+    }
     const nextRatio = clientXToRatio(event.clientX)
     setDragRatio(nextRatio)
-    if (options.length > 1) {
+    if (!commitOnRelease && options.length > 1) {
       selectIndex(Math.round(nextRatio * (options.length - 1)))
     }
   }
 
   const finishDrag = (event: ReactPointerEvent<HTMLInputElement>) => {
     if (activePointerIdRef.current !== event.pointerId) return
+    const start = touchStart.current
+    if (commitOnRelease && event.type === "pointerup" && !start?.vertical &&
+        (!start || Math.abs(event.clientY - start.y) <= Math.max(7, Math.abs(event.clientX - start.x)))) {
+      selectIndex(clientXToRatio(event.clientX) * (options.length - 1))
+    }
     try {
       if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId)
@@ -121,7 +138,7 @@ export function NotchSlider<T extends string | number = string>({
       className={`sn-notch-slider${compact ? " is-compact" : ""}${disabled ? " is-disabled" : ""}${className ? ` ${className}` : ""}`}
       data-testid={testId}
       data-dragging={dragging ? "true" : undefined}
-      data-value={String(activeOption.value)}
+      data-value={String(options[activeIdx].value)}
       style={
         {
           "--sn-notch-steps": options.length,
@@ -132,7 +149,7 @@ export function NotchSlider<T extends string | number = string>({
     >
       <div className="sn-notch-labels" role="group" aria-label={`${ariaLabel}快捷档位`}>
         {options.map((opt, idx) => {
-          const isActive = idx === activeIdx
+          const isActive = idx === previewIdx
           const isOptDisabled = disabled || Boolean(opt.disabled)
           return (
             <button
@@ -159,11 +176,14 @@ export function NotchSlider<T extends string | number = string>({
           min={0}
           max={Math.max(0, options.length - 1)}
           step={1}
-          value={activeIdx}
+          value={previewIdx}
+          style={commitOnRelease ? { touchAction: "pan-y" } : undefined}
           disabled={disabled}
           aria-label={ariaLabel}
           aria-valuetext={activeOption.label}
-          onChange={(e) => selectIndex(Number(e.target.value))}
+          onChange={(e) => {
+            if (!commitOnRelease || activePointerIdRef.current === null) selectIndex(Number(e.target.value))
+          }}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={finishDrag}
@@ -187,7 +207,7 @@ export function NotchSlider<T extends string | number = string>({
               <i
                 key={String(opt.value)}
                 className="sn-notch-dot"
-                data-passed={idx <= activeIdx ? "true" : undefined}
+                data-passed={idx <= previewIdx ? "true" : undefined}
                 data-disabled={opt.disabled ? "true" : undefined}
                 style={
                   {

@@ -187,3 +187,31 @@ def test_format_pageindex_tree_for_prompt_preserves_late_l1_chapters():
     # Chapter 24 MUST still appear even though total tree far exceeds max_chars!
     assert "第1章 主干章节" in prompt
     assert "第24章 主干章节" in prompt
+
+
+def test_lecture_slides_decimals_and_actual_parent():
+    def outline(*lines):
+        return extract_source_outline([ChunkDraft(ordinal=i, locator=SlideLocator(slide=i), text=t)
+                                       for i, t in enumerate(lines, 1)])
+    result = outline("第五讲 电流", "5.1 电阻", "例子", "3.14 米。", "第六讲 电压")
+    assert [(n["level"], n["chunk_end"]) for n in result] == [(1,4),(2,4),(3,3),(3,4),(1,5)]
+    assert result[1]["title"] == "5.1 电阻"
+    assert result[3]["title"].startswith("第 4 页")
+    assert [n["level"] for n in outline("第一章 基础","第一讲 电流","第二讲 电阻")] == [1,2,2]
+
+
+def test_continued_toc_stops_before_dense_prose():
+    from backend.workspace.knowledge.chunk import extract_toc_page_outline
+    texts = ["目录\n第一章 电路 .... 1\n1.1 电阻 .... 2", "第二章 信号 .... 3\n2.1 电压 .... 4",
+             "第一章 电路\n1.1 电阻\n" + "这段是正文。" * 60, "练习","第二章 信号","习题"]
+    nodes = extract_toc_page_outline([ChunkDraft(ordinal=i, locator=PdfLocator(page=i), text=t)
+                                      for i,t in enumerate(texts,1)])
+    assert [n["page_start"] for n in nodes] == [3,4,5,6]
+
+
+def test_scanned_pages_only_fallback_and_gap():
+    nodes = extract_source_outline([ChunkDraft(ordinal=i, locator=PdfLocator(page=i), text=text)
+        for i,text in [(1,"电荷守恒\n正负电荷"),(3,"能量转换\n电能与热能")]], filename="扫描.pdf")
+    assert nodes[0]["is_fallback_root"]
+    assert nodes[0]["missing_pages"] == [2]
+    assert nodes[1]["title"] == "电荷守恒" and nodes[2]["page_start"] == 3

@@ -29,12 +29,13 @@ import { Button } from "../../components/ui/button"
 import type { ForgeDifficulty } from "../settings/learningPersonalizationApi"
 import { ForgeHandoffBanner, type ForgeLaunchIntent } from "./forgeLaunchIntent"
 import { ForgeBatchModal } from "./ForgeBatchModal"
-import { ForgeModelPicker } from "./ForgeModelPicker"
+import { ForgeModelPicker, type ForgeModelPickerMeta } from "./ForgeModelPicker"
 import { DraftCardSkeleton, HoldConfirmButton, NotchSlider, SplitActionButton } from "../motion"
 import { ReaderSelectionToolbar } from "./ReaderSelectionToolbar"
 import { PublishForgeSourceButton } from "./PublishForgeSourceButton"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
-import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
+import { useForgeSelection } from "./ForgeSelection"
+import type { QuizBudgetTier } from "./forgeApi"
 import { NumberStepper } from "./NumberStepper"
 import { ExamPaperWebSheet } from "./ExamPaperWebSheet"
 import { ExamQuestionSelector } from "./ExamQuestionSelector"
@@ -175,17 +176,14 @@ export function ExamPaperView({
   const [notice, setNotice] = useState<string | null>(null)
   const [dismissedL3PaperId, setDismissedL3PaperId] = useState<string | null>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
-  const [modelAvailable, setModelAvailable] = useState(false)
-  const [modelLabel, setModelLabel] = useState("")
   const [batchModalOpen, setBatchModalOpen] = useState(false)
-  const handleModelChange = useCallback(
-    (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
-      setModelSelection(sel)
-      setModelAvailable(meta.available)
-      setModelLabel(meta.label)
-    },
-    [],
-  )
+  const [budgetTier, setBudgetTier] = useState<QuizBudgetTier>("standard")
+  const [modelMeta, setModelMeta] = useState<ForgeModelPickerMeta>({ available: false, label: "" })
+  const { available: modelAvailable, label: modelLabel } = modelMeta
+  const handleModelChange = useCallback((sel: ForgeModelSelection, meta: ForgeModelPickerMeta) => {
+    setModelSelection(sel)
+    setModelMeta(meta)
+  }, [])
 
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
   const selectedReadySources = sources.filter((source) => selectedSourceIds.includes(source.id))
@@ -353,6 +351,7 @@ export function ExamPaperView({
   const buildExamPayload = (confirmedBlueprint?: PropositionBlueprint | null) => ({
     title: title.trim() || undefined,
     source_ids: selectedSourceIds,
+    budget_tier: budgetTier,
     difficulty,
     creativity_level: creativityLevel,
     paper_count: paperCount,
@@ -371,14 +370,28 @@ export function ExamPaperView({
     ...modelSelection,
   })
 
+  const needsBlueprint = confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft
+  const selection = useForgeSelection({
+    kind: "exam_paper", notebookId, modelMeta, modelSelection, modelsReady, creatingMode,
+    selectedReadySources, selectedSourceIds, extraPrompt, rankingHint: title.trim(),
+    busy, setError, setNotice, budgetTier, setBudgetTier, allowFreeGen,
+    followSource: structureMode === "mimic_past_exam" && creativityLevel === 1,
+    payload: buildExamPayload(blueprintDraft), qualityMode, needsBlueprint, loadingBlueprint,
+  })
+  const canPlan = !selection.separate || !!selection.draftSelector
+  const draftScope = JSON.stringify([notebookId, referenceKey, confirmBlueprintFirst, buildExamPayload()])
+  useEffect(() => { setBlueprintDraft(null) }, [draftScope, setBlueprintDraft])
+  const submitting = useRef(false)
   const handlePreviewBlueprint = async () => {
-    if (!modelsReady) return
+    if (!modelsReady || !canPlan) return
     const applyPreview = beginPreview()
     setLoadingBlueprint(true)
     setError(null)
     setNotice(null)
     try {
-      const bp = await previewExamBlueprint(notebookId, buildExamPayload(null))
+      const bp = await previewExamBlueprint(notebookId, {
+        ...buildExamPayload(null), outline_selector: selection.draftSelector,
+      })
       if (!applyPreview(bp)) {
         setNotice("你已修改或取消草稿，本次生成结果未应用。")
         return
@@ -392,12 +405,14 @@ export function ExamPaperView({
   }
 
   const handleGenerate = async (confirmedBlueprint?: PropositionBlueprint | null) => {
-    if (!modelsReady) return
+    if (!modelsReady || submitting.current || !selection.canSubmit || needsBlueprint) return
+    submitting.current = true
     setBusy(true)
     setError(null)
     setNotice(null)
-    const payload = buildExamPayload(confirmedBlueprint)
     try {
+      const payload = selection.separate ? await selection.authorize() : buildExamPayload(confirmedBlueprint)
+      if (!payload) return
       if (onStartForgeJob) {
         const displayTitle =
           title.trim() ||
@@ -424,6 +439,7 @@ export function ExamPaperView({
     } catch (err) {
       setError(err instanceof Error ? err.message : "生成试卷失败")
     } finally {
+      submitting.current = false
       setBusy(false)
     }
   }
@@ -655,18 +671,7 @@ export function ExamPaperView({
                 selectedSourceIds={selectedSourceIds}
                 onChange={setSelectedSourceIds}
               />
-            {selectedReadySources.length === selectedSourceIds.length && (
-              <EvidenceCoverageNotice
-                key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
-                notebookId={notebookId}
-                toolKind="exam_paper"
-                sourceIds={selectedSourceIds}
-                allowFreeGeneration={allowFreeGen}
-                followSource={structureMode === "mimic_past_exam" && creativityLevel === 1}
-                queryHint={[title.trim(), extraPrompt.trim()].filter(Boolean).join(" ")}
-                modelSelection={modelSelection}
-              />
-            )}
+            {selection.budget}
 
             <ForgeHandoffBanner
               intent={launchIntent}
@@ -951,9 +956,6 @@ export function ExamPaperView({
             </div>
 
             <div className="sn-forge-form-group">
-
-
-
               <PropositionQualityPanel
                 targetKind="exam_paper"
                 qualityMode={qualityMode}
@@ -967,7 +969,7 @@ export function ExamPaperView({
                 onBlueprintDraftChange={setBlueprintDraft}
                 onRequestBlueprintPreview={() => void handlePreviewBlueprint()}
                 onConfirmAndGenerate={() => void handleGenerate(blueprintDraft)}
-                modelsReady={modelsReady}
+                modelsReady={modelsReady && (needsBlueprint ? canPlan : selection.canSubmit)}
                 loadingBlueprint={loadingBlueprint}
                 disabled={busy}
                 testIdPrefix="exam"
@@ -1014,13 +1016,14 @@ export function ExamPaperView({
                 />
               </label>
             </CustomOptions>
+            {selection.controls}
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelsReady}>{durationMinutes + " 分钟 · " + paperCount + " 套"}</PlanSummary>
               <div className="sn-forge-form-footer-actions">
                 <Button
                   type="button"
                   variant="outline"
-                  disabled={busy || loadingBlueprint || !modelsReady}
+                  disabled={busy || loadingBlueprint || !modelsReady || selection.separate}
                   onClick={() => setBatchModalOpen(true)}
                   data-allow-without-source="true"
                   data-testid="exam-batch-open-btn"
@@ -1031,7 +1034,7 @@ export function ExamPaperView({
                 <Button
                   type="button"
                   variant="default"
-                  disabled={busy || loadingBlueprint || !modelsReady}
+                  disabled={busy || loadingBlueprint || !modelsReady || !(needsBlueprint ? canPlan : selection.canSubmit)}
                   onClick={() => {
                     if (confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft) {
                       void handlePreviewBlueprint()
@@ -1066,6 +1069,7 @@ export function ExamPaperView({
             sources={sources}
             initialSourceIds={selectedSourceIds}
             sharedConfig={{
+              budget_tier: budgetTier,
               difficulty,
               creativity_level: creativityLevel,
               exam_style: examStyle,

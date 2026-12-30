@@ -9,7 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { usePreviewDraft } from "./usePreviewDraft"
 import { FileCheck2, Layers, ListChecks, Plus, Sparkles } from "lucide-react"
 import { Button } from "../../components/ui/button"
-import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
+import { useForgeSelection } from "./ForgeSelection"
 import { ForgeBatchModal } from "./ForgeBatchModal"
 import { QuizReader, quizAccuracy } from "./QuizReader"
 import type { ForgeTutorAttachment } from "./forgeApi"
@@ -22,7 +22,7 @@ import {
   resolveIntentQuizCounts,
   type ForgeLaunchIntent,
 } from "./forgeLaunchIntent"
-import { ForgeModelPicker } from "./ForgeModelPicker"
+import { ForgeModelPicker, type ForgeModelPickerMeta } from "./ForgeModelPicker"
 import { NotchSlider } from "../motion"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
 import { NumberStepper } from "./NumberStepper"
@@ -133,14 +133,13 @@ export function InteractiveQuizView({
   const [dismissedL3SessionId, setDismissedL3SessionId] = useState<string | null>(null)
   const [collectingKey, setCollectingKey] = useState<string | null>(null)
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
-  const [modelAvailable, setModelAvailable] = useState(false)
-  const [modelLabel, setModelLabel] = useState("")
+  const [modelMeta, setModelMeta] = useState<ForgeModelPickerMeta>({ available: false, label: "" })
+  const { available: modelAvailable, label: modelLabel } = modelMeta
   const [batchModalOpen, setBatchModalOpen] = useState(false)
   const handleModelChange = useCallback(
-    (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
+    (sel: ForgeModelSelection, meta: ForgeModelPickerMeta) => {
       setModelSelection(sel)
-      setModelAvailable(meta.available)
-      setModelLabel(meta.label)
+      setModelMeta(meta)
     },
     [],
   )
@@ -194,6 +193,7 @@ export function InteractiveQuizView({
   const criticCatalog = useCriticCatalog(qualityMode)
   const [criticOverride, setCriticOverride] = useState<CriticModelOverride>({})
   const modelsReady = mode === "mistake_retry" || (modelAvailable && isCriticReady(qualityMode, criticCatalog, criticOverride))
+  const [budgetTier, setBudgetTier] = useState<"standard" | "extended">("standard")
   const [blueprintDraft, setBlueprintDraft, beginPreview] = usePreviewDraft<PropositionBlueprint>()
   const [loadingBlueprint, setLoadingBlueprint] = useState(false)
   useTabWork(loadingBlueprint || !!blueprintDraft)
@@ -317,6 +317,13 @@ export function InteractiveQuizView({
     () => sessions.find((s) => s.id === (focusSessionId ?? activeId)) ?? null,
     [sessions, activeId, focusSessionId],
   )
+  const routingReason = (activeSession?.config.evidence_coverage as { routing_reason?: string })?.routing_reason
+  const fallbackMessage: Record<string, string> = {
+    timeout: "选材请求超时，可能已计费。本次已使用本地匹配。",
+    invalid_response: "选材返回格式无效，本次已使用本地匹配。",
+    unstructured_source_fallback: "目标或必读资料包含无目录资料，本次已使用本地匹配。",
+    incomplete_catalog_gap_fallback: "目录不完整，选材未找到依据。本次已使用本地匹配。",
+  }
   const verificationSummary = activeSession?.config.verification_summary as { l3_status?: string } | undefined
   useEffect(() => {
     if (focusSessionId && activeSession) onTargetTitle?.(activeSession.title)
@@ -324,6 +331,7 @@ export function InteractiveQuizView({
 
   const buildQuizPayload = (confirmedBlueprint?: PropositionBlueprint | null): QuizCreatePayload => ({
     mode,
+    budget_tier: mode === "mistake_retry" ? undefined : budgetTier,
     count_mode: mode === "mistake_retry" ? undefined : countMode,
     auto_strategy: mode === "mistake_retry" || countMode !== "auto" ? undefined : autoStrategy,
     max_total_count: mode === "mistake_retry" || countMode !== "auto" ? undefined : maxTotalCount,
@@ -342,6 +350,18 @@ export function InteractiveQuizView({
       : {}),
     ...(mode === "mistake_retry" ? {} : modelSelection),
   })
+
+  const needsBlueprint = confirmBlueprintFirst && qualityMode !== "fast" && !blueprintDraft
+  const selection = useForgeSelection({
+    kind: "quiz", notebookId, modelMeta, modelSelection, modelsReady, creatingMode,
+    selectedReadySources, selectedSourceIds, extraPrompt, busy, setError, setNotice,
+    budgetTier, setBudgetTier: tier => { setBudgetTier(tier); setBlueprintDraft(null) },
+    allowFreeGen, followSource: countMode === "auto" && autoStrategy === "follow_source",
+    payload: buildQuizPayload(blueprintDraft), disabled: mode === "mistake_retry",
+    qualityMode, needsBlueprint, loadingBlueprint,
+  })
+  const { separate, canSubmit } = selection
+  const submitting = useRef(false)
 
   const handlePreviewBlueprint = async () => {
     if (!modelsReady) return
@@ -364,12 +384,14 @@ export function InteractiveQuizView({
   }
 
   const handleCreate = async (confirmedBlueprint?: PropositionBlueprint | null) => {
-    if (!modelsReady) return
+    if (!modelsReady || !canSubmit || submitting.current) return
+    submitting.current = true
     setBusy(true)
     setError(null)
     setNotice(null)
-    const payload = buildQuizPayload(confirmedBlueprint)
     try {
+      const payload = separate ? await selection.authorize() : buildQuizPayload(confirmedBlueprint)
+      if (!payload) return
       if (mode !== "mistake_retry" && onStartForgeJob) {
         const total = requestedTotal
         const modeTag = mode === "mock" ? "模拟小测" : "即时刷题"
@@ -399,6 +421,7 @@ export function InteractiveQuizView({
     } catch (err) {
       setError(err instanceof Error ? err.message : "创建测验失败")
     } finally {
+      submitting.current = false
       setBusy(false)
     }
   }
@@ -548,6 +571,8 @@ export function InteractiveQuizView({
       </header></ReaderSlot>
 
       <ForgeNoticeStack>
+        {!creatingMode && routingReason && fallbackMessage[routingReason] &&
+          <ForgeNoticeBanner tone="info" autoDismissMs={0} message={fallbackMessage[routingReason]} />}
         {!creatingMode &&
           verificationSummary?.l3_status === "incomplete" &&
           dismissedL3SessionId !== (activeSession?.id ?? "__none__") && (
@@ -615,16 +640,7 @@ export function InteractiveQuizView({
                     selectedSourceIds={selectedSourceIds}
                     onChange={setSelectedSourceIds}
                   />
-                  {selectedReadySources.length === selectedSourceIds.length && <EvidenceCoverageNotice
-                    key={selectedReadySources.map(({ id, version }) => `${id}:${version}`).join(",")}
-                    notebookId={notebookId}
-                    toolKind="quiz"
-                    sourceIds={selectedSourceIds}
-                    allowFreeGeneration={allowFreeGen}
-                    followSource={countMode === "auto" && autoStrategy === "follow_source"}
-                    queryHint={extraPrompt}
-                    modelSelection={modelSelection}
-                  />}
+                  {selection.budget}
             </>}
             <ForgeHandoffBanner
               intent={launchIntent}
@@ -898,7 +914,7 @@ export function InteractiveQuizView({
                     onBlueprintDraftChange={setBlueprintDraft}
                     onRequestBlueprintPreview={() => void handlePreviewBlueprint()}
                     onConfirmAndGenerate={() => void handleCreate(blueprintDraft)}
-                    modelsReady={modelsReady}
+                    modelsReady={modelsReady && (!blueprintDraft || canSubmit)}
                     loadingBlueprint={loadingBlueprint}
                     disabled={busy}
                     testIdPrefix="quiz"
@@ -915,6 +931,7 @@ export function InteractiveQuizView({
                     />
                   </label>
                 </div>
+              {selection.controls}
               <label className="sn-forge-switch-row" data-testid="quiz-focus-weak-toggle">
                 <span className="sn-forge-switch-copy">
                   <strong>优先强化本课薄弱考点与对话盲区</strong>
@@ -941,7 +958,7 @@ export function InteractiveQuizView({
                   <Button
                     type="button"
                     variant="outline"
-                    disabled={busy || loadingBlueprint || !modelsReady || (countMode === "fixed" && requestedTotal === 0)}
+                    disabled={busy || separate || loadingBlueprint || !modelsReady || (countMode === "fixed" && requestedTotal === 0)}
                     onClick={() => setBatchModalOpen(true)}
                     data-allow-without-source="true"
                     data-testid="quiz-batch-open-btn"
@@ -955,7 +972,7 @@ export function InteractiveQuizView({
                   variant="default"
                   disabled={
                     busy ||
-                    loadingBlueprint ||
+                    loadingBlueprint || (!canSubmit && !needsBlueprint) ||
                     (mode !== "mistake_retry" &&
                       (!modelsReady || (countMode === "fixed" && requestedTotal === 0)))
                   }
@@ -995,6 +1012,7 @@ export function InteractiveQuizView({
             sources={sources}
             initialSourceIds={selectedSourceIds}
             sharedConfig={{
+              budget_tier: budgetTier,
               mode: mode === "mock" ? "mock" : "instant",
               count_mode: countMode,
               auto_strategy: autoStrategy,

@@ -29,7 +29,7 @@ SEMANTIC_MERGE_MIN_DOC_CHARS = 1_200
 _ATX_HEADING_RE = re.compile(r"^#{1,6}\s+")
 _HR_LINE_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
 _MAJOR_SECTION_RE = re.compile(
-    r"^(?:#{1,6}\s+|第[一二三四五六七八九十百0-9]+[章节讲篇部分]\b|[一二三四五六七八九十]+[、.]\s*|(?:chapter|section|part)\s+\d+)",
+    r"^(?:#{1,6}\s+|\d+\.\d+(?:\.\d+)?\s+|第\s*[一二三四五六七八九十百0-9]+\s*(?:章节|部分|[章节讲篇])|[一二三四五六七八九十]+[、.]\s*|(?:chapter|section|part)\s+\d+)",
     re.IGNORECASE,
 )
 _EXERCISE_HEADER_RE = re.compile(
@@ -305,7 +305,7 @@ def chunk_segments(
             combined_chars = prev_chars + 2 + para_chars
 
             starts_atx = bool(_ATX_HEADING_RE.match(first_line))
-            starts_major = bool(_MAJOR_SECTION_RE.match(first_line))
+            starts_major = is_section_heading(first_line)
             starts_new_exercise = bool(_EXERCISE_HEADER_RE.match(first_line))
             prev_is_atx = bool(_ATX_HEADING_RE.match(prev_first))
             prev_is_stub = bool(_PROBLEM_OR_ANSWER_STUB_RE.match(prev_first)) and prev_chars <= 220
@@ -380,8 +380,21 @@ def chunk_segments(
     return drafts
 
 
+def is_section_heading(line: str) -> bool:
+    if not _MAJOR_SECTION_RE.match(line):
+        return False
+    if re.match(r"^\d+\.", line):
+        tail = line.split(maxsplit=1)[-1]
+        return len(line) <= 64 and not re.search(
+            r"[。！？；，=]|^(?:\d|[+\-×÷%]|(?:kg|cm|mm|km|米|元|秒|倍|万元)(?:\s|$))", tail, re.I
+        )
+    return not re.match(r"^第\s*[\d一二三四五六七八九十百]+\s*[章节讲](?:中|的|所|里|将|是|介绍)", line)
+
+
 def _infer_heading_level(raw_line: str) -> int:
     stripped = raw_line.strip()
+    if stripped.startswith("第"):
+        stripped = re.sub(r"\s+", "", stripped)
     atx = re.match(r"^(#{1,6})\s+", stripped)
     if atx:
         return min(4, len(atx.group(1)))
@@ -519,15 +532,17 @@ def extract_toc_page_outline(
     for d in early_drafts:
         text = d.text or ""
         p_val = getattr(d.locator, "page", None)
-        has_marker = bool(_TOC_MARKER_RE.search(text[:240]))
         lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
-        chapter_hits = sum(
-            1 for ln in lines if _TOC_TOP_CHAPTER_RE.match(ln) or _TOC_SUBSECTION_RE.match(ln)
-        )
-        dotted_hits = sum(1 for ln in lines if re.search(r"(?:\.{3,}|…{2,})\s*\d{1,4}\s*$", ln))
-        is_toc_chunk = has_marker or dotted_hits >= 3 or (toc_pages_seen and chapter_hits >= 2) or chapter_hits >= 4
+        has_marker = any(_TOC_MARKER_RE.fullmatch(line) for line in lines[:4])
+        numbered = [line for line in lines if len(line) <= 120 and _TOC_TRAILING_PAGE_RE.search(line)
+                    and (_TOC_TOP_CHAPTER_RE.match(line) or _TOC_SUBSECTION_RE.match(line))]
+        dotted = sum(bool(re.search(r"(?:[.·•]{3,}|…{2,})\s*\d{1,4}$", line)) for line in numbered)
+        dense = len(numbered) * 2 >= len(lines) and sum(map(len, numbered)) * 2 >= len(text.strip()) - 12
+        is_toc_chunk = has_marker or (dense and (
+            dotted >= (1 if toc_pages_seen else 3) or len(numbered) >= (2 if toc_pages_seen else 4)
+        ))
         if not is_toc_chunk:
-            if toc_pages_seen and len(toc_entries) >= 6:
+            if toc_pages_seen and toc_entries:
                 break
             continue
         toc_pages_seen = True
@@ -535,6 +550,8 @@ def extract_toc_page_outline(
             max_toc_draft_page = max(max_toc_draft_page, p_val)
 
         for ln in lines:
+            if not has_marker and ln not in numbered:
+                continue
             if len(ln) > 120 or _TOC_MARKER_RE.fullmatch(ln):
                 continue
             m_page = _TOC_TRAILING_PAGE_RE.search(ln)
@@ -692,7 +709,7 @@ def extract_pdf_native_outline(
     fallback = extract_source_outline(
         drafts, filename=filename, source_kind="pdf", max_items=max_items
     )
-    toc_src = "fallback_root" if len(fallback) == 1 and fallback[0].get("is_fallback_root") else "heuristic"
+    toc_src = "fallback_root" if fallback and fallback[0].get("is_fallback_root") else "heuristic"
     return fallback, toc_src
 
 
@@ -715,6 +732,7 @@ def extract_source_outline(
     raw_items: list[dict[str, object]] = []
     seen_titles: set[tuple[str, int]] = set()
     seen_slides: set[int] = set()
+    has_parent = False
     for draft in drafts:
         if len(raw_items) >= max_items:
             break
@@ -723,15 +741,20 @@ def extract_source_outline(
             line = raw_line.strip()
             if not line or len(line) > 120:
                 continue
-            if _MAJOR_SECTION_RE.match(line):
+            if is_section_heading(line):
                 clean_title = re.sub(r"^#{1,6}\s+", "", line).strip()
                 key = (clean_title, draft.ordinal)
                 if clean_title and key not in seen_titles:
                     seen_titles.add(key)
                     matched_in_draft = True
+                    level = _infer_heading_level(line)
+                    if re.match(r"^第\s*[\d一二三四五六七八九十百]+\s*讲", clean_title):
+                        level = 2 if has_parent else 1
+                    elif level == 1:
+                        has_parent = True
                     node: dict[str, object] = {
                         "node_id": f"N{len(raw_items) + 1}",
-                        "level": _infer_heading_level(line),
+                        "level": level,
                         "title": clean_title[:120],
                         "ordinal": draft.ordinal,
                         "chunk_start": draft.ordinal,
@@ -762,7 +785,7 @@ def extract_source_outline(
                 raw_items.append(
                     {
                         "node_id": f"N{len(raw_items) + 1}",
-                        "level": 2,
+                        "level": 3,
                         "title": slide_title[:120],
                         "ordinal": draft.ordinal,
                         "chunk_start": draft.ordinal,
@@ -791,5 +814,23 @@ def extract_source_outline(
                 "locator": drafts[0].locator.model_dump(mode="json"),
             }
         )
+
+        # Never turn a missing physical page into a citation to the following page.
+        pages: dict[int, ChunkDraft] = {}
+        for draft in drafts:
+            page = getattr(draft.locator, "page", None)
+            if isinstance(page, int) and draft.text.strip():
+                pages.setdefault(page, draft)
+        if pages:
+            raw_items[0]["missing_pages"] = [n for n in range(1, min(max(pages), 10000) + 1) if n not in pages]
+            for page, draft in pages.items():
+                if len(raw_items) >= max_items:
+                    break
+                raw_items.append({
+                    "node_id": f"N{len(raw_items)+1}", "level": 3, "is_page_hint": True,
+                    "title": draft.text.strip().splitlines()[0][:64], "page_start": page,
+                    "ordinal": draft.ordinal, "chunk_start": draft.ordinal, "chunk_end": draft.ordinal,
+                    "locator": draft.locator.model_dump(mode="json"),
+                })
 
     return _populate_outline_spans_and_summaries(raw_items, drafts)

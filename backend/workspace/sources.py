@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -21,7 +22,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 import python_multipart
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 from python_multipart.exceptions import FormParserError, MultipartParseError
@@ -777,7 +778,29 @@ def _remove_dir_tree_with_retry(
     return False
 
 
+_cleanup_lock = threading.Lock()
+_cleaning: set[tuple[Path, str]] = set()
+
+
 def cleanup_deleted_source_artifacts(
+    store: WorkspaceStore, *, source_id: str, notebook_id: str, storage_key: str,
+    max_attempts: int = DELETE_BUSY_RETRIES,
+) -> bool:
+    # The periodic dispatcher and the post-response task may see the same job.
+    key = (store.root, source_id)
+    with _cleanup_lock:
+        if key in _cleaning:
+            return False
+        _cleaning.add(key)
+    try:
+        return _cleanup_claimed(store, source_id=source_id, notebook_id=notebook_id,
+                                storage_key=storage_key, max_attempts=max_attempts)
+    finally:
+        with _cleanup_lock:
+            _cleaning.discard(key)
+
+
+def _cleanup_claimed(
     store: WorkspaceStore,
     *,
     source_id: str,
@@ -799,6 +822,12 @@ def cleanup_deleted_source_artifacts(
 
     # Never touch files if any live source row references this source_id or storage_key.
     with store.transaction(write=False) as conn:
+        pending = conn.execute(
+            "SELECT 1 FROM source_cleanup_jobs WHERE source_id=? AND notebook_id=? AND storage_key=?",
+            (source_id, notebook_id, storage_key),
+        ).fetchone()
+        if not pending:
+            return False
         live_ref = conn.execute(
             "SELECT 1 FROM sources WHERE id = ? OR storage_key = ? LIMIT 1",
             (source_id, storage_key),
@@ -1831,6 +1860,7 @@ async def _ingest_staged_source(
     dependencies=[Depends(verify_workspace_action)],
 )
 def delete_source(
+    background_tasks: BackgroundTasks,
     notebook_id: UUID,
     source_id: UUID,
     request: Request,
@@ -1866,21 +1896,26 @@ def delete_source(
             (src_id, nb_id, storage_key, utc_now()),
         )
 
-    # Logical deletion is now durably committed; original bytes were untouched pre-commit.
-    # Attempt immediate idempotent cleanup; any failure keeps the durable cleanup job for retry.
-    with suppress(OSError, sqlite3.Error):
-        cleanup_deleted_source_artifacts(
-            store,
-            source_id=src_id,
-            notebook_id=nb_id,
-            storage_key=storage_key,
-        )
-
-    index_service = getattr(request.app.state, "index_service", None)
-    if index_service is not None and hasattr(index_service, "notify"):
-        index_service.notify()
-
+    # Pass no connection or request lease across the response boundary.
+    background_tasks.add_task(
+        _after_delete, request.app.state.workspace, store.root,
+        getattr(request.app.state, "index_service", None), src_id, nb_id, storage_key,
+    )
     return Response(status_code=204)
+
+
+def _after_delete(manager: WorkspaceManager, root: Path, index_service, src_id, nb_id, storage_key):
+    # A failed cleanup (including migration in progress) leaves the durable
+    # job for IndexQueueService. Never follow a switched workspace.
+    with suppress(Exception):
+        with manager.lease() as current:
+            if current.root == root:
+                cleanup_deleted_source_artifacts(
+                    current, source_id=src_id, notebook_id=nb_id, storage_key=storage_key,
+                )
+    if index_service is not None:
+        with suppress(Exception):
+            index_service.notify()
 
 
 def canvas_unchanged(request: Request, path: Path, headers: dict[str, str]) -> bool:

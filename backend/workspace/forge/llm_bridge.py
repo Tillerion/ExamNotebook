@@ -35,6 +35,8 @@ from ..providers.adapters import (
 )
 from ..providers.registry import (
     PRESET_BY_ID,
+    ProviderConfigResponse,
+    ProviderModelEntry,
     ProviderRuntimeConfig,
     get_codex_slot_model,
     get_provider_runtime,
@@ -422,6 +424,28 @@ def _read_db_model_snapshot(
     return preferred_pair, critic_pair, providers
 
 
+def outline_routing_unsupported_reason(
+    provider: ProviderConfigResponse | ProviderRuntimeConfig | None,
+    model: ProviderModelEntry | None,
+) -> str | None:
+    """Share channel eligibility without putting runtime secrets in the model catalog."""
+    from ...cloud import policy
+
+    if policy.CLOUD:
+        return "云端工作区暂不支持目录选材。"
+    if (provider is None or provider.preset_id != "deepseek" or provider.protocol != "openai_compat"
+            or provider.base_url.rstrip("/") != "https://api.deepseek.com/v1"
+            or not model or model.id != "deepseek-flash" or model.web_search_mode == "native"
+            or not is_text_chat_capable(model)):
+        return "仅支持固定直连的 DeepSeek Flash 作为独立选材模型。"
+    if not model.enabled or not provider.enabled or not provider.recipient_revision:
+        return "选材模型已停用或版本未知。"
+    authorized = provider.has_api_key if isinstance(provider, ProviderConfigResponse) else bool(provider.api_key)
+    if not authorized:
+        return "选材通道未授权。"
+    return None
+
+
 async def _assemble_forge_models_response(
     preferred_pair: tuple[str, str | None, str] | None,
     providers: list[Any],
@@ -461,6 +485,7 @@ async def _assemble_forge_models_response(
                 ForgeModelOption(
                     key=key,
                     provider_kind="codex_siwc",
+                    outline_routing_unsupported_reason=outline_routing_unsupported_reason(None, None),
                     provider_id=None,
                     preset_id="codex_siwc",
                     provider_name="Codex 官方订阅",
@@ -499,10 +524,13 @@ async def _assemble_forge_models_response(
                 default_key = key
             efforts = [str(e) for e in (getattr(m, "reasoning_efforts", None) or []) if str(e).strip()]
             def_effort = getattr(m, "default_reasoning_effort", None) or (efforts[0] if efforts else None)
+            reason = outline_routing_unsupported_reason(prov, m)
             options.append(
                 ForgeModelOption(
                     key=key,
                     provider_kind="hub",
+                    supports_outline_routing=reason is None,
+                    outline_routing_unsupported_reason=reason,
                     provider_id=prov.id,
                     recipient_revision=prov.recipient_revision,
                     preset_id=prov.preset_id,
@@ -878,8 +906,10 @@ def plan_forge_execution(
     enforce_fit: bool = True,
 ) -> ExecutionPlan:
     """Compute a unified ExecutionPlan for any ForgeRuntimeTarget."""
+    from .quiz_budget import verified_input
     return build_execution_plan(
         task_profile=task_profile,
+        estimated_input_tokens=verified_input(system_instructions, user_prompt),
         provider_kind=target.kind,
         cfg=target.cfg,
         model_id=target.model_id,
@@ -1124,7 +1154,9 @@ async def call_forge_llm_with_runtime(
                 )
                 http_budget.record_http()
                 try:
+                    from .quiz_budget import subscription_wire_options
                     res = await subscription.run_structured_response(
+                        **subscription_wire_options(active_plan, target.model_id),
                         input_items=[{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
                         instructions=system_instructions,
                         schema_name=effective_schema_name,
@@ -1200,6 +1232,9 @@ async def call_forge_llm_with_runtime(
                         attempt_idx,
                         http_attempts=http_budget.http_attempts,
                     ) from exc
+                except WorkspaceError:
+                    # A local dispatch guard has already classified this failure.
+                    raise
                 except Exception as exc:
                     raise _attach_retry_attempts(
                         WorkspaceError(

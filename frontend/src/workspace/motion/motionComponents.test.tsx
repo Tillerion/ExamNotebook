@@ -72,6 +72,31 @@ describe("UI Moments motion components", () => {
     expect(onChange).toHaveBeenCalledWith("high")
   })
 
+  it("release-only slider previews but never commits touch scrolling or cancellation", () => {
+    const onChange = vi.fn()
+    act(() => root.render(<NotchSlider mode="track" commitOnRelease value="low" ariaLabel="推理强度"
+      options={[{value:"low",label:"低"},{value:"high",label:"高"}]} onChange={onChange} />))
+    const input = container.querySelector("input")!
+    vi.spyOn(input.parentElement!, "getBoundingClientRect").mockReturnValue({left:0,width:200} as DOMRect)
+    const pointer = (type: string, x: number, y: number) => act(() => {
+      const e = new MouseEvent(type, {bubbles:true, clientX:x, clientY:y})
+      Object.assign(e, {pointerId:1, pointerType:"touch"})
+      input.dispatchEvent(e)
+    })
+    pointer("pointerdown",160,5)
+    pointer("pointermove",165,90)
+    pointer("pointerup",165,90)
+    pointer("pointerdown",170,2)
+    pointer("pointercancel",170,2)
+    pointer("pointerdown",10,2)
+    pointer("pointermove",130,2)
+    pointer("pointermove",175,2)
+    expect(input.getAttribute("aria-valuetext")).toBe("高")
+    expect(onChange).not.toHaveBeenCalled()
+    pointer("pointerup",175,2)
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("high")
+  })
+
   it("TagPicker adds presets, adds custom tags, blocks duplicates, and removes via Backspace or X", () => {
     let selected = ["概念不清"]
     const handleChange = vi.fn((next: string[]) => {

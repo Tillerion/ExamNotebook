@@ -29,6 +29,9 @@ from .grounding import (
     resolve_target_grounding_budget,
 )
 from . import llm_bridge
+from .selection import collect_selection, finish_selection, selected_generation, selection_coverage
+from .quiz_budget import quiz_request
+from .outline_router import OutlineRun
 from .llm_bridge import (
     call_forge_llm_with_runtime,
     resolve_critic_provider_runtime,
@@ -49,7 +52,7 @@ from .typst_compiler import (
     compile_exam_paper_pdf_with_meta,
     strip_inline_citation_noise,
 )
-from .verifier_service import VerificationOutcome, verify_and_repair_exam_paper
+from .verifier_service import VerificationOutcome, split_exam_body_and_answers, verify_and_repair_exam_paper
 
 QUESTION_TYPE_LABELS: dict[str, str] = {
     "single_choice": "单项选择题",
@@ -330,6 +333,11 @@ def _check_exam_content(
         if [len(nums) for _, nums in sections.values()] != [spec.count for spec in custom]:
             invalid("试卷各大题数量与自定义要求不一致")
         for (heading, _), spec in zip(sections.values(), custom):
+            each = re.search(r"每(?:小?题|道)\s*(\d+(?:\.\d+)?)\s*分", heading)
+            total = re.search(r"(?:共|合计|满分)\s*(\d+(?:\.\d+)?)\s*分", heading)
+            if ((each and abs(float(each[1]) - spec.points_each) > .001)
+                    or (total and abs(float(total[1]) - spec.count * spec.points_each) > .001)):
+                invalid(f"大题“{_section_label(spec)}”的分值与确认结构不一致")
             if _section_label(spec) not in heading and (
                 spec.type == "custom" or _infer_section_type(heading) != spec.type
             ):
@@ -442,6 +450,8 @@ def _build_exam_user_prompt(
             )
             first = last + 1
 
+    if bundle.scope_mode == "strict_scope":
+        lines.append("【严格限域】只可使用命题范围内的正文作为考查依据。原卷与解析仅供题型、分值和表述参考，禁止引用其范围外知识点。")
     if req.extra_prompt.strip():
         lines.append(f"\n【用户补充说明（请优先满足）】\n{req.extra_prompt.strip()}")
 
@@ -482,56 +492,127 @@ def _extract_stem_summaries(markdown: str, *, limit: int = 18) -> list[str]:
     return stems
 
 
-async def preview_exam_blueprint(
-    store: WorkspaceStore,
-    notebook_id: str,
-    req: ExamPaperCreateRequest,
-) -> PropositionBlueprint:
-    """Generate an editable Stage-1 proposition blueprint draft for user review before exam generation."""
-    with store.transaction(write=False) as conn:
-        effective_source_ids = (
-            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
-        )
-        exam_query = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
-        target_err: WorkspaceError | None = None
-        try:
-            runtime_target = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
+def _confirmed_sections(req, blueprint, sections):
+    if req.structure_mode == "custom":
+        return sections
+    if not req.blueprint or not blueprint or not blueprint.sections:
+        return []
+    # An approved plan may split generation only within the same limits as
+    # manually selected sections. Never fan out unreviewed model output.
+    if len(blueprint.sections) > 30 or any(s.count > 50 for s in blueprint.sections):
+        raise WorkspaceError(422, "invalid_input", "命题蓝图题量超限。")
+    if any(not s.points_each for s in blueprint.sections):
+        return []
+    try:
+        return [ExamSectionSpec(type=s.question_type, label=s.label, count=s.count, points_each=s.points_each)
+                for s in blueprint.sections]
+    except ValueError:
+        raise WorkspaceError(422, "invalid_input", "请检查蓝图中的题型、名称与分值。") from None
+
+
+async def _generate_sections(target, budget, system, prompt, title, answer_mode, confirmed, stage):
+    # Without a fixed structure, preserve the original single request that
+    # infers sections from the reference paper.
+    parts, keys = [], []
+    first = 1
+    for index, spec in enumerate(confirmed or [None], 1):
+        section_prompt = prompt
+        expected = 14000
+        if spec:
+            last = first + spec.count - 1
+            expected = min(32000, 900 + spec.count * 430 + round(spec.count * spec.points_each * 30))
+            if len(confirmed) > 1:
+                stage("generating", f"命制第 {index}/{len(confirmed)} 大题 · {_section_label(spec)}",
+                      42 + int(28 * (index - 1) / len(confirmed)), target.display_label)
+                section_prompt += (
+                    f"\n\n【分节输出】本次只生成第 {index} 大题：{_section_label(spec)}，"
+                    f"题号 {first} 至 {last}，每题 {spec.points_each:g} 分。只输出本节二级标题、题目和对应答案，"
+                    "按全卷题号连续编号，不重复总标题或其他大题。"
+                )
+        with quiz_request(budget):
+            plan = llm_bridge.plan_forge_execution(
+                target, task_profile="long_document", system_instructions=system,
+                user_prompt=section_prompt, estimated_content_tokens=expected, timeout_seconds=1200.0,
             )
-        except WorkspaceError as exc:
-            runtime_target = None
-            target_err = exc
-        budget = resolve_target_grounding_budget(runtime_target, 24, 6500)
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=effective_source_ids,
-            conversation_ids=req.conversation_ids,
-            requested_difficulty=req.difficulty,
-            allow_empty_evidence=req.allow_free_generation,
-            budget=budget,
-            query_hint=exam_query or None,
-            coverage_hint=req.extra_prompt.strip(),
-        )
-        if target_err is not None:
-            raise target_err
-        assert runtime_target is not None
-    sections = _resolve_sections(req)
+            with llm_bridge.bind_forge_execution_plan(plan):
+                result = await call_forge_llm_with_runtime(
+                    target, system_instructions=system, user_prompt=section_prompt,
+                    timeout_seconds=plan.timeout_seconds, generation_params=plan.to_generation_params(),
+                )
+        if result.truncated:
+            raise WorkspaceError(502, "forge_invalid_model_output", "试卷内容被截断，未保存此次生成结果。")
+        part = _sanitize_exam_markdown(result.text, title)
+        if len(confirmed) <= 1:
+            return part, result
+        _check_exam_content(part, answer_mode, [spec])
+        if [q.number for q in numbered_exam_blocks(part) if not q.is_key] != list(range(first, last + 1)):
+            raise WorkspaceError(502, "forge_invalid_model_output", "大题未按全卷题号连续编号。")
+        body, key = split_exam_body_and_answers(part)
+        parts.append(re.sub(r"^# [^\n]*\n", "", body).strip())
+        if key:
+            keys.append(key.partition("\n")[2].strip())
+        first = last + 1
+    if keys:
+        parts.append("## 参考答案\n\n" + "\n\n".join(keys))
+    return _sanitize_exam_markdown("\n\n".join(parts), title), result
+
+
+class ExamBlueprint(PropositionBlueprint):
+    exam_snapshot: str
+
+
+def _collect_exam(conn, notebook_id, req, confirmed_sources=None):
+    return collect_selection(
+        conn, notebook_id, req, resolve_forge_provider_runtime, collect_course_evidence,
+        confirmed_sources=confirmed_sources,
+        follow_source=req.structure_mode == "mimic_past_exam" and req.creativity_level == 1,
+        hint=" ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p),
+    )
+
+
+def _exam_critic(conn, target, req):
+    if req.quality_mode != "deep":
+        return None
+    return resolve_critic_provider_runtime(
+        conn, primary_target=target, critic_provider_kind=req.critic_provider_kind,
+        critic_provider_id=req.critic_provider_id, critic_recipient_revision=req.selected_critic_revision,
+        critic_model=req.critic_model, critic_reasoning_effort=req.critic_reasoning_effort,
+    )
+
+
+async def preview_exam_blueprint(store, notebook_id, req) -> ExamBlueprint:
+    if req.outline_confirmation:
+        raise WorkspaceError(409, "quiz_confirmation_changed", "请先生成蓝图，再确认选材。")
+    local = req.model_copy(update={"grounding_strategy": "local_scope", "outline_selector": None})
+    with store.transaction(write=False) as conn:
+        target, budget, bundle, _ = _collect_exam(conn, notebook_id, local)
+        guard = OutlineRun(store, notebook_id, local, None)
+        critic = _exam_critic(conn, target, local)
+        if req.outline_selector:
+            guard.bind_selector(conn, req.outline_selector, critic)
+        guard.freeze(conn, target, critic)
+        stamp = guard.exam_stamp()
     style_label = "全真模拟卷" if req.exam_style == "standard" else "模拟训练卷"
     title = req.title.strip() or f"{bundle.notebook_title} · {style_label}"
-    return await generate_exam_blueprint(bundle, req, sections, title, runtime_target)
+    with guard.bind(), quiz_request(budget):
+        draft = await generate_exam_blueprint(bundle, local, _resolve_sections(req), title, target)
+    with store.transaction(write=False) as conn:
+        guard.check(conn)
+    return ExamBlueprint(**draft.model_dump(), exam_snapshot=stamp)
 
 
-async def create_exam_paper(
+@selected_generation
+async def create_exam_paper(store, notebook_id, req, **kwargs):
+    return await _create_exam_paper(store, notebook_id, req, **kwargs)
+
+
+async def _create_exam_paper(
     store: WorkspaceStore,
     notebook_id: str,
     req: ExamPaperCreateRequest,
     *,
+    routing: OutlineRun | None = None,
+    shared=None,
     on_stage: Any = None,
     confirmed_sources: ConfirmedSources | None = None,
     avoid_stems: list[str] | None = None,
@@ -561,54 +642,15 @@ async def create_exam_paper(
 
     _stage("collecting", "正在收集课程已索引资料…", 14, "")
     with store.transaction(write=False) as conn:
-        effective_source_ids = (
-            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
-        )
-        exam_query = " ".join(p for p in (req.title.strip(), req.extra_prompt.strip()) if p)
-        target_err: WorkspaceError | None = None
-        try:
-            runtime_target = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-            )
-        except WorkspaceError as exc:
-            runtime_target = None
-            target_err = exc
-        follow_src = req.structure_mode == "mimic_past_exam" and int(req.creativity_level) == 1
-        budget = resolve_target_grounding_budget(runtime_target, 24, 10000, follow_source=follow_src)
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=effective_source_ids,
-            conversation_ids=req.conversation_ids,
-            requested_difficulty=req.difficulty,
-            allow_empty_evidence=req.allow_free_generation,
-            budget=budget,
-            confirmed_sources=confirmed_sources,
-            follow_source=follow_src,
-            query_hint=exam_query or None,
-            coverage_hint=req.extra_prompt.strip(),
-        )
-        if target_err is not None:
-            raise target_err
-        assert runtime_target is not None
-        critic_target = (
-            resolve_critic_provider_runtime(
-                conn,
-                primary_target=runtime_target,
-                critic_provider_kind=req.critic_provider_kind,
-                critic_provider_id=req.critic_provider_id,
-                critic_recipient_revision=req.selected_critic_revision,
-                critic_model=req.critic_model,
-                critic_reasoning_effort=req.critic_reasoning_effort,
-            )
-            if req.quality_mode == "deep"
-            else None
-        )
+        if shared:
+            runtime_target, budget, bundle, critic_target = shared[0]
+            if routing:
+                routing.check(conn)
+        else:
+            runtime_target, budget, bundle, inputs = _collect_exam(conn, notebook_id, req, confirmed_sources)
+            critic_target = _exam_critic(conn, runtime_target, req)
+            if routing:
+                routing.prepare(conn, runtime_target, critic_target)
         from ..skills import resolve_skills_prompt
 
         exam_skills = resolve_skills_prompt(conn, notebook_id, scope="exam")
@@ -618,6 +660,10 @@ async def create_exam_paper(
 
             weakness_prompt = build_forge_weakness_focus_prompt(conn, notebook_id)
 
+    if not shared:
+        bundle = await finish_selection(store, notebook_id, routing, bundle, inputs, collect_course_evidence)
+        if shared is not None:
+            shared.append((runtime_target, budget, bundle, critic_target))
     sections = _resolve_sections(req)
     total_score = _compute_total_score(sections)
     style_label = "全真模拟卷" if req.exam_style == "standard" else "模拟训练卷"
@@ -632,9 +678,10 @@ async def create_exam_paper(
             except Exception:
                 blueprint = None
         if blueprint is None:
-            blueprint = await generate_exam_blueprint(
-                bundle, req, sections, title, runtime_target, on_stage=_stage
-            )
+            with quiz_request(budget):
+                blueprint = await generate_exam_blueprint(
+                    bundle, req, sections, title, runtime_target, on_stage=_stage
+                )
 
     sys_prompt = _build_exam_system_prompt(
         req.exam_style,
@@ -660,43 +707,28 @@ async def create_exam_paper(
 
     _stage("generating", f"正在由 {runtime_target.display_label} 命制试卷…", 42, runtime_target.display_label)
 
-    exam_plan = llm_bridge.plan_forge_execution(
-        runtime_target,
-        task_profile="long_document",
-        system_instructions=sys_prompt,
-        user_prompt=user_prompt,
-        estimated_content_tokens=14000,
-        timeout_seconds=1200.0,
+    confirmed = _confirmed_sections(req, blueprint, sections)
+    final_markdown, llm_res = await _generate_sections(
+        runtime_target, budget, sys_prompt, user_prompt, title, req.answer_mode, confirmed, _stage,
     )
-    with llm_bridge.bind_forge_execution_plan(exam_plan):
-        llm_res = await call_forge_llm_with_runtime(
-            runtime_target,
-            system_instructions=sys_prompt,
-            user_prompt=user_prompt,
-            timeout_seconds=exam_plan.timeout_seconds,
-            generation_params=exam_plan.to_generation_params(),
-        )
-
-    if llm_res.truncated:
-        raise WorkspaceError(502, "forge_invalid_model_output", "试卷内容被截断，未保存此次生成结果。")
-    final_markdown = _sanitize_exam_markdown(llm_res.text, title)
     verification_outcome: VerificationOutcome | None = None
     if req.quality_mode != "fast":
-        verified_md, verification_outcome = await verify_and_repair_exam_paper(
-            final_markdown,
-            quality_mode=req.quality_mode,
-            answer_mode=req.answer_mode,
-            blueprint=blueprint,
-            gen_target=runtime_target,
-            critic_target=critic_target,
-            on_stage=_stage,
-        )
+        with quiz_request(budget):
+            verified_md, verification_outcome = await verify_and_repair_exam_paper(
+                final_markdown,
+                quality_mode=req.quality_mode,
+                answer_mode=req.answer_mode,
+                blueprint=blueprint,
+                gen_target=runtime_target,
+                critic_target=critic_target,
+                on_stage=_stage,
+            )
         final_markdown = _sanitize_exam_markdown(verified_md, title)
         if verification_outcome is not None:
             verification_outcome.require_no_conflicts()
 
     _check_exam_content(
-        final_markdown, req.answer_mode, sections if req.structure_mode == "custom" else None,
+        final_markdown, req.answer_mode, confirmed or None,
         approved_plan=blueprint if req.blueprint else None,
     )
     _stage("saving", "正在保存试卷…", 92, f"{llm_res.provider_name} · {llm_res.model}")
@@ -718,6 +750,7 @@ async def create_exam_paper(
         "creativity_level": req.creativity_level,
         "quality_mode": req.quality_mode,
         "paper_count": batch_total,
+        "evidence_coverage": selection_coverage(bundle, routing, budget),
         "batch_index": batch_index,
         "sections": [s.model_dump() for s in sections],
         "duration_minutes": req.duration_minutes,
@@ -749,6 +782,8 @@ async def create_exam_paper(
         meta_payload["batch_item_id"] = batch_provenance[1]
 
     with store.transaction(write=True) as conn:
+        if routing:
+            routing.check(conn)
         llm_bridge.require_commit_login(llm_res)
         if batch_provenance is not None:
             existing_row = conn.execute(
@@ -791,12 +826,14 @@ async def create_exam_paper(
     return _row_to_asset(row)
 
 
+@selected_generation
 async def create_exam_papers_batch(
     store: WorkspaceStore,
     notebook_id: str,
     req: ExamPaperCreateRequest,
     *,
     on_stage: Any = None,
+    routing: OutlineRun | None = None,
     saved_ids: tuple[str, ...] = (),
     on_paper_saved: Callable[[str], None] | None = None,
 ) -> list[ForgeAssetResponse]:
@@ -810,12 +847,14 @@ async def create_exam_papers_batch(
                 prior = get_exam_paper_asset(conn, notebook_id, asset_id)
                 created.append(prior)
                 avoid_stems.extend(_extract_stem_summaries(prior.content_markdown))
+    shared = []
     for idx in range(len(created) + 1, total + 1):
-        asset = await create_exam_paper(
+        asset = await _create_exam_paper(
             store,
             notebook_id,
             req,
             on_stage=on_stage,
+            routing=routing, shared=shared,
             avoid_stems=avoid_stems if avoid_stems else None,
             batch_index=idx,
             batch_total=total,

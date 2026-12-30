@@ -22,6 +22,7 @@ it("does not reauthorize a changed endpoint on directory refresh or preference r
     critic_slot_key: key, critic_slot_label: "Fixture",
     models: [{
       key, provider_kind: "hub", provider_id: "fixture", provider_name: "Fixture", model_id: "custom",
+      supports_outline_routing: false, outline_routing_unsupported_reason: "本地命令行",
       recipient_revision: revision, display_name: "Custom", reasoning_efforts: [],
       default_reasoning_effort: null, is_default: true,
     }],
@@ -31,7 +32,7 @@ it("does not reauthorize a changed endpoint on directory refresh or preference r
     await act(async () => root.render(<><ForgeModelPicker onChange={change} /><Critic /></>))
     expect(criticReady).toBe(true)
     expect(change).toHaveBeenLastCalledWith(expect.objectContaining({ recipient_revision: "original" }),
-      expect.objectContaining({ available: true }))
+      expect.objectContaining({ available: true, supports_outline_routing: false, outline_routing_unsupported_reason: "本地命令行" }))
     publish("replacement")
     await act(async () => { window.dispatchEvent(new Event(DIRECTORY_READY)) })
     expect(criticReady).toBe(false)

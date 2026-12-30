@@ -1,4 +1,4 @@
-import { apiFetch as fetch } from "../../cloud/client"
+import { fetchWithMessage as fetch } from "../networkError"
 import { parseStorageError, WORKSPACE_ACTION_HEADER } from "../settings/storageApi"
 
 export interface ObsidianVaultItem {

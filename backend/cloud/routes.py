@@ -149,6 +149,7 @@ GET,POST /notebooks/:id/forge/flashcards
 DELETE,PATCH /notebooks/:id/forge/flashcards/:id
 POST /notebooks/:id/forge/flashcards/:id/review
 POST /notebooks/:id/forge/flashcards/generate
+POST /notebooks/:id/forge/flashcards/plan
 GET,POST /notebooks/:id/forge/folders/:kind
 DELETE,PATCH /notebooks/:id/forge/folders/:kind/:id
 GET,POST /notebooks/:id/forge/html-artifacts

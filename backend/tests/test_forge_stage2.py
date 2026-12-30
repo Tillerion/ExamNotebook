@@ -762,3 +762,49 @@ def test_mixed_quiz_survives_application_restart(tmp_path, monkeypatch):
         assert session["status"] == "completed" and not session["pending_short"]
         with app.state.workspace.lease() as store, store.transaction(write=False) as conn:
             assert conn.execute("SELECT count(*) FROM forge_quiz_attempts WHERE notebook_id=?", (nb,)).fetchone()[0] == 3
+
+
+def test_flashcard_plan_extra_is_day_and_course_scoped_and_rejects_stale_writes(isolated_client):
+    from datetime import datetime, timedelta, timezone
+    from backend.workspace.forge.flashcard_service import compute_due_flashcards_snapshot
+
+    client, ws = isolated_client
+    a, b = [client.post("/api/v1/notebooks", json={"title": title}, headers=WRITE).json()["id"]
+            for title in ("电路", "信号")]
+    path = f"/api/v1/notebooks/{a}/forge/flashcards"
+    for i in range(32):
+        client.post(path, headers=WRITE, json={"front": f"问题{i}", "back": "答案"}).raise_for_status()
+    def change(deck, value):
+        return client.post(path + "/plan", headers=WRITE, json={
+            "day": deck["study_day"], "base_limit": deck["daily_new_limit"],
+            "base_extra": deck["extra_today"], "choice": value,
+        })
+
+    deck = client.get(path).json()
+    limited = change(deck, 10).json()
+    assert limited["due_count"] == 10
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: change(limited, "extra"), range(2)))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    more = next(r.json() for r in results if r.status_code == 200)
+    assert (more["due_count"], more["daily_new_limit"], more["extra_today"]) == (30, 10, 20)
+    assert change(limited, "extra").status_code == 409
+    assert change({**more, "study_day": "2000-01-01"}, "extra").status_code == 409
+    for invalid in (1000, False, "0", 10.0):
+        assert change(more, invalid).status_code == 422
+    client.put("/api/v1/settings/learning", headers=WRITE, json={"forge_default_difficulty": "L3"}).raise_for_status()
+    assert client.get("/api/v1/settings/learning").json()["flashcard_daily_new_limit"] == 10
+    assert client.get(path).json()["due_count"] == 30
+    other = client.get(path.replace(a, b)).json()
+    assert (other["daily_new_limit"], other["extra_today"]) == (10, 0)
+    with ws.lease() as store, store.transaction() as conn:
+        tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+        assert len(compute_due_flashcards_snapshot(conn, a, now_dt=tomorrow)[1]) == 10
+    unlimited = change(more, 0).json()
+    assert unlimited["due_count"] == 32 and unlimited["reviewed_today"] == 0
+    assert change(unlimited, 20).json()["daily_new_limit"] == 20
+    assert client.get("/api/v1/settings/learning").json()["forge_default_difficulty"] == "L3"
+    from backend.cloud.routes import permitted
+    assert permitted("POST", path + "/plan", personal=True)
+    assert not permitted("POST", path + "/plan", personal=False)

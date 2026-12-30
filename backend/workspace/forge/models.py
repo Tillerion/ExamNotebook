@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, Field, StrictBool, UUID4, model_validator
+from pydantic import BaseModel, Field, StrictBool, UUID4, field_validator, model_validator
 
 from ..preferences import ForgeDifficulty, QuizQuestionCounts
 
@@ -53,7 +53,7 @@ TutorQuestionSelection = ExamQuestionSelection | StudyQuestionSelection
 
 
 _SCOPE_KEYS = {
-    "source_ids", "conversation_ids", "allow_free_generation",
+    "source_ids", "conversation_ids", "allow_free_generation", "required_source_ids",
     # The chat API and the UI use different names for the same selection.
     "selected_source_ids", "pin_source_ids", "sourceIds", "conversationIds", "allowFreeGeneration", "selectedSourceIds",
 }
@@ -111,6 +111,42 @@ class ForgeVerificationMixin(BaseModel):
         return (self.critic_recipient_revision or "") if self.critic_provider_id else None
 
 
+class QuizOutlineSelector(BaseModel, extra="forbid"):
+    provider_id: str = Field(min_length=1, max_length=120)
+    recipient_revision: str = Field(min_length=1, max_length=128)
+    model: str = Field(min_length=1, max_length=120)
+    query: str = Field(min_length=1, max_length=800)
+
+
+class QuizOutlineConfirm(BaseModel, extra="forbid"):
+    preview_id: str = Field(min_length=32, max_length=96)
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirmed: StrictBool
+
+
+MEDIA_TOOLS = frozenset({"interactive_html", "audio_overview", "presentation"})
+SELECTION_TOOLS = MEDIA_TOOLS | frozenset({"quiz", "exam_paper", "report", "mindmap", "flashcards"})
+
+
+class GroundedCreateRequest(ForgeModelSelectionMixin):
+    # Bound by the endpoint, never by a client-supplied discriminator.
+    tool_kind: ClassVar[str]
+
+    @property
+    def implicit_source_scope(self) -> bool:
+        # HTML historically uses [] as its default and distinguishes omitted selectors.
+        omitted = self.source_ids is None or (
+            self.tool_kind == "interactive_html" and not ({"source_ids", "conversation_ids"} & self.model_fields_set)
+        )
+        return omitted and not self.allow_free_generation and not self.conversation_ids
+
+    outline_selector: QuizOutlineSelector | None = None
+    outline_confirmation: str | None = Field(default=None, min_length=32, max_length=96, repr=False)
+    budget_tier: Literal["standard", "extended"] = "standard"
+    grounding_strategy: Literal["budget_only", "local_scope", "llm_outline"] = "local_scope"
+    required_source_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
 class ExamSectionSpec(BaseModel):
     type: ExamQuestionType
     label: str = Field(default="", max_length=60)
@@ -118,7 +154,8 @@ class ExamSectionSpec(BaseModel):
     points_each: float = Field(default=4.0, gt=0, le=100)
 
 
-class ExamPaperCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
+class ExamPaperCreateRequest(GroundedCreateRequest, ForgeVerificationMixin):
+    tool_kind = "exam_paper"
     title: str = Field(default="", max_length=120)
     source_ids: list[str] | None = Field(default=None, max_length=200)
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
@@ -215,7 +252,8 @@ class QuizQuestion(BaseModel):
     source_key_evidence: str = ""
 
 
-class QuizCreateRequest(ForgeModelSelectionMixin, ForgeVerificationMixin):
+class QuizCreateRequest(GroundedCreateRequest, ForgeVerificationMixin):
+    tool_kind = "quiz"
     title: str = Field(default="", max_length=120)
     mode: QuizMode = "instant"
     count_mode: QuizCountMode = "fixed"
@@ -398,7 +436,8 @@ class FlashcardUpdateRequest(BaseModel):
 FlashcardCountMode = Literal["fixed", "auto"]
 
 
-class FlashcardGenerateRequest(ForgeModelSelectionMixin):
+class FlashcardGenerateRequest(GroundedCreateRequest):
+    tool_kind = "flashcards"
     count: int = Field(default=8, ge=1, le=200)
     count_mode: FlashcardCountMode = "fixed"
     focus_tags: list[str] = Field(default_factory=list, max_length=32)
@@ -445,7 +484,24 @@ class FlashcardResponse(BaseModel):
     updated_at: str
 
 
+class FlashcardPlanRequest(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    day: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    base_limit: int = Field(ge=0, le=200)
+    base_extra: int = Field(ge=0)
+    choice: Literal[0, 10, 20, 50, 100, "extra"]
+
+    @field_validator("choice", mode="before")
+    @classmethod
+    def validate_choice(cls, value: Any) -> Any:
+        if value != "extra" and type(value) is not int:
+            raise ValueError("请选择整数额度或今日加练")
+        return value
+
+
 class FlashcardDeckResponse(BaseModel):
+    study_day: str
+    extra_today: int
     title: str = ""
     cards: list[FlashcardResponse]
     due_queue: list[FlashcardResponse]
@@ -466,7 +522,8 @@ ReportPreset = Literal[
 ]
 
 
-class ReportCreateRequest(ForgeModelSelectionMixin):
+class ReportCreateRequest(GroundedCreateRequest):
+    tool_kind = "report"
     title: str = Field(default="", max_length=120)
     preset: ReportPreset = "core_keypoints"
     difficulty: ForgeDifficulty | None = None
@@ -494,7 +551,8 @@ MindMapLayoutType = Literal[
 MindMapStyleType = Literal["card", "line"]
 
 
-class MindMapCreateRequest(ForgeModelSelectionMixin):
+class MindMapCreateRequest(GroundedCreateRequest):
+    tool_kind = "mindmap"
     title: str = Field(default="", max_length=120)
     difficulty: ForgeDifficulty | None = None
     layout: MindMapLayoutType = "mindMap"
@@ -541,6 +599,8 @@ class BookmarkResponse(BaseModel):
 
 
 class ForgeModelOption(BaseModel):
+    supports_outline_routing: bool = False
+    outline_routing_unsupported_reason: str | None = None
     key: str
     provider_kind: ForgeProviderKind
     provider_id: str | None = None
@@ -634,7 +694,13 @@ InteractiveHtmlVisualStyle = Literal["lab", "editorial", "studio"]
 InteractiveHtmlFeature = Literal["math", "interactive_charts", "sliders", "animation", "quiz"]
 
 
-class InteractiveHtmlCreateRequest(ForgeModelSelectionMixin):
+class InteractiveHtmlCreateRequest(GroundedCreateRequest):
+    tool_kind = "interactive_html"
+
+    @property
+    def extra_prompt(self) -> str:
+        return self.prompt
+
     title: str | None = Field(default=None, max_length=120)
     prompt: str = Field(default="", max_length=2400)
     page_type: InteractiveHtmlPageType = "auto"
@@ -701,6 +767,8 @@ class ForgeJobCreateRequest(BaseModel):
     @classmethod
     def check_scope_location(cls, data: Any) -> Any:
         allowed = {"payload.source_ids", "payload.conversation_ids", "payload.allow_free_generation"}
+        if isinstance(data, dict) and isinstance(data.get("kind"), str) and data["kind"] in SELECTION_TOOLS:
+            allowed.add("payload.required_source_ids")
         if wrong := misplaced_scope(data, allowed):
             raise ValueError(
                 f"选源字段 {wrong} 无效。请在 payload 内指定 source_ids、conversation_ids 和 allow_free_generation。"
@@ -713,15 +781,20 @@ class ForgeJobRetryRequest(_ForgeScopeRequest):
 
 
 class ForgeEvidenceCoverageRequest(ForgeModelSelectionMixin):
+    budget_tier: Literal["standard", "extended"] = "standard"
+    grounding_strategy: Literal["budget_only", "local_scope", "llm_outline"] = "local_scope"
+    required_source_ids: list[str] = Field(default_factory=list, max_length=200)
     tool_kind: ForgeArtifactKind = "quiz"
     source_ids: list[str] | None = Field(default=None, max_length=200)
     conversation_ids: list[str] | None = Field(default=None, max_length=200)
     allow_free_generation: StrictBool = False
     follow_source: bool = False
     query_hint: str = Field(default="", max_length=2000)
+    ranking_hint: str = Field(default="", max_length=2000)
 
 
 class SourceCoverageItem(BaseModel):
+    scope_excluded: bool = False
     source_id: str
     title: str
     total_chars: int
@@ -733,6 +806,17 @@ class SourceCoverageItem(BaseModel):
 
 
 class ForgeEvidenceCoverageResponse(BaseModel):
+    scope_source_count: int | None = None
+    scope_available_chars: int | None = None
+    scope_mode: str = "balanced"
+    scope_note: str = ""
+    parse_warnings: list[str] = Field(default_factory=list)
+    budget_tokens: int | None = None
+    budget_note: str = ""
+    budget_tier: str | None = None
+    estimated_evidence_tokens: int | None = None
+    model_warning: str = ""
+    chapter_gaps: list[str] = Field(default_factory=list)
     source_count: int = 0
     total_available_chars: int = 0
     included_chars: int = 0

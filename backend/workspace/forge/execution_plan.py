@@ -230,6 +230,10 @@ def estimate_text_tokens(text: str) -> int:
     return max(1, int(math.ceil(cjk_count * 1.25 + non_cjk * 0.34)))
 
 
+def profile_output_ceiling(profile: TaskProfile) -> int:
+    return int(_PROFILE_DEFAULTS[profile]["step_max_tokens"])
+
+
 def infer_task_profile_from_schema(schema_name: str | None) -> TaskProfile:
     key = (schema_name or "").strip().lower()
     if key in _SCHEMA_NAME_PROFILE_HINTS:

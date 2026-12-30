@@ -2353,12 +2353,18 @@ export function ConversationThreadView({
     [hubProviders, selectedHubProviderId, hubChatSlotProviderId, orphanedChatSlot],
   )
 
+  // Keep the dialog independent of the live recipient, pinned drafts and web consent.
+  const [picker, setPicker] = useState<{
+    provider: ProviderName; providerId: string | null; model: string | null; effort: string | null
+    saveDefault?: boolean
+  } | null>(null)
+  const [pickerParams, setPickerParams] = useState(turnGenParams)
+  const pickerProvider = picker?.provider ?? provider
+  const pickerHub = picker ? hubProviders.find(p => p.id === picker.providerId) : activeHubProvider
+  const pickerModel = pickerHub?.models.find(m => m.id === picker?.model && isProviderChatModel(pickerHub, m))
   const activeCamp: ModelCamp =
-    provider === "responses" ||
-    (provider === "hub" && activeHubProvider !== null && isSubscriptionOrCliProvider(activeHubProvider))
-      ? "subscription_cli"
-      : "api"
-
+    pickerProvider === "responses" || (pickerProvider === "hub" && pickerHub && isSubscriptionOrCliProvider(pickerHub))
+      ? "subscription_cli" : "api"
   const visibleCamp: ModelCamp = pickerCampOverride ?? activeCamp
 
   useEffect(() => {
@@ -2384,8 +2390,8 @@ export function ConversationThreadView({
   const modelOptions = useMemo(() => {
     const term = hubModelSearch.trim().toLowerCase()
     const activeInCamp =
-      activeHubProvider && campHubProviders.some((p) => p.id === activeHubProvider.id)
-        ? activeHubProvider
+      pickerHub && campHubProviders.some((p) => p.id === pickerHub.id)
+        ? pickerHub
         : null
     const providers = term ? campHubProviders : activeInCamp ? [activeInCamp] : []
     return providers.flatMap(platform => platform.models.filter(model => {
@@ -2393,7 +2399,7 @@ export function ConversationThreadView({
       return isProviderChatModel(platform, model) &&
         `${platform.name} ${vendor} ${model.id} ${model.display_name}`.toLowerCase().includes(term)
     }).map(model => ({ platform, model })))
-  }, [activeHubProvider, campHubProviders, hubModelSearch])
+  }, [pickerHub, campHubProviders, hubModelSearch])
 
   const activeHubModelEntry = useMemo(() => {
     const explicitId = selectedModel ?? convDefaultModel
@@ -2828,17 +2834,19 @@ export function ConversationThreadView({
 
   const activeEffortValue = useMemo(() => {
     const candidate = selectedEffort ?? convDefaultEffort
+    if (activeModelEntry && !activeModelEntry.reasoning_efforts?.length) return null
+    if (candidate && activeModelEntry && !activeModelEntry.reasoning_efforts.includes(candidate)) return "auto"
     if (candidate) return candidate
     return null
   }, [activeModelEntry, convDefaultEffort, selectedEffort])
 
-  async function handleSaveConversationModelDefault() {
+  async function handleSaveConversationModelDefault(model: string | null, effort: string | null) {
     if (!notebookId || !conversationId || savingModelDefault) return
     setSavingModelDefault(true)
     try {
       const updated = await updateConversation(notebookId, conversationId, {
-        default_model: activeModelSlug,
-        default_reasoning_effort: activeEffortValue,
+        default_model: model,
+        default_reasoning_effort: effort,
       })
       setConvDefaultModel(updated.default_model ?? null)
       setConvDefaultEffort(updated.default_reasoning_effort ?? null)
@@ -4097,6 +4105,7 @@ export function ConversationThreadView({
 
   useEffect(() => {
     if (openMenu !== "model") {
+      setPicker(null)
       setHubModelSearch("")
       setPickerCampOverride(null)
     }
@@ -4166,50 +4175,59 @@ export function ConversationThreadView({
   }, [activeHubProvider, composerLoading, hasLiveProvider, needsHubReload, provider, recipientUnavailable])
 
   const selectHubProviderInPicker = useCallback((target: ProviderConfig) => {
-    const enabledTextModels = target.models.filter((m) => isProviderChatModel(target, m))
-    const slotted =
-      hubChatSlotProviderId === target.id && hubChatSlotModelId
-        ? enabledTextModels.find((m) => m.id === hubChatSlotModelId)
-        : null
-    const firstModel = slotted?.id ?? enabledTextModels[0]?.id ?? null
-    userTouchedProviderRef.current = true
-    userTouchedModelRef.current = true
+    const models = target.models.filter(m => isProviderChatModel(target, m))
+    const model = models.find(m => hubChatSlotProviderId === target.id && m.id === hubChatSlotModelId) ?? models[0]
     setPickerCampOverride(null)
-    setExplicitSubscription(false)
-    setPreferredProvider("hub")
+    setPicker(prev => prev?.providerId === target.id ? prev : {
+      provider: "hub", providerId: target.id, model: model?.id ?? null,
+      effort: model?.reasoning_efforts.length ? "auto" : null,
+    })
+    setHubModelSearch("")
+  }, [hubChatSlotModelId, hubChatSlotProviderId])
+
+  const selectCodexSubscriptionInPicker = useCallback(() => {
+    setPickerCampOverride(null)
+    setPicker(prev => prev?.provider === "responses" ? prev : {
+      provider: "responses", providerId: null, model: null, effort: null,
+    })
+    if (responsesAvailable && !modelCatalog && !loadingCatalog) loadModelCatalog()
+    setHubModelSearch("")
+  }, [responsesAvailable, modelCatalog, loadingCatalog, loadModelCatalog])
+
+  const pickerSlug = picker?.model ?? convDefaultModel ?? (subscriptionSlot || modelCatalog?.default_model) ?? null
+  const pickerEntry = pickerProvider === "hub" ? pickerModel : modelCatalog?.models.find(m => m.slug === pickerSlug)
+  const pickerTiers = pickerEntry?.reasoning_efforts
+  const requestedTier = picker?.effort ?? convDefaultEffort
+  const pickerEffort = !pickerTiers ? picker?.effort ?? null : !pickerTiers.length ? null
+    : requestedTier && !pickerTiers.includes(requestedTier) ? "auto" : picker?.effort ?? null
+  const canConfirm = !isRunningTurn && activeCamp === visibleCamp && (pickerProvider === "hub"
+    ? !!pickerModel : pickerProvider === "responses" && responsesAvailable && !loadingCatalog &&
+      (!modelCatalog?.available || !modelCatalog.models.length || !!pickerEntry))
+
+  function confirmModel() {
+    if (!picker || !canConfirm) return
+    userTouchedProviderRef.current = userTouchedModelRef.current = true
+    setExplicitSubscription(picker.provider === "responses")
+    setPreferredProvider(picker.provider)
     setDraftChannel(undefined)
     setDraftRevision(undefined)
     setUnconfirmedDraft(false)
-    setSelectedHubProviderId(target.id)
-    setSelectedModel(firstModel)
-    setSelectedEffort(null)
+    setDraftSubscriptionModel(null)
+    setSelectedHubProviderId(picker.providerId)
+    setSelectedModel(picker.model)
+    setSelectedEffort(pickerEffort)
+    setTurnGenParams(pickerParams)
     setComposerError(null)
-    setHubModelSearch("")
-    persistGlobalProviderModel({
-      default_provider: "hub",
-      default_provider_id: target.id,
-      default_model: firstModel ?? "",
-      default_reasoning_effort: "",
-    })
-  }, [hubChatSlotModelId, hubChatSlotProviderId, persistGlobalProviderModel])
-
-  const selectCodexSubscriptionInPicker = useCallback(() => {
-    userTouchedProviderRef.current = true
-    setPickerCampOverride(null)
-    setExplicitSubscription(true)
-    setPreferredProvider("responses")
-    if (provider !== "responses") {
-      setDraftChannel(undefined)
-      userTouchedModelRef.current = true
-      setSelectedModel(null)
-      setSelectedEffort(null)
+    if (picker.saveDefault) {
+      void handleSaveConversationModelDefault(pickerSlug, pickerTiers?.length === 0 ? null : pickerEffort ?? convDefaultEffort)
+    } else {
+      persistGlobalProviderModel({
+        default_provider: picker.provider, default_provider_id: picker.providerId ?? "",
+        default_model: picker.model ?? "", default_reasoning_effort: pickerEffort ?? "",
+      })
     }
-    setHubModelSearch("")
-    setComposerError(null)
-    persistGlobalProviderModel({
-      default_provider: "responses",
-    })
-  }, [persistGlobalProviderModel, provider])
+    setOpenMenu(null)
+  }
 
   const handleSwitchModelCamp = useCallback((nextCamp: ModelCamp) => {
     setHubModelSearch("")
@@ -4297,9 +4315,15 @@ export function ConversationThreadView({
           ].filter(Boolean).join(" · ")
         : provider === "responses" && activeModelSlug ? "Codex 官方订阅 · " + activeModelSlug
         : "切换模型厂商或订阅回答，选择模型与推理强度"}
-      onClick={() =>
-        setOpenMenu((prev) => (prev === "model" ? null : "model"))
-      }
+      onClick={() => {
+        setPicker({
+          provider, providerId: provider === "hub" ? activeHubProvider?.id ?? null : null,
+          model: provider === "hub" ? activeHubModelEntry?.id ?? null : selectedSubscriptionModel ?? draftSubscriptionModel,
+          effort: selectedEffort,
+        })
+        setPickerParams(turnGenParams)
+        setOpenMenu(prev => prev === "model" ? null : "model")
+      }}
     >
       <ProviderBrandIcon
         presetId={
@@ -6098,7 +6122,7 @@ export function ConversationThreadView({
               </ChatSheet>
             )}
 
-            {openMenu === "model" && (
+            {openMenu === "model" && picker && (
               <ChatSheet dismiss={() => setOpenMenu(null)}
                 id={modelMenuId}
                 className="sn-composer-popover sn-composer-popover-right"
@@ -6147,13 +6171,13 @@ export function ConversationThreadView({
                 {(() => {
                   const showCodexOption =
                     visibleCamp === "subscription_cli" &&
-                    (responsesAvailable || provider === "responses")
+                    (responsesAvailable || pickerProvider === "responses")
                   const hasCampProviders =
                     showCodexOption || campHubProviders.length > 0
                   const showingHubControls =
-                    provider === "hub" &&
-                    activeHubProvider !== null &&
-                    campHubProviders.some((p) => p.id === activeHubProvider.id)
+                    pickerProvider === "hub" &&
+                    !!pickerHub &&
+                    campHubProviders.some((p) => p.id === pickerHub.id)
 
                   if (!hasCampProviders) {
                     return (
@@ -6202,9 +6226,9 @@ export function ConversationThreadView({
                                 type="button"
                                 role="option"
                                 data-testid="sub-provider-codex"
-                                aria-selected={provider === "responses"}
-                                disabled={isRunningTurn || (!responsesAvailable && provider !== "responses")}
-                                className={`sn-hub-provider-opt${provider === "responses" ? " is-active" : ""}`}
+                                aria-selected={pickerProvider === "responses"}
+                                disabled={isRunningTurn || (!responsesAvailable && pickerProvider !== "responses")}
+                                className={`sn-hub-provider-opt${pickerProvider === "responses" ? " is-active" : ""}`}
                                 onClick={selectCodexSubscriptionInPicker}
                               >
                                 <ProviderBrandIcon presetId="codex_siwc" size={15} />
@@ -6218,7 +6242,7 @@ export function ConversationThreadView({
                               </button>
                             )}
                             {campHubProviders.map((p) => {
-                              const active = provider === "hub" && activeHubProvider?.id === p.id
+                              const active = pickerProvider === "hub" && pickerHub?.id === p.id
                               const enabledTextModels = p.models.filter((m) => isProviderChatModel(p, m))
                               return (
                                 <button
@@ -6247,64 +6271,28 @@ export function ConversationThreadView({
                           </div>
                         </div>
 
-                        {visibleCamp === "subscription_cli" && provider === "responses" ? (
+                        {visibleCamp === "subscription_cli" && pickerProvider === "responses" ? (
                           <ModelSelectorBar
-                            provider={provider}
+                            provider={pickerProvider}
                             responsesAvailable={responsesAvailable}
                             catalog={modelCatalog}
                             loadingCatalog={loadingCatalog}
                             conversationDefaultModel={convDefaultModel ?? (subscriptionSlot || null)}
                             conversationDefaultEffort={convDefaultEffort}
-                            selectedModel={selectedSubscriptionModel ?? draftSubscriptionModel}
-                            selectedEffort={selectedEffort}
+                            selectedModel={picker.model}
+                            selectedEffort={pickerEffort}
                             savingDefault={savingModelDefault}
                             disabled={isRunningTurn}
                             variant="popover"
                             onEnsureCatalog={() => loadModelCatalog(false)}
-                            onSelectModel={(slug) => {
-                              userTouchedModelRef.current = true
-                              setExplicitSubscription(true)
-                              setUnconfirmedDraft(false)
-                              userTouchedProviderRef.current = true
-                              const nextModel = slug || null
-                              setDraftSubscriptionModel(null)
-                              setSelectedModel(nextModel)
-                              const target = modelCatalog?.models.find((m) => m.slug === slug)
-                              let nextEffort = selectedEffort
-                              if (
-                                target &&
-                                selectedEffort &&
-                                !target.reasoning_efforts.includes(selectedEffort)
-                              ) {
-                                nextEffort = "auto"
-                                setSelectedEffort(nextEffort)
-                              }
-                              persistGlobalProviderModel({
-                                default_provider: provider,
-                                default_model: nextModel ?? "",
-                                default_reasoning_effort: nextEffort ?? "",
-                              })
-                              setComposerError(null)
+                            onSelectModel={slug => {
+                              const tiers = modelCatalog?.models.find(m => m.slug === slug)?.reasoning_efforts
+                              setPicker({ ...picker, model: slug || null, saveDefault: false,
+                                effort: !tiers?.length ? null : requestedTier && !tiers.includes(requestedTier) ? "auto" : picker.effort })
                             }}
-                            onSelectEffort={(effort) => {
-                              userTouchedModelRef.current = true
-                              const nextEffort = effort || null
-                              setSelectedEffort(nextEffort)
-                              persistGlobalProviderModel({
-                                default_provider: provider,
-                                default_model: (selectedModel ?? convDefaultModel) ?? "",
-                                default_reasoning_effort: nextEffort ?? "",
-                              })
-                              setComposerError(null)
-                            }}
-                            onSaveAsConversationDefault={() =>
-                              void handleSaveConversationModelDefault()
-                            }
-                            onResetToConversationDefault={() => {
-                              setDraftSubscriptionModel(null)
-                              setSelectedModel(null)
-                              setSelectedEffort(null)
-                            }}
+                            onSelectEffort={effort => setPicker({ ...picker, effort: effort || null })}
+                            onSaveAsConversationDefault={() => setPicker({ ...picker, saveDefault: !picker.saveDefault })}
+                            onResetToConversationDefault={() => setPicker({ ...picker, model: null, effort: null, saveDefault: false })}
                             onRefreshCatalog={() => loadModelCatalog(true)}
                           />
                         ) : showingHubControls ? (
@@ -6321,7 +6309,7 @@ export function ConversationThreadView({
                               {!modelOptions.length && <p role="status">没有匹配的已启用模型</p>}
                               <div className="sn-hub-model-list" role="listbox" aria-label="选择厂商模型">
                                 {modelOptions.map(({ platform, model: m }) => {
-                                    const isSelected = activeHubProvider?.id === platform.id && activeHubModelEntry?.id === m.id
+                                    const isSelected = pickerHub?.id === platform.id && pickerModel?.id === m.id
                                     return (
                                       <button
                                         key={JSON.stringify([platform.id, m.id])}
@@ -6332,31 +6320,12 @@ export function ConversationThreadView({
                                         disabled={isRunningTurn}
                                         className={`sn-hub-model-opt${isSelected ? " is-active" : ""}`}
                                         onClick={() => {
-                                          userTouchedProviderRef.current = true
-                                          userTouchedModelRef.current = true
                                           setPickerCampOverride(null)
-                                          setDraftChannel(undefined)
-                                          setDraftRevision(undefined)
-                                          setUnconfirmedDraft(false)
-                                          setPreferredProvider("hub")
-                                          setSelectedHubProviderId(platform.id)
-                                          setSelectedModel(m.id)
-                                          setComposerError(null)
-                                          const nextEff =
-                                            m.reasoning_efforts.length > 0
-                                              ? selectedEffort === "auto" ||
-                                                (selectedEffort && m.reasoning_efforts.includes(selectedEffort))
-                                                ? selectedEffort
-                                                : "auto"
-                                              : null
-                                          setSelectedEffort(nextEff)
-                                          persistGlobalProviderModel({
-                                            default_provider: "hub",
-                                            default_provider_id: platform.id,
-                                            default_model: m.id,
-                                            default_reasoning_effort: nextEff ?? "",
+                                          setPicker({
+                                            provider: "hub", providerId: platform.id, model: m.id,
+                                            effort: !m.reasoning_efforts.length ? null
+                                              : requestedTier && m.reasoning_efforts.includes(requestedTier) ? requestedTier : "auto",
                                           })
-                                          setOpenMenu(null)
                                         }}
                                       >
                                         <ModelOption model={m}
@@ -6377,35 +6346,30 @@ export function ConversationThreadView({
                               </div>
                             </div>
 
-                            {activeHubModelEntry && activeHubModelEntry.reasoning_efforts.length > 0 && (() => {
-                              const rawEffs = activeHubModelEntry.reasoning_efforts
+                            {pickerModel && pickerModel.reasoning_efforts.length > 0 && (() => {
+                              const rawEffs = pickerModel.reasoning_efforts
                               const allowedEffs = ["auto", ...rawEffs.filter(e=>e!=="auto"&&e!=="default")]
-                              const currentEff = hubEffort==="default"?"auto":hubEffort??"auto"
+                              const currentEff = pickerEffort ?? convDefaultEffort ?? "auto"
                               const effortOptions = allowedEffs.map((eff) => {
-                                const label = formatReasoningEffortLabel(eff)
+                                const label = eff === "auto" ? "自动" : formatReasoningEffortLabel(eff)
                                 return { value: eff, label, shortLabel: label }
                               })
                               return (
                                 <div className="sn-hub-picker-group">
                                   <span className="sn-composer-popover-label">
-                                    {effortTitle(activeHubProvider?.preset_id,activeHubModelEntry.id,rawEffs)}
+                                    {effortTitle(pickerHub?.preset_id,pickerModel.id,rawEffs)}
                                   </span>
                                   <NotchSlider
                                     compact
+                                    mode="track"
+                                    commitOnRelease
+                                    key={pickerModel.id}
                                     options={effortOptions}
                                     value={currentEff}
                                     disabled={isRunningTurn}
                                     ariaLabel="选择模型推理强度"
                                     testId="hub-reasoning-effort-group"
-                                    onChange={(eff) => {
-                                      setSelectedEffort(eff)
-                                      persistGlobalProviderModel({
-                                        default_provider: "hub",
-                                        default_provider_id: activeHubProvider?.id ?? "",
-                                        default_model: activeHubModelEntry.id,
-                                        default_reasoning_effort: eff,
-                                      })
-                                    }}
+                                    onChange={effort => setPicker({ ...picker, effort })}
                                   />
                                 </div>
                               )
@@ -6415,13 +6379,13 @@ export function ConversationThreadView({
                               <summary>
                                 <span>高级参数</span>
                                 <span className="sn-hub-gen-tag">
-                                  {turnGenParams.preset === "balanced"
+                                  {pickerParams.preset === "balanced"
                                     ? "均衡默认"
-                                    : turnGenParams.preset === "precise"
+                                    : pickerParams.preset === "precise"
                                       ? "严谨 0.2"
-                                      : turnGenParams.preset === "creative"
+                                      : pickerParams.preset === "creative"
                                         ? "启发 0.8"
-                                        : `自定义${turnGenParams.temperature != null ? ` T=${turnGenParams.temperature}` : ""}`}
+                                        : `自定义${pickerParams.temperature != null ? ` T=${pickerParams.temperature}` : ""}`}
                                 </span>
                               </summary>
                               <div className="sn-hub-gen-body">
@@ -6437,9 +6401,9 @@ export function ConversationThreadView({
                                     <button
                                       key={opt.id}
                                       type="button"
-                                      className={`sn-journal-mode-btn${turnGenParams.preset === opt.id ? " is-active" : ""}`}
+                                      className={`sn-journal-mode-btn${pickerParams.preset === opt.id ? " is-active" : ""}`}
                                       onClick={() =>
-                                        setTurnGenParams((prev) => ({
+                                        setPickerParams((prev) => ({
                                           ...prev,
                                           preset: opt.id,
                                           ...(opt.id === "precise"
@@ -6465,9 +6429,9 @@ export function ConversationThreadView({
                                       max={2}
                                       step={0.1}
                                       placeholder="自动"
-                                      value={turnGenParams.temperature ?? ""}
+                                      value={pickerParams.temperature ?? ""}
                                       onChange={(e) =>
-                                        setTurnGenParams((prev) => ({
+                                        setPickerParams((prev) => ({
                                           ...prev,
                                           preset: "custom",
                                           temperature: e.target.value === "" ? null : Number(e.target.value),
@@ -6483,9 +6447,9 @@ export function ConversationThreadView({
                                       max={1}
                                       step={0.05}
                                       placeholder="自动"
-                                      value={turnGenParams.top_p ?? ""}
+                                      value={pickerParams.top_p ?? ""}
                                       onChange={(e) =>
-                                        setTurnGenParams((prev) => ({
+                                        setPickerParams((prev) => ({
                                           ...prev,
                                           preset: "custom",
                                           top_p: e.target.value === "" ? null : Number(e.target.value),
@@ -6501,9 +6465,9 @@ export function ConversationThreadView({
                                       max={200}
                                       step={1}
                                       placeholder="自动"
-                                      value={turnGenParams.top_k ?? ""}
+                                      value={pickerParams.top_k ?? ""}
                                       onChange={(e) =>
-                                        setTurnGenParams((prev) => ({
+                                        setPickerParams((prev) => ({
                                           ...prev,
                                           preset: "custom",
                                           top_k: e.target.value === "" ? null : Math.round(Number(e.target.value)),
@@ -6519,9 +6483,9 @@ export function ConversationThreadView({
                                       max={65536}
                                       step={256}
                                       placeholder="自动"
-                                      value={turnGenParams.max_tokens ?? ""}
+                                      value={pickerParams.max_tokens ?? ""}
                                       onChange={(e) =>
-                                        setTurnGenParams((prev) => ({
+                                        setPickerParams((prev) => ({
                                           ...prev,
                                           max_tokens: e.target.value === "" ? null : Math.round(Number(e.target.value)),
                                         }))
@@ -6542,7 +6506,9 @@ export function ConversationThreadView({
                     setOpenMenu(null)
                     navigation.manageModels()
                   }}>管理模型与厂商</button>}
-                  <button type="button" className="sn-btn sn-btn-secondary" onClick={() => setOpenMenu(null)}>完成</button>
+                  <button type="button" className="sn-btn sn-btn-secondary" onClick={() => setOpenMenu(null)}>取消</button>
+                  <button type="button" className="sn-btn sn-btn-primary" data-testid="model-confirm"
+                    disabled={!canConfirm} onClick={confirmModel}>{picker.saveDefault ? "确认并设为会话默认" : "确认"}</button>
                 </footer>
               </ChatSheet>
             )}

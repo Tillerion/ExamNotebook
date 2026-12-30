@@ -286,7 +286,14 @@ class GlobalLearningSettings(BaseModel):
     followup_suggestion_enabled: StrictBool = True
     forge_default_difficulty: ForgeDifficulty = "default"
     forge_quiz_defaults: ForgeQuizDefaults = Field(default_factory=ForgeQuizDefaults)
-    flashcard_daily_new_limit: int = Field(default=20, ge=5, le=200)
+    flashcard_daily_new_limit: int = Field(default=20, ge=0, le=200)
+
+    @field_validator("flashcard_daily_new_limit")
+    @classmethod
+    def validate_new_card_limit(cls, value: int) -> int:
+        if 0 < value < 5:
+            raise ValueError("新卡上限应为 5–200，或用 0 表示不限")
+        return value
     default_provider: PersistedProviderChoice = "offline"
     default_provider_id: StrictStr = ""
     default_model: StrictStr = ""
@@ -757,7 +764,7 @@ def put_global_learning_settings_route(
     with store.transaction(write=True) as conn:
         old = load_global_learning_settings(conn)
         payload = payload.model_copy(update={
-            k: getattr(old, k) for k in ("memory_enabled", "memory_auto_extract_enabled")
+            k: getattr(old, k) for k in ("memory_enabled", "memory_auto_extract_enabled", "flashcard_daily_new_limit")
             if k not in payload.model_fields_set
         })
         return save_global_learning_settings(conn, payload)

@@ -1,24 +1,39 @@
 // @vitest-environment jsdom
 import { act, useEffect } from "react"
+import * as cloudClient from "../../cloud/client"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { EvidenceCoverageNotice } from "./EvidenceCoverageNotice"
+import { ExamPaperView } from "./ExamPaperView"
+import { CuratedReportView } from "./CuratedReportView"
+import { MindMapView } from "./MindMapView"
+import { FlashcardDeckView } from "./FlashcardDeckView"
+import { PaneActive } from "./paneActive"
 import { InteractiveQuizView } from "./InteractiveQuizView"
 import { QuizReader, quizAccuracy } from "./QuizReader"
 import { bookAnswerIndex, restoreChoiceDraft } from "./choiceOptions"
+import { PresentationView } from "./PresentationView"
+import { AudioOverviewView } from "./AudioOverviewView"
+import { InteractiveHtmlView } from "./InteractiveHtmlView"
 import type { ForgeEvidenceCoverageResponse, QuizSession } from "./forgeApi"
+
+let selectModel: (model: string, revision: string, supports?: boolean, reason?: string, preset?: string) => void
 
 vi.mock("./ForgeModelPicker", () => ({
   ForgeModelPicker: ({
     onChange,
   }: {
-    onChange?: (sel: Record<string, unknown>, meta: { available: boolean; label: string }) => void
+    onChange?: (sel: Record<string, unknown>, meta: { outlineOptions?: unknown[]; available: boolean; label: string; preset_id?: string; supports_outline_routing?: boolean; outline_routing_unsupported_reason?: string }) => void
   }) => {
     useEffect(() => {
-      onChange?.(
-        { provider_kind: "hub", provider_id: "p1", model: "deepseek-reasoner" },
-        { available: true, label: "DeepSeek · deepseek-reasoner" },
+      selectModel = (model, revision, supports, reason, preset) => onChange?.(
+        { provider_kind: "hub", provider_id: "p1", recipient_revision: revision, model },
+        { available: true, label: model, preset_id: preset, outlineOptions: [{
+          key: "flash", model_id: "deepseek-flash", provider_id: "s", recipient_revision: "s1",
+          display_name: "Flash", provider_name: "直连",
+        }], supports_outline_routing: supports, outline_routing_unsupported_reason: reason },
       )
+      selectModel("deepseek-reasoner", "rev", true)
     }, [onChange])
     return <div data-testid="mock-model-picker">DeepSeek · deepseek-reasoner</div>
   },
@@ -57,6 +72,12 @@ vi.mock("./ForgeSourcePicker", () => ({
 }))
 
 const mockListQuizSessions = vi.fn().mockResolvedValue([])
+const mockReview = vi.fn()
+const mockConfirm = vi.fn()
+const preview = {
+  preview_id: "preview", digest: "digest", request_body: '{"model":"deepseek-flash"}',
+  recipients: { generation: "主模型", selection: "选材端" }, expires_in: 120,
+}
 const mockEstimateCoverage = vi.fn()
 const mockAnswerQuizQuestion = vi.fn()
 
@@ -64,6 +85,16 @@ vi.mock("./forgeApi", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./forgeApi")>()
   return {
     ...actual,
+    listExamPapers: async () => [],
+    listTtsOptions: async () => ({ models: [{ key: "voice", engine: "edge_tts", model_id: "edge-neural", display_name: "语音", voices: [] }] }),
+    listPresentations: async () => [],
+    listAudioOverviews: async () => [],
+    listInteractiveHtmlArtifacts: async () => [],
+    listReports: async () => [],
+    listMindMaps: async () => [],
+    fetchFlashcardDeck: async () => ({ cards: [], due_queue: [], total_cards: 0, due_count: 0 }),
+    previewQuizOutline: (...args: unknown[]) => mockReview(...args),
+    confirmQuizOutline: (...args: unknown[]) => mockConfirm(...args),
     listQuizSessions: (...args: unknown[]) => mockListQuizSessions(...args),
     estimateForgeEvidenceCoverage: (...args: unknown[]) => mockEstimateCoverage(...args),
     answerQuizQuestion: (...args: unknown[]) => mockAnswerQuizQuestion(...args),
@@ -79,6 +110,8 @@ beforeEach(() => {
   document.body.appendChild(container)
   root = createRoot(container)
   mockListQuizSessions.mockReset().mockResolvedValue([])
+  mockReview.mockReset().mockResolvedValue(preview)
+  mockConfirm.mockReset().mockResolvedValue({ confirmation: "once" })
   mockAnswerQuizQuestion.mockReset()
   mockEstimateCoverage.mockReset().mockResolvedValue({
     source_count: 2,
@@ -127,6 +160,93 @@ afterEach(() => {
 })
 
 describe("EvidenceCoverageNotice", () => {
+  it("keeps manual expansion on refresh, ignores stale results and pins warnings even with zero available text", async () => {
+    vi.useFakeTimers()
+    const render = (hint:string) => act(() => root.render(
+      <EvidenceCoverageNotice notebookId="nb-107" toolKind="quiz" sourceIds={["src-exam","src-ans"]} queryHint={hint} />,
+    ))
+    const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(181) })
+    render("first")
+    await tick()
+    const toggle = () => container.querySelector<HTMLButtonElement>('[data-testid="evidence-coverage-toggle"]')!
+    act(() => toggle().click())
+    let late!: (value: unknown) => void
+    mockEstimateCoverage.mockImplementationOnce(() => new Promise(resolve => { late = resolve }))
+    render("second")
+    expect(toggle().getAttribute("aria-expanded")).toBe("true")
+    expect(container.textContent).toContain("更新中")
+    await tick()
+    render("third")
+    await tick()
+    expect(toggle().getAttribute("aria-expanded")).toBe("true")
+    await act(async () => late({included_chars:0,total_available_chars:0,model_warning:"过期"}))
+    expect(container.textContent).not.toContain("过期")
+    mockEstimateCoverage.mockResolvedValueOnce({included_chars:0,total_available_chars:0,model_warning:"授权已过期",chapter_gaps:["第一章"]})
+    render("fourth")
+    await tick()
+    const alert = container.querySelector('[role="alert"]')!
+    expect(alert.textContent).toContain("授权已过期")
+    expect(alert.textContent).toContain("缺少必读内容：第一章")
+    expect(alert.textContent).toContain("预计送入 0 字")
+    render("fifth")
+    expect(container.textContent).toContain("授权已过期")
+    act(() => root.render(<EvidenceCoverageNotice notebookId="nb-other" toolKind="quiz" sourceIds={["other"]} />))
+    expect(container.textContent).not.toContain("授权已过期")
+  })
+
+  it("isolates estimates across workspaces, source sets and tiers even when notebook ids are reused", async () => {
+    vi.useFakeTimers()
+    const identity = vi.spyOn(cloudClient, "account")
+    const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(181) })
+    const show = (source = "s", extended = false) => act(() => root.render(
+      <EvidenceCoverageNotice notebookId="shared-id" toolKind="quiz" sourceIds={[source]}
+        budgetTier={extended ? "extended" : "standard"} />,
+    ))
+    try {
+      identity.mockReturnValue({ workspace_id: "one", name: "demo", allow_web_search: 0 })
+      show()
+      await tick()
+      expect(container.textContent).toContain("预计送入")
+      identity.mockReturnValue({ workspace_id: "two", name: "demo", allow_web_search: 0 })
+      show()
+      expect(container.textContent).toBe("")
+      await tick()
+      expect(container.textContent).toContain("预计送入")
+      show("other")
+      expect(container.textContent).toBe("")
+      await tick()
+      show("other", true)
+      expect(container.textContent).toBe("")
+    } finally {
+      identity.mockRestore()
+    }
+  })
+
+  it("distinguishes intentional exclusions from failed admissions in 18 selected files", () => {
+    const render = (empty:boolean, required = false) => {
+      const data = {
+        scope_mode:"strict_scope", scope_source_count:3, scope_available_chars:300,
+        source_count:18, total_available_chars:18000, included_chars:empty ? 200 : 300,
+        chapter_gaps:required ? ["必读冲突"] : [], truncated:empty,
+        per_source_coverage:Array.from({length:18}, (_,i) => ({
+          source_id:String(i),title:"课件"+i,total_chars:100,included_chars:i<3 && !(empty && i===2)?100:0,
+          scope_excluded:i>=3,
+        })),
+      }
+      act(() => root.render(<EvidenceCoverageNotice notebookId="a" toolKind="quiz" sourceIds={[]}
+        coverageOverride={data as unknown as ForgeEvidenceCoverageResponse}/>))
+    }
+    render(false)
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).toContain("已聚焦 3/18 份")
+    expect(container.textContent).toContain("100%")
+    render(true)
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("课件2")
+    expect(container.textContent).not.toContain("课件3")
+    render(false,true)
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("必读冲突")
+  })
+
   it("renders green full-coverage notice when all selected sources fit", () => {
     const fullCoverage: ForgeEvidenceCoverageResponse = {
       source_count: 2,
@@ -137,6 +257,7 @@ describe("EvidenceCoverageNotice", () => {
       budget_chars: 64_000,
       budget_chunks: 128,
       model_context_window: 128_000,
+      estimated_evidence_tokens: 32_000,
       model_label: "DeepSeek",
       coverage_ratio: 1,
       truncated: false,
@@ -157,8 +278,11 @@ describe("EvidenceCoverageNotice", () => {
     const notice = container.querySelector('[data-testid="evidence-coverage-notice"]')
     expect(notice).not.toBeNull()
     expect(notice?.getAttribute("data-state")).toBe("full")
+    expect(notice?.textContent).toContain("资料预计送入 100%")
+    expect(notice?.textContent).toContain("预计窗口占用 25%")
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="evidence-coverage-toggle"]')!.click())
     expect(notice?.textContent).toContain("已选 2 份资料共 4.3 万字")
-    expect(notice?.textContent).toContain("预计完整送入（100%）")
+    expect(notice?.textContent).toContain("实际送入与整次请求占用未知")
     expect(notice?.textContent).toContain("128K 上下文")
   })
 
@@ -214,6 +338,13 @@ describe("EvidenceCoverageNotice", () => {
     const notice = container.querySelector('[data-testid="evidence-coverage-notice"]')
     expect(notice).not.toBeNull()
     expect(notice?.getAttribute("data-state")).toBe("truncated")
+    expect(notice?.textContent).toContain("资料预计送入 46%")
+    expect(notice?.textContent).toContain("窗口占用未知")
+    expect(notice?.textContent).not.toContain("解析答案.pdf")
+    const toggle = container.querySelector<HTMLButtonElement>('[data-testid="evidence-coverage-toggle"]')!
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+    act(() => toggle.click())
+    expect(toggle.getAttribute("aria-expanded")).toBe("true")
     expect(notice?.textContent).toContain("解析答案.pdf")
     expect(notice?.textContent).toContain("42%")
     expect(notice?.textContent).toContain("1.7 万字 / 4.0 万字")
@@ -275,7 +406,7 @@ describe("EvidenceCoverageNotice", () => {
       // Collapsed by default on narrow screen (0 detail rows), single deduplicated advice footer
       expect(container.querySelector('[data-testid="evidence-coverage-details"]')).toBeNull()
       const advice = container.querySelectorAll('[data-testid="evidence-coverage-advice"]')
-      expect(advice.length).toBe(1)
+      expect(advice.length).toBe(0)
       const toggle = container.querySelector<HTMLButtonElement>('[data-testid="evidence-coverage-toggle"]')!
       expect(toggle).not.toBeNull()
       expect(toggle.textContent).toContain("查看明细 (14)")
@@ -362,6 +493,114 @@ describe("EvidenceCoverageNotice", () => {
 })
 
 describe("InteractiveQuizView auto count & import-paper preset", () => {
+  it("starts without a separate selector or standing consent", async () => {
+    await act(async () => {
+      root.render(<InteractiveQuizView notebookId="nb-107" notebookTitle="陶艺" focusMode="create"
+        initialExtraPrompt="重点釉色及其先修" />)
+    })
+    const row = container.querySelector('[data-testid="quiz-outline-routing"]')!
+    expect(row.textContent).toContain("本地匹配")
+    expect(row.textContent).toContain("选材模型")
+    expect(row.querySelector('[role="switch"]')).toBeNull()
+  })
+
+  async function chooseSelector() {
+    const start = vi.fn().mockResolvedValue(undefined)
+    await act(async () => {
+      root.render(<InteractiveQuizView notebookId="nb-107" notebookTitle="陶艺" focusMode="create"
+        initialExtraPrompt="重点釉色及其先修" onStartForgeJob={start} />)
+    })
+    const row = container.querySelector('[data-testid="quiz-outline-routing"]')!
+    act(() => row.querySelector<HTMLButtonElement>('[role="combobox"]')!.click())
+    act(() => Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+      .find(el => el.textContent?.includes("Flash"))!.click())
+    const field = row.querySelector("textarea")!
+    expect(field.value).toBe("")
+    const fill = (text: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text)
+      field.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    fill("只发这个")
+    expect(mockReview).not.toHaveBeenCalled()
+    const review = () => act(async () => { row.querySelector<HTMLButtonElement>("button:not([role])")!.click() })
+    const submit = container.querySelector<HTMLButtonElement>('[data-testid="quiz-generate-btn"]')!
+    expect(submit.disabled).toBe(true)
+    return { row, start, fill, review, submit }
+  }
+
+  it("requires an exact preview and one approval, independent of main eligibility", async () => {
+    const { row, start, review, submit } = await chooseSelector()
+    act(() => selectModel("gemini-4-neon", "v1", false, undefined, "agy_cli"))
+    await review()
+    expect(row.querySelector("pre")?.textContent).toBe(preview.request_body)
+    expect(row.textContent).toMatch(/额外计费.*超时仍可能计费/)
+    expect(row.textContent).toMatch(/主模型.*选材端/)
+    expect(mockConfirm).not.toHaveBeenCalled()
+    act(() => row.querySelector("input")!.click())
+    await act(async () => { submit.click() })
+    expect(mockConfirm).toHaveBeenCalledTimes(1)
+    expect(start.mock.calls[0][2]).toMatchObject({ model: "gemini-4-neon", grounding_strategy: "llm_outline",
+      outline_selector: { provider_id: "s", recipient_revision: "s1", query: "只发这个" }, outline_confirmation: "once" })
+    expect(row.querySelector("input")).toBeNull()
+    expect(submit.disabled).toBe(true)
+  })
+
+  it("discards stale previews, confirmations and round-trip model changes", async () => {
+    const { row, start, fill, review, submit } = await chooseSelector()
+    let finish!: (arg: unknown) => void
+    mockReview.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await review()
+    fill("改范围")
+    fill("只发这个")
+    await act(async () => finish(preview))
+    expect(row.querySelector("pre")).toBeNull()
+    await review()
+    act(() => row.querySelector("input")!.click())
+    act(() => selectModel("other", "v2", false))
+    act(() => selectModel("deepseek-reasoner", "rev", true))
+    expect(row.querySelector("input")).toBeNull()
+    await review()
+    act(() => row.querySelector("input")!.click())
+    mockConfirm.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await act(async () => submit.click())
+    act(() => selectModel("deepseek-reasoner", "new-account", true))
+    await act(async () => finish({ confirmation: "late" }))
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it("discloses skipped materials separately from the generation recipient before consent", async () => {
+    const { row, review, submit } = await chooseSelector()
+    mockReview.mockResolvedValueOnce({ ...preview, skipped_source_count: 2, incomplete: true })
+    await review()
+    expect(row.textContent).toContain("跳过 2 份无目录资料")
+    expect(row.textContent).toContain("正文和短摘不会发给选材模型")
+    expect(row.textContent).toContain("本地匹配")
+    expect(row.textContent).toContain("出题模型")
+    expect(submit.disabled).toBe(true)
+    expect(mockConfirm).not.toHaveBeenCalled()
+  })
+
+  it("expires approvals and never submits a scan-only preview", async () => {
+    vi.useFakeTimers()
+    const { row, review, submit, start } = await chooseSelector()
+    await review()
+    act(() => row.querySelector("input")!.click())
+    expect(submit.disabled).toBe(false)
+    await act(async () => { await vi.advanceTimersByTimeAsync(120001) })
+    expect(row.querySelector("pre")).toBeNull()
+    expect(submit.disabled).toBe(true)
+    mockReview.mockResolvedValueOnce({ request_body: null, reason: "scan_local_only", skipped_source_count: 2 })
+    await review()
+    expect(row.textContent).toContain("跳过 2 份无目录资料")
+    expect(row.textContent).not.toContain("自动改用")
+    expect(row.textContent).toContain("请切换至本地匹配")
+    expect(row.querySelector("input")).toBeNull()
+    expect(submit.disabled).toBe(true)
+    expect(start).not.toHaveBeenCalled()
+    expect(mockConfirm).not.toHaveBeenCalled()
+    expect(mockEstimateCoverage.mock.calls.at(-1)?.[1].outline_selector).toBeUndefined()
+  })
+
   it("switches to auto mode via 原卷导入 preset, hides fixed count steppers, and submits auto payload", async () => {
     vi.useFakeTimers()
     const onStartForgeJob = vi.fn().mockResolvedValue(undefined)
@@ -387,6 +626,13 @@ describe("InteractiveQuizView auto count & import-paper preset", () => {
     // Initially in fixed mode: manual count steppers visible
     expect(container.querySelector('[data-testid="quiz-auto-mode-panel"]')).toBeNull()
     expect(container.querySelector('[data-testid="evidence-coverage-notice"]')?.getAttribute("data-state")).toBe("full")
+
+    const tiers = container.querySelectorAll<HTMLButtonElement>('[aria-label="资料预算"] button')
+    expect(tiers).toHaveLength(2)
+    expect(tiers[0].getAttribute("aria-pressed")).toBe("true")
+    act(() => tiers[1].click())
+    await act(async () => { await vi.advanceTimersByTimeAsync(181) })
+    expect(mockEstimateCoverage.mock.calls.at(-1)?.[1]).toMatchObject({budget_tier:"extended"})
 
     // Click 原卷导入 quick preset chip
     const presetBtn = container.querySelector<HTMLButtonElement>('[data-testid="quiz-preset-import-paper"]')
@@ -416,6 +662,7 @@ describe("InteractiveQuizView auto count & import-paper preset", () => {
     expect(kind).toBe("quiz")
     expect(title).toBe("数据库系统 · 即时刷题（跟随参考资料）")
     expect(payload).toMatchObject({
+      budget_tier: "extended",
       mode: "instant",
       count_mode: "auto",
       auto_strategy: "follow_source",
@@ -887,4 +1134,102 @@ describe("QuizReader & InteractiveQuizView give-up ('我不会') button", () => 
     expect(banner?.textContent).toContain("已提取 7 题")
     expect(banner?.querySelector("button")).toBeNull()
   })
+})
+
+describe.each([
+  ["presentation", PresentationView, "ppt-generate-btn"],
+  ["audio_overview", AudioOverviewView, "audio-generate-btn"],
+  ["interactive_html", InteractiveHtmlView, "html-create-submit"],
+  ["exam_paper", ExamPaperView, "exam-generate-btn"],
+  ["report", CuratedReportView, "report-generate-btn"],
+  ["mindmap", MindMapView, "mindmap-generate-btn"],
+  ["flashcards", FlashcardDeckView, "flashcard-generate-btn"],
+] as const)("%s selection", (kind, View, button) => {
+  it("discards consent on pane switch and submits exactly the reviewed payload once", async () => {
+    const start = vi.fn().mockResolvedValue(undefined)
+    const render = (active: boolean) => act(async () => {
+      root.render(<PaneActive.Provider value={active}><View notebookId="synthetic" notebookTitle="陶艺"
+        focusMode="create" onStartForgeJob={start} /></PaneActive.Provider>)
+    })
+    await render(true)
+    const row = container.querySelector('[data-testid="'+kind+'-outline-routing"]')!
+    expect(row?.textContent).toContain("本地匹配")
+    expect(container.querySelector(".sn-quiz-budget")?.textContent).not.toContain("20 万")
+    const fill = (field: HTMLTextAreaElement, value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, value)
+      field.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    const submit = container.querySelector<HTMLButtonElement>('[data-testid="'+button+'"]')!
+    act(() => container.querySelectorAll<HTMLButtonElement>(".sn-quiz-budget button")[1].click())
+    act(() => row.querySelector<HTMLButtonElement>('[role="combobox"]')!.click())
+    act(() => Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+      .find(el => el.textContent?.includes("Flash"))!.click())
+    expect(submit.disabled).toBe(true)
+    fill(row.querySelector("textarea")!, "釉色与先修")
+    const prompt = container.querySelector<HTMLTextAreaElement>(".sn-custom-options textarea.sn-forge-textarea")!
+    fill(prompt, "重点釉色")
+    expect(mockReview).not.toHaveBeenCalled()
+    const review = async () => {
+      await act(async () => row.querySelector<HTMLButtonElement>("button:not([role])")!.click())
+      expect(row.querySelector("pre")?.textContent).toBe(preview.request_body)
+      act(() => row.querySelector("input")!.click())
+      expect(submit.disabled).toBe(false)
+    }
+    const identity = vi.spyOn(cloudClient, "account")
+    try {
+      const user = { name: "demo", account_id: "same", workspace_id: "w", allow_web_search: 0 }
+      identity.mockReturnValue({ ...user, account_generation: "1" })
+      await render(true)
+      await review()
+      identity.mockReturnValue({ ...user, account_generation: "2" })
+      act(() => { window.dispatchEvent(new Event("exam:identity")) })
+      expect(row.querySelector("input")).toBeNull()
+    } finally {
+      identity.mockRestore()
+    }
+    await render(true)
+    let finish!: (value: unknown) => void
+    mockReview.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await act(async () => row.querySelector<HTMLButtonElement>("button:not([role])")!.click())
+    fill(prompt, "改为窑炉")
+    await act(async () => finish(preview))
+    expect(row.querySelector("pre")).toBeNull()
+    fill(prompt, "重点釉色")
+    await review()
+    act(() => selectModel("new", "new-revision"))
+    expect(row.querySelector("input")).toBeNull()
+    await review()
+    await render(false)
+    await render(true)
+    expect(row.querySelector("input")).toBeNull()
+    await review()
+    await act(async () => submit.click())
+    expect(mockConfirm).toHaveBeenCalledTimes(1)
+    const lastReview = mockReview.mock.calls.at(-1)!
+    expect(lastReview[2]).toBe(kind)
+    expect(start.mock.calls[0][2]).toEqual({ ...lastReview[1], outline_confirmation: "once" })
+    expect(start.mock.calls[0][2]).toMatchObject({ budget_tier: "extended", grounding_strategy: "llm_outline" })
+    expect(submit.disabled).toBe(true)
+  })
+})
+
+it("only labels the exam tiers after verified 1M coverage and clears them immediately on model change", async () => {
+  vi.useFakeTimers()
+  mockEstimateCoverage.mockResolvedValueOnce({
+    source_count: 2, total_available_chars: 80, included_chars: 80,
+    budget_tokens: 200_000, model_context_window: 1_000_000, coverage_ratio: 1,
+    budget_note: "原文上限 200,000 tokens", per_source_coverage: [],
+  })
+  await act(async () => {
+    root.render(<ExamPaperView notebookId="synthetic" notebookTitle="陶艺" focusMode="create" />)
+  })
+  const labels = () => Array.from(container.querySelectorAll(".sn-quiz-budget button"), el => el.textContent)
+  expect(labels()).toEqual(["标准", "扩展"])
+  await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+  expect(labels()).toEqual(["标准 · 20 万", "扩展 · 40 万"])
+  act(() => selectModel("small", "new"))
+  expect(labels()).toEqual(["标准", "扩展"])
+  await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+  expect(labels()).toEqual(["标准", "扩展"])
+  expect(container.querySelector('[data-testid="quiz-budget-effective"]')?.textContent).toContain("64,000")
 })

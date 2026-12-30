@@ -1857,6 +1857,7 @@ async def run_structured_response(
     on_activity: Callable[[str], None] | None = None,
     timing_out: dict[str, float] | None = None,
     stream_stats_out: dict[str, Any] | None = None,
+    before_send: Callable[[dict[str, Any]], None] | None = None,
 ) -> ResponsesResult:
     """Call /v1/models and /v1/responses with optional strict JSON schema and zero tools."""
     if os.environ.get("EXAMNOTEBOOK_CLOUD") == "1":
@@ -1889,6 +1890,7 @@ async def run_structured_response(
         "last_event_type": "",
     }
     response_connected = False
+    checking_dispatch = False
 
     def _sync_stream_stats() -> float:
         elapsed_s = round(max(0.0, time.monotonic() - start), 3)
@@ -1980,6 +1982,10 @@ async def run_structured_response(
                     stream_auth_cache,
                     sig_before=sig_before_stream,
                 )
+            if before_send is not None:
+                checking_dispatch = True
+                before_send(payload)
+                checking_dispatch = False
             async with client.stream(
                 "POST", api_base + "/responses", json=payload
             ) as stream:
@@ -2031,6 +2037,9 @@ async def run_structured_response(
         raise
     except WorkspaceError as error:
         _sync_stream_stats()
+        if checking_dispatch:
+            # The caller's guard rejected the request before transport.
+            raise
         raise Unavailable(error.status, error.message) from None
     except httpx.ProxyError:
         _sync_stream_stats()

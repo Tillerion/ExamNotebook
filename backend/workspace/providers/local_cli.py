@@ -1149,6 +1149,7 @@ def _is_agy_result_event(event: Mapping[str, Any]) -> bool:
 async def _run_agy_cli_completion(
     path: Path,
     *,
+    guard: Callable[[str, Any], None] | None = None,
     model: str,
     instructions: str,
     user_prompt: str,
@@ -1181,6 +1182,8 @@ async def _run_agy_cli_completion(
     ).encode("utf-8")
 
     started = time.monotonic()
+    if guard:
+        guard(ndjson_payload.decode("utf-8"), json_schema)
     with tempfile.TemporaryDirectory(prefix="examnb-agy-") as root_dir:
         empty_cwd = Path(root_dir) / "cwd"
         tmp_dir = Path(root_dir) / "tmp"
@@ -1366,6 +1369,7 @@ async def _run_agy_cli_completion(
 async def _run_claude_cli_completion(
     path: Path,
     *,
+    guard: Callable[[str, Any], None] | None = None,
     preset_id: str,
     model: str,
     instructions: str,
@@ -1404,6 +1408,8 @@ async def _run_claude_cli_completion(
     prompt = "\n\n".join(sections).encode("utf-8")
 
     started = time.monotonic()
+    if guard:
+        guard(prompt.decode("utf-8"), schema if "--json-schema" in args else None)
     with tempfile.TemporaryDirectory(prefix="examnb-cli-") as workdir:
         flags = (
             {"creationflags": subprocess.CREATE_NO_WINDOW}
@@ -1501,6 +1507,7 @@ async def _run_claude_cli_completion(
 async def run_local_cli_completion(
     cfg: ProviderRuntimeConfig,
     *,
+    execution_plan: Any = None,
     model: str,
     instructions: str,
     user_prompt: str,
@@ -1513,6 +1520,11 @@ async def run_local_cli_completion(
     on_thinking_delta: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run an approved, isolated, text-only local CLI adapter (agy_cli or claude_cli)."""
+    from ..forge.quiz_budget import check_wire
+
+    def guard(payload, schema):
+        check_wire({"stdin": payload, "schema": schema}, execution_plan, cfg, model)
+
     from ...cloud import policy
 
     if policy.CLOUD and not getattr(cfg, "enabled", True):
@@ -1525,6 +1537,7 @@ async def run_local_cli_completion(
             "本机 CLI 当前仅支持纯文本，请切换至支持看图的 API 视觉模型（如 Google Gemini API）。",
         )
     if DEFAULT_LOCAL_CLI_RUNNER is not None:
+        guard(json.dumps([instructions, history_messages, user_prompt], ensure_ascii=False), json_schema)
         runner_kwargs: dict[str, Any] = {
             "cfg": cfg,
             "model": model,
@@ -1544,13 +1557,15 @@ async def run_local_cli_completion(
             runner_kwargs["on_thinking_delta"] = on_thinking_delta
         if cfg.preset_id == "agy_cli":
             async with _acquire_agy_slot():
+                check_model_dispatch()
                 return await DEFAULT_LOCAL_CLI_RUNNER(**runner_kwargs)
         return await DEFAULT_LOCAL_CLI_RUNNER(**runner_kwargs)
 
     if cfg.preset_id == "agy_cli":
         async with _acquire_agy_slot():
+            check_model_dispatch()
             return await _run_agy_cli_completion(
-                path,
+                path, guard=guard,
                 model=model,
                 instructions=instructions,
                 user_prompt=user_prompt,
@@ -1564,7 +1579,7 @@ async def run_local_cli_completion(
             )
     if cfg.preset_id == "claude_cli":
         return await _run_claude_cli_completion(
-            path,
+            path, guard=guard,
             preset_id=cfg.preset_id,
             model=model,
             instructions=instructions,

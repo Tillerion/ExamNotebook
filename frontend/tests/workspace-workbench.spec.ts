@@ -523,7 +523,9 @@ for(const touch of [false,true]) test("混合来源整行与操作 "+(touch?"触
     await expect(selected).toBeVisible()
     const rowBox=(await page.locator(".sn-sources-row.is-selected").boundingBox())!
     const slotBox=(await selected.boundingBox())!
-    expect(Math.abs(rowBox.x+rowBox.width-slotBox.x)).toBeLessThan(1)
+    expect(Math.abs(rowBox.x+rowBox.width-slotBox.x-slotBox.width)).toBeLessThan(1)
+    const width = await rows.nth(1).locator(".sn-sources-filename").evaluate(el => el.clientWidth)
+    expect(await rows.nth(1).locator(".sn-sources-row").evaluate(el => el.clientWidth)).toBeLessThan(width + 72)
     expect(Math.abs(rowBox.y-slotBox.y)).toBeLessThan(1)
     if(touch) {
       await expect(selected.locator("button").last()).toHaveCSS("opacity","1")
@@ -535,6 +537,11 @@ for(const touch of [false,true]) test("混合来源整行与操作 "+(touch?"触
       await rows.nth(1).hover()
       await expect(page.locator(".is-folder-slot button").first()).toHaveCSS("opacity","0")
       await expect(slots.nth(1).locator("button").last()).toHaveCSS("opacity","1")
+      expect(await rows.nth(1).locator(".sn-sources-filename").evaluate(el => el.clientWidth)).toBe(width)
+      await page.mouse.move(660,400)
+      await page.keyboard.press("Tab")
+      await rows.nth(1).locator(".sn-sources-row").focus()
+      await expect(slots.nth(1).locator("button").last()).toHaveCSS("pointer-events","auto")
       await expect(slots.last().locator("button").last()).toHaveCSS("opacity","0")
       await page.screenshot({path:info.outputPath("hover.png")})
       await page.mouse.move(660,400)

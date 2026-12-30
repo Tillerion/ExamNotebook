@@ -16,9 +16,12 @@ from weakref import WeakValueDictionary
 
 from fastapi import HTTPException
 
+from .selection import collect_selection, finish_selection, selected_generation, selection_coverage
 from ..common import WorkspaceError
 from ..db import WorkspaceStore, utc_now
 from ..preferences import load_global_learning_settings
+from .quiz_budget import quiz_request
+from .outline_router import OutlineRun
 from .evidence_citations import citation_resolver as _quiz_citations, source_names as _quiz_source_names
 from .blueprint_service import (
     PropositionBlueprint,
@@ -813,7 +816,7 @@ async def preview_quiz_blueprint(
             runtime_target = None
             target_err = exc
         follow_src = is_auto_count and req.auto_strategy == "follow_source"
-        bp_budget = resolve_target_grounding_budget(runtime_target, 16, 5500, follow_source=follow_src)
+        bp_budget = resolve_target_grounding_budget(runtime_target, 16, 7500, follow_source=follow_src, budget_tier=req.budget_tier)
         bundle = collect_course_evidence(
             conn,
             notebook_id,
@@ -825,13 +828,18 @@ async def preview_quiz_blueprint(
             follow_source=follow_src,
             query_hint=req.extra_prompt.strip() or None,
             coverage_hint=req.extra_prompt.strip(),
+            grounding_strategy=req.grounding_strategy,
+            required_source_ids=req.required_source_ids,
         )
         if target_err is not None:
             raise target_err
+        if bundle.chapter_gaps:
+            raise WorkspaceError(422, "quiz_scope_gap", " ".join(bundle.chapter_gaps))
         assert runtime_target is not None
     mode_label = "即时刷题" if req.mode == "instant" else "模拟小测"
     title = req.title.strip() or f"{bundle.notebook_title} · {mode_label}"
-    return await generate_quiz_blueprint(bundle, req, title, runtime_target)
+    with quiz_request(bp_budget):
+        return await generate_quiz_blueprint(bundle, req, title, runtime_target)
 
 
 async def create_quiz_session(
@@ -866,7 +874,8 @@ async def create_quiz_session(
         return await _create_quiz_session(
             store, notebook_id, req, on_stage=on_stage, confirmed_sources=confirmed_sources, batch_provenance=batch_provenance
         )
-    request_json = json.dumps(req.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+    request_json = json.dumps(req.model_dump(mode="json", exclude={"outline_confirmation", "outline_selector"}),
+                              ensure_ascii=False, sort_keys=True)
     lock_key = (store.root, notebook_id, request_json)
     lock = _quiz_generation_locks.setdefault(lock_key, asyncio.Lock())
     if lock.locked():
@@ -982,11 +991,13 @@ def _validate_quiz_questions(
         )
 
 
+@selected_generation
 async def _create_quiz_session(
     store: WorkspaceStore,
     notebook_id: str,
     req: QuizCreateRequest,
     *,
+    routing: OutlineRun | None = None,
     on_stage: Any = None,
     confirmed_sources: ConfirmedSources | None = None,
     batch_provenance: tuple[str, str] | None = None,
@@ -1098,44 +1109,10 @@ async def _create_quiz_session(
         on_stage("collecting", "正在读取课程资料…", 18, "")
 
     with store.transaction(write=False) as conn:
-        effective_source_ids = (
-            [] if (req.allow_free_generation and req.source_ids is None) else req.source_ids
+        runtime_target, quiz_budget, bundle, selection = collect_selection(
+            conn, notebook_id, req, resolve_forge_provider_runtime, collect_course_evidence,
+            follow_source=follow_source, confirmed_sources=confirmed_sources,
         )
-        target_err: WorkspaceError | None = None
-        try:
-            runtime_target = resolve_forge_provider_runtime(
-                conn,
-                provider_kind=req.provider_kind,
-                provider_id=req.provider_id,
-                recipient_revision=req.selected_revision,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-            )
-        except WorkspaceError as exc:
-            runtime_target = None
-            target_err = exc
-        quiz_budget = resolve_target_grounding_budget(
-            runtime_target,
-            16,
-            7500,
-            follow_source=follow_source,
-        )
-        bundle = collect_course_evidence(
-            conn,
-            notebook_id,
-            source_ids=effective_source_ids,
-            conversation_ids=req.conversation_ids,
-            requested_difficulty=req.difficulty,
-            allow_empty_evidence=req.allow_free_generation,
-            budget=quiz_budget,
-            confirmed_sources=confirmed_sources,
-            follow_source=follow_source,
-            query_hint=req.extra_prompt.strip() or None,
-            coverage_hint=req.extra_prompt.strip(),
-        )
-        if target_err is not None:
-            raise target_err
-        assert runtime_target is not None
         source_names = _quiz_source_names(conn, notebook_id)
         critic_target = (
             resolve_critic_provider_runtime(
@@ -1150,14 +1127,20 @@ async def _create_quiz_session(
             if req.quality_mode == "deep"
             else None
         )
+        if routing:
+            routing.prepare(conn, runtime_target, critic_target)
         from ..skills import resolve_skills_prompt
 
         quiz_skills = resolve_skills_prompt(conn, notebook_id, scope="quiz")
         weakness_prompt = ""
-        if req.focus_weak_points:
+        if req.focus_weak_points and bundle.scope_mode == "balanced":
             from ..learning_profile import build_forge_weakness_focus_prompt
 
             weakness_prompt = build_forge_weakness_focus_prompt(conn, notebook_id)
+
+    bundle = await finish_selection(store, notebook_id, routing, bundle, selection, collect_course_evidence)
+    if bundle.scope_mode != "balanced":
+        weakness_prompt = ""
 
     runtime_cap = resolve_model_capability(
         provider_kind=runtime_target.kind,
@@ -1173,7 +1156,7 @@ async def _create_quiz_session(
     )
     grounding_line = (
         "自由出题模式（最高优先级）：用户已主动开启不限课程资料的自由命题模式，请直接围绕用户指定的主题与补充提示词命制高质量题目；即使附带其他学科资料也严禁以资料不匹配为由拒答。"
-        if req.allow_free_generation
+        if req.allow_free_generation and bundle.scope_mode == "balanced"
         else (
             "严格要求：所有题目必须完全基于下方提供的课程已索引资料或会话内容，严禁虚空编造！"
             if int(req.creativity_level) <= 3
@@ -1216,6 +1199,10 @@ async def _create_quiz_session(
         + auto_mode_rules
         + (STUDY_HINT_INSTRUCTION if req.mode == "instant" or req.allow_mock_hints else "本次模拟小测的 hint 留空。")
     )
+    if bundle.scope_mode == "strict_scope":
+        sys_prompt += "\n严格限于所选范围的原文，不得加入先修、其他章节或外部知识。"
+    elif bundle.scope_mode == "focus_with_prereq":
+        sys_prompt += "\n重点考查指定范围，只将相关先修用作必要背景。"
     if quiz_skills.prompt_block:
         sys_prompt = f"{sys_prompt}\n\n{quiz_skills.prompt_block}"
     if weakness_prompt:
@@ -1230,9 +1217,10 @@ async def _create_quiz_session(
             except Exception:
                 blueprint = None
         if blueprint is None:
-            blueprint = await generate_quiz_blueprint(
-                bundle, req, draft_title, runtime_target, on_stage=on_stage
-            )
+            with quiz_request(quiz_budget):
+                blueprint = await generate_quiz_blueprint(
+                    bundle, req, draft_title, runtime_target, on_stage=on_stage
+                )
 
     past_exam_block = ""
     if bundle.has_past_exam_hint:
@@ -1293,15 +1281,19 @@ async def _create_quiz_session(
             recent = "\n".join(f"- {q.stem[:120]}" for q in existing[-24:])
             avoid = f"本套已收录 {len(existing)} 题。题干与考查场景须有所区别，不要复述这些题目：\n{recent}\n"
         full_user_prompt = f"{header_line}\n{avoid}{user_prompt}"
-        quiz_plan = llm_bridge.plan_forge_execution(
-            runtime_target,
-            task_profile="batched_list",
-            system_instructions=sys_prompt,
-            user_prompt=full_user_prompt,
-            estimated_content_tokens=max(1800, min(12000, batch_q_count * 320)),
-            timeout_seconds=timeout,
-        )
-        with llm_bridge.bind_forge_execution_plan(quiz_plan):
+        with quiz_request(quiz_budget):
+            quiz_plan = llm_bridge.plan_forge_execution(
+                runtime_target,
+                task_profile="batched_list",
+                system_instructions=sys_prompt,
+                user_prompt=full_user_prompt,
+                estimated_content_tokens=max(1800, min(12000, batch_q_count * 320)),
+                timeout_seconds=timeout,
+            )
+        if routing:
+            await asyncio.sleep(0)
+            routing.check()
+        with quiz_request(quiz_budget), llm_bridge.bind_forge_execution_plan(quiz_plan):
             llm_res = await call_forge_llm_with_runtime(
                 runtime_target, system_instructions=sys_prompt,
                 user_prompt=full_user_prompt,
@@ -1309,6 +1301,8 @@ async def _create_quiz_session(
                 timeout_seconds=quiz_plan.timeout_seconds,
                 generation_params=quiz_plan.to_generation_params(),
             )
+            if routing:
+                routing.check()
             if llm_res.subscription_login is not None:
                 quiz_subscription_login = llm_res.subscription_login
             return llm_res
@@ -1323,7 +1317,7 @@ async def _create_quiz_session(
     if is_auto_count or req.mode == "instant":
         checkpoint_key = hashlib.sha256(json.dumps(
             [
-                req.model_dump(mode="json"), sys_prompt, user_prompt, bundle.source_ids,
+                req.model_dump(mode="json", exclude={"outline_confirmation", "outline_selector"}), sys_prompt, user_prompt, bundle.source_ids,
                 bundle.conversation_ids, runtime_target.kind, getattr(runtime_target.cfg, "id", None),
                 runtime_target.model_id, runtime_target.reasoning_effort,
             ],
@@ -1362,6 +1356,8 @@ async def _create_quiz_session(
             "failed_calculations": [[n, k, digest] for (n, k), digest in sorted(failed_calculations.items())],
         }
         with store.transaction(write=True) as conn:
+            if routing:
+                routing.check(conn)
             llm_bridge.verify_subscription_commit_login(quiz_subscription_login)
             conn.execute(
                 """INSERT INTO forge_quiz_checkpoints (notebook_id, request_key, questions_json, title)
@@ -1580,7 +1576,7 @@ async def _create_quiz_session(
             f"模型「{model}」未返回符合题库结构的有效题目，请重试或切换更强模型。",
         )
 
-    grounded_source_context = context if (not req.allow_free_generation and bundle.chunks) else ""
+    grounded_source_context = context if (not bundle.free_generation and bundle.chunks) else ""
     verification_outcome: VerificationOutcome | None = None
     source_key_conflicts_summary: list[dict[str, Any]] = []
     if req.quality_mode != "fast":
@@ -1651,7 +1647,9 @@ async def _create_quiz_session(
         "provider": provider,
         "model": model,
         "allow_mock_hints": req.mode == "mock" and req.allow_mock_hints,
-        "evidence_coverage": bundle.coverage_summary(),
+        "budget_tier": req.budget_tier,
+        "grounding_strategy": req.grounding_strategy,
+        "evidence_coverage": selection_coverage(bundle, routing, quiz_budget),
     }
     if is_auto_count and incomplete_extraction_reason:
         quiz_config_payload["incomplete_extraction"] = True
@@ -1666,6 +1664,8 @@ async def _create_quiz_session(
         quiz_config_payload["batch_item_id"] = batch_provenance[1]
 
     with store.transaction(write=True) as conn:
+        if routing:
+            routing.check(conn)
         llm_bridge.verify_subscription_commit_login(quiz_subscription_login)
         if batch_provenance is not None:
             existing_row = conn.execute(

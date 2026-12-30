@@ -17,6 +17,11 @@ vi.mock("./forgeApi", async (importOriginal) => {
     compileStudyBookChapter: vi.fn(),
     updateStudyBookOutline: vi.fn(),
     suggestStudyBookChapterGoals: vi.fn(),
+    previewBookBudget: vi.fn().mockResolvedValue({ book_tokens: 400000, chapter_count: 2, chapter_tokens: 100000 }),
+    previewChapter: vi.fn().mockResolvedValue({
+      title: "索引", sources: [], gaps: [], max_chunks: 120, max_chars: 31000,
+      budget: { book_tokens: 200000, chapter_count: 2, chapter_tokens: 50000, used_tokens: 125 },
+    }),
     rewriteStudyBookBlock: vi.fn(),
     updateStudyBookBlockManual: vi.fn(),
     generateStudyBookWidget: vi.fn(),
@@ -36,6 +41,7 @@ vi.mock("./PublishForgeSourceButton", () => ({
   PublishForgeSourceButton: () => <button type="button">加入课程来源</button>,
 }))
 
+import { BookBudgetPreview } from "./ChapterMaterialPreview"
 import * as forgeApi from "./forgeApi"
 import { StudyBookView, clearStudyBookCaches } from "./StudyBookView"
 
@@ -257,6 +263,11 @@ describe("StudyBookView editorial redesign & entry-bug regressions", () => {
       })
       expect(container.textContent).toContain("本章取材")
       expect(container.textContent).toContain("核对全书资料与版本")
+      if (forge) {
+        await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="本章选材预览"] button')!.click())
+        expect(container.textContent).toContain("本章预计使用 125")
+        expect(container.querySelector(".sn-quiz-selector")).toBeNull()
+      }
       expect(container.querySelector('[aria-label="本章选材预览"]') !== null).toBe(forge)
     } finally {
       access.mockRestore()
@@ -791,6 +802,7 @@ describe("StudyBookView editorial redesign & entry-bug regressions", () => {
         writing_style: "beginner_vivid",
         provider_kind: "hub",
         provider_id: "prov-b",
+        recipient_revision: "rev-b",
         model: "custom-pro-b",
         reasoning_effort: "high",
       },
@@ -905,6 +917,7 @@ describe("StudyBookView editorial redesign & entry-bug regressions", () => {
       container.querySelector<HTMLButtonElement>('[data-testid="book-compile-all-btn"]')?.click()
     })
     expect(container.querySelector('[data-testid="book-batch-compile-modal"]')).not.toBeNull()
+    expect(container.textContent).toContain("全书上限 400,000")
   })
 
   it("clears all failure banners during and after recompiling a previously failed chapter (including right-side retry & job dismiss)", async () => {
@@ -1505,5 +1518,37 @@ it("checks the source version again before jumping from chapter evidence", async
     expect(container.textContent).toContain("已换版或不可用")
   } finally {
     fetchMock.mockRestore()
+  }
+})
+
+
+it("waits for the picker to complete a legacy hub revision and ignores late budgets", async () => {
+  const budget = vi.mocked(forgeApi.previewBookBudget)
+  budget.mockClear()
+  const hub = { provider_kind: "hub" as const, provider_id: "one", model: "demo" }
+  await act(async () => root.render(<BookBudgetPreview notebook="nb" book="b" selection={hub} />))
+  expect(budget).not.toHaveBeenCalled()
+  let late!: () => void
+  budget.mockImplementationOnce(() => new Promise((_resolve, reject) => { late = () => reject(Error("late")) }))
+  await act(async () => root.render(<BookBudgetPreview notebook="nb" book="b" selection={{...hub, recipient_revision:"v1"}} />))
+  expect(budget).toHaveBeenCalledTimes(1)
+  await act(async () => root.render(<BookBudgetPreview notebook="nb" book="b" selection={{provider_kind:"codex_siwc"}} />))
+  await act(async () => late())
+  expect(budget).toHaveBeenCalledTimes(2)
+  expect(container.textContent).toContain("全书上限")
+})
+
+it("exits the legacy budget waiting state if no hub recipient becomes available", async () => {
+  vi.useFakeTimers()
+  try {
+    const budget = vi.mocked(forgeApi.previewBookBudget)
+    budget.mockClear()
+    await act(async () => root.render(<BookBudgetPreview notebook="nb" book="b"
+      selection={{provider_kind:"hub", provider_id:"missing"}} />))
+    await act(async () => { await vi.advanceTimersByTimeAsync(5001) })
+    expect(budget).not.toHaveBeenCalled()
+    expect(container.textContent).toContain("无法核对全书资料额度")
+  } finally {
+    vi.useRealTimers()
   }
 })

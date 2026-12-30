@@ -707,3 +707,36 @@
     animation: none;
   }
 }
+
+.sn-deck-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: var(--sn-type-ui);
+}
+.sn-deck-modes :is(button, select), .sn-deck-view .sn-study-stats select {
+  max-width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  border: 1px solid var(--sn-border);
+  border-radius: 8px;
+  background: var(--sn-surface-elevated);
+  color: var(--sn-ink);
+  font: inherit;
+  padding-inline: 9px;
+}
+.sn-deck-modes button[aria-pressed=true] {
+  background: var(--sn-accent-soft);
+  border-color: var(--sn-accent);
+  color: var(--sn-accent);
+}
+.sn-deck-view .sn-study-stats select { margin-left: 6px; }
+.sn-deck-view .sn-study-stats button:disabled { opacity: .5; }
+
+@media (max-width: 600px) {
+  .sn-deck-modes { gap: 5px; }
+  .sn-deck-modes :is(button, select) { padding-inline: 6px; }
+  .sn-deck-modes select { max-width: 8em; }
+  .sn-deck-view .sn-card-leaf { min-height: clamp(260px, 39dvh, 380px); }
+}

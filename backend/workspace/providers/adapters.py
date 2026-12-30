@@ -928,6 +928,8 @@ async def _run_openai_compat(
             allow_local_ollama=_is_personal_local_ollama(cfg),
         ) as client:
             _before_send(cfg, model)
+            from ..forge.quiz_budget import check_wire
+            check_wire(body, execution_plan, cfg, model)
             budget.record_http(is_compat_retry=is_compat_retry)
             local_http_attempts += 1
             async with client.stream("POST", url, headers=headers, json=body) as resp:
@@ -1310,6 +1312,8 @@ async def _run_anthropic(
         total_b = 0
         async with _build_client(timeout_seconds=timeout_seconds, transport=transport) as client:
             _before_send(cfg, model)
+            from ..forge.quiz_budget import check_wire
+            check_wire(req_body, execution_plan, cfg, model)
             budget.record_http(is_compat_retry=is_compat_retry)
             local_http_attempts += 1
             async with client.stream("POST", url, headers=headers, json=req_body) as resp:
@@ -1646,6 +1650,8 @@ async def _run_gemini(
         total_b = 0
         async with _build_client(timeout_seconds=timeout_seconds, transport=transport) as client:
             _before_send(cfg, model)
+            from ..forge.quiz_budget import check_wire
+            check_wire(req_body, execution_plan, cfg, model)
             budget.record_http(is_compat_retry=is_compat_retry)
             local_http_attempts += 1
             async with client.stream("POST", url, headers=headers, json=req_body) as resp:
@@ -1961,6 +1967,7 @@ async def run_hub_completion(
         _before_send(cfg, model)
         cli_res = await run_local_cli_completion(
             cfg,
+            execution_plan=execution_plan,
             model=model,
             instructions=instructions,
             user_prompt=user_prompt,

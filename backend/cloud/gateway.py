@@ -291,6 +291,7 @@ class Gateway:
         with FileLock(str(AUTH / "gateway.lock"), timeout=0):
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(180, connect=4, pool=4, write=90),
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=3.0),
                 trust_env=False,
                 follow_redirects=False,
             ) as client:
@@ -836,10 +837,15 @@ class Gateway:
                 yield block
             uploaded.set()
 
+        no_body = (req.method in {"GET", "HEAD", "DELETE"} and length is None
+                   and "transfer-encoding" not in req.headers)
+        if no_body:
+            uploaded.set()
+
         async def relay():
             nonlocal streaming
             upstream = self.client.build_request(
-                req.method, url, headers=headers, content=body()
+                req.method, url, headers=headers, content=None if no_body else body()
             )
             upstream.headers.pop("cookie", None)
             res = await self.client.send(upstream, stream=True)

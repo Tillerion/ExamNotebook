@@ -26,7 +26,8 @@ import { Badge } from "../../components/ui/badge"
 import { Button } from "../../components/ui/button"
 import { DraftCardSkeleton } from "../motion"
 import { PROVIDER_HUB_CHANGED_EVENT } from "../settings/providerHubApi"
-import { ForgeModelPicker } from "./ForgeModelPicker"
+import { useForgeSelection } from "./ForgeSelection"
+import { ForgeModelPicker, type ForgeModelPickerMeta } from "./ForgeModelPicker"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
 import { ForgeTtsModelPicker } from "./ForgeTtsModelPicker"
 import { NumberStepper } from "./NumberStepper"
@@ -113,17 +114,20 @@ export function AudioOverviewView({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
+  const [budgetTier, setBudgetTier] = useState<"standard" | "extended">("standard")
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
-  const [modelAvailable, setModelAvailable] = useState(false)
+  const [modelMeta, setModelMeta] = useState<ForgeModelPickerMeta>({ available: false, label: "" })
+  const modelAvailable = modelMeta.available
   const handleModelChange = useCallback(
-    (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
+    (sel: ForgeModelSelection, meta: ForgeModelPickerMeta) => {
       setModelSelection(sel)
-      setModelAvailable(meta.available)
+      setModelMeta(meta)
     },
     [],
   )
 
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
+  const selectedReadySources = sources.filter(source => selectedSourceIds.includes(source.id))
 
   // TTS engine & voice controls
   const [ttsModels, setTtsModels] = useState<TtsModelOption[]>([])
@@ -408,11 +412,31 @@ export function AudioOverviewView({
     format_mode: formatMode,
     style_tone: styleTone,
     target_minutes: targetMinutes,
+    budget_tier: budgetTier,
     extra_prompt: extraPrompt.trim(),
     allow_free_generation: allowFreeGen,
     focus_weak_points: focusWeakPoints,
     confirmed_turns: confirmedTurns ?? undefined,
     ...modelSelection,
+  })
+
+  const synthesisPayload = (turns?: AudioScriptTurn[] | null) => ({
+    ...buildPayload(turns),
+    tts: selectedTtsModel ? {
+      engine: selectedTtsModel.engine,
+      provider_id: selectedTtsModel.provider_id,
+      model_id: selectedTtsModel.model_id,
+      host_voice: hostVoice,
+      guest_voice: guestVoice,
+      speed: ttsSpeed,
+    } : undefined,
+  })
+  const selection = useForgeSelection({
+    kind: "audio_overview", notebookId, modelMeta, modelSelection, modelsReady: modelAvailable && !!selectedTtsModel,
+    selectedReadySources, selectedSourceIds, creatingMode, extraPrompt, allowFreeGen,
+    rankingHint: [title.trim(), extraPrompt.trim()].filter(Boolean).join(" "),
+    busy, setError, setNotice, budgetTier, setBudgetTier, disabled: reviewScriptFirst || !!scriptDraft,
+    payload: synthesisPayload(scriptDraft),
   })
 
   const handlePreviewScript = async () => {
@@ -441,18 +465,9 @@ export function AudioOverviewView({
     setBusy(true)
     setError(null)
     setNotice(null)
-    const payload = {
-      ...buildPayload(confirmedTurns),
-      tts: {
-        engine: selectedTtsModel.engine,
-        provider_id: selectedTtsModel.provider_id,
-        model_id: selectedTtsModel.model_id,
-        host_voice: hostVoice,
-        guest_voice: guestVoice,
-        speed: ttsSpeed,
-      },
-    }
     try {
+      const payload = selection.separate ? await selection.authorize() : synthesisPayload(confirmedTurns)
+      if (!payload?.tts) return
       if (onStartForgeJob) {
         const displayTitle =
           title.trim() || `${notebookTitle} · ${formatMode === "duo_podcast" ? "双人播客" : "语音串讲"}`
@@ -461,7 +476,7 @@ export function AudioOverviewView({
         if (!confirmedTurns) setTitle("")
         setNotice("已提交后台合成音频概览，可在右侧进度栏查看逐段合成进度。")
       } else {
-        const created = await createAudioOverview(notebookId, payload)
+        const created = await createAudioOverview(notebookId, { ...payload, tts: payload.tts })
         setItems((prev) => {
           const next = [created, ...prev]
           audioCache.set(notebookId, next)
@@ -652,6 +667,7 @@ export function AudioOverviewView({
                 selectedSourceIds={selectedSourceIds}
                 onChange={setSelectedSourceIds}
               />
+            {selection.budget}
             <section className="sn-core-option">
             <h3><LayoutTemplate size={17} aria-hidden="true"/>节目形式</h3>
                   <div className="sn-forge-seg">
@@ -902,12 +918,14 @@ export function AudioOverviewView({
               </label>
             </div>
             </CustomOptions>
+            {reviewScriptFirst || scriptDraft ? <small>先审稿采用本地匹配，确认后仅将文稿送往配音端。</small> : selection.controls}
+            <small>合成音频时，配音端（{selectedTtsModel?.display_name || "待选择"}）接收文稿与语音设置，可能单独计费。</small>
             <div className="sn-plan-submit sn-forge-form-footer">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelAvailable}>{targetMinutes + " 分钟 · " + ttsSpeed + " 倍速"}</PlanSummary>
               <Button
                 type="button"
                 variant="default"
-                disabled={busy || loadingScript || (!scriptDraft && !modelAvailable) || (!draftingOnly && !selectedTtsModel)}
+                disabled={!selection.canSubmit || busy || loadingScript || (!scriptDraft && !modelAvailable) || (!draftingOnly && !selectedTtsModel)}
                 onClick={() => {
                   if (draftingOnly) {
                     void handlePreviewScript()

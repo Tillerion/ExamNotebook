@@ -34,7 +34,8 @@ import {
   Trash2,
 } from "lucide-react"
 import { Button } from "../../components/ui/button"
-import { ForgeModelPicker } from "./ForgeModelPicker"
+import { useForgeSelection } from "./ForgeSelection"
+import { ForgeModelPicker, type ForgeModelPickerMeta } from "./ForgeModelPicker"
 import { ForgeSourcePicker, useForgeSourceSelection } from "./ForgeSourcePicker"
 import { ForgeHandoffBanner, type ForgeLaunchIntent } from "./forgeLaunchIntent"
 import { HtmlSandboxFrame } from "./HtmlSandboxFrame"
@@ -157,6 +158,7 @@ export function InteractiveHtmlView({
 
   // Create form state
   const { sources, selectedSourceIds, setSelectedSourceIds } = useForgeSourceSelection(notebookId)
+  const selectedReadySources = sources.filter(source => selectedSourceIds.includes(source.id))
   const [titleDraft, setTitleDraft] = useState("")
   const [promptDraft, setPromptDraft] = useState("")
   const [pageType, setPageType] = useState<InteractiveHtmlPageType>("auto")
@@ -169,8 +171,9 @@ export function InteractiveHtmlView({
   ])
   const [allowFreeGen, setAllowFreeGen] = useState(false)
   const [autoVerify, setAutoVerify] = useState(true)
+  const [budgetTier, setBudgetTier] = useState<"standard" | "extended">("standard")
   const [modelSelection, setModelSelection] = useState<ForgeModelSelection>({})
-  const [modelMeta, setModelMeta] = useState<{ available: boolean; label: string }>({
+  const [modelMeta, setModelMeta] = useState<ForgeModelPickerMeta>({
     available: true,
     label: "",
   })
@@ -206,7 +209,7 @@ export function InteractiveHtmlView({
   }, [notebookId])
 
   const handleModelChange = useCallback(
-    (sel: ForgeModelSelection, meta: { available: boolean; label: string }) => {
+    (sel: ForgeModelSelection, meta: ForgeModelPickerMeta) => {
       setModelSelection(sel)
       setModelMeta(meta)
     },
@@ -343,25 +346,41 @@ export function InteractiveHtmlView({
     )
   }
 
+  const basePayload = {
+    budget_tier: budgetTier,
+    title: titleDraft.trim() || undefined,
+    prompt: promptDraft.trim(),
+    page_type: pageType,
+    depth,
+    visual_style: visualStyle,
+    features,
+    source_ids: selectedSourceIds,
+    allow_free_generation: allowFreeGen,
+    auto_verify: autoVerify,
+    provider_kind: modelSelection.provider_kind ?? undefined,
+    provider_id: modelSelection.provider_id ?? undefined,
+    recipient_revision: modelSelection.recipient_revision,
+    model: modelSelection.model ?? undefined,
+    reasoning_effort: modelSelection.reasoning_effort ?? undefined,
+  }
+  const selection = useForgeSelection({
+    kind: "interactive_html", notebookId, modelMeta, modelSelection, modelsReady: modelMeta.available,
+    selectedReadySources, selectedSourceIds, creatingMode, extraPrompt: promptDraft, allowFreeGen,
+    rankingHint: [titleDraft.trim(), promptDraft.trim()].filter(Boolean).join(" "),
+    busy: Boolean(busyMsg), setError, setNotice, budgetTier, setBudgetTier, payload: basePayload,
+  })
+
   const handleSubmitCreate = async () => {
     if (!modelMeta.available) return
     setError(null)
     setNotice(null)
-    const payload = {
-      title: titleDraft.trim() || undefined,
-      prompt: promptDraft.trim(),
-      page_type: pageType,
-      depth,
-      visual_style: visualStyle,
-      features,
-      source_ids: selectedSourceIds,
-      allow_free_generation: allowFreeGen,
-      auto_verify: autoVerify,
-      provider_kind: modelSelection.provider_kind ?? undefined,
-      provider_id: modelSelection.provider_id ?? undefined,
-      recipient_revision: modelSelection.recipient_revision,
-      model: modelSelection.model ?? undefined,
-      reasoning_effort: modelSelection.reasoning_effort ?? undefined,
+    let payload
+    try {
+      payload = selection.separate ? await selection.authorize() : basePayload
+      if (!payload) return
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "选材确认失败")
+      return
     }
     onClearLaunchIntent?.()
     if (onStartForgeJob) {
@@ -599,6 +618,7 @@ export function InteractiveHtmlView({
               selectedSourceIds={selectedSourceIds}
               onChange={setSelectedSourceIds}
             />
+            {selection.budget}
             <section className="sn-core-option">
             <h3><LayoutTemplate size={17} aria-hidden="true"/>网页类型</h3>
               <div className="sn-html-type-strip" role="radiogroup" aria-label="网页类型">
@@ -736,11 +756,12 @@ export function InteractiveHtmlView({
 
 
             </CustomOptions>
+            {selection.controls}
             <div className="sn-plan-submit sn-html-submit-bar">
               <PlanSummary count={selectedSourceIds.length} free={allowFreeGen} available={modelMeta.available}>{PAGE_TYPE_OPTIONS.find(p => p.value === pageType)?.label ?? "交互网页"}</PlanSummary>
               <Button
                 variant="default"
-                disabled={Boolean(busyMsg) || !modelMeta.available || (!allowFreeGen && !selectedSourceIds.length)}
+                disabled={!selection.canSubmit || Boolean(busyMsg) || !modelMeta.available || (!allowFreeGen && !selectedSourceIds.length)}
                 onClick={() => void handleSubmitCreate()}
                 data-testid="html-create-submit"
               >

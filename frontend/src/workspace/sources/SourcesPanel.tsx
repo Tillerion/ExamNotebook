@@ -5,6 +5,7 @@ import { Choice } from "./../Choice"
 import { dispatchNotesUpdated } from "../journal/noteEvents"
 import {
   useEffect,
+  useLayoutEffect,
   useId,
   useMemo,
   useRef,
@@ -74,7 +75,7 @@ import {
   moveSources,
   renameSourceFolder,renameWorkspaceSource,
   uploadSource,
-  WorkspaceRequestError,
+  deletionScope,
   type SourceIndexOptions,
 } from "./sourcesApi"
 import { ReindexParserDialog } from "./ReindexParserDialog"
@@ -262,9 +263,24 @@ export function SourcesPanel({
   const filterInputRef = useRef<HTMLInputElement | null>(null)
   const newFolderInputRef = useRef<HTMLInputElement | null>(null)
   const editFolderInputRef = useRef<HTMLInputElement | null>(null)
+  function markRowActions(list: HTMLElement, target: EventTarget, attribute: string) {
+    const row = (target as Element).closest<HTMLElement>(".sn-sources-item-wrap, .sn-sources-index-slot")
+    const slot = row?.classList.contains("sn-sources-index-slot") ? row : row?.dataset.sourceId
+      ? list.querySelector('.sn-sources-index-slot[data-source-id="' + CSS.escape(row.dataset.sourceId) + '"]')
+      : row?.dataset.folderId
+        ? list.querySelector('[data-folder-slot-id="' + CSS.escape(row.dataset.folderId) + '"]')
+        : null
+    const previous = list.querySelector("[" + attribute + "]")
+    if (previous === slot) return
+    previous?.removeAttribute(attribute)
+    slot?.setAttribute(attribute, "")
+  }
   const listRef = useRef<HTMLUListElement | null>(null)
   const contextMenuRef = useRef<HTMLDivElement | null>(null)
   const uploadAbortRef = useRef<AbortController | null>(null)
+  // Capture the recipient of the confirmation when the dialog opens, not
+  // when a button is pressed after a session change.
+  const confirmScopeRef = useRef("")
   const deleteAbortRef = useRef<AbortController | null>(null)
   const deleteReturnFocusRef = useRef<HTMLElement | null>(null)
   const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -531,7 +547,10 @@ export function SourcesPanel({
       }
       setContextMenu(null)
     }
-    const handleDismiss = () => setContextMenu(null)
+    const handleDismiss = (event: Event) => {
+      if (event.type === "scroll" && event.target instanceof Node && contextMenuRef.current?.contains(event.target)) return
+      setContextMenu(null)
+    }
     window.addEventListener("pointerdown", handlePointerDown, true)
     window.addEventListener("scroll", handleDismiss, true)
     window.addEventListener("blur", handleDismiss)
@@ -1131,23 +1150,55 @@ export function SourcesPanel({
     }
   }
 
+  function stopWaiting() {
+    if (!deleteAbortRef.current) return
+    deleteAbortRef.current.abort()
+    deleteAbortRef.current = null
+    setDeleteBusy(false)
+    setDeleteFolderBusy(false)
+    setUploadNotice("已停止等待，删除可能已完成，请刷新核对结果。")
+    if (notebookId && confirmScopeRef.current === deletionScope()) {
+      dispatchSourcesUpdated(notebookId)
+      if (deleteTargets.length) dispatchNotesUpdated(notebookId)
+    }
+  }
+
+  function openFolderConfirm(folder: SourceFolder) {
+    if (deleteAbortRef.current || !notebookId || folder.notebook_id !== notebookId) return
+    confirmScopeRef.current = deletionScope()
+    setDeleteFolderError(null)
+    setDeleteFolderTarget(folder)
+  }
+
+  function closeFolderConfirm() {
+    stopWaiting()
+    setDeleteFolderTarget(null)
+    setDeleteFolderError(null)
+  }
+
   async function handleConfirmDeleteFolder() {
-    if (!notebookId || !deleteFolderTarget || deleteFolderBusy) return
+    if (!notebookId || !deleteFolderTarget || deleteFolderBusy || deleteAbortRef.current) return
+    if (confirmScopeRef.current !== deletionScope() || deleteFolderTarget.notebook_id !== notebookId) {
+      setDeleteFolderError("工作区已切换，请刷新后重新确认。")
+      return
+    }
+    const controller = new AbortController()
+    deleteAbortRef.current = controller
     const targetNotebook = notebookId
     const target = deleteFolderTarget
     setDeleteFolderBusy(true)
     setDeleteFolderError(null)
     try {
-      await deleteSourceFolder(targetNotebook, target.id)
-      if (activeNotebookRef.current !== targetNotebook) return
+      await deleteSourceFolder(targetNotebook, target.id, controller.signal)
+      if (controller.signal.aborted || activeNotebookRef.current !== targetNotebook) return
       const nextFolders = setCachedSourceFolders(
         targetNotebook,
-        folders.filter((entry) => entry.id !== target.id),
+        (getCachedSourceFolders(targetNotebook) ?? folders).filter((entry) => entry.id !== target.id),
       )
       setFolders(nextFolders)
       const nextSources = setCachedSources(
         targetNotebook,
-        items.map((entry) =>
+        (getCachedSources(targetNotebook) ?? items).map((entry) =>
           entry.folder_id === target.id
             ? { ...entry, folder_id: null }
             : entry,
@@ -1159,10 +1210,11 @@ export function SourcesPanel({
       setUploadNotice(`已删除文件夹「${target.name}」，文件已保留在根目录`)
       dispatchSourcesUpdated(targetNotebook)
     } catch (error: unknown) {
-      if (activeNotebookRef.current !== targetNotebook) return
+      if (controller.signal.aborted || activeNotebookRef.current !== targetNotebook) return
       setDeleteFolderError(describeError(error, "删除文件夹失败。"))
     } finally {
-      if (activeNotebookRef.current === targetNotebook) {
+      if (deleteAbortRef.current === controller) {
+        deleteAbortRef.current = null
         setDeleteFolderBusy(false)
       }
     }
@@ -1384,7 +1436,7 @@ export function SourcesPanel({
         target.tagName === "TEXTAREA" ||
         target.tagName === "SELECT" ||
         target.isContentEditable)
-    if (isInputTarget) return
+    if (isInputTarget || deleteFolderTarget || deleteTargets.length) return
 
     if (event.key === "Escape") {
       if (contextMenu) {
@@ -1457,8 +1509,7 @@ export function SourcesPanel({
         const folder = folders.find((f) => f.id === folderId)
         if (folder && !folder.system_kind) {
           event.preventDefault()
-          setDeleteFolderError(null)
-          setDeleteFolderTarget(folder)
+          openFolderConfirm(folder)
         }
       }
     }
@@ -1478,6 +1529,7 @@ export function SourcesPanel({
 
   function openDeleteConfirm(item: SourceItem, triggerEl: HTMLElement | null) {
     if (!notebookId || deleteBusy || item.notebook_id !== notebookId) return
+    confirmScopeRef.current = deletionScope()
     deleteReturnFocusRef.current = triggerEl
     setDeleteError(null)
     setDeleteTargets([item])
@@ -1488,13 +1540,14 @@ export function SourcesPanel({
     triggerEl: HTMLElement | null,
   ) {
     if (!notebookId || deleteBusy || targets.length === 0) return
+    confirmScopeRef.current = deletionScope()
     deleteReturnFocusRef.current = triggerEl
     setDeleteError(null)
     setDeleteTargets(targets)
   }
 
   function closeDeleteConfirm() {
-    if (deleteBusy) return
+    stopWaiting()
     const returnEl = deleteReturnFocusRef.current
     deleteReturnFocusRef.current = null
     setDeleteTargets([])
@@ -1533,14 +1586,18 @@ export function SourcesPanel({
   }
 
   async function handleConfirmDelete() {
-    if (!notebookId || deleteTargets.length === 0 || deleteBusy) return
+    if (!notebookId || deleteTargets.length === 0 || deleteBusy || deleteAbortRef.current) return
     const targetNotebook = notebookId
+    if (confirmScopeRef.current !== deletionScope() || deleteTargets.some(item => item.notebook_id !== notebookId)) {
+      setDeleteError("工作区已切换，请刷新后重新确认。")
+      return
+    }
     const targets = [...deleteTargets]
     if (confirmSourceDeletion && !confirmSourceDeletion(targets.map(item => item.id))) return
     const targetIdSet = new Set(targets.map((entry) => entry.id))
     const remainingIds = visibleSourceIds.filter((id) => !targetIdSet.has(id))
 
-    deleteAbortRef.current?.abort()
+    const scope = confirmScopeRef.current
     const controller = new AbortController()
     deleteAbortRef.current = controller
     setDeleteBusy(true)
@@ -1564,50 +1621,20 @@ export function SourcesPanel({
     const deletedIds: string[] = []
     try {
       for (const target of targets) {
-        try {
-          await deleteSource(targetNotebook, target.id, controller.signal)
-          deletedIds.push(target.id)
-        } catch (error: unknown) {
-          if (
-            isAbortLikeError(error, controller.signal) ||
-            activeNotebookRef.current !== targetNotebook
-          ) {
-            return
-          }
-          if (error instanceof WorkspaceRequestError && error.status === 404) {
-            deletedIds.push(target.id)
-          } else {
-            throw error
-          }
-        }
-      }
-
-      if (
-        controller.signal.aborted ||
-        activeNotebookRef.current !== targetNotebook
-      ) {
-        return
-      }
-
-      let nextList = items
-      for (const id of deletedIds) {
-        nextList = removeCachedSource(targetNotebook, id)
+        if (controller.signal.aborted || activeNotebookRef.current !== targetNotebook) return
+        if (scope !== deletionScope()) throw new Error("工作区已切换，请刷新核对删除结果。")
+        const id = target.id
+        await deleteSource(targetNotebook, id, controller.signal)
+        if (controller.signal.aborted || activeNotebookRef.current !== targetNotebook) return
+        if (scope !== deletionScope()) throw new Error("工作区已切换，请刷新核对删除结果。")
+        deletedIds.push(id)
+        setItems(removeCachedSource(targetNotebook, id))
+        setSelectedIds(prev => { const next = new Set(prev); next.delete(id); return next })
+        setIndexingIds(prev => { const next = new Set(prev); next.delete(id); return next })
+        setIndexError(prev => prev?.source.id === id ? null : prev)
+        setDeleteTargets(prev => prev.filter(entry => entry.id !== id))
         onSourceDeleted?.(id)
       }
-      setItems(nextList)
-      setSelectedIds((prev) => {
-        const next = new Set(prev)
-        for (const id of deletedIds) next.delete(id)
-        return next
-      })
-      setIndexingIds((prev) => {
-        const next = new Set(prev)
-        for (const id of deletedIds) next.delete(id)
-        return next
-      })
-      setIndexError((prev) =>
-        prev && targetIdSet.has(prev.source.id) ? null : prev,
-      )
       setDeleteTargets([])
       setDeleteError(null)
       deleteReturnFocusRef.current = null
@@ -1635,20 +1662,12 @@ export function SourcesPanel({
       })
     } catch (error: unknown) {
       if (
-        isAbortLikeError(error, controller.signal) ||
+        controller.signal.aborted ||
         activeNotebookRef.current !== targetNotebook
       ) {
         return
       }
-      if (deletedIds.length > 0) {
-        let nextList = items
-        for (const id of deletedIds) {
-          nextList = removeCachedSource(targetNotebook, id)
-          onSourceDeleted?.(id)
-        }
-        setItems(nextList)
-        notifyDeleted()
-      }
+      if (deletedIds.length > 0 && scope === deletionScope()) notifyDeleted()
       setDeleteError(describeError(error, "删除资料失败，请稍后重试。"))
     } finally {
       if (deleteAbortRef.current === controller) {
@@ -1702,12 +1721,18 @@ export function SourcesPanel({
     [deleteTargets],
   )
 
-  const contextMenuStyle = useMemo<CSSProperties | undefined>(() => {
-    if (!contextMenu || typeof window === "undefined") return undefined
-    const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - 208))
-    const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - 260))
-    return { left, top }
-  }, [contextMenu])
+  useLayoutEffect(() => {
+    const menu = contextMenuRef.current
+    if (!contextMenu || !menu) return
+    const position = () => {
+      const { width, height } = menu.getBoundingClientRect()
+      menu.style.left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8)) + "px"
+      menu.style.top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8)) + "px"
+    }
+    position()
+    window.addEventListener("resize", position)
+    return () => window.removeEventListener("resize", position)
+  }, [contextMenu, folders])
 
   const contextSourceBatchIds = useMemo(() => {
     if (!contextMenu || contextMenu.kind !== "source") return []
@@ -2204,20 +2229,14 @@ export function SourcesPanel({
       ) : (
         <div className="sn-sources-list-scroll has-index-actions"
           onPointerOver={event => {
-            const list = event.currentTarget
-            const row = (event.target as Element).closest<HTMLElement>(".sn-sources-item-wrap")
-            const slot = row?.dataset.sourceId
-              ? list.querySelector('.sn-sources-index-slot[data-source-id="' + CSS.escape(row.dataset.sourceId) + '"]')
-              : row?.dataset.folderId
-                ? list.querySelector('[data-folder-slot-id="' + CSS.escape(row.dataset.folderId) + '"]')
-                : null
-            const previous = list.querySelector("[data-row-hover]")
-            if (previous !== slot) {
-              previous?.removeAttribute("data-row-hover")
-              if (event.pointerType !== "touch") slot?.setAttribute("data-row-hover", "")
-            }
+            if (event.pointerType !== "touch") markRowActions(event.currentTarget, event.target, "data-row-hover")
           }}
           onPointerLeave={event => event.currentTarget.querySelector("[data-row-hover]")?.removeAttribute("data-row-hover")}
+          onPointerDownCapture={event => event.currentTarget.querySelector("[data-row-focus]")?.removeAttribute("data-row-focus")}
+          onFocus={event => {
+            if (event.target.matches(":focus-visible")) markRowActions(event.currentTarget, event.target, "data-row-focus")
+          }}
+          onBlur={event => event.currentTarget.querySelector("[data-row-focus]")?.removeAttribute("data-row-focus")}
         >
           <ul
             ref={listRef}
@@ -2370,6 +2389,7 @@ export function SourcesPanel({
                     inFolder ? " is-in-folder" : ""
                   }`}
                   data-source-id={item.id}
+                  data-has-status={((indexable || showUnsupportedOfficeStatus) && displayStatus !== "ready") || !!item.obsidian_link || undefined}
                   data-folder-member={item.folder_id ?? ""}
                   data-note-id={item.note_id ?? undefined}
                   data-index-status={displayStatus}
@@ -2485,8 +2505,7 @@ export function SourcesPanel({
                           title="删除文件夹（保留其中的文件）"
                           disabled={folderActionBusy || deleteFolderBusy}
                           onClick={() => {
-                            setDeleteFolderError(null)
-                            setDeleteFolderTarget(folder)
+                            openFolderConfirm(folder)
                           }}
                         >
                           <DeleteTrashIcon />
@@ -2524,6 +2543,7 @@ export function SourcesPanel({
                   key={item.id}
                   className={`sn-sources-index-slot${selectedId===item.id?" is-selected":""}`}
                   data-alert={displayStatus==="failed"||isRowIndexing||undefined}
+                  data-multi={selectedIds.has(item.id) || undefined}
                   data-source-id={item.id}
                 >
                   {item.note_id && onOpenNote && (
@@ -2557,7 +2577,8 @@ export function SourcesPanel({
                           else setReindexSourceId(item.id)
                         }}
                       >
-                        {displayStatus === "ready" ? <span aria-hidden="true">↻</span> : actionLabel}
+                        <span aria-hidden="true">{isRowIndexing ? "…" : "↻"}</span>
+                        {displayStatus !== "ready" && <span className="sn-sr-only">{actionLabel}</span>}
                       </button>
                     </div>
                   )}
@@ -2602,7 +2623,6 @@ export function SourcesPanel({
           aria-label={
             contextMenu.kind === "folder" ? "文件夹操作菜单" : "来源操作菜单"
           }
-          style={contextMenuStyle}
         >
           {contextMenu.kind === "folder" ? (
             <>
@@ -2634,8 +2654,7 @@ export function SourcesPanel({
                     role="menuitem"
                     className="sn-sources-context-item is-danger"
                     onClick={() => {
-                      setDeleteFolderError(null)
-                      setDeleteFolderTarget(contextMenu.folder)
+                      openFolderConfirm(contextMenu.folder)
                       setContextMenu(null)
                     }}
                   >
@@ -2801,7 +2820,6 @@ export function SourcesPanel({
                 type="button"
                 className="sn-sources-delete-close"
                 aria-label="关闭确认框"
-                disabled={deleteBusy}
                 onClick={closeDeleteConfirm}
               >
                 <IconClose size={14} />
@@ -2825,10 +2843,9 @@ export function SourcesPanel({
                   ref={deleteCancelBtnRef}
                   type="button"
                   className="sn-sources-inline-btn"
-                  disabled={deleteBusy}
                   onClick={closeDeleteConfirm}
                 >
-                  取消
+                  {deleteBusy ? "停止等待" : "取消"}
                 </button>
                 <button
                   type="button"
@@ -2848,16 +2865,19 @@ export function SourcesPanel({
         <div
           className="sn-sources-delete-backdrop"
           onClick={(event) => {
-            if (event.target === event.currentTarget && !deleteFolderBusy) {
-              setDeleteFolderTarget(null)
-              setDeleteFolderError(null)
-            }
+            if (event.target === event.currentTarget) closeFolderConfirm()
           }}
         >
           <div
             className="sn-sources-delete-dialog"
             role="alertdialog"
             aria-modal="true"
+            onKeyDown={event => {
+              if (event.key === "Escape") {
+                event.stopPropagation()
+                closeFolderConfirm()
+              }
+            }}
             aria-labelledby={deleteFolderTitleId}
             aria-describedby={deleteFolderDescId}
           >
@@ -2869,11 +2889,7 @@ export function SourcesPanel({
                 type="button"
                 className="sn-sources-delete-close"
                 aria-label="关闭确认框"
-                disabled={deleteFolderBusy}
-                onClick={() => {
-                  setDeleteFolderTarget(null)
-                  setDeleteFolderError(null)
-                }}
+                onClick={closeFolderConfirm}
               >
                 <IconClose size={14} />
               </button>
@@ -2893,13 +2909,9 @@ export function SourcesPanel({
                   ref={deleteFolderCancelBtnRef}
                   type="button"
                   className="sn-sources-inline-btn"
-                  disabled={deleteFolderBusy}
-                  onClick={() => {
-                    setDeleteFolderTarget(null)
-                    setDeleteFolderError(null)
-                  }}
+                  onClick={closeFolderConfirm}
                 >
-                  取消
+                  {deleteFolderBusy ? "停止等待" : "取消"}
                 </button>
                 <button
                   type="button"

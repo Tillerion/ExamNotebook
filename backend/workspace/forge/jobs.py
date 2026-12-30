@@ -58,6 +58,7 @@ from .ppt_service import (
     refine_presentation,
 )
 from .models import (
+    GroundedCreateRequest,
     ExamPaperCreateRequest,
     ExamPaperRefineRequest,
     FlashcardGenerateRequest,
@@ -565,6 +566,14 @@ class ForgeJobManager:
                 }
             )
         parsed_req = _parse_job_payload(req.kind, req.payload)
+        if isinstance(parsed_req, GroundedCreateRequest):
+            if parsed_req.grounding_strategy != "llm_outline" and (
+                parsed_req.outline_confirmation or parsed_req.outline_selector
+            ):
+                raise WorkspaceError(409, "quiz_confirmation_changed", "选材策略已变更，请重新确认。")
+            # Only typed input belongs in retry state. Do not retain arbitrary
+            # fields (headers, tokens) from the client envelope.
+            req = req.model_copy(update={"payload": parsed_req.model_dump(mode="json", exclude_unset=True)})
         if resolved_req_key is not None:
             with self._lock:
                 for existing in self._jobs.values():
@@ -743,7 +752,7 @@ class ForgeJobManager:
                         recipient_revision=parsed_req.selected_revision,
                         model=parsed_req.model or target_config.get("model"),
                         # Match the services' fast defaults before freezing execution and retry.
-                        prefer_fast=req.kind == "audio_overview" or (
+                        prefer_fast=req.kind in ("audio_overview", "interactive_html") or (
                             req.kind == "study_book_outline" and not (
                                 parsed_req.provider_kind or parsed_req.provider_id
                                 or parsed_req.model or parsed_req.reasoning_effort
@@ -807,8 +816,14 @@ class ForgeJobManager:
                     "critic_model": critic.model_id,
                     "critic_reasoning_effort": critic.reasoning_effort,
                 })
-            req = req.model_copy(update={"payload": {**req.payload, **binding}})
-            parsed_req = parsed_req.model_copy(update=binding)
+            if isinstance(parsed_req, GroundedCreateRequest) and parsed_req.grounding_strategy == "llm_outline":
+                # Never turn defaults into explicit recipients or queue arbitrary
+                # headers from the raw envelope. A retry needs a fresh review.
+                if expected_recipients or not parsed_req.outline_confirmation or not parsed_req.outline_selector:
+                    raise WorkspaceError(409, "quiz_confirmation_required", "请重新预览并确认本次选材。")
+            else:
+                req = req.model_copy(update={"payload": {**req.payload, **binding}})
+                parsed_req = parsed_req.model_copy(update=binding)
 
         record = _JobRecord(
             id=job_id,
@@ -832,7 +847,8 @@ class ForgeJobManager:
             saved_presentation_id=saved_presentation_id,
             saved_book_chapters=saved_book_chapters,
             client_request_id=resolved_req_key,
-            retry_request=req,
+            # Do not retain an approval or a private selector query for retries.
+            retry_request=None if isinstance(parsed_req, GroundedCreateRequest) and parsed_req.grounding_strategy == "llm_outline" else req,
             manuscript_versions=manuscript_versions,
             recipients=recipients,
         )
@@ -989,6 +1005,7 @@ class ForgeJobManager:
                     rec.result_id = art.id
                     rec.result_kind = "interactive_html"
                     rec.result_title = art.title
+                    rec.evidence_coverage = (getattr(art, "meta", None) or {}).get("evidence_coverage")
                 elif rec.kind == "presentation":
                     if rec.saved_presentation_id:
                         pres = await complete_pending_presentation_visuals(
@@ -1015,6 +1032,7 @@ class ForgeJobManager:
                     rec.result_kind = "presentation"
                     rec.result_title = pres.title
                     rec.result_count = pres.slide_count
+                    rec.evidence_coverage = (getattr(pres, "meta", None) or {}).get("evidence_coverage")
                 elif rec.kind == "audio_overview":
                     aud = await create_audio_overview(
                         store, rec.notebook_id, parsed_req, on_stage=on_stage
@@ -1022,6 +1040,7 @@ class ForgeJobManager:
                     rec.result_id = aud.id
                     rec.result_kind = "audio_overview"
                     rec.result_title = aud.title
+                    rec.evidence_coverage = (getattr(aud, "meta", None) or {}).get("evidence_coverage")
                 elif rec.kind == "study_book_outline":
                     book = await create_book_outline(
                         store, rec.notebook_id, parsed_req, on_stage=on_stage
@@ -1144,6 +1163,8 @@ class ForgeJobManager:
                         rec.result_kind = "exam_paper"
                         rec.result_count = len(assets)
                         rec.result_title = f"已生成 {len(assets)} 套模拟试卷"
+                        if assets:
+                            rec.evidence_coverage = assets[0].config.get("evidence_coverage")
                     else:
                         asset = await create_exam_paper(
                             store, rec.notebook_id, parsed_req, on_stage=on_stage
@@ -1151,6 +1172,7 @@ class ForgeJobManager:
                         rec.result_id = asset.id
                         rec.result_kind = "exam_paper"
                         rec.result_title = asset.title
+                        rec.evidence_coverage = asset.config.get("evidence_coverage")
                 elif rec.kind == "quiz":
                     session = await create_quiz_session(
                         store, rec.notebook_id, parsed_req, on_stage=on_stage
@@ -1170,6 +1192,7 @@ class ForgeJobManager:
                     cards = await generate_flashcards_batch(
                         store, rec.notebook_id, parsed_req, on_stage=on_stage,
                         saved_fronts=rec.saved_fronts, on_batch_saved=remember_batch,
+                        on_coverage=lambda info: setattr(rec, "evidence_coverage", info),
                     )
                     rec.saved_fronts = frozenset()
                     rec.result_id = cards[0].id if cards else None
@@ -1182,6 +1205,7 @@ class ForgeJobManager:
                     rec.result_id = asset.id
                     rec.result_kind = "report"
                     rec.result_title = asset.title
+                    rec.evidence_coverage = asset.config.get("evidence_coverage")
                 elif rec.kind == "mindmap":
                     asset = await create_mindmap(
                         store, rec.notebook_id, parsed_req, on_stage=on_stage
@@ -1189,6 +1213,7 @@ class ForgeJobManager:
                     rec.result_id = asset.id
                     rec.result_kind = "mindmap"
                     rec.result_title = asset.title
+                    rec.evidence_coverage = asset.config.get("evidence_coverage")
 
                 self._verify_job_target_alive(store, rec, parsed_req)
 
@@ -1233,6 +1258,8 @@ class ForgeJobManager:
                     return
                 now = utc_now()
                 is_refine = rec.kind in _REFINE_KINDS
+                if hasattr(exc, "quiz_routing"):
+                    rec.evidence_coverage = exc.quiz_routing
                 clean_msg = sanitize_error_text(exc.message, max_len=400, collapse_whitespace=True)
                 if exc.code in _TARGET_DELETED_ERROR_CODES:
                     rec.state = "cancelled"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from heapq import nlargest
 import json
 import logging
@@ -16,7 +16,9 @@ from ..common import WorkspaceError
 from ..knowledge.contracts import INDEX_VERSION
 from ..preferences import ForgeDifficulty, resolve_effective_learning_profile
 from ..sources import OBSIDIAN_SOURCE_VISIBLE_SQL
-from .execution_plan import resolve_model_capability
+from .execution_plan import profile_output_ceiling, resolve_model_capability
+from .local_scope import route_scope
+from .quiz_budget import EstimatedCounter, VerifiedCounter, fit_chunks, with_quiz_budget
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -99,6 +101,10 @@ class GroundingBudget:
     max_chars: int
     context_window: int | None
     tier: str
+    token_limit: int | None = None
+    counter: VerifiedCounter | EstimatedCounter | None = None
+    budget_tier: str | None = None
+    budget_note: str = ""
 
 
 def resolve_grounding_budget(
@@ -181,29 +187,36 @@ def resolve_target_grounding_budget(
     base_max_chars: int,
     *,
     follow_source: bool = False,
+    budget_tier: str | None = None,
+    tool_kind: str = "quiz",
 ) -> GroundingBudget:
     """Resolve GroundingBudget directly from a ForgeRuntimeTarget (or None)."""
     if target is None:
-        return resolve_grounding_budget(
+        return with_quiz_budget(resolve_grounding_budget(
             base_max_chunks,
             base_max_chars,
             context_window=None,
             follow_source=follow_source,
-        )
+        ), target, budget_tier)
     cap = resolve_model_capability(
         provider_kind=str(getattr(target, "kind", "hub") or "hub"),
         cfg=getattr(target, "cfg", None),
         model_id=str(getattr(target, "model_id", "") or ""),
         reasoning_effort=getattr(target, "reasoning_effort", None),
     )
-    output_reserve = min(int(cap.max_output_tokens or 16_384), 20_480)
-    return resolve_grounding_budget(
+    # Mind map creation explicitly overrides the medium-content step ceiling.
+    ceiling = 16384 if tool_kind == "mindmap" else profile_output_ceiling(
+        "code_artifact" if tool_kind == "interactive_html" else
+        "long_document" if tool_kind in ("report", "exam_paper", "presentation") else "batched_list"
+    )
+    output_reserve = min(int(cap.max_output_tokens or 16_384), ceiling)
+    return with_quiz_budget(resolve_grounding_budget(
         base_max_chunks,
         base_max_chars,
         context_window=cap.context_window,
         max_output_tokens=output_reserve,
         follow_source=follow_source,
-    )
+    ), target, budget_tier, ceiling=ceiling)
 
 
 FORGE_TOOL_GROUNDING_DEFAULTS: dict[str, tuple[int, int]] = {
@@ -225,6 +238,9 @@ class GroundedChunk:
     filename: str
     locator_label: str
     text: str
+    prerequisite: bool = False
+    source_version: int = 0
+    chunk_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,7 +260,7 @@ class CourseEvidenceBundle:
     source_ids: list[str]
     source_filenames: list[str]
     conversation_ids: list[str]
-    chunks: list[GroundedChunk]
+    chunks: list[GroundedChunk] | tuple[GroundedChunk, ...]
     conversation_excerpts: list[GroundedConversationExcerpt]
     has_past_exam_hint: bool
     past_exam_excerpt: str
@@ -262,12 +278,26 @@ class CourseEvidenceBundle:
     pairing_note: str = ""
     chapter_gaps: list[str] = field(default_factory=list)
     free_generation: bool = False
+    scope_mode: str = "balanced"
+    scope_note: str = ""
+    parse_warnings: list[str] = field(default_factory=list)
+    prerequisite_ids: frozenset[str] = frozenset()
+    digest_limit: int = 1800
 
     def coverage_summary(self) -> dict[str, Any]:
         total_avail = int(self.total_available_chars)
         inc_chars = int(self.included_chars)
-        ratio = round(min(1.0, inc_chars / total_avail), 4) if total_avail > 0 else 1.0
+        scoped = self.scope_mode != "balanced"
+        active = [item for item in self.per_source_coverage if not item.get("scope_excluded")]
+        denominator = sum(i["total_chars"] for i in active) if scoped else total_avail
+        ratio = round(min(1.0, inc_chars / denominator), 4) if denominator else (0.0 if scoped else 1.0)
         return {
+            "scope_mode": self.scope_mode,
+            "scope_source_count": len(active) if scoped else None,
+            "scope_available_chars": denominator if scoped else None,
+            "scope_note": self.scope_note,
+            "parse_warnings": self.parse_warnings,
+            "chapter_gaps": self.chapter_gaps,
             "source_count": len(self.per_source_coverage) or len(self.source_ids),
             "total_available_chars": total_avail,
             "included_chars": inc_chars,
@@ -305,7 +335,7 @@ class CourseEvidenceBundle:
         chunks_gate = max(0, effective_max - conv_reserve - pairing_reserve)
 
         if self.outline_digest:
-            cap = min(1800, int(effective_max * 0.14))
+            cap = min(self.digest_limit, int(effective_max * 0.14))
             block = f"【课程资料章节骨架（供把握全书结构）】\n{self.outline_digest[:cap].strip()}\n"
             parts.append(block)
             used += len(block) + 1
@@ -976,6 +1006,25 @@ def _detect_answer_key_source(
     return hits >= 3 and hits > example_hits
 
 
+def exam_reference_ids(entries, outlines):
+    """Keep real paper templates and their keys out of the topic candidate set.
+    Broad discovery hints such as '复习' alone do not establish a template.
+    """
+    papers, keys = set(), set()
+    for entry in entries:
+        sid, name = entry["id"], entry["filename"]
+        sample = "\n".join(str(row["text"] or "").strip() for row in entry["all_rows"][:12])
+        if _detect_answer_key_source(name, sample, outlines.get(sid)):
+            keys.add(sid)
+        elif (not entry.get("generated") and
+              (re.search(r"试卷|考卷|真题|样卷|考纲|题型|分值|exam[ _-]?paper", name, re.I)
+               or _detect_exam_blueprint_source("", sample, False)
+               or (_detect_exam_blueprint_source(name, sample, False)
+                   and (_QUESTION_ANCHOR_LINE_RE.search(sample) or _EXAM_SCORE_SIGNAL_RE.search(sample))))):
+            papers.add(sid)
+    return papers | keys if papers else set()
+
+
 def _extract_question_anchors(text: str) -> tuple[set[int], set[str]]:
     """Extract numeric question anchors (1..200) and major section tags from text."""
     q_nums: set[int] = set()
@@ -1571,6 +1620,11 @@ def collect_course_evidence(
     budget: GroundingBudget | None = None,
     cached_embeddings_only: bool = False,
     preview_trace: Any = None,
+    grounding_strategy: str | None = None,
+    routed_scope: Any = None,
+    scope_hint: str | None = None,
+    exam_selection: bool = False,
+    required_source_ids: list[str] | None = None,
 ) -> CourseEvidenceBundle:
     """Load strictly course-scoped indexed source chunks and/or conversation messages.
 
@@ -1703,7 +1757,7 @@ def collect_course_evidence(
         size_bytes = int(srow["size"] or 0)
         all_chunk_rows: list[Any] = list(conn.execute(
             """
-            SELECT id, ordinal, text, locator_json
+            SELECT id, ordinal, text, locator_json, source_version
             FROM source_chunks
             WHERE notebook_id = ? AND source_id = ? AND source_version = ?
               AND index_version = ?
@@ -1732,14 +1786,42 @@ def collect_course_evidence(
             "all_rows": all_chunk_rows,
             "is_short_doc": is_short_doc,
             "is_exam_file": is_exam_file,
+            "generated": bool(srow["forge_provenance_json"]),
             "is_answer_key": False,
             "full_preview": full_preview,
             "total_chars": total_chars,
         })
 
-    large_ids = [str(e["id"]) for e in source_entries if chapter_topic or not e["is_short_doc"]]
+    source_versions = {str(row["id"]): int(row["version"]) for row in src_rows}
+    originals = source_entries.copy()
+    required_ids = set(required_source_ids or [])
+    if required_ids - set(clean_source_ids):
+        raise WorkspaceError(422, "invalid_scope", "必读资料必须包含在勾选范围内。")
+    large_ids = [str(e["id"]) for e in source_entries if grounding_strategy or chapter_topic or not e["is_short_doc"]]
     outlines_by_source = _load_usable_source_outlines(conn, notebook_id, large_ids)
-    semantic_scores = _compute_optional_semantic_scores(
+    reference_ids = exam_reference_ids(source_entries, outlines_by_source) if exam_selection else set()
+    reference_outlines = {sid: outlines_by_source.get(sid) for sid in reference_ids}
+    references = [e for e in source_entries if e["id"] in reference_ids]
+    scope = routed_scope
+    if scope is None and grounding_strategy in ("local_scope", "llm_outline"):
+        instruction = scope_hint if scope_hint is not None else coverage_hint or query_hint or ""
+        scope = route_scope([e for e in source_entries if e["id"] not in reference_ids],
+                            outlines_by_source, instruction)
+    if scope and scope.mode != "strict_scope" and allow_empty_evidence and not source_entries and not clean_conv_ids:
+        # An explicitly source-free batch can use chapter names as generation prompts.
+        scope = None
+    if scope:
+        # Never inject unfiltered history or the original document outline into a limited generation.
+        source_entries = list(scope.entries) + references
+        if not scope.entries and references and not scope.gaps:
+            scope.gaps.append("仅有结构参考，未找到限定范围的命题依据。")
+        outlines_by_source = {}
+        conv_excerpts, used_conv_ids = [], []
+        if clean_conv_ids:
+            scope.gaps.append("选定对话无法按章节限域，请取消对话或更改范围。")
+        if required_sources:
+            required_ids.update(e["id"] for e in originals)
+    semantic_scores = {} if scope else _compute_optional_semantic_scores(
         conn, notebook_id, large_ids, query_hint, cache_only=cached_embeddings_only,
     )
 
@@ -1748,7 +1830,7 @@ def collect_course_evidence(
         entry["is_answer_key"] = _detect_answer_key_source(
             str(entry["filename"]),
             str(entry["full_preview"]),
-            outlines_by_source.get(sid),
+            reference_outlines.get(sid) or outlines_by_source.get(sid),
         )
 
     # Priority order: short exam sheet first, then other short docs, then large exam / answer docs,
@@ -1763,7 +1845,16 @@ def collect_course_evidence(
         )
     )
 
-    no_topic_match = False
+    if scope and references:
+        # Preserve the order of routed evidence. Keep short originals intact
+        # and reserve space for the matching contiguous answer fragments.
+        source_entries = [e for e in references if not e["is_answer_key"]] + list(scope.entries) + [
+            e for e in references if e["is_answer_key"]]
+    elif routed_scope:
+        source_entries = list(routed_scope.entries)
+    elif scope:
+        source_entries.sort(key=lambda e: e["prerequisite"])
+    no_topic_match = bool(scope and not source_entries)
     if chapter_topic:
         source_entries = _chapter_files(source_entries, chapter_topic, query_hint or "",
                                         outlines_by_source, semantic_scores or {}, required_sources, coverage_hint,
@@ -1785,6 +1876,13 @@ def collect_course_evidence(
         picked_titles = [t for t in picked_titles if t]
         if picked_titles:
             outline_digest_lines.append(f"- {entry['filename']}：{' / '.join(picked_titles)}")
+    digest_limit = 1800
+    if grounding_strategy:
+        digest_limit = min(18000, int(effective_max_chars * .14), (budget.token_limit // 10
+                           if budget and budget.token_limit else effective_max_chars))
+        # Local matching uses complete outlines. Fairly abbreviate only the transmitted copy.
+        width = max(0, digest_limit // max(1, len(outline_digest_lines)) - 1)
+        outline_digest_lines = [line[:width] for line in outline_digest_lines]
     outline_digest = "\n".join(outline_digest_lines)
 
     # Compute exact remaining character budget for chunks (reclaiming 100% of unused conversation quota)
@@ -1794,7 +1892,7 @@ def collect_course_evidence(
             conv_actual_len = 24 + sum(len(m.title) + len(m.content) + 28 for m in conv_excerpts)
         conv_reserve = min(int(effective_max_chars * 0.22), conv_actual_len) if conv_actual_len > 0 else 0
         outline_overhead = (
-            min(1800, int(effective_max_chars * 0.14)) + 32 if outline_digest else 0
+            min(len(outline_digest) if grounding_strategy else 1800, digest_limit, int(effective_max_chars * 0.14)) + 32 if outline_digest else 0
         )
         # Keep small buffer for section headers & optional pairing notice
         chunk_char_budget_total = max(500, effective_max_chars - conv_reserve - outline_overhead - 200)
@@ -1818,7 +1916,7 @@ def collect_course_evidence(
     # Under explicit character budgeting (non-chapter mode), decouple short-chunk corpora
     # (e.g. slide-per-chunk PPTX) from nominal chunk counts while strictly enforcing char budget.
     chunk_guard = (
-        min(600, max(effective_max_chunks, effective_max_chars // 150))
+        (effective_max_chunks if budget and budget.token_limit else min(600, max(effective_max_chunks, effective_max_chars // 150)))
         if (enforce_char_budget and not chapter_topic)
         else effective_max_chunks
     )
@@ -1837,7 +1935,7 @@ def collect_course_evidence(
     used_render_chars = 0
     pairing_note = ""
 
-    chapter_gaps: list[str] = []
+    chapter_gaps = list(scope.gaps) if scope else []
     # The optional passage comes last and uses only leftover chapter space.
     remaining_large_sources = sum("semantic_leader" not in e for e in large_entries)
     for entry in source_entries:
@@ -1875,6 +1973,16 @@ def collect_course_evidence(
                     if enforce_char_budget
                     else 0
                 )
+                if scope and enforce_char_budget and scope.prerequisite_ids:
+                    if entry.get("prerequisite"):
+                        per_this_char_budget = min(per_this_char_budget,
+                            int(.20 * chunk_char_budget_total) // len(scope.prerequisite_ids))
+                    else:
+                        per_this_char_budget = max(0, (int(.80 * chunk_char_budget_total) - used_render_chars)
+                                                   // max(1, remaining_large_sources-len(scope.prerequisite_ids)))
+                if scope and enforce_char_budget and not per_this_char_budget:
+                    remaining_large_sources = max(0, remaining_large_sources - 1)
+                    continue
                 if enforce_char_budget and not chapter_topic and per_this_char_budget > 0:
                     avg_chunk_text = sum(
                         min(1800, len(str(r["text"] or "").strip())) for r in all_chunk_rows
@@ -1915,7 +2023,15 @@ def collect_course_evidence(
                 if fits_all and not chapter_topic:
                     chunk_rows = list(all_chunk_rows)
                 elif paired_rows is not None and not chapter_topic:
+                    # A structural key is never a topic span. Honor its
+                    # question anchors before either range sampler.
                     chunk_rows = paired_rows
+                elif routed_scope:
+                    chunk_rows = all_chunk_rows[:per_this_large]
+                elif scope:
+                    # The range boundary has already been applied. Lexical re-ranking
+                    # here would drop continuation pages without the chapter label.
+                    chunk_rows = _select_source_chunks(all_chunk_rows, limit=per_this_large, query_hint=None)
                 elif follow_source and len(source_entries) <= 3 and not query_hint:
                     # Follow-source mode: preserve sequential order from the beginning rather than scattered stride
                     chunk_rows = list(all_chunk_rows[:per_this_large])
@@ -1995,7 +2111,9 @@ def collect_course_evidence(
                             available_chunks=max(0, max_for_this_src - len(chunk_rows)),
                         )
             remaining_large_sources = max(0, remaining_large_sources - 1)
-            chunk_char_cap = effective_max_chars if chapter_topic else 1800
+            # A routed node is a continuous span. Never drop the tail of every
+            # interior chunk before applying the overall evidence budget.
+            chunk_char_cap = effective_max_chars if chapter_topic or (routed_scope and sid not in reference_ids) else 1800
 
         if not chunk_rows:
             continue
@@ -2008,6 +2126,8 @@ def collect_course_evidence(
                 continue
             clipped = raw_text[:chunk_char_cap]
             loc = _format_locator(crow["locator_json"])
+            if sid in reference_ids:
+                loc += " · 仅供结构参考，不扩大考查范围"
             entry_render_len = len(f"[S{len(chunks) + 1}] {fname} ({loc}):\n{clipped}\n") + 1
 
             # Honest budget accounting for ALL documents (including multiple short documents):
@@ -2031,7 +2151,9 @@ def collect_course_evidence(
                 used_source_ids.append(sid)
                 used_source_names.append(fname)
 
-            chunks.append(GroundedChunk(source_id=sid, filename=fname, locator_label=loc, text=clipped))
+            chunks.append(GroundedChunk(source_id=sid, filename=fname, locator_label=loc, text=clipped,
+                                        source_version=source_versions[sid], chunk_id=crow["id"],
+                                        prerequisite=entry.get("prerequisite", False)))
             if preview_trace is not None:
                 preview_trace.selected.append(crow["id"])
             used_render_chars += entry_render_len
@@ -2054,7 +2176,7 @@ def collect_course_evidence(
     if chapter_topic and required_sources and missing:
         raise WorkspaceError(400, "book_required_source_missing",
                              "本次空间不足，未能读入指定资料：" + "、".join(missing) + "。请减少指定资料或切换更大窗口。")
-    if no_topic_match:
+    if no_topic_match and not scope:
         chapter_gaps.append("所选资料没有匹配本章的原文。请调整章节要求或指定资料。")
     if not chunks and chapter_gaps and not no_topic_match:
         raise WorkspaceError(400, "book_evidence_too_large", chapter_gaps[0])
@@ -2065,6 +2187,14 @@ def collect_course_evidence(
             "Forge 默认依托课程资料生成：请先导入并索引至少 1 份资料，或勾选「自由命题（不限课程资料）」后直接生成。",
         )
 
+    scope_totals = {}
+    if scope:
+        # Membership is determined before selection and token fitting. A target
+        # that lost every chunk to the budget must still trigger a warning.
+        for entry in [*scope.entries, *references]:
+            chars, count = scope_totals.get(entry["id"], (0, 0))
+            scope_totals[entry["id"]] = (chars + entry["total_chars"], count + len(entry["all_rows"]))
+        source_entries = originals
     total_available_chars = sum(int(e["total_chars"]) for e in source_entries)
     total_available_chunks = sum(len(e["all_rows"]) for e in source_entries)
     per_source_coverage: list[dict[str, Any]] = []
@@ -2072,11 +2202,15 @@ def collect_course_evidence(
         sid = str(e["id"])
         src_total_chars = int(e["total_chars"])
         src_total_chunks = len(e["all_rows"])
+        excluded = bool(scope and sid not in scope_totals)
+        if scope and not excluded:
+            src_total_chars, src_total_chunks = scope_totals[sid]
         src_inc_chars = min(src_total_chars, int(included_chars_by_src.get(sid, 0)))
         src_inc_chunks = int(included_chunks_by_src.get(sid, 0))
         ratio = round(src_inc_chars / src_total_chars, 4) if src_total_chars > 0 else 1.0
-        src_truncated = (src_inc_chunks < src_total_chunks) or (src_inc_chars < src_total_chars)
+        src_truncated = not excluded and (src_inc_chunks < src_total_chunks or src_inc_chars < src_total_chars)
         per_source_coverage.append({
+            "scope_excluded": excluded,
             "source_id": sid,
             "title": str(e["filename"]),
             "total_chars": src_total_chars,
@@ -2114,7 +2248,11 @@ def collect_course_evidence(
             acc_pe_chars += len(piece)
     reported_budget_chars = effective_max_chars if effective_max_chars > 0 else max(16000, included_chars)
 
-    return CourseEvidenceBundle(
+    bundle = CourseEvidenceBundle(
+        scope_mode=scope.mode if scope else "balanced",
+        parse_warnings=scope.warnings if scope else [],
+        prerequisite_ids=frozenset(scope.prerequisite_ids) if scope else frozenset(),
+        digest_limit=digest_limit,
         chapter_gaps=chapter_gaps,
         notebook_id=notebook_id,
         notebook_title=str(nb["title"]),
@@ -2139,5 +2277,31 @@ def collect_course_evidence(
         per_source_coverage=per_source_coverage,
         past_exam_fully_in_chunks=past_exam_fully_in_chunks,
         pairing_note=pairing_note,
-        free_generation=allow_empty_evidence,
+        free_generation=allow_empty_evidence and not scope,
     )
+    if budget:
+        bundle = fit_chunks(bundle, budget, preview_trace)
+    if scope and bundle.chunks:
+        target = [c for c in bundle.chunks if not c.prerequisite and c.source_id not in reference_ids]
+        if not target:
+            bundle.chapter_gaps.append("目标正文无法装入当前预算，请精简范围。")
+        elif scope.mode == "focus_with_prereq":
+            used = sum(budget.counter.count(c.text) if budget and budget.token_limit else len(c.text) for c in target)
+            cap = budget.token_limit if budget and budget.token_limit else effective_max_chars
+            if used < .7 * cap:
+                bundle = replace(bundle, scope_note="目标正文未占满七成预算，仅使用匹配内容与相关先修。")
+    if references:
+        for item in bundle.per_source_coverage:
+            if item["source_id"] in reference_ids and not item["included_chunks"]:
+                bundle.chapter_gaps.append("参考卷或配对答案无法装入当前预算。")
+        if any(e["is_short_doc"] and e["is_exam_file"] and not e["is_answer_key"] and
+               sum(len(c.text) for c in bundle.chunks if c.source_id == e["id"]) < e["total_chars"]
+               for e in references):
+            bundle.chapter_gaps.append("短参考卷无法完整装入当前预算，请减少资料。")
+    if required_ids - set(bundle.source_ids):
+        bundle.chapter_gaps.append("必读资料与目标范围冲突或超出预算，请调整要求。")
+    if grounding_strategy:
+        # Immutable, ordered selection shared by every batch. Keep distinct
+        # scoped fragments even when they originate in the same chunk.
+        bundle = replace(bundle, chunks=tuple(dict.fromkeys(bundle.chunks)))
+    return bundle

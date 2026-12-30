@@ -275,6 +275,7 @@ describe("ConversationThreadView unified Subscription / Local CLI vs API model p
 
     const slider = host.querySelector('[data-testid="hub-reasoning-effort-group"]')
     expect(slider).not.toBeNull()
+    expect(slider?.hasAttribute("data-segments")).toBe(false)
     expect(slider?.querySelector('[aria-label="选择模型推理强度"]')).not.toBeNull()
     expect(slider?.textContent).toContain("极高")
 
@@ -282,11 +283,25 @@ describe("ConversationThreadView unified Subscription / Local CLI vs API model p
     expect(host.querySelector('[data-testid="composer-model-identity"]')?.textContent).toBe("CLI")
     expect(trigger.getAttribute("title")).toContain("本机 CLI")
 
+    // An unavailable tier falls back to auto. A legal tier survives the next model switch.
+    const chooseModel = (id: string) => act(() =>
+      host.querySelector<HTMLButtonElement>('[data-testid="hub-model-opt-' + id + '"]')!.click())
+    const draft = () => host.querySelector<HTMLElement>('[data-testid="hub-reasoning-effort-group"]')!
+    act(() => draft().querySelectorAll<HTMLButtonElement>(".sn-notch-label-btn")[4].click())
+    expect(draft().dataset.value).toBe("xhigh")
+    chooseModel("gemini-4-carbon")
+    expect(draft().dataset.value).toBe("auto")
+    act(() => draft().querySelectorAll<HTMLButtonElement>(".sn-notch-label-btn")[3].click())
+    chooseModel("gemini-4-neon")
+    expect(draft().dataset.value).toBe("high")
+
     // Selecting Orchestrator (Neon) hides the effort slider cleanly
     const orchOpt = host.querySelector('[data-testid="hub-model-opt-gemini-pro-orchestrator-neon"]') as HTMLButtonElement
     act(() => orchOpt.click())
     await flush()
 
+    expect(host.querySelector('[data-testid="hub-reasoning-effort-group"]')).toBeNull()
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="model-confirm"]')!.click())
     // Re-open menu to inspect effort slider absence on Orchestrator
     act(() => trigger.click())
     await flush()
@@ -301,8 +316,28 @@ describe("ConversationThreadView unified Subscription / Local CLI vs API model p
     expect(host.querySelector('[data-testid="hub-provider-opt-prov-agy"]')).toBeNull()
     expect(host.querySelector('[data-testid="hub-provider-opt-prov-zhipu-plan"]')).toBeNull()
     expect(host.querySelector('[data-testid="sub-provider-codex"]')).toBeNull()
+    expect(host.querySelector('[data-testid="composer-model-identity"]')?.textContent).toBe("CLI")
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="model-confirm"]')!.click())
     // Pure API should not show CLI/订阅 badge
     expect(host.querySelector('[data-testid="composer-model-identity"]')).toBeNull()
+  })
+
+  test("changing a tier then closing does not persist or change the active recipient", async () => {
+    mockWorkspaceFetch({providers: [AGY_PROVIDER], responsesAvailable: false,
+      chatSlot: {provider_id: "prov-agy", model_id: "gemini-4-neon"}})
+    const host = await mountConversation()
+    const trigger = host.querySelector<HTMLButtonElement>('[data-testid="composer-model-trigger"]')!
+    const before = trigger.textContent
+    act(() => trigger.click())
+    const slider = host.querySelector<HTMLInputElement>('input[aria-label="选择模型推理强度"]')!
+    expect(slider.getAttribute("aria-valuetext")).toContain("自动")
+    vi.mocked(apiFetch).mockClear()
+    act(() => host.querySelectorAll<HTMLButtonElement>(".sn-hub-picker-group .sn-notch-label-btn")[1].click())
+    expect(trigger.textContent).toBe(before)
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="关闭模型菜单"]')!.click())
+    expect(vi.mocked(apiFetch).mock.calls.filter(([,init]) => init?.method === "PUT" || init?.method === "PATCH")).toHaveLength(0)
+    act(() => trigger.click())
+    expect(host.querySelector('input[aria-label="选择模型推理强度"]')?.getAttribute("aria-valuetext")).toContain("自动")
   })
 
   test("renders clear empty state when switching to an unconfigured camp without breaking active selection", async () => {

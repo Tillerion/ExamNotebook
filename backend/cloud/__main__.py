@@ -124,7 +124,7 @@ def main():
         proxy_headers=False,
         access_log=False,
         limit_concurrency=256,
-        timeout_keep_alive=5,
+        timeout_keep_alive=25 if args.role == "gateway" and tls else 5,
         timeout_graceful_shutdown=20,
     )
     lifecycle(args.role, "stopped")
